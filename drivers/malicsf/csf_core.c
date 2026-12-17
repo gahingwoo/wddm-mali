@@ -1175,7 +1175,14 @@ s32 csf_heap_create(struct csf_dev *d, struct csf_file *f, u8 *b)
 
         if (d->os->mem_alloc(CTX(d), size, 0, &vm->heap_ctx))
             return -MK_ENOMEM;
-        if (csf_vm_kmap(d, vm, &vm->heap_ctx, CSF_BIND_MAP_NOEXEC | CSF_BIND_MAP_UNCACHED, &vm->heap_ctx_va)) {
+        /* GPU-cached, as panthor's heap pool (panthor_heap_pool_create,
+         * NOEXEC only): the tiler and the firmware update the contexts'
+         * free lists with atomics. Mapped uncached, chunks the incremental
+         * render finished never came back, the heap sat at max_chunks with
+         * one render pass in flight and every grow was refused (GpuTest
+         * FurMark on the 4M, 2026-12-17: 128297 refusals in 60 s, then
+         * MMU faults and group resets). */
+        if (csf_vm_kmap(d, vm, &vm->heap_ctx, CSF_BIND_MAP_NOEXEC, &vm->heap_ctx_va)) {
             d->os->mem_free(CTX(d), &vm->heap_ctx);
             memset(&vm->heap_ctx, 0, sizeof(vm->heap_ctx));
             return -MK_ENOMEM;
