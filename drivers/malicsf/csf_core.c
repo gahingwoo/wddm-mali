@@ -1218,6 +1218,21 @@ s32 csf_heap_destroy(struct csf_dev *d, struct csf_file *f, u32 handle)
     return 0;
 }
 
+/* The heap whose context is at heap_ctx_va, or NULL. */
+struct csf_heap *csf_heap_of(struct csf_vm *vm, u64 heap_ctx_va)
+{
+    u64 off;
+    u32 i;
+
+    if (!vm || !vm->heap_ctx.size || heap_ctx_va < vm->heap_ctx_va)
+        return NULL;
+    off = heap_ctx_va - vm->heap_ctx_va;
+    i = (u32)(off / vm->heap_stride);
+    if (off % vm->heap_stride || i >= CSF_HEAP_MAX || !vm->heaps[i].used)
+        return NULL;
+    return &vm->heaps[i];
+}
+
 /* panthor_heap_grow(): 0 and *chunk (VA | size in pages), -MK_ENOMEM when
  * the heap may not grow (the firmware then renders incrementally), or
  * -MK_EINVAL for a heap address that is none of this VM's. */

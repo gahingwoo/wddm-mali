@@ -332,6 +332,7 @@ int csf_transport(struct csf_dev *d, struct csf_file *f, u32 code, void *buf, us
 void *csf_zalloc(struct csf_dev *d, usize n);
 void csf_free(struct csf_dev *d, void *p);
 void csf_log(struct csf_dev *d, const char *name, u64 v);
+struct csf_heap *csf_heap_of(struct csf_vm *vm, u64 heap_ctx_va);
 void csf_msg(struct csf_dev *d, const char *text);
 u32 csf_rd(struct csf_dev *d, u32 off);
 void csf_wr(struct csf_dev *d, u32 off, u32 v);

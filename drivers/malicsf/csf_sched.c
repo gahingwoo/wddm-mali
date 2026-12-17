@@ -1436,6 +1436,19 @@ static void cs_tiler_oom(struct csf_dev *d, struct csf_group *g, u32 cs, struct 
         q->oom_refused++;
         d->oom_refused++;
         chunk = 0;
+        /* Why, for the first few and then now and again: the heap's
+         * chunks and the firmware's render pass counters. */
+        if (d->oom_refused <= 4 || !(d->oom_refused & 4095)) {
+            struct csf_heap *h = csf_heap_of(g->vm, heap);
+
+            csf_log(d, "CsfOomRefHeap", (u32)heap);
+            csf_log(d, "CsfOomRefChunks", h ? h->chunk_count : 0);
+            csf_log(d, "CsfOomRefMaxChunks", h ? h->max_chunks : 0);
+            csf_log(d, "CsfOomRefVtStart", vt_start);
+            csf_log(d, "CsfOomRefVtEnd", vt_end);
+            csf_log(d, "CsfOomRefFragEnd", frag_end);
+            csf_log(d, "CsfOomRefCount", d->oom_refused);
+        }
     } else if (ret) {
         csf_log(d, "CsfOomBadHeap", heap);
         g->fatal_queues |= 1u << cs;
