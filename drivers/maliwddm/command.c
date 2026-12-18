@@ -1834,7 +1834,7 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
     H->Queues = MwSetting(A, L"CsfQueues", 1);
-    H->PerCtx = MwSetting(A, L"CsfGroupPerContext", 1);
+    H->PerCtx = MwSetting(A, L"CsfGroupPerContext", 0);
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)
