@@ -7,7 +7,11 @@
 // along the normal, blended, into a W x H framebuffer object; one pixel is
 // read back each frame, so one frame is in flight at a time.
 //
-//   furgl.exe [W H SHELLS SEG SECONDS]     defaults 1024 640 40 400 30
+//   furgl.exe [W H SHELLS SEG SECONDS [present]]   defaults 1024 640 40 400 30
+//
+// present: draw into a W x H window's back buffer and SwapBuffers each
+// frame (swap interval 0) instead of the framebuffer object, as a game
+// does; still one pixel read back before the swap.
 //
 // Prints the renderer, then fps every 5 s and the average at the end.
 // Exit code: 0 done; 2 no context; 3 a shader did not compile or link.
@@ -18,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
+#include <string.h>
 
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
@@ -130,13 +135,17 @@ int main(int argc, char **argv)
     int W = argc > 1 ? atoi(argv[1]) : 1024, H = argc > 2 ? atoi(argv[2]) : 640;
     int SH = argc > 3 ? atoi(argv[3]) : 40, SEG = argc > 4 ? atoi(argv[4]) : 400;
     double DUR = argc > 5 ? atof(argv[5]) : 30;
+    int present = argc > 6 && !strcmp(argv[6], "present");
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "furgl";
     RegisterClassA(&wc);
-    HWND w = CreateWindowA("furgl", "furgl", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, wc.hInstance, NULL);
+    RECT wr = {0, 0, present ? W : 64, present ? H : 64};
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND w = CreateWindowA("furgl", "furgl", WS_OVERLAPPEDWINDOW | (present ? WS_VISIBLE : 0), 0, 0,
+                           wr.right - wr.left, wr.bottom - wr.top, NULL, NULL, wc.hInstance, NULL);
     HDC dc = GetDC(w);
     PIXELFORMATDESCRIPTOR pfd = {};
     pfd.nSize = sizeof(pfd);
@@ -184,6 +193,13 @@ int main(int argc, char **argv)
     glBindRenderbuffer_(GL_RENDERBUFFER, rb[1]);
     glRenderbufferStorage_(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, W, H);
     glFramebufferRenderbuffer_(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+    if (present) {
+        typedef BOOL(WINAPI * PFN_swapint)(int);
+        PFN_swapint si = (PFN_swapint)glproc("wglSwapIntervalEXT");
+        glBindFramebuffer_(GL_FRAMEBUFFER, 0);
+        if (si)
+            si(0);
+    }
     glGenVertexArrays_(1, &vao);
     glBindVertexArray_(vao);
 
@@ -249,7 +265,8 @@ int main(int argc, char **argv)
     glDepthMask_(GL_FALSE);
     glEnable(GL_BLEND);
     glBlendFunc_(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    printf("%dx%d shells %d tris/shell %d total tris/frame %.1fM\n", W, H, SH, SEG * SEG * 2, SH * SEG * SEG * 2 / 1e6);
+    printf("%dx%d shells %d tris/shell %d total tris/frame %.1fM%s\n", W, H, SH, SEG * SEG * 2, SH * SEG * SEG * 2 / 1e6,
+           present ? ", presented" : "");
     fflush(stdout);
 
     double t0 = now(), tl = t0, worst = 0, last = t0;
@@ -264,6 +281,12 @@ int main(int argc, char **argv)
             glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_INT, 0);
         }
         glReadPixels(W / 2, H / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (present) {
+            MSG m;
+            SwapBuffers(dc);
+            while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE))
+                DispatchMessageA(&m);
+        }
         fr++;
         double t = now();
         if (t - last > worst)
