@@ -1757,7 +1757,80 @@ static uint32_t ptw_oom_head, ptw_oom_tail;
 static struct {
    uint64_t renders, no_ctx, unread, with_ir, ir_total, ir_max, dumped, streams_seen;
    uint64_t bad_at_submit, changed, said_bad, said_changed, reused_in_flight, said_reused;
+   uint64_t fbd_checked, fbd_mismatch, said_fbd, adds;
 } ptw_oom;
+
+/* 16 words at va, on one log line. */
+static void
+ptw_dump16(const char *what, uint64_t va)
+{
+   const uint32_t *w = (const uint32_t *)ptw_cpu_at(va, 64);
+   if (!w) {
+      DebugPrintf("panthor-wddm:   %s 0x%llx not mapped\n", what, (unsigned long long)va);
+      return;
+   }
+   DebugPrintf("panthor-wddm:   %s 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+               "%08x %08x\n", what, (unsigned long long)va, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8],
+               w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+}
+
+/*
+ * The incremental rendering framebuffer descriptors of an OOM context
+ * (v10 layout, genxml v10.xml): the pointer's tag says whether a ZS/CRC
+ * extension follows the 128-byte descriptor and how many render targets
+ * follow that; the descriptor's own Has ZS CRC Extension (word 12 bit 21)
+ * and Render Target Count (word 11 bits 22:19) must say the same, or the
+ * GPU reads the render targets from the wrong place. Checked for every
+ * render; dumped (descriptor, extension, render targets, pre-frame draws)
+ * for a few, and for any that disagree.
+ */
+static void
+ptw_fbd_check(const uint8_t *c, uint64_t ctxva, int dump)
+{
+   static const char *const pass[3] = {"FIRST", "MIDDLE", "LAST"};
+
+   for (int k = 0; k < 3; k++) {
+      uint64_t tagged, fbd;
+      const uint32_t *w;
+      unsigned tag_ext, tag_rts, ext, rts;
+      int bad;
+
+      memcpy(&tagged, c + 4 + k * 16 + 8, 8);
+      fbd = tagged & ~0x3full;
+      w = fbd ? (const uint32_t *)ptw_cpu_at(fbd, 128) : NULL;
+      if (!w)
+         continue;
+      tag_ext = (unsigned)(tagged >> 1) & 1;
+      tag_rts = ((unsigned)(tagged >> 2) & 0xf) + 1;
+      ext = (w[12] >> 21) & 1;
+      rts = ((w[11] >> 19) & 0xf) + 1;
+      bad = tag_ext != ext || tag_rts != rts;
+      ptw_oom.fbd_checked++;
+      if (bad)
+         ptw_oom.fbd_mismatch++;
+      if (dump || (bad && ptw_oom.said_fbd++ < 8)) {
+         uint64_t dcd = (uint64_t)w[6] | (uint64_t)w[7] << 32;
+         uint64_t at = fbd + 128;
+
+         DebugPrintf("panthor-wddm: oomctx 0x%llx %s fbd 0x%llx: tag ext %u rts %u, descriptor ext %u rts %u%s, "
+                     "pre/post modes 0x%x, dcds 0x%llx\n", (unsigned long long)ctxva, pass[k],
+                     (unsigned long long)tagged, tag_ext, tag_rts, ext, rts, bad ? " MISMATCH" : "", w[0] & 0x1ff,
+                     (unsigned long long)dcd);
+         ptw_dump16("params", fbd);
+         if (tag_ext) {
+            ptw_dump16("zs_crc", at);
+            at += 64;
+         }
+         for (unsigned r = 0; r < tag_rts && r < 2; r++, at += 64)
+            ptw_dump16("rt", at);
+         if (dcd) {
+            ptw_dump16("dcd0", dcd);
+            ptw_dump16("dcd0+64", dcd + 64);
+            ptw_dump16("dcd1", dcd + 128);
+         }
+      }
+   }
+}
 
 /* The r76 a stream sets, 0 none (within the first PTW_SCAN_INSTRS). */
 static uint64_t
@@ -1864,12 +1937,14 @@ ptw_oom_poll(void)
    if (ptw_oom.renders / 256 != before / 256)
       DebugPrintf("panthor-wddm: oom: %llu renders read (%llu streams without r76, %llu unmapped), "
                   "%llu with incremental rendering, %llu passes, at most %llu in one; "
-                  "%llu with no tiler descriptor at submit, %llu changed after, %llu reused in flight\n",
+                  "%llu with no tiler descriptor at submit, %llu changed after, %llu reused in flight; "
+                  "%llu incremental fbds checked, %llu disagree with their pointer\n",
                   (unsigned long long)ptw_oom.renders, (unsigned long long)ptw_oom.no_ctx,
                   (unsigned long long)ptw_oom.unread, (unsigned long long)ptw_oom.with_ir,
                   (unsigned long long)ptw_oom.ir_total, (unsigned long long)ptw_oom.ir_max,
                   (unsigned long long)ptw_oom.bad_at_submit, (unsigned long long)ptw_oom.changed,
-                  (unsigned long long)ptw_oom.reused_in_flight);
+                  (unsigned long long)ptw_oom.reused_in_flight, (unsigned long long)ptw_oom.fbd_checked,
+                  (unsigned long long)ptw_oom.fbd_mismatch);
 }
 
 static void
@@ -1911,6 +1986,10 @@ ptw_oom_add(uint64_t addr, uint32_t size, uint64_t seq)
          memcpy(&td, c + 60, 8);
          for (int k = 0; k < 3; k++)
             memcpy(&f[k], c + 4 + k * 16 + 8, 8);
+         ptw_oom.adds++;
+         ptw_fbd_check(c, va, ptw_oom.adds >= 200 && ptw_oom.adds < 202);
+         if (td && ptw_oom.adds >= 200 && ptw_oom.adds < 202)
+            ptw_dump16("tiler_desc", td);
       }
       if (!c || !td || !f[0] || !f[1] || !f[2]) {
          ptw_oom.bad_at_submit++;
