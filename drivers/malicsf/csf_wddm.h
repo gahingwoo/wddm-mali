@@ -46,8 +46,11 @@ struct csf_wddm_cmd {
 
 struct csf_wddm_sub {
     u32 fence;
-    u64 seqno;                  /* the queue's seqno of its last job; 0: needs nothing */
+    u32 qi;                     /* the queue of its last job */
+    u64 seqno;                  /* that queue's seqno of the job; 0: needs nothing */
 };
+
+#define CSF_WDDM_QUEUES         8       /* at most; the G610 has 8 CSs a group */
 
 struct csf_wddm_map {
     u64 va, pages;
@@ -73,6 +76,8 @@ struct csf_wddm {
     struct csf_wddm_sub q[CSF_WDDM_DEPTH];
     u32 head, count;
     u64 last_seqno;             /* of the newest job, 0 since the last reset */
+    u32 last_qi;                /* its queue */
+    u32 want_queues, nqueues;   /* queues of the group: a context's are its own CS */
     u32 last_submitted, last_completed;
     int any_completed;
 
@@ -109,6 +114,13 @@ struct csf_wddm_probe {
 
 /* csf_init with the firmware, then the file, the VM and the group. 0 or a
  * negative errno. Not under the lock (csf_init's rule). */
+/* As csf_wddm_init, with Queues queues in the group (1 to
+ * CSF_WDDM_QUEUES; csf_wddm_init makes one). A command's queue picks one,
+ * modulo their number. Each queue is a CS of its own, so each keeps its
+ * own heap context and render pass counters; every job still runs after
+ * the one submitted before it. */
+int csf_wddm_init2(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
+                   usize fw_size, u32 queues);
 int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
                   usize fw_size);
 void csf_wddm_fini(struct csf_wddm *w);

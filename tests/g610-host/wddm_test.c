@@ -690,6 +690,48 @@ static u8 *slurp(const char *path, usize *size)
     return b;
 }
 
+/* Several queues (CsfQueues): each command on its own queue, and still
+ * every job after the one submitted before it, fences in order. */
+static void test_queues(void)
+{
+    struct wctx t;
+    struct alloc a, b, data;
+    struct csf_wddm_cmd c = {0};
+
+    puts("== csf_wddm: four queues, jobs in submission order across them");
+    {
+        struct sim_cfg g = good_cfg();
+        memset(&t, 0, sizeof(t));
+        kmd_host_init(&t.h, &g);
+    }
+    log_reset();
+    log_quiet = 1;
+    CHECK_EQ(csf_wddm_init2(&t.w, &t.h.dev, &t.h.os, fw, fw_size, 4), 0);
+    CHECK_EQ(t.w.nqueues, 4);
+    CHECK_EQ(alloc_map(&t, &a, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &b, VA_STREAM + 0x10000, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    c.stream_addr = VA_STREAM;
+    c.stream_size = stream_store(&a, VA_DATA, 0x1111);
+    c.queue = 3;
+    CHECK_EQ(csf_wddm_submit(&t.w, 1, &c, 1), 0);
+    c.stream_addr = VA_STREAM + 0x10000;
+    c.stream_size = stream_store(&b, VA_DATA, 0x2222);
+    c.queue = 1;
+    CHECK_EQ(csf_wddm_submit(&t.w, 2, &c, 1), 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 3, NULL, 0), 0);    /* a present: after fence 2 */
+    CHECK_EQ(poll_for(&t, 8, 100), 3);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 0x2222);         /* queue 1's job ran second */
+    CHECK_EQ(t.h.sim.csg[0].cs[3].calls, 1);
+    CHECK_EQ(t.h.sim.csg[0].cs[1].calls, 1);
+    c.queue = 4;                                        /* no such queue */
+    CHECK_EQ(csf_wddm_submit(&t.w, 4, &c, 1), -MK_EINVAL);
+    alloc_free(&t, &a);
+    alloc_free(&t, &b);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : getenv("G610_FW");
@@ -705,6 +747,7 @@ int main(int argc, char **argv)
     test_mmu_fault();
     test_recover();
     test_escape();
+    test_queues();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

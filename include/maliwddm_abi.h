@@ -77,7 +77,7 @@ typedef struct _MW_COMMAND {
 
 typedef struct _MW_CSF_COMMAND {
     mw_u32 Type;                        /* MW_CMD_CSF */
-    mw_u32 Queue;                       /* 0: the one queue of the KMD's group */
+    mw_u32 Queue;                       /* set by the KMD: the context's queue of its group */
     mw_u64 StreamAddr;                  /* GPU address, 64-byte aligned */
     mw_u32 StreamSize;                  /* bytes, a multiple of 8, not 0 */
     mw_u32 LatestFlush;

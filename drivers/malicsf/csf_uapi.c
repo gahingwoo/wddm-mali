@@ -36,6 +36,8 @@ void csf_file_close(struct csf_dev *d, struct csf_file *f)
     struct csf_file **pp;
     u32 i;
 
+    csf_fence_put(d, f->order_after);
+    f->order_after = NULL;
     while (f->umaps) {
         struct csf_umap *u = f->umaps;
 

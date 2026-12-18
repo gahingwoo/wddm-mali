@@ -741,6 +741,11 @@ void MwCsfProbe(MW_CSF *c, ULONG64 Va, ULONG Value, MW_CSF_PROBE_OUT *Out)
     Out->Done = (ULONG)p.done;
 }
 
+ULONG MwCsfQueues(MW_CSF *c)
+{
+    return c != NULL && c->W.nqueues != 0 ? c->W.nqueues : 1;
+}
+
 NTSTATUS MwCsfFlushCaches(MW_CSF *c)
 {
     int r;
@@ -983,7 +988,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     Log(c, L"CsfFirmwareSize", (ULONG)c->FwSize);
 
     OsLock(c);
-    r = csf_wddm_init(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize);
+    r = csf_wddm_init2(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize, c->Hooks.Queues ? c->Hooks.Queues : 1);
     c->W.flush_mode = (c->Hooks.FlushMode & 1) ? CSF_WDDM_FLUSH_NO_SKIP : 0;
     OsUnlock(c);
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);

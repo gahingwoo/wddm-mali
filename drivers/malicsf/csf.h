@@ -259,6 +259,10 @@ struct csf_file {
     struct csf_group *groups[CSF_FILE_GROUPS];
     struct csf_umap *umaps;
     u64 user_mmio_offset;
+    /* csf_wddm: every job of the file runs after the one submitted before
+     * it, across the group's queues (order_after is that job's fence). */
+    u8 order;
+    struct csf_fence *order_after;
 };
 
 struct csf_slot {

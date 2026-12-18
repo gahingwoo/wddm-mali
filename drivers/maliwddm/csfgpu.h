@@ -40,6 +40,11 @@ typedef struct _MW_CSF_HOOKS {
      * bit 1 a full L2 and LSC clean and invalidate before every DMA buffer;
      * bit 2 the same after every aperture map and unmap. */
     ULONG FlushMode;
+    /* The setting CsfQueues (1 to 8): queues of the one group. Each WDDM
+     * context gets one (command.c), so contexts no longer share a CS, its
+     * heap context and its render pass counters; jobs still run in
+     * submission order. */
+    ULONG Queues;
 } MW_CSF_HOOKS;
 
 /* The object, touching no hardware. Regs is the GPU's register block,
@@ -81,6 +86,8 @@ void MwCsfProbe(MW_CSF *C, ULONG64 Va, ULONG Value, MW_CSF_PROBE_OUT *Out);
 /* Clean and invalidate the GPU's L2 and LSC (panthor_gpu_flush_caches):
  * what the GPU wrote is in memory afterwards. PASSIVE or APC level. */
 NTSTATUS MwCsfFlushCaches(MW_CSF *C);
+/* The queues the group has (1 before the GPU is up). */
+ULONG MwCsfQueues(MW_CSF *C);
 
 /* An allocation's pages at its VA, and away again. */
 NTSTATUS MwCsfMap(MW_CSF *C, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages);

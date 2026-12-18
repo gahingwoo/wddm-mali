@@ -167,6 +167,23 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
     if (ctx == NULL)
         return STATUS_NO_MEMORY;
     ctx->Device = (MW_DEVICE *)hDevice;
+    /* A CSF Mali: the queue with the fewest live contexts. Panthor gives
+     * each context a group of its own: a CS's heap context and render
+     * pass counters are not made to be switched between contexts, and
+     * shared, every heap filled up and was refused growth (GpuTest
+     * FurMark on the 4M, 2026-12-17). */
+    {
+        MW_ADAPTER *a = ctx->Device->Adapter;
+        ULONG n = a->Csf != NULL ? MwCsfQueues(a->Csf) : 1, best = 0;
+
+        if (n > MW_CSF_QUEUES_MAX)
+            n = MW_CSF_QUEUES_MAX;
+        for (ULONG i = 1; i < n; i++)
+            if (a->CsfQueueLive[i] < a->CsfQueueLive[best])
+                best = i;
+        ctx->CsfQueue = best;
+        InterlockedIncrement(&a->CsfQueueLive[best]);
+    }
     MwBc("CreateContext: node %u engine %u flags 0x%08x", Arg->NodeOrdinal, Arg->EngineAffinity, Arg->Flags.Value);
     Arg->hContext = ctx;
     Arg->ContextInfo.DmaBufferSize = MW_DMA_BUFFER_SIZE;
@@ -179,6 +196,10 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
 
 NTSTATUS APIENTRY MwDestroyContext(IN_CONST_HANDLE hContext)
 {
+    MW_CONTEXT *ctx = (MW_CONTEXT *)hContext;
+
+    if (ctx->CsfQueue < MW_CSF_QUEUES_MAX)
+        InterlockedDecrement(&ctx->Device->Adapter->CsfQueueLive[ctx->CsfQueue]);
     ExFreePoolWithTag(hContext, MW_TAG);
     return STATUS_SUCCESS;
 }
@@ -232,10 +253,11 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         __try {
             for (ULONG i = 0; i < count / 2; i++) {
                 MW_CSF_COMMAND c = ((const MW_CSF_COMMAND *)Arg->pCommand)[i];
-                if (c.Type != MW_CMD_CSF || c.Queue != 0 || c.StreamAddr == 0 || (c.StreamAddr & 63) != 0 ||
+                if (c.Type != MW_CMD_CSF || c.StreamAddr == 0 || (c.StreamAddr & 63) != 0 ||
                     c.StreamSize == 0 || (c.StreamSize & 7) != 0)
                     return STATUS_INVALID_PARAMETER;
                 c.Reserved = 0;         /* Gen is kept: csf_wddm_submit compares it */
+                c.Queue = ctx->CsfQueue % MwCsfQueues(ctx->Device->Adapter->Csf);   /* the context's own */
                 out[i] = c;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1803,6 +1825,7 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
+    H->Queues = MwSetting(A, L"CsfQueues", 8);
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)

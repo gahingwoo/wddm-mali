@@ -1071,7 +1071,7 @@ s32 csf_group_submit(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
             if (!(((const struct csf_sync_op *)(b + qs->syncs.array + (usize)k * qs->syncs.stride))->flags &
                   CSF_SYNC_OP_SIGNAL))
                 nw++;
-        j->deps = csf_zalloc(d, (usize)(nw + 1) * sizeof(*j->deps));
+        j->deps = csf_zalloc(d, (usize)(nw + 2) * sizeof(*j->deps));
         if (!j->deps) {
             csf_free(d, j);
             return -MK_ENOMEM;
@@ -1087,6 +1087,10 @@ s32 csf_group_submit(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
                     j->deps[j->ndeps++] = fe;
             }
         }
+        /* The file's order (csf_wddm): after the job before it when that
+         * was another queue's; a queue's own jobs run in order anyway. */
+        if (f->order && f->order_after && f->order_after->q != q && !csf_fence_done(f->order_after))
+            j->deps[j->ndeps++] = csf_fence_get(f->order_after);
         j->stream_addr = qs->stream_addr;
         j->stream_size = qs->stream_size;
         j->latest_flush = qs->latest_flush;
@@ -1106,6 +1110,10 @@ s32 csf_group_submit(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         if (!j->done) {
             job_free(d, j);
             return -MK_ENOMEM;
+        }
+        if (f->order) {
+            csf_fence_put(d, f->order_after);
+            f->order_after = csf_fence_get(j->done);
         }
         csf_fence_put(d, q->last);
         q->last = csf_fence_get(j->done);

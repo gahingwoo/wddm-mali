@@ -31,11 +31,16 @@ static struct csf_group *wgroup(struct csf_wddm *w)
     return w->file_open && w->group ? w->f.groups[w->group - 1] : NULL;
 }
 
-static struct csf_queue *wqueue(struct csf_wddm *w)
+static struct csf_queue *wq(struct csf_wddm *w, u32 qi)
 {
     struct csf_group *g = wgroup(w);
 
-    return g ? g->queues[0] : NULL;
+    return g && qi < g->nqueues ? g->queues[qi] : NULL;
+}
+
+static struct csf_queue *wqueue(struct csf_wddm *w)
+{
+    return wq(w, 0);
 }
 
 /* One group, one queue with the largest ring, every core, MEDIUM priority:
@@ -45,16 +50,25 @@ static int group_make(struct csf_wddm *w)
     struct csf_dev *d = w->d;
     struct {
         struct csf_group_create_args a;
-        struct csf_queue_create q;
+        struct csf_queue_create q[CSF_WDDM_QUEUES];
     } m;
     u32 shaders = popcount64(d->info.shader_present), tilers = popcount64(d->info.tiler_present);
+    u32 n = w->want_queues, i;
     s32 r;
 
+    if (n > d->cs_count)
+        n = d->cs_count;
+    if (n > CSF_WDDM_QUEUES)
+        n = CSF_WDDM_QUEUES;
+    if (n < 1)
+        n = 1;
     memset(&m, 0, sizeof(m));
-    m.q.priority = 1;
-    m.q.ringbuf_size = CSF_WDDM_RING;
-    m.a.queues.stride = sizeof(m.q);
-    m.a.queues.count = 1;
+    for (i = 0; i < n; i++) {
+        m.q[i].priority = 1;
+        m.q[i].ringbuf_size = CSF_WDDM_RING;
+    }
+    m.a.queues.stride = sizeof(m.q[0]);
+    m.a.queues.count = n;
     m.a.queues.array = (u64)((u8 *)&m.q - (u8 *)&m);
     m.a.max_compute_cores = (u8)CSF_MIN(shaders, 64u);
     m.a.max_fragment_cores = (u8)CSF_MIN(shaders, 64u);
@@ -70,6 +84,9 @@ static int group_make(struct csf_wddm *w)
         return r;
     }
     w->group = m.a.group_handle;
+    w->nqueues = n;
+    w->last_qi = 0;
+    csf_log(d, "CsfWddmQueues", n);
     return 0;
 }
 
@@ -82,6 +99,7 @@ static int start(struct csf_wddm *w)
 
     csf_file_open(w->d, &w->f);
     w->file_open = 1;
+    w->f.order = 1;
     memset(&a, 0, sizeof(a));
     r = csf_vm_create(w->d, &w->f, (u8 *)&a, sizeof(a));
     if (r)
@@ -93,9 +111,16 @@ static int start(struct csf_wddm *w)
 int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
                   usize fw_size)
 {
+    return csf_wddm_init2(w, d, os, fw, fw_size, 1);
+}
+
+int csf_wddm_init2(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
+                   usize fw_size, u32 queues)
+{
     int r;
 
     memset(w, 0, sizeof(*w));
+    w->want_queues = queues;
     w->d = d;
     w->os = os;
     w->fw = fw;
@@ -268,7 +293,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
     if (n > CSF_WDDM_MAX_CMDS)
         return -MK_EINVAL;
     for (i = 0; i < n; i++)
-        if (cmds[i].queue != 0 || !cmds[i].stream_addr || (cmds[i].stream_addr & 63) ||
+        if (cmds[i].queue >= (w->nqueues ? w->nqueues : 1) || !cmds[i].stream_addr || (cmds[i].stream_addr & 63) ||
             !cmds[i].stream_size || (cmds[i].stream_size & 7))
             return -MK_EINVAL;
     /* Built before the last reset: dxgkrnl held it, or the worker had not
@@ -291,7 +316,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
             struct csf_group_submit_args a;
             struct csf_queue_submit qs;
         } m;
-        struct csf_queue *q = wqueue(w);
+        struct csf_queue *q = wq(w, cmds[i].queue);
         s32 r = -MK_ENODEV;
 
         memset(&m, 0, sizeof(m));
@@ -299,7 +324,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
         m.a.queue_submits.stride = sizeof(m.qs);
         m.a.queue_submits.count = 1;
         m.a.queue_submits.array = (u64)((u8 *)&m.qs - (u8 *)&m);
-        m.qs.queue_index = 0;
+        m.qs.queue_index = cmds[i].queue;
         m.qs.stream_addr = cmds[i].stream_addr;
         m.qs.stream_size = cmds[i].stream_size;
         if (q && (w->state & CSF_WDDM_UP)) {
@@ -308,6 +333,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
         }
         if (r == 0) {
             seq = q->submitted;
+            w->last_qi = cmds[i].queue;
             w->jobs++;
         } else {
             /* The group has ended (or there is none): this never completes,
@@ -320,6 +346,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
     w->last_seqno = seq;
     w->q[(w->head + w->count) % CSF_WDDM_DEPTH].fence = fence;
     w->q[(w->head + w->count) % CSF_WDDM_DEPTH].seqno = seq;
+    w->q[(w->head + w->count) % CSF_WDDM_DEPTH].qi = w->last_qi;
     w->count++;
     w->last_submitted = fence;
     w->submits++;
@@ -335,7 +362,6 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     if (!(w->state & CSF_WDDM_UP))
         return 0;
     csf_service(w->d);
-    q = wqueue(w);
     g = wgroup(w);
     if (g && g->state && !(w->state & CSF_WDDM_HUNG)) {
         w->state |= CSF_WDDM_HUNG;
@@ -347,6 +373,7 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     while (w->count) {
         const struct csf_wddm_sub *e = &w->q[w->head];
 
+        q = wq(w, e->qi);
         if (e->seqno && (!q || e->seqno > q->completed))
             break;
         w->last_completed = e->fence;
@@ -427,6 +454,7 @@ int csf_wddm_hang(struct csf_wddm *w)
     }
     /* Every submission from now on comes after it. */
     w->last_seqno = wqueue(w)->submitted;
+    w->last_qi = 0;
     w->hangs++;
     csf_log(w->d, "CsfWddmHangTest", w->hangs);
     return 0;
@@ -513,6 +541,7 @@ int csf_wddm_probe(struct csf_wddm *w, u64 va, u32 value, struct csf_wddm_probe 
     w->probe_value = value;
     /* A DMA buffer with no jobs after this completes after it. */
     w->last_seqno = w->probe_seqno;
+    w->last_qi = 0;
     w->probes++;
     return 0;
 }
@@ -571,7 +600,13 @@ int csf_wddm_reset(struct csf_wddm *w)
     w->count = 0;
     w->head = 0;
     w->last_seqno = 0;
+    w->last_qi = 0;
     w->reset_gen++;
+    /* The order fence belongs to the group about to go. */
+    if (w->file_open && d) {
+        csf_fence_put(d, w->f.order_after);
+        w->f.order_after = NULL;
+    }
     if (!d || (w->state & CSF_WDDM_DEAD) || !(w->state & CSF_WDDM_UP))
         return d ? full_reset(w) : -MK_ENODEV;
     g = wgroup(w);
