@@ -1739,11 +1739,12 @@ ptw_group_free(uint32_t g)
 #define PTW_OOM_CTX_SIZE  (4 + 3 * 16 + 8 + 8 + 8)
 
 static struct {
-   uint64_t va, seq;
+   uint64_t va, seq, tiler_desc, stream;
 } ptw_oom_pend[PTW_OOM_PEND];
 static uint32_t ptw_oom_head, ptw_oom_tail;
 static struct {
    uint64_t renders, no_ctx, unread, with_ir, ir_total, ir_max, dumped, streams_seen;
+   uint64_t bad_at_submit, changed, said_bad, said_changed;
 } ptw_oom;
 
 /* The r76 a stream sets, 0 none (within the first PTW_SCAN_INSTRS). */
@@ -1774,7 +1775,7 @@ ptw_oom_ctx_of(uint64_t addr, uint32_t size)
 }
 
 static void
-ptw_oom_read(uint64_t va)
+ptw_oom_read(uint64_t va, uint64_t submit_td, uint64_t stream)
 {
    const uint8_t *c = (const uint8_t *)ptw_cpu_at(va, PTW_OOM_CTX_SIZE);
    uint32_t counter;
@@ -1785,6 +1786,18 @@ ptw_oom_read(uint64_t va)
       return;
    }
    counter = *(const volatile uint32_t *)c;
+   {
+      uint64_t td;
+
+      memcpy(&td, c + 60, 8);
+      if (td != submit_td) {
+         ptw_oom.changed++;
+         if (ptw_oom.said_changed++ < 8)
+            DebugPrintf("panthor-wddm: oomctx 0x%llx (stream 0x%llx) changed after submit: tiler_desc 0x%llx then 0x%llx, "
+                        "counter %u\n", (unsigned long long)va, (unsigned long long)stream,
+                        (unsigned long long)submit_td, (unsigned long long)td, counter);
+      }
+   }
    if (!counter)
       return;
    ptw_oom.with_ir++;
@@ -1832,15 +1845,18 @@ ptw_oom_poll(void)
    uint64_t before = ptw_oom.renders;
 
    while (ptw_oom_tail != ptw_oom_head && s_done(1, ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].seq)) {
-      ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va);
+      ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va, ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].tiler_desc,
+                   ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].stream);
       ptw_oom_tail++;
    }
    if (ptw_oom.renders / 256 != before / 256)
       DebugPrintf("panthor-wddm: oom: %llu renders read (%llu streams without r76, %llu unmapped), "
-                  "%llu with incremental rendering, %llu passes, at most %llu in one\n",
+                  "%llu with incremental rendering, %llu passes, at most %llu in one; "
+                  "%llu with no tiler descriptor at submit, %llu changed after\n",
                   (unsigned long long)ptw_oom.renders, (unsigned long long)ptw_oom.no_ctx,
                   (unsigned long long)ptw_oom.unread, (unsigned long long)ptw_oom.with_ir,
-                  (unsigned long long)ptw_oom.ir_total, (unsigned long long)ptw_oom.ir_max);
+                  (unsigned long long)ptw_oom.ir_total, (unsigned long long)ptw_oom.ir_max,
+                  (unsigned long long)ptw_oom.bad_at_submit, (unsigned long long)ptw_oom.changed);
 }
 
 static void
@@ -1854,8 +1870,30 @@ ptw_oom_add(uint64_t addr, uint32_t size, uint64_t seq)
       return;
    }
    if (ptw_oom_head - ptw_oom_tail == PTW_OOM_PEND) {
-      ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va);   /* oldest, done or not */
+      ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va, ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].tiler_desc,
+                   ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].stream);   /* oldest, done or not */
       ptw_oom_tail++;
+   }
+   /* The context as the GPU will find it: Mesa wrote it before submitting. */
+   {
+      const uint8_t *c = (const uint8_t *)ptw_cpu_at(va, PTW_OOM_CTX_SIZE);
+      uint64_t td = 0, f[3] = {0};
+
+      if (c) {
+         memcpy(&td, c + 60, 8);
+         for (int k = 0; k < 3; k++)
+            memcpy(&f[k], c + 4 + k * 16 + 8, 8);
+      }
+      if (!c || !td || !f[0] || !f[1] || !f[2]) {
+         ptw_oom.bad_at_submit++;
+         if (ptw_oom.said_bad++ < 8)
+            DebugPrintf("panthor-wddm: oomctx 0x%llx (stream 0x%llx, %u bytes) at submit: %s tiler_desc 0x%llx, "
+                        "fbd 0x%llx 0x%llx 0x%llx\n", (unsigned long long)va, (unsigned long long)addr, size,
+                        c ? "mapped," : "NOT MAPPED,", (unsigned long long)td, (unsigned long long)f[0],
+                        (unsigned long long)f[1], (unsigned long long)f[2]);
+      }
+      ptw_oom_pend[ptw_oom_head % PTW_OOM_PEND].tiler_desc = td;
+      ptw_oom_pend[ptw_oom_head % PTW_OOM_PEND].stream = addr;
    }
    ptw_oom_pend[ptw_oom_head % PTW_OOM_PEND].va = va;
    ptw_oom_pend[ptw_oom_head % PTW_OOM_PEND].seq = seq;
