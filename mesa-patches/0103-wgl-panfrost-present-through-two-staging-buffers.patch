@@ -1,0 +1,242 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] wgl: Panfrost's present through two staging buffers, a frame behind
+
+The present mapped the colour buffer for reading: for an AFBC buffer a
+staging buffer made, blitted into, waited for and freed on every frame,
+with the CPU idle while the GPU blitted and the GPU idle while the CPU
+copied. Keep two linear B8G8R8A8 staging buffers per colour buffer,
+blit into one and flush without waiting, and draw the frame staged at
+the previous present into the window. MALI_WGL_PRESENT=sync draws the
+frame just staged; MALI_WGL_PRESENT=map takes the old path. The time of
+each step is in the UMD log every 120 presents.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+index d94ca88..547dec1 100644
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -68,11 +68,13 @@
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include "panfrost/drm/panfrost_drm_public.h"
+ #include "util/driconf.h"
+ #include "util/macros.h"
+ #include "util/xmlconfig.h"
+ #include "util/u_inlines.h"
++#include "util/os_time.h"
+ #include "util/format/u_format.h"
+ 
+ /* Arm Mali through Panfrost (wddm-mali-g52). The libdrm shim in libpankmod
+@@ -135,6 +137,172 @@ static struct pipe_context *wgl_pan_present_ctx;
+  * DWM composes the window as any GDI window. One CPU read of the frame per
+  * present.
+  */
++void DebugPrintf(const char *format, ...);
++
++/*
++ * The staged present: the colour buffer (AFBC on Panfrost) is blitted on
++ * the GPU into one of two linear B8G8R8A8 staging buffers kept per window
++ * buffer, and the frame drawn into the window is the one staged at the
++ * previous present, so the GPU's blit and the CPU's copy of the frame
++ * before overlap and no buffer is made or freed per frame. The map path
++ * (MALI_WGL_PRESENT=map) reads the colour buffer back as before.
++ */
++#define WGL_PAN_STAGES 4
++
++static struct wgl_pan_stage {
++   struct pipe_resource *res;          /* the colour buffer, not referenced */
++   unsigned w, h;
++   enum pipe_format format;
++   struct pipe_resource *staging[2];
++   struct pipe_fence_handle *fence[2];
++   bool have[2];
++   unsigned next;
++   uint64_t used;
++} wgl_pan_stages[WGL_PAN_STAGES];
++static uint64_t wgl_pan_stage_clock;
++static SRWLOCK wgl_pan_stage_lock = SRWLOCK_INIT;
++static int wgl_pan_present_mode = -1;  /* 0 map, 1 staged (previous frame), 2 staged (this frame) */
++static struct {
++   unsigned n;
++   double blit, wait, copy;
++} wgl_pan_present_t;
++
++static double
++wgl_pan_now_ms(void)
++{
++   static LARGE_INTEGER f;
++   LARGE_INTEGER c;
++   if (!f.QuadPart)
++      QueryPerformanceFrequency(&f);
++   QueryPerformanceCounter(&c);
++   return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
++}
++
++static void
++wgl_pan_stage_free(struct pipe_screen *screen, struct wgl_pan_stage *st)
++{
++   for (unsigned i = 0; i < 2; i++) {
++      screen->fence_reference(screen, &st->fence[i], NULL);
++      pipe_resource_reference(&st->staging[i], NULL);
++   }
++   memset(st, 0, sizeof(*st));
++}
++
++static struct wgl_pan_stage *
++wgl_pan_stage_of(struct pipe_screen *screen, struct pipe_resource *res)
++{
++   struct wgl_pan_stage *st = NULL, *lru = &wgl_pan_stages[0];
++
++   for (unsigned i = 0; i < WGL_PAN_STAGES; i++) {
++      struct wgl_pan_stage *e = &wgl_pan_stages[i];
++      if (e->res == res && e->w == res->width0 && e->h == res->height0 && e->format == res->format) {
++         st = e;
++         break;
++      }
++      if (e->used < lru->used)
++         lru = e;
++   }
++   if (!st) {
++      struct pipe_resource t = {0};
++
++      st = lru;
++      wgl_pan_stage_free(screen, st);
++      t.target = PIPE_TEXTURE_2D;
++      t.format = PIPE_FORMAT_B8G8R8A8_UNORM;
++      t.width0 = res->width0;
++      t.height0 = res->height0;
++      t.depth0 = 1;
++      t.array_size = 1;
++      t.usage = PIPE_USAGE_STAGING;
++      t.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
++      for (unsigned i = 0; i < 2; i++) {
++         st->staging[i] = screen->resource_create(screen, &t);
++         if (!st->staging[i]) {
++            wgl_pan_stage_free(screen, st);
++            return NULL;
++         }
++      }
++      st->res = res;
++      st->w = res->width0;
++      st->h = res->height0;
++      st->format = res->format;
++   }
++   st->used = ++wgl_pan_stage_clock;
++   return st;
++}
++
++static void
++wgl_pan_draw_bits(HDC hDC, const void *bits, unsigned pitch, unsigned w, unsigned h)
++{
++   BITMAPINFO bmi = {0};
++   bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
++   bmi.bmiHeader.biWidth = (LONG)(pitch / 4);
++   bmi.bmiHeader.biHeight = -(LONG)h; /* top-down */
++   bmi.bmiHeader.biPlanes = 1;
++   bmi.bmiHeader.biBitCount = 32;
++   bmi.bmiHeader.biCompression = BI_RGB;
++   StretchDIBits(hDC, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, bits, &bmi,
++                 DIB_RGB_COLORS, SRCCOPY);
++}
++
++/* 1 when the staged present drew the frame, 0 to take the map path. */
++static int
++wgl_panfrost_present_staged(struct pipe_screen *screen, struct pipe_context *pipe,
++                            struct pipe_resource *res, HDC hDC, bool this_frame)
++{
++   struct wgl_pan_stage *st = wgl_pan_stage_of(screen, res);
++   unsigned w = res->width0, h = res->height0, i, show;
++   struct pipe_blit_info b = {0};
++   struct pipe_transfer *xfer = NULL;
++   double t0 = wgl_pan_now_ms(), t1, t2, t3;
++
++   if (!st)
++      return 0;
++   i = st->next;
++   b.src.resource = res;
++   b.src.format = res->format;
++   b.src.box.width = w;
++   b.src.box.height = h;
++   b.src.box.depth = 1;
++   b.dst.resource = st->staging[i];
++   b.dst.format = PIPE_FORMAT_B8G8R8A8_UNORM;
++   b.dst.box = b.src.box;
++   b.mask = PIPE_MASK_RGBA;
++   b.filter = PIPE_TEX_FILTER_NEAREST;
++   pipe->blit(pipe, &b);
++   screen->fence_reference(screen, &st->fence[i], NULL);
++   pipe->flush(pipe, &st->fence[i], 0);
++   st->have[i] = st->fence[i] != NULL;
++   st->next = i ^ 1;
++   t1 = wgl_pan_now_ms();
++
++   /* The frame staged at the last present, or this one for the first. */
++   show = (!this_frame && st->have[i ^ 1]) ? i ^ 1 : i;
++   if (st->fence[show])
++      screen->fence_finish(screen, NULL, st->fence[show], OS_TIMEOUT_INFINITE);
++   t2 = wgl_pan_now_ms();
++   const uint8_t *map = pipe_texture_map(pipe, st->staging[show], 0, 0,
++                                         PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED,
++                                         0, 0, w, h, &xfer);
++   if (map) {
++      wgl_pan_draw_bits(hDC, map, xfer->stride, w, h);
++      pipe_texture_unmap(pipe, xfer);
++   }
++   st->have[show] = false;
++   t3 = wgl_pan_now_ms();
++   wgl_pan_present_t.blit += t1 - t0;
++   wgl_pan_present_t.wait += t2 - t1;
++   wgl_pan_present_t.copy += t3 - t2;
++   if (++wgl_pan_present_t.n == 120) {
++      DebugPrintf("wgl: present (%s): blit+flush %.2f ms, wait %.2f ms, map+copy %.2f ms per frame\n",
++                  this_frame ? "staged, this frame" : "staged, the frame before",
++                  wgl_pan_present_t.blit / 120, wgl_pan_present_t.wait / 120,
++                  wgl_pan_present_t.copy / 120);
++      memset(&wgl_pan_present_t, 0, sizeof(wgl_pan_present_t));
++   }
++   return map != NULL;
++}
++
+ static void
+ wgl_panfrost_present(struct pipe_screen *screen, struct pipe_context *pipe,
+                      struct pipe_resource *res, HDC hDC)
+@@ -155,6 +323,24 @@ wgl_panfrost_present(struct pipe_screen *screen, struct pipe_context *pipe,
+       }
+    }
+ 
++   if (wgl_pan_present_mode < 0) {
++      const char *m = getenv("MALI_WGL_PRESENT");
++      wgl_pan_present_mode = m && !strcmp(m, "map") ? 0 : m && !strcmp(m, "sync") ? 2 : 1;
++   }
++   if (wgl_pan_present_mode) {
++      int done;
++
++      AcquireSRWLockExclusive(&wgl_pan_stage_lock);
++      done = wgl_panfrost_present_staged(screen, pipe, res, hDC, wgl_pan_present_mode == 2);
++      ReleaseSRWLockExclusive(&wgl_pan_stage_lock);
++      if (done) {
++         if (own)
++            ReleaseSRWLockExclusive(&wgl_pan_present_lock);
++         return;
++      }
++   }
++
++   double tm0 = wgl_pan_now_ms();
+    const uint8_t *map = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ, 0, 0, w, h, &xfer);
+    if (map) {
+       const void *bits = map;
+@@ -184,6 +370,11 @@ wgl_panfrost_present(struct pipe_screen *screen, struct pipe_context *pipe,
+       free(conv);
+       pipe_texture_unmap(pipe, xfer);
+    }
++   wgl_pan_present_t.copy += wgl_pan_now_ms() - tm0;
++   if (++wgl_pan_present_t.n == 120) {
++      DebugPrintf("wgl: present (map): map+copy %.2f ms per frame\n", wgl_pan_present_t.copy / 120);
++      memset(&wgl_pan_present_t, 0, sizeof(wgl_pan_present_t));
++   }
+    if (own)
+       ReleaseSRWLockExclusive(&wgl_pan_present_lock);
+ }
