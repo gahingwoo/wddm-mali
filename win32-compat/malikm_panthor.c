@@ -1744,7 +1744,7 @@ static struct {
 static uint32_t ptw_oom_head, ptw_oom_tail;
 static struct {
    uint64_t renders, no_ctx, unread, with_ir, ir_total, ir_max, dumped, streams_seen;
-   uint64_t bad_at_submit, changed, said_bad, said_changed;
+   uint64_t bad_at_submit, changed, said_bad, said_changed, reused_in_flight, said_reused;
 } ptw_oom;
 
 /* The r76 a stream sets, 0 none (within the first PTW_SCAN_INSTRS). */
@@ -1852,11 +1852,12 @@ ptw_oom_poll(void)
    if (ptw_oom.renders / 256 != before / 256)
       DebugPrintf("panthor-wddm: oom: %llu renders read (%llu streams without r76, %llu unmapped), "
                   "%llu with incremental rendering, %llu passes, at most %llu in one; "
-                  "%llu with no tiler descriptor at submit, %llu changed after\n",
+                  "%llu with no tiler descriptor at submit, %llu changed after, %llu reused in flight\n",
                   (unsigned long long)ptw_oom.renders, (unsigned long long)ptw_oom.no_ctx,
                   (unsigned long long)ptw_oom.unread, (unsigned long long)ptw_oom.with_ir,
                   (unsigned long long)ptw_oom.ir_total, (unsigned long long)ptw_oom.ir_max,
-                  (unsigned long long)ptw_oom.bad_at_submit, (unsigned long long)ptw_oom.changed);
+                  (unsigned long long)ptw_oom.bad_at_submit, (unsigned long long)ptw_oom.changed,
+                  (unsigned long long)ptw_oom.reused_in_flight);
 }
 
 static void
@@ -1873,6 +1874,21 @@ ptw_oom_add(uint64_t addr, uint32_t size, uint64_t seq)
       ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va, ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].tiler_desc,
                    ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].stream);   /* oldest, done or not */
       ptw_oom_tail++;
+   }
+   /* The same context address as a render not done yet: Panfrost took the
+    * memory for this render while the GPU may still read it for that one
+    * (its BO was idle by the BO's sync point, but the render was not). */
+   for (uint32_t k = ptw_oom_tail; k != ptw_oom_head; k++) {
+      uint32_t e = k % PTW_OOM_PEND;
+      if (ptw_oom_pend[e].va == va && !s_done(1, ptw_oom_pend[e].seq)) {
+         ptw_oom.reused_in_flight++;
+         if (ptw_oom.said_reused++ < 16)
+            DebugPrintf("panthor-wddm: oomctx 0x%llx reused by render %llu (stream 0x%llx) while render %llu "
+                        "(stream 0x%llx) is not done\n", (unsigned long long)va, (unsigned long long)seq,
+                        (unsigned long long)addr, (unsigned long long)ptw_oom_pend[e].seq,
+                        (unsigned long long)ptw_oom_pend[e].stream);
+         break;
+      }
    }
    /* The context as the GPU will find it: Mesa wrote it before submitting. */
    {
