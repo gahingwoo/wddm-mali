@@ -278,7 +278,9 @@ int main(int argc, char **argv)
     unsigned char px[4];
     while (now() - t0 < DUR) {
         glClearColor(0, 0, 0, 1);
+        glDepthMask_(1);    /* a depth clear is masked by the depth mask */
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDepthMask_(GL_FALSE);
         glUniform1f_(ut, (float)(now() - t0));
         for (int s = 0; s < SH; s++) {
             glUniform1f_(us, (float)s);
