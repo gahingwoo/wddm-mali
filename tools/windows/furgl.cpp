@@ -7,11 +7,13 @@
 // along the normal, blended, into a W x H framebuffer object; one pixel is
 // read back each frame, so one frame is in flight at a time.
 //
-//   furgl.exe [W H SHELLS SEG SECONDS [present]]   defaults 1024 640 40 400 30
+//   furgl.exe [W H SHELLS SEG SECONDS [present|present-nodepth]]
+//             defaults 1024 640 40 400 30
 //
 // present: draw into a W x H window's back buffer and SwapBuffers each
 // frame (swap interval 0) instead of the framebuffer object, as a game
-// does; still one pixel read back before the swap.
+// does; still one pixel read back before the swap. present-nodepth: the
+// same with a pixel format without depth and no depth test.
 //
 // Prints the renderer, then fps every 5 s and the average at the end.
 // Exit code: 0 done; 2 no context; 3 a shader did not compile or link.
@@ -135,7 +137,8 @@ int main(int argc, char **argv)
     int W = argc > 1 ? atoi(argv[1]) : 1024, H = argc > 2 ? atoi(argv[2]) : 640;
     int SH = argc > 3 ? atoi(argv[3]) : 40, SEG = argc > 4 ? atoi(argv[4]) : 400;
     double DUR = argc > 5 ? atof(argv[5]) : 30;
-    int present = argc > 6 && !strcmp(argv[6], "present");
+    int present = argc > 6 && !strncmp(argv[6], "present", 7);
+    int nodepth = argc > 6 && !strcmp(argv[6], "present-nodepth");
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
@@ -153,7 +156,7 @@ int main(int argc, char **argv)
     pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     pfd.iPixelType = PFD_TYPE_RGBA;
     pfd.cColorBits = 32;
-    pfd.cDepthBits = 24;
+    pfd.cDepthBits = nodepth ? 0 : 24;
     int pf = ChoosePixelFormat(dc, &pfd);
     if (!pf || !SetPixelFormat(dc, pf, &pfd)) {
         printf("no pixel format\n");
@@ -261,12 +264,13 @@ int main(int argc, char **argv)
     glUseProgram_(p);
     GLint us = glGetUniformLocation_(p, "s"), ut = glGetUniformLocation_(p, "t");
     glViewport(0, 0, W, H);
-    glEnable(GL_DEPTH_TEST);
+    if (!nodepth)
+        glEnable(GL_DEPTH_TEST);
     glDepthMask_(GL_FALSE);
     glEnable(GL_BLEND);
     glBlendFunc_(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     printf("%dx%d shells %d tris/shell %d total tris/frame %.1fM%s\n", W, H, SH, SEG * SEG * 2, SH * SEG * SEG * 2 / 1e6,
-           present ? ", presented" : "");
+           present ? (nodepth ? ", presented, no depth buffer" : ", presented") : "");
     fflush(stdout);
 
     double t0 = now(), tl = t0, worst = 0, last = t0;
