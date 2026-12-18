@@ -1711,6 +1711,11 @@ void csf_service(struct csf_dev *d)
                         csf_log(d, "CsfMmuFaultStatusWait", s->cs_out[c][CS_OUT_STATUS_WAIT]);
                         csf_log(d, "CsfMmuFaultStream", j ? (u32)j->stream_addr : 0);
                         csf_log(d, "CsfMmuFaultStreamSize", j ? j->stream_size : 0);
+                        csf_log(d, "CsfMmuFaultHeap", (u32)get64(s->cs_out[c], CS_OUT_HEAP_ADDRESS));
+                        csf_log(d, "CsfMmuFaultHeapHi", (u32)(get64(s->cs_out[c], CS_OUT_HEAP_ADDRESS) >> 32));
+                        csf_log(d, "CsfMmuFaultVtStart", s->cs_out[c][CS_OUT_HEAP_VT_START]);
+                        csf_log(d, "CsfMmuFaultVtEnd", s->cs_out[c][CS_OUT_HEAP_VT_END]);
+                        csf_log(d, "CsfMmuFaultFragEnd", s->cs_out[c][CS_OUT_HEAP_FRAG_END]);
                     }
                 }
             }

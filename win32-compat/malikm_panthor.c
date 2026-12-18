@@ -1201,6 +1201,7 @@ static struct {
    uint8_t scans;              /* streams looked at for it */
    uint8_t has_heap, has_exc;
    uint64_t heap;              /* HEAP_SET: the tiler heap context */
+   uint64_t heap_created;      /* TILER_HEAP_CREATE made right after the group */
    uint64_t exc_addr;          /* SET_EXCEPTION_HANDLER (tiler OOM) */
    uint32_t exc_len;
    uint32_t pro_bo;            /* the BO the prologue is in, 0 none yet */
@@ -1209,6 +1210,8 @@ static struct {
    uint32_t pro_size;
 } ptw_groups[PTW_GROUPS];
 static void *ptw_flush_page;
+static uint32_t ptw_last_created;      /* the group GROUP_CREATE made last, + 1 */
+static uint64_t ptw_no_prologue, ptw_heap_from_create;
 
 static struct ptw_so *
 ptw_so(uint32_t h)
@@ -1583,7 +1586,6 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
 #define PTW_CS_SET_EXC     25
 #define PTW_CS_HEAP_SET    48
 #define PTW_CS_EXC_OOM     2       /* CS Exception Type: tiler OOM */
-#define PTW_SCAN_STREAMS   2       /* the init stream is the group's first */
 #define PTW_SCAN_INSTRS    1024
 
 /* The CPU view of len bytes at GPU address va, if a mapped BO holds them. */
@@ -1606,7 +1608,8 @@ ptw_scan(uint32_t g, uint64_t addr, uint32_t size)
    uint32_t n = size / 8 < PTW_SCAN_INSTRS ? size / 8 : PTW_SCAN_INSTRS;
    const uint64_t *ins = ptw_cpu_at(addr, (uint64_t)n * 8);
 
-   ptw_groups[g].scans++;
+   if (ptw_groups[g].scans < 255)
+      ptw_groups[g].scans++;
    if (!ins) {
       static volatile LONG said = 0;
       if (InterlockedIncrement(&said) <= 8)
@@ -1651,6 +1654,15 @@ ptw_prologue(uint32_t g, MW_CSF_COMMAND *c)
 {
    unsigned dev = (unsigned)(wactive - wdevs);
 
+   if (!ptw_groups[g].has_heap && ptw_groups[g].heap_created) {
+      /* No HEAP_SET seen in its streams: the heap TILER_HEAP_CREATE made
+       * right after the group (csf_init_context's order). */
+      ptw_groups[g].heap = ptw_groups[g].heap_created;
+      ptw_groups[g].has_heap = 1;
+      ptw_heap_from_create++;
+      DebugPrintf("panthor-wddm: group %u: heap 0x%llx from TILER_HEAP_CREATE, none in its streams\n", g + 1,
+                  (unsigned long long)ptw_groups[g].heap);
+   }
    if (!ptw_groups[g].has_heap && !ptw_groups[g].has_exc)
       return 0;
    if (ptw_groups[g].pro_bo && ptw_groups[g].pro_dev != dev)
@@ -1957,8 +1969,15 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          return -MK_EINVAL;
       }
    }
+   case MALIKM_NR_PANTHOR_TILER_HEAP_CREATE: {
+      int r = ptw_escape(MW_CSF_OP_DRM, nr, b, len, NULL);
+      if (r == 0 && ptw_last_created && ptw_groups[ptw_last_created - 1].used &&
+          !ptw_groups[ptw_last_created - 1].heap_created)
+         ptw_groups[ptw_last_created - 1].heap_created =
+            ((struct drm_panthor_tiler_heap_create *)b)->tiler_heap_ctx_gpu_va;
+      return r;
+   }
    case MALIKM_NR_PANTHOR_DEV_QUERY:
-   case MALIKM_NR_PANTHOR_TILER_HEAP_CREATE:
    case MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY:
    case MALIKM_NR_PANTHOR_VM_GET_STATE:
       return ptw_escape(MW_CSF_OP_DRM, nr, b, len, NULL);
@@ -2063,6 +2082,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       ptw_groups[i].used = 1;
       ptw_groups[i].gen = info.ResetGen;
       a->group_handle = i + 1;
+      ptw_last_created = i + 1;
       return 0;
    }
    case MALIKM_NR_PANTHOR_GROUP_DESTROY: {
@@ -2126,14 +2146,22 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
           * The group's first stream is the one that sets it: read first,
           * so that it goes with its own prologue too. */
          uint32_t first = 0;
-         for (uint32_t i = 0; i < a->queue_submits.count && ptw_groups[g].scans < PTW_SCAN_STREAMS &&
-                               !ptw_groups[g].has_heap; i++) {
+         for (uint32_t i = 0; i < a->queue_submits.count && !(ptw_groups[g].has_heap && ptw_groups[g].has_exc) &&
+                               !ptw_groups[g].pro_bo; i++) {
             const struct drm_panthor_queue_submit *qs =
                (const void *)(b + a->queue_submits.array + (size_t)i * a->queue_submits.stride);
             if (qs->stream_size)
                ptw_scan(g, qs->stream_addr, qs->stream_size);
          }
          first = ptw_prologue(g, &cmds[0]) ? 1 : 0;
+         if (!first) {
+            ptw_no_prologue++;
+            if (ptw_no_prologue <= 8 || !(ptw_no_prologue & 1023))
+               DebugPrintf("panthor-wddm: group %u: render %llu without a heap prologue (scans %u, heap %d, "
+                           "handler %d, heap made 0x%llx)\n", g + 1, (unsigned long long)ptw_no_prologue,
+                           ptw_groups[g].scans, ptw_groups[g].has_heap, ptw_groups[g].has_exc,
+                           (unsigned long long)ptw_groups[g].heap_created);
+         }
          n = first;
          for (uint32_t i = 0; i < a->queue_submits.count; i++) {
             const struct drm_panthor_queue_submit *qs =
