@@ -314,6 +314,7 @@ struct csf_dev {
     u32 sync_updates, oom_events, oom_grown, oom_refused, cs_faults, cs_fatals, mmu_faults;
     u32 groups_killed;
     u32 groups_suspended, groups_resumed;   /* csf_wddm rotation of CSG slots */
+    u32 oom_ref_same_ptr;                  /* refusals at the last refusal's instruction */
     u32 slow_jobs;              /* jobs still running after CSF_SLOW_JOB_US */
     u32 doorbell_retries;       /* jobs the CS had not fetched after CSF_UNFETCHED_US: rung again */
 };

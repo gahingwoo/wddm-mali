@@ -1535,6 +1535,23 @@ static void cs_tiler_oom(struct csf_dev *d, struct csf_group *g, u32 cs, struct 
         q->oom_refused++;
         d->oom_refused++;
         chunk = 0;
+        /* Where the stream stood: a refusal at the same instruction as the
+         * last one means the firmware asked again without the handler
+         * having moved the stream on. */
+        {
+            static u64 last_cmd;
+            u64 cmd = get64(out, CS_OUT_STATUS_CMD_PTR);
+
+            if (cmd == last_cmd)
+                d->oom_ref_same_ptr++;
+            last_cmd = cmd;
+            if (d->oom_refused <= 4 || !(d->oom_refused & 4095)) {
+                csf_log(d, "CsfOomRefCmdPtr", (u32)cmd);
+                csf_log(d, "CsfOomRefCmdPtrHi", (u32)(cmd >> 32));
+                csf_log(d, "CsfOomRefStatusWait", out[CS_OUT_STATUS_WAIT]);
+                csf_log(d, "CsfOomRefSamePtr", (u32)d->oom_ref_same_ptr);
+            }
+        }
         /* Why, for the first few and then now and again: the heap's
          * chunks and the firmware's render pass counters. */
         if (d->oom_refused <= 4 || !(d->oom_refused & 4095)) {

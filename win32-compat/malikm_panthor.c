@@ -1695,6 +1695,10 @@ ptw_prologue(uint32_t g, MW_CSF_COMMAND *c)
          ins[n++] = (uint64_t)PTW_CS_SET_EXC << 56 | 86ull << 40 | 88ull << 32 | PTW_CS_EXC_OOM;
       }
       MemoryBarrier();
+      DebugPrintf("panthor-wddm: group %u: prologue heap 0x%llx, OOM handler 0x%llx (%u bytes)%s%s\n", g + 1,
+                  (unsigned long long)ptw_groups[g].heap, (unsigned long long)ptw_groups[g].exc_addr,
+                  ptw_groups[g].exc_len, ptw_groups[g].has_heap ? "" : ", no heap",
+                  ptw_groups[g].has_exc ? "" : ", no handler");
       ptw_groups[g].pro_bo = pf.handle;
       ptw_groups[g].pro_dev = dev;
       ptw_groups[g].pro_va = bo->va;
