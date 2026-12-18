@@ -1692,6 +1692,28 @@ void csf_service(struct csf_dev *d)
              * was a kernel-range VA): both halves. */
             csf_log(d, "CsfMmuFaultAddress", (u32)addr);
             csf_log(d, "CsfMmuFaultAddressHi", (u32)(addr >> 32));
+            /* Where the streams on that address space stood, and the
+             * stream of the job each was running. */
+            {
+                u32 sl, c;
+
+                for (sl = 0; sl < d->csg_count; sl++) {
+                    struct csf_slot *s = &d->slots[sl];
+
+                    if (!s->g || s->g->vm != d->as_owner[i])
+                        continue;
+                    for (c = 0; c < s->g->nqueues; c++) {
+                        u64 cmd = get64(s->cs_out[c], CS_OUT_STATUS_CMD_PTR);
+                        struct csf_job *j = s->g->queues[c] ? s->g->queues[c]->running : NULL;
+
+                        csf_log(d, "CsfMmuFaultCmdPtr", (u32)cmd);
+                        csf_log(d, "CsfMmuFaultCmdPtrHi", (u32)(cmd >> 32));
+                        csf_log(d, "CsfMmuFaultStatusWait", s->cs_out[c][CS_OUT_STATUS_WAIT]);
+                        csf_log(d, "CsfMmuFaultStream", j ? (u32)j->stream_addr : 0);
+                        csf_log(d, "CsfMmuFaultStreamSize", j ? j->stream_size : 0);
+                    }
+                }
+            }
             csf_vm_fault(d, d->as_owner[i]);
         }
     process_global(d);
