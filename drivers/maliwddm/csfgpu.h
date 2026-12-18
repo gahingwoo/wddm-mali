@@ -45,6 +45,10 @@ typedef struct _MW_CSF_HOOKS {
      * heap context and its render pass counters; jobs still run in
      * submission order. */
     ULONG Queues;
+    /* The setting CsfGroupPerContext (default 1): each WDDM context gets
+     * a group (CSG) of its own, as panthor gives each context, with the
+     * 8 CSG slots rotated (idle groups suspended); 0: one shared group. */
+    ULONG PerCtx;
 } MW_CSF_HOOKS;
 
 /* The object, touching no hardware. Regs is the GPU's register block,
@@ -88,6 +92,10 @@ void MwCsfProbe(MW_CSF *C, ULONG64 Va, ULONG Value, MW_CSF_PROBE_OUT *Out);
 NTSTATUS MwCsfFlushCaches(MW_CSF *C);
 /* The queues the group has (1 before the GPU is up). */
 ULONG MwCsfQueues(MW_CSF *C);
+/* Per-context groups are in use. */
+BOOLEAN MwCsfPerContext(MW_CSF *C);
+/* The context with Key is gone (DestroyContext): its group goes once idle. */
+void MwCsfContextGone(MW_CSF *C, ULONG Key);
 
 /* An allocation's pages at its VA, and away again. */
 NTSTATUS MwCsfMap(MW_CSF *C, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages);

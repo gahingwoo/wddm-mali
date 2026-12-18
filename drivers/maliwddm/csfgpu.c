@@ -741,6 +741,20 @@ void MwCsfProbe(MW_CSF *c, ULONG64 Va, ULONG Value, MW_CSF_PROBE_OUT *Out)
     Out->Done = (ULONG)p.done;
 }
 
+BOOLEAN MwCsfPerContext(MW_CSF *c)
+{
+    return c != NULL && c->W.per_ctx;
+}
+
+void MwCsfContextGone(MW_CSF *c, ULONG Key)
+{
+    if (c == NULL || !c->LockReady || Key == 0)
+        return;
+    OsLock(c);
+    csf_wddm_ctx_gone(&c->W, Key);
+    OsUnlock(c);
+}
+
 ULONG MwCsfQueues(MW_CSF *c)
 {
     return c != NULL && c->W.nqueues != 0 ? c->W.nqueues : 1;
@@ -988,7 +1002,9 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     Log(c, L"CsfFirmwareSize", (ULONG)c->FwSize);
 
     OsLock(c);
-    r = csf_wddm_init2(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize, c->Hooks.Queues ? c->Hooks.Queues : 1);
+    r = csf_wddm_init3(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize, c->Hooks.Queues ? c->Hooks.Queues : 1,
+                       c->Hooks.PerCtx != 0);
+    Log(c, L"CsfGroupPerContext", c->Hooks.PerCtx != 0);
     c->W.flush_mode = (c->Hooks.FlushMode & 1) ? CSF_WDDM_FLUSH_NO_SKIP : 0;
     OsUnlock(c);
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);

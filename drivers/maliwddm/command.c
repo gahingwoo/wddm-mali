@@ -167,15 +167,19 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
     if (ctx == NULL)
         return STATUS_NO_MEMORY;
     ctx->Device = (MW_DEVICE *)hDevice;
-    /* A CSF Mali: the queue with the fewest live contexts. Panthor gives
-     * each context a group of its own: a CS's heap context and render
-     * pass counters are not made to be switched between contexts, and
-     * shared, every heap filled up and was refused growth (GpuTest
-     * FurMark on the 4M, 2026-12-17). */
+    /* A CSF Mali: a key for the context. With per-context groups
+     * (CsfGroupPerContext, panthor's model) the KMD's core gives each key
+     * a group of its own; otherwise the queue with the fewest live
+     * contexts. A CS's tiler heap state and render pass counters are not
+     * made to be switched between contexts: shared, every heap filled up
+     * and was refused growth (GpuTest FurMark on the 4M, 2026-12-17). */
     {
         MW_ADAPTER *a = ctx->Device->Adapter;
         ULONG n = a->Csf != NULL ? MwCsfQueues(a->Csf) : 1, best = 0;
 
+        ctx->CsfKey = (ULONG)InterlockedIncrement(&a->CsfCtxNext);
+        if (ctx->CsfKey == 0)
+            ctx->CsfKey = (ULONG)InterlockedIncrement(&a->CsfCtxNext);
         if (n > MW_CSF_QUEUES_MAX)
             n = MW_CSF_QUEUES_MAX;
         for (ULONG i = 1; i < n; i++)
@@ -200,6 +204,7 @@ NTSTATUS APIENTRY MwDestroyContext(IN_CONST_HANDLE hContext)
 
     if (ctx->CsfQueue < MW_CSF_QUEUES_MAX)
         InterlockedDecrement(&ctx->Device->Adapter->CsfQueueLive[ctx->CsfQueue]);
+    MwCsfContextGone(ctx->Device->Adapter->Csf, ctx->CsfKey);
     ExFreePoolWithTag(hContext, MW_TAG);
     return STATUS_SUCCESS;
 }
@@ -257,7 +262,10 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
                     c.StreamSize == 0 || (c.StreamSize & 7) != 0)
                     return STATUS_INVALID_PARAMETER;
                 c.Reserved = 0;         /* Gen is kept: csf_wddm_submit compares it */
-                c.Queue = ctx->CsfQueue % MwCsfQueues(ctx->Device->Adapter->Csf);   /* the context's own */
+                /* The context's own: its key (per-context groups) or its queue. */
+                c.Queue = MwCsfPerContext(ctx->Device->Adapter->Csf)
+                              ? ctx->CsfKey
+                              : ctx->CsfQueue % MwCsfQueues(ctx->Device->Adapter->Csf);
                 out[i] = c;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1826,6 +1834,7 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
     H->Queues = MwSetting(A, L"CsfQueues", 1);
+    H->PerCtx = MwSetting(A, L"CsfGroupPerContext", 1);
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)

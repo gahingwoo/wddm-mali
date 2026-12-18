@@ -236,6 +236,12 @@ struct csf_group {
     u32 state;                  /* DRM_PANTHOR_GROUP_STATE_* */
     u32 fatal_queues;
     u8 destroyed;
+    /* csf_wddm: a group that need not keep its CSG slot. When the slots
+     * are all taken, an idle one is suspended (CSG_STATE_SUSPEND) and
+     * resumed later, as panthor's scheduler rotates groups. */
+    u8 evictable;
+    u8 suspended;               /* its state is in its suspend buffer */
+    u64 lru;                    /* when it last had a job submitted */
 };
 
 struct csf_umap {
@@ -263,6 +269,9 @@ struct csf_file {
      * it, across the group's queues (order_after is that job's fence). */
     u8 order;
     struct csf_fence *order_after;
+    /* csf_wddm: groups made when every CSG slot is taken start without
+     * one (evictable) instead of failing with -MK_EBUSY. */
+    u8 defer_bind;
 };
 
 struct csf_slot {
@@ -304,6 +313,7 @@ struct csf_dev {
     u32 jobs_submitted, jobs_done, jobs_failed, jobs_timed_out;
     u32 sync_updates, oom_events, oom_grown, oom_refused, cs_faults, cs_fatals, mmu_faults;
     u32 groups_killed;
+    u32 groups_suspended, groups_resumed;   /* csf_wddm rotation of CSG slots */
     u32 slow_jobs;              /* jobs still running after CSF_SLOW_JOB_US */
     u32 doorbell_retries;       /* jobs the CS had not fetched after CSF_UNFETCHED_US: rung again */
 };
@@ -379,6 +389,9 @@ s32 csf_bo_ioctl(struct csf_dev *d, struct csf_file *f, u32 nr, u8 *b, usize len
 s32 csf_dev_query(struct csf_dev *d, u8 *b, usize len);
 
 s32 csf_group_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len);
+/* csf_wddm: g in a CSG slot, suspending the least recently used idle
+ * evictable group if none is free; 0, or -MK_EBUSY to try again later. */
+int csf_group_make_resident(struct csf_dev *d, struct csf_group *g);
 s32 csf_group_destroy(struct csf_dev *d, struct csf_file *f, u32 handle);
 s32 csf_group_submit(struct csf_dev *d, struct csf_file *f, u8 *b, usize len);
 s32 csf_group_get_state(struct csf_dev *d, struct csf_file *f, u8 *b);

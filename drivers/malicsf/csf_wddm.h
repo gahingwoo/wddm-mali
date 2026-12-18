@@ -47,7 +47,16 @@ struct csf_wddm_cmd {
 struct csf_wddm_sub {
     u32 fence;
     u32 qi;                     /* the queue of its last job */
+    u32 group;                  /* and its group (0: the default group) */
     u64 seqno;                  /* that queue's seqno of the job; 0: needs nothing */
+};
+
+/* A WDDM context's own group (per_ctx): panthor gives each context one. */
+#define CSF_WDDM_CTX            48
+struct csf_wddm_ctx {
+    u32 key;                    /* the KMD's context id, 0: unused */
+    u32 group;                  /* its group's handle in the KMD's file */
+    u8 dead;                    /* the context is gone: the group goes once idle */
 };
 
 #define CSF_WDDM_QUEUES         8       /* at most; the G610 has 8 CSs a group */
@@ -78,6 +87,14 @@ struct csf_wddm {
     u64 last_seqno;             /* of the newest job, 0 since the last reset */
     u32 last_qi;                /* its queue */
     u32 want_queues, nqueues;   /* queues of the group: a context's are its own CS */
+    /* A group for each context (csf_wddm_init3): a command's queue field
+     * is its context's key, the default group runs key 0 (and hang and
+     * probe). */
+    int per_ctx;
+    struct csf_wddm_ctx ctx[CSF_WDDM_CTX];
+    u64 lru;
+    u32 last_group;
+    u32 ctx_groups, ctx_overflow;
     u32 last_submitted, last_completed;
     int any_completed;
 
@@ -121,6 +138,12 @@ struct csf_wddm_probe {
  * the one submitted before it. */
 int csf_wddm_init2(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
                    usize fw_size, u32 queues);
+/* As csf_wddm_init2, and with PerCtx a group for each context (see
+ * per_ctx), made when the context first submits. */
+int csf_wddm_init3(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
+                   usize fw_size, u32 queues, int per_ctx);
+/* The context with Key is gone: its group goes once its jobs are done. */
+void csf_wddm_ctx_gone(struct csf_wddm *w, u32 key);
 int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
                   usize fw_size);
 void csf_wddm_fini(struct csf_wddm *w);

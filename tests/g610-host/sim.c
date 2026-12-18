@@ -1483,15 +1483,17 @@ static void csg_process(struct sim *s, u32 g)
             if (st == 3) {
                 u32 mark = 0;
 
-                if (!cg->suspended)
-                    sim_err(s, "RESUME of a group that was not suspended");
+                /* As the firmware: a group suspended from one slot may be
+                 * resumed in any slot, from its suspend buffer. */
                 mcu_rd(s, (u32)susp, &mark);
-                if (mark != 0x5a5a0000u + g)
-                    sim_err(s, "suspend buffer changed between SUSPEND and RESUME");
+                if (mark != 0x5a5a5a5au)
+                    sim_err(s, "RESUME of a group whose suspend buffer holds no suspended state");
+                mcu_wr(s, (u32)susp, 0);
                 cg->resumes++;
             } else {
-                if (cg->running || cg->suspended)
-                    sim_err(s, "START of a group that is running or suspended");
+                /* A slot whose group was suspended is free for another. */
+                if (cg->running)
+                    sim_err(s, "START of a group that is running");
                 cg->starts++;
             }
             cg->running = 1;
@@ -1502,11 +1504,22 @@ static void csg_process(struct sim *s, u32 g)
                 return;
             if (!cg->running)
                 sim_err(s, "SUSPEND of a group that is not running");
-            if (mcu_wr(s, (u32)cg->suspend_buf, 0x5a5a0000u + g))
+            if (mcu_wr(s, (u32)cg->suspend_buf, 0x5a5a5a5au))
                 sim_err(s, "could not write the suspend buffer");
             cg->running = 0;
             cg->suspended = 1;
             cg->suspends++;
+            /* As after TERMINATE: the slot's streams are STOPped, so a
+             * START or RESUME on the slot (this group or another, as
+             * panthor's scheduler rotates them) takes the streams' new
+             * configuration. */
+            for (c = 0; c < SIM_STREAMS; c++) {
+                u32 cack = 0;
+
+                cg->cs[c].state = 0;
+                mcu_rd(s, CS_OUT_VA(g, c) + O_CSO_ACK, &cack);
+                mcu_wr(s, CS_OUT_VA(g, c) + O_CSO_ACK, cack & ~7u);
+            }
             break;
         case 0:                                 /* TERMINATE */
             if (s->cfg.csg_no_terminate_ack)

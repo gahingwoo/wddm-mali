@@ -599,7 +599,9 @@ static int csg_request(struct csf_dev *d, u32 slot, u32 state, int endpoint)
 
     if (endpoint) {
         mask |= CSG_ENDPOINT_CONFIG;
-        val |= s->csg_out[CSG_OUT_ACK] ^ CSG_ENDPOINT_CONFIG;
+        /* The toggled bit only: the ACK's state bits ORed in turned a
+         * START after a SUSPEND into a RESUME (1 | 2). */
+        val |= (s->csg_out[CSG_OUT_ACK] ^ CSG_ENDPOINT_CONFIG) & CSG_ENDPOINT_CONFIG;
     }
     update(s->csg_in, CSG_IN_REQ, val, mask);
     ring_csg_doorbell(d, slot);
@@ -617,7 +619,9 @@ static u32 popcount64(u64 x)
     return n;
 }
 
-/* cs_slot_prog_locked() and csg_slot_prog_locked(), then START. */
+/* cs_slot_prog_locked() and csg_slot_prog_locked(), then START, or
+ * RESUME for a group that was suspended (its state comes back from its
+ * suspend buffer, as panthor's csg_slot_prog_locked asks). */
 static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot)
 {
     struct csf_slot *s = &d->slots[slot];
@@ -657,8 +661,9 @@ static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot)
     set64(s->csg_in, CSG_IN_PROTM_SUSPEND_BUF, g->protm.size ? g->protm_mcu_va : 0);
     s->csg_in[CSG_IN_ACK_IRQ_MASK] = 0xffffffffu;
     toggle(s->csg_in, CSG_IN_DOORBELL_REQ, s->csg_out, CSG_OUT_DOORBELL_ACK, cs_mask);
-    if (csg_request(d, slot, CSG_STATE_START, 1))
+    if (csg_request(d, slot, g->suspended ? CSG_STATE_RESUME : CSG_STATE_START, 1))
         return -1;
+    g->suspended = 0;
 
     /* Each stream's START is acknowledged with the group's doorbell. */
     end = csf_now_us(d) + CSG_ACK_TIMEOUT_US;
@@ -859,7 +864,7 @@ s32 csf_group_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         return -MK_ENOSPC;
     for (slot = 0; slot < d->csg_count && d->slots[slot].g; slot++)
         ;
-    if (slot == d->csg_count)
+    if (slot == d->csg_count && !f->defer_bind)
         return -MK_EBUSY;       /* one CSG per group, no rotation in M3 */
 
     g = csf_zalloc(d, sizeof(*g));
@@ -914,6 +919,13 @@ s32 csf_group_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         q->rb_out = (volatile const u64 *)((u8 *)q->iface.kva + 4096);
     }
 
+    g->evictable = f->defer_bind;
+    if (slot == d->csg_count) {
+        /* Every slot taken (csf_wddm): made resident when it has work. */
+        f->groups[h] = g;
+        a->group_handle = g->handle;
+        return 0;
+    }
     ret = csf_vm_as_get(d, vm);
     if (ret)
         goto fail;
@@ -937,6 +949,80 @@ s32 csf_group_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
 fail:
     group_free(d, g);
     return ret;
+}
+
+static int group_usable(const struct csf_group *g);
+
+/* panthor's suspend and unbind of an idle group: CSG_STATE_SUSPEND, the
+ * streams stopped, the slot and the AS handed back. */
+static int group_suspend(struct csf_dev *d, struct csf_group *g)
+{
+    struct csf_slot *s = &d->slots[g->slot];
+    u32 q;
+
+    if (csg_request(d, (u32)g->slot, CSG_STATE_SUSPEND, 0)) {
+        csf_log(d, "CsgSuspendTimeouts", (u32)g->slot);
+        return -1;
+    }
+    for (q = 0; q < g->nqueues; q++)
+        update(s->cs_in[q], CS_IN_REQ, CS_STATE_STOP, CS_STATE_MASK);
+    s->g = NULL;
+    g->slot = -1;
+    g->suspended = 1;
+    csf_vm_as_put(d, g->vm);
+    d->groups_suspended++;
+    return 0;
+}
+
+static int group_idle(const struct csf_group *g)
+{
+    u32 q;
+
+    for (q = 0; q < g->nqueues; q++)
+        if (g->queues[q]->running)
+            return 0;
+    return 1;
+}
+
+int csf_group_make_resident(struct csf_dev *d, struct csf_group *g)
+{
+    struct csf_group *victim = NULL;
+    u32 slot;
+    int ret;
+
+    if (g->slot >= 0)
+        return 0;
+    if (!group_usable(g))
+        return -MK_EINVAL;
+    for (slot = 0; slot < d->csg_count && d->slots[slot].g; slot++)
+        ;
+    if (slot == d->csg_count) {
+        /* The least recently used group with nothing in its ring. */
+        for (slot = 0; slot < d->csg_count; slot++) {
+            struct csf_group *o = d->slots[slot].g;
+
+            if (o && o != g && o->evictable && group_idle(o) && (!victim || o->lru < victim->lru))
+                victim = o;
+        }
+        if (!victim)
+            return -MK_EBUSY;
+        slot = (u32)victim->slot;
+        if (group_suspend(d, victim))
+            return -MK_EIO;
+    }
+    ret = csf_vm_as_get(d, g->vm);
+    if (ret)
+        return ret;
+    d->slots[slot].g = g;
+    g->slot = (int)slot;
+    if (group_start(d, g, slot)) {
+        csf_log(d, "CsfGroupStartFailed", slot);
+        (void)group_terminate(d, g);
+        g->state |= CSF_GROUP_STATE_FATAL_FAULT;
+        return -MK_EIO;
+    }
+    d->groups_resumed++;
+    return 0;
 }
 
 s32 csf_group_destroy(struct csf_dev *d, struct csf_file *f, u32 handle)
@@ -972,9 +1058,14 @@ s32 csf_group_get_state(struct csf_dev *d, struct csf_file *f, u8 *b)
 /* Jobs                                                              */
 /* ---------------------------------------------------------------- */
 
+static int group_usable(const struct csf_group *g)
+{
+    return !(g->state & (CSF_GROUP_STATE_FATAL_FAULT | CSF_GROUP_STATE_TIMEDOUT));
+}
+
 static int group_alive(const struct csf_group *g)
 {
-    return g->slot >= 0 && !(g->state & (CSF_GROUP_STATE_FATAL_FAULT | CSF_GROUP_STATE_TIMEDOUT));
+    return g->slot >= 0 && group_usable(g);
 }
 
 /* A sync op of a submission: does the syncobj exist, is the op sane. */
@@ -1024,7 +1115,7 @@ s32 csf_group_submit(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
     if (!a->group_handle || a->group_handle > CSF_FILE_GROUPS || !f->groups[a->group_handle - 1])
         return -MK_EINVAL;
     g = f->groups[a->group_handle - 1];
-    if (!group_alive(g))
+    if (!group_usable(g) || (g->slot < 0 && !g->evictable))
         return -MK_EINVAL;      /* panthor_job_create(): group_can_run() */
     if (a->queue_submits.count &&
         (a->queue_submits.stride < sizeof(struct csf_queue_submit) ||

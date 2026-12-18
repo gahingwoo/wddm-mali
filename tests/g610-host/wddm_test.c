@@ -732,6 +732,62 @@ static void test_queues(void)
     stop(&t);
 }
 
+/* A group for each context (per_ctx): twelve contexts on eight CSG slots,
+ * idle groups suspended and resumed; jobs still in submission order. */
+static void test_ctx_groups(void)
+{
+    struct wctx t;
+    struct alloc cs, data;
+    struct csf_wddm_cmd c = {0};
+    u32 k;
+
+    puts("== csf_wddm: a group per context, 12 contexts on 8 slots, in order");
+    {
+        struct sim_cfg g = good_cfg();
+        memset(&t, 0, sizeof(t));
+        kmd_host_init(&t.h, &g);
+    }
+    log_reset();
+    log_quiet = 1;
+    CHECK_EQ(csf_wddm_init3(&t.w, &t.h.dev, &t.h.os, fw, fw_size, 1, 1), 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    for (u32 round = 0; round < 2; round++)
+        for (k = 1; k <= 12; k++) {
+            u64 *st = (u64 *)((u8 *)cs.mem.kva + k * 64);
+            u32 n = 0;
+
+            st[n++] = g610_cs_move48(80, VA_DATA + 4 * k);
+            st[n++] = g610_cs_move32(10, 0x1000 * round + k);
+            st[n++] = g610_cs_store_multiple(10, 80, 1, 0);
+            st[n++] = g610_cs_move48(80, VA_DATA);
+            st[n++] = g610_cs_store_multiple(10, 80, 1, 0);
+            st[n++] = g610_cs_wait(1);
+            c.stream_addr = VA_STREAM + k * 64;
+            c.stream_size = n * 8;
+            c.queue = k;                                /* the context's key */
+            CHECK_EQ(csf_wddm_submit(&t.w, round * 100 + k, &c, 1), 0);
+            (void)poll_for(&t, 2, 100);
+        }
+    (void)poll_for(&t, 50, 100);
+    CHECK_EQ(t.w.last_completed, 112);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 0x1000 + 12);   /* the last job ran last */
+    for (k = 1; k <= 12; k++)
+        CHECK_EQ(((u32 *)data.mem.kva)[k], 0x1000 + k);
+    CHECK_EQ(t.w.ctx_groups, 12);
+    CHECK(t.h.dev.groups_suspended > 0);
+    CHECK(t.h.dev.groups_resumed > 0);
+    /* Gone contexts' groups go once idle. */
+    for (k = 1; k <= 12; k++)
+        csf_wddm_ctx_gone(&t.w, k);
+    (void)poll_for(&t, 4, 100);
+    CHECK_EQ(t.w.ctx_groups, 0);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : getenv("G610_FW");
@@ -748,6 +804,7 @@ int main(int argc, char **argv)
     test_recover();
     test_escape();
     test_queues();
+    test_ctx_groups();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

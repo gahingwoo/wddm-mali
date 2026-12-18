@@ -342,6 +342,7 @@ typedef struct _MW_CONTEXT {
     MW_DEVICE *Device;
     /* A CSF Mali: the queue (CS) of the KMD's group its jobs go to. */
     ULONG CsfQueue;
+    ULONG CsfKey;               /* its key for the per-context groups (never 0) */
     /* A submission of this context that was preempted part way (TimeSlice,
      * command.c): its commands, the one to resume at and where in it. The
      * scheduler resubmits it with a new fence; the first submission of the
@@ -523,6 +524,7 @@ struct _MW_ADAPTER {
      * is used). NULL on a job-manager Mali, and while the GPU is off. */
     MW_CSF *Csf;
     volatile LONG CsfQueueLive[8];  /* live contexts on each queue of the CSF group (command.c) */
+    volatile LONG CsfCtxNext;       /* the last context key given out */
 
     /* Submissions, shared with the ISR (DxgkCbSynchronizeExecution). */
     MW_SUBMISSION Queue[MW_QUEUE_DEPTH];

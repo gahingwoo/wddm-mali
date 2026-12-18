@@ -45,7 +45,23 @@ static struct csf_queue *wqueue(struct csf_wddm *w)
 
 /* One group, one queue with the largest ring, every core, MEDIUM priority:
  * what Mesa's gallium driver asks for itself (pan_csf.c), made once. */
+static int make_group(struct csf_wddm *w, u32 *handle);
+
 static int group_make(struct csf_wddm *w)
+{
+    u32 h = 0;
+    int r = make_group(w, &h);
+
+    if (r)
+        return r;
+    w->group = h;
+    w->last_qi = 0;
+    w->last_group = 0;
+    csf_log(w->d, "CsfWddmQueues", w->nqueues);
+    return 0;
+}
+
+static int make_group(struct csf_wddm *w, u32 *handle)
 {
     struct csf_dev *d = w->d;
     struct {
@@ -83,11 +99,98 @@ static int group_make(struct csf_wddm *w)
         csf_log(d, "CsfWddmGroupCreate", (u32)r);
         return r;
     }
-    w->group = m.a.group_handle;
+    *handle = m.a.group_handle;
     w->nqueues = n;
-    w->last_qi = 0;
-    csf_log(d, "CsfWddmQueues", n);
     return 0;
+}
+
+/* The group of the context with Key (per_ctx), made on its first job;
+ * the default group when there is no room in the table. */
+static struct csf_group *ctx_group(struct csf_wddm *w, u32 key)
+{
+    u32 i, free_i = CSF_WDDM_CTX, h = 0;
+
+    if (!key)
+        return wgroup(w);
+    for (i = 0; i < CSF_WDDM_CTX; i++) {
+        if (w->ctx[i].key == key && w->ctx[i].group && w->f.groups[w->ctx[i].group - 1])
+            return w->f.groups[w->ctx[i].group - 1];
+        if (!w->ctx[i].key && free_i == CSF_WDDM_CTX)
+            free_i = i;
+    }
+    if (free_i == CSF_WDDM_CTX || make_group(w, &h)) {
+        if (w->ctx_overflow++ == 0)
+            csf_log(w->d, "CsfWddmCtxOverflow", key);
+        return wgroup(w);
+    }
+    w->ctx[free_i].key = key;
+    w->ctx[free_i].group = h;
+    w->ctx[free_i].dead = 0;
+    w->ctx_groups++;
+    csf_log(w->d, "CsfWddmCtxGroups", w->ctx_groups);
+    return w->f.groups[h - 1];
+}
+
+/* Every context group gone (a reset): their contexts start again. */
+static void ctx_drop_all(struct csf_wddm *w)
+{
+    u32 i;
+
+    for (i = 0; i < CSF_WDDM_CTX; i++) {
+        if (w->ctx[i].group && w->file_open && w->f.groups[w->ctx[i].group - 1])
+            (void)csf_group_destroy(w->d, &w->f, w->ctx[i].group);
+        memset(&w->ctx[i], 0, sizeof(w->ctx[i]));
+    }
+}
+
+void csf_wddm_ctx_gone(struct csf_wddm *w, u32 key)
+{
+    u32 i;
+
+    for (i = 0; key && i < CSF_WDDM_CTX; i++)
+        if (w->ctx[i].key == key)
+            w->ctx[i].dead = 1;
+}
+
+/* Is the group Handle named by a DMA buffer not yet completed? */
+static int group_queued(const struct csf_wddm *w, u32 handle)
+{
+    u32 i;
+
+    for (i = 0; i < w->count; i++)
+        if (w->q[(w->head + i) % CSF_WDDM_DEPTH].group == handle)
+            return 1;
+    return 0;
+}
+
+/* Context groups: the ones with work but no slot get one if they can,
+ * the dead ones that are idle go. */
+static void ctx_service(struct csf_wddm *w)
+{
+    u32 i, q;
+
+    for (i = 0; i < CSF_WDDM_CTX; i++) {
+        struct csf_group *g;
+        int idle = 1;
+
+        if (!w->ctx[i].group)
+            continue;
+        g = w->f.groups[w->ctx[i].group - 1];
+        if (!g) {
+            memset(&w->ctx[i], 0, sizeof(w->ctx[i]));
+            continue;
+        }
+        for (q = 0; q < g->nqueues; q++)
+            if (g->queues[q]->pending || g->queues[q]->running)
+                idle = 0;
+        if (!idle && g->slot < 0 && !(g->state & (CSF_GROUP_STATE_FATAL_FAULT | CSF_GROUP_STATE_TIMEDOUT)))
+            (void)csf_group_make_resident(w->d, g);
+        if (w->ctx[i].dead && idle && !group_queued(w, w->ctx[i].group)) {
+            (void)csf_group_destroy(w->d, &w->f, w->ctx[i].group);
+            memset(&w->ctx[i], 0, sizeof(w->ctx[i]));
+            w->ctx_groups--;
+        }
+    }
 }
 
 /* The kernel file, the VM (the default split: the user range is the lower
@@ -100,6 +203,7 @@ static int start(struct csf_wddm *w)
     csf_file_open(w->d, &w->f);
     w->file_open = 1;
     w->f.order = 1;
+    w->f.defer_bind = (u8)(w->per_ctx != 0);
     memset(&a, 0, sizeof(a));
     r = csf_vm_create(w->d, &w->f, (u8 *)&a, sizeof(a));
     if (r)
@@ -117,10 +221,17 @@ int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os
 int csf_wddm_init2(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
                    usize fw_size, u32 queues)
 {
+    return csf_wddm_init3(w, d, os, fw, fw_size, queues, 0);
+}
+
+int csf_wddm_init3(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os, const u8 *fw,
+                   usize fw_size, u32 queues, int per_ctx)
+{
     int r;
 
     memset(w, 0, sizeof(*w));
-    w->want_queues = queues;
+    w->want_queues = per_ctx ? 1 : queues;
+    w->per_ctx = per_ctx;
     w->d = d;
     w->os = os;
     w->fw = fw;
@@ -293,7 +404,8 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
     if (n > CSF_WDDM_MAX_CMDS)
         return -MK_EINVAL;
     for (i = 0; i < n; i++)
-        if (cmds[i].queue >= (w->nqueues ? w->nqueues : 1) || !cmds[i].stream_addr || (cmds[i].stream_addr & 63) ||
+        if ((!w->per_ctx && cmds[i].queue >= (w->nqueues ? w->nqueues : 1)) || !cmds[i].stream_addr ||
+            (cmds[i].stream_addr & 63) ||
             !cmds[i].stream_size || (cmds[i].stream_size & 7))
             return -MK_EINVAL;
     /* Built before the last reset: dxgkrnl held it, or the worker had not
@@ -316,15 +428,17 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
             struct csf_group_submit_args a;
             struct csf_queue_submit qs;
         } m;
-        struct csf_queue *q = wq(w, cmds[i].queue);
+        struct csf_group *g = w->per_ctx ? ctx_group(w, cmds[i].queue) : wgroup(w);
+        u32 qi = w->per_ctx ? 0 : cmds[i].queue;
+        struct csf_queue *q = g && qi < g->nqueues ? g->queues[qi] : NULL;
         s32 r = -MK_ENODEV;
 
         memset(&m, 0, sizeof(m));
-        m.a.group_handle = w->group;
+        m.a.group_handle = g ? g->handle : 0;
         m.a.queue_submits.stride = sizeof(m.qs);
         m.a.queue_submits.count = 1;
         m.a.queue_submits.array = (u64)((u8 *)&m.qs - (u8 *)&m);
-        m.qs.queue_index = cmds[i].queue;
+        m.qs.queue_index = qi;
         m.qs.stream_addr = cmds[i].stream_addr;
         m.qs.stream_size = cmds[i].stream_size;
         if (q && (w->state & CSF_WDDM_UP)) {
@@ -333,7 +447,11 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
         }
         if (r == 0) {
             seq = q->submitted;
-            w->last_qi = cmds[i].queue;
+            w->last_qi = qi;
+            w->last_group = g == wgroup(w) ? 0 : g->handle;
+            g->lru = ++w->lru;
+            if (g->slot < 0 && csf_group_make_resident(w->d, g) == 0)
+                csf_sched_kick(w->d);
             w->jobs++;
         } else {
             /* The group has ended (or there is none): this never completes,
@@ -347,6 +465,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
     w->q[(w->head + w->count) % CSF_WDDM_DEPTH].fence = fence;
     w->q[(w->head + w->count) % CSF_WDDM_DEPTH].seqno = seq;
     w->q[(w->head + w->count) % CSF_WDDM_DEPTH].qi = w->last_qi;
+    w->q[(w->head + w->count) % CSF_WDDM_DEPTH].group = w->last_group;
     w->count++;
     w->last_submitted = fence;
     w->submits++;
@@ -362,18 +481,35 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     if (!(w->state & CSF_WDDM_UP))
         return 0;
     csf_service(w->d);
+    if (w->per_ctx) {
+        ctx_service(w);
+        csf_sched_kick(w->d);
+    }
     g = wgroup(w);
     if (g && g->state && !(w->state & CSF_WDDM_HUNG)) {
         w->state |= CSF_WDDM_HUNG;
         w->hung_seen++;
         csf_log(w->d, "CsfWddmHung", g->state);
     }
+    for (u32 i = 0; w->per_ctx && i < CSF_WDDM_CTX; i++) {
+        struct csf_group *cg = w->ctx[i].group ? w->f.groups[w->ctx[i].group - 1] : NULL;
+
+        if (cg && cg->state && !(w->state & CSF_WDDM_HUNG)) {
+            w->state |= CSF_WDDM_HUNG;
+            w->hung_seen++;
+            csf_log(w->d, "CsfWddmHung", cg->state);
+        }
+    }
     w->cs_faults_seen = w->d->cs_faults;
     w->mmu_faults_seen = w->d->mmu_faults;
     while (w->count) {
         const struct csf_wddm_sub *e = &w->q[w->head];
 
-        q = wq(w, e->qi);
+        {
+            struct csf_group *eg = e->group ? w->f.groups[e->group - 1] : wgroup(w);
+
+            q = eg && e->qi < eg->nqueues ? eg->queues[e->qi] : NULL;
+        }
         if (e->seqno && (!q || e->seqno > q->completed))
             break;
         w->last_completed = e->fence;
@@ -455,6 +591,7 @@ int csf_wddm_hang(struct csf_wddm *w)
     /* Every submission from now on comes after it. */
     w->last_seqno = wqueue(w)->submitted;
     w->last_qi = 0;
+    w->last_group = 0;
     w->hangs++;
     csf_log(w->d, "CsfWddmHangTest", w->hangs);
     return 0;
@@ -542,6 +679,7 @@ int csf_wddm_probe(struct csf_wddm *w, u64 va, u32 value, struct csf_wddm_probe 
     /* A DMA buffer with no jobs after this completes after it. */
     w->last_seqno = w->probe_seqno;
     w->last_qi = 0;
+    w->last_group = 0;
     w->probes++;
     return 0;
 }
@@ -566,6 +704,8 @@ static int full_reset(struct csf_wddm *w)
 
     w->resets_full++;
     memset(w->heaps, 0, sizeof(w->heaps));
+    memset(w->ctx, 0, sizeof(w->ctx));
+    w->ctx_groups = 0;
     csf_fini(d);
     if (w->file_open) {
         csf_file_close(d, &w->f);
@@ -601,6 +741,7 @@ int csf_wddm_reset(struct csf_wddm *w)
     w->head = 0;
     w->last_seqno = 0;
     w->last_qi = 0;
+    w->last_group = 0;
     w->reset_gen++;
     /* The order fence belongs to the group about to go. */
     if (w->file_open && d) {
@@ -609,6 +750,10 @@ int csf_wddm_reset(struct csf_wddm *w)
     }
     if (!d || (w->state & CSF_WDDM_DEAD) || !(w->state & CSF_WDDM_UP))
         return d ? full_reset(w) : -MK_ENODEV;
+    /* The contexts' groups go; their contexts start again (the shim
+     * refuses groups made before the reset). */
+    ctx_drop_all(w);
+    w->ctx_groups = 0;
     g = wgroup(w);
     if (g) {
         /* Its jobs fail and the CSG is terminated (if the core has not done
