@@ -1547,6 +1547,24 @@ static void cs_tiler_oom(struct csf_dev *d, struct csf_group *g, u32 cs, struct 
             csf_log(d, "CsfOomRefVtEnd", vt_end);
             csf_log(d, "CsfOomRefFragEnd", frag_end);
             csf_log(d, "CsfOomRefCount", d->oom_refused);
+            /* The heap context as the firmware left it (32 bytes), and
+             * the chunks the KMD gave the heap, newest first. */
+            {
+                const volatile u32 *hc = csf_heap_ctx_kva(g->vm, heap);
+                static const char *const hn[8] = {"CsfOomRefCtx0", "CsfOomRefCtx1", "CsfOomRefCtx2",
+                                                  "CsfOomRefCtx3", "CsfOomRefCtx4", "CsfOomRefCtx5",
+                                                  "CsfOomRefCtx6", "CsfOomRefCtx7"};
+                u32 k;
+
+                for (k = 0; hc && k < 8; k++)
+                    csf_log(d, hn[k], hc[k]);
+                if (h && h->chunks) {
+                    csf_log(d, "CsfOomRefNewestChunk", (u32)h->chunks->va);
+                    csf_log(d, "CsfOomRefNewestChunkHi", (u32)(h->chunks->va >> 32));
+                    csf_log(d, "CsfOomRefNewestHdr0", ((const volatile u32 *)h->chunks->mem.kva)[0]);
+                    csf_log(d, "CsfOomRefNewestHdr1", ((const volatile u32 *)h->chunks->mem.kva)[1]);
+                }
+            }
         }
     } else if (ret) {
         csf_log(d, "CsfOomBadHeap", heap);

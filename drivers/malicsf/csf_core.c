@@ -1175,14 +1175,11 @@ s32 csf_heap_create(struct csf_dev *d, struct csf_file *f, u8 *b)
 
         if (d->os->mem_alloc(CTX(d), size, 0, &vm->heap_ctx))
             return -MK_ENOMEM;
-        /* GPU-cached, as panthor's heap pool (panthor_heap_pool_create,
-         * NOEXEC only): the tiler and the firmware update the contexts'
-         * free lists with atomics. Mapped uncached, chunks the incremental
-         * render finished never came back, the heap sat at max_chunks with
-         * one render pass in flight and every grow was refused (GpuTest
-         * FurMark on the 4M, 2026-12-17: 128297 refusals in 60 s, then
-         * MMU faults and group resets). */
-        if (csf_vm_kmap(d, vm, &vm->heap_ctx, CSF_BIND_MAP_NOEXEC, &vm->heap_ctx_va)) {
+        /* Uncached, so the CPU sees what the firmware wrote there (the
+         * refusal trace below). panthor maps its heap pool GPU-cached;
+         * that made no difference to the chunks never coming back
+         * (GpuTest FurMark on the 4M, 2026-12-17). */
+        if (csf_vm_kmap(d, vm, &vm->heap_ctx, CSF_BIND_MAP_NOEXEC | CSF_BIND_MAP_UNCACHED, &vm->heap_ctx_va)) {
             d->os->mem_free(CTX(d), &vm->heap_ctx);
             memset(&vm->heap_ctx, 0, sizeof(vm->heap_ctx));
             return -MK_ENOMEM;
@@ -1223,6 +1220,14 @@ s32 csf_heap_destroy(struct csf_dev *d, struct csf_file *f, u32 handle)
         return -MK_EINVAL;
     heap_free(d, vm, &vm->heaps[i]);
     return 0;
+}
+
+/* The CPU view of the heap context at heap_ctx_va, or NULL. */
+const volatile u32 *csf_heap_ctx_kva(struct csf_vm *vm, u64 heap_ctx_va)
+{
+    if (!csf_heap_of(vm, heap_ctx_va))
+        return NULL;
+    return (const volatile u32 *)((const u8 *)vm->heap_ctx.kva + (heap_ctx_va - vm->heap_ctx_va));
 }
 
 /* The heap whose context is at heap_ctx_va, or NULL. */
