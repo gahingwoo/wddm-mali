@@ -1720,6 +1720,144 @@ ptw_group_free(uint32_t g)
    memset(&ptw_groups[g], 0, sizeof(ptw_groups[g]));
 }
 
+/*
+ * Incremental rendering, observed (no sync needed): each render's stream
+ * sets r76 to its struct pan_csf_tiler_oom_ctx (MOVE48 r76), whose first
+ * word the tiler OOM handler counts its runs in. Read once the render is
+ * done; a summary every 256 renders, and the context in full (with the
+ * tiler descriptor's polygon list and completed chunk range, and the start
+ * of the handler's register save area) for the first renders the handler
+ * ran in. Pan_csf.h layout (packed): counter u32, fbds[3] {cpu, gpu},
+ * bbox_min, bbox_max, tiler_desc, dump_addr.
+ */
+#define PTW_OOM_REG       76
+#define PTW_OOM_PEND      64
+#define PTW_OOM_CTX_SIZE  (4 + 3 * 16 + 8 + 8 + 8)
+
+static struct {
+   uint64_t va, seq;
+} ptw_oom_pend[PTW_OOM_PEND];
+static uint32_t ptw_oom_head, ptw_oom_tail;
+static struct {
+   uint64_t renders, no_ctx, unread, with_ir, ir_total, ir_max, dumped, streams_seen;
+} ptw_oom;
+
+/* The r76 a stream sets, 0 none (within the first PTW_SCAN_INSTRS). */
+static uint64_t
+ptw_oom_ctx_of(uint64_t addr, uint32_t size)
+{
+   uint32_t n = size / 8 < 4096 ? size / 8 : 4096;
+   const uint64_t *ins = ptw_cpu_at(addr, (uint64_t)n * 8);
+   uint32_t lo = 0, hi = 0, have = 0;
+
+   if (!ins)
+      return 0;
+   for (uint32_t i = 0; i < n; i++) {
+      uint64_t v = ins[i];
+      uint32_t opc = (uint32_t)(v >> 56), r = (uint32_t)(v >> 48) & 0xff;
+      if (opc == PTW_CS_MOVE48 && r == PTW_OOM_REG)
+         return v & 0xffffffffffffull;
+      if (opc == PTW_CS_MOVE32 && r == PTW_OOM_REG) {
+         lo = (uint32_t)v;
+         have |= 1;
+      }
+      if (opc == PTW_CS_MOVE32 && r == PTW_OOM_REG + 1) {
+         hi = (uint32_t)v;
+         have |= 2;
+      }
+   }
+   return have == 3 ? ((uint64_t)hi << 32 | lo) : 0;
+}
+
+static void
+ptw_oom_read(uint64_t va)
+{
+   const uint8_t *c = (const uint8_t *)ptw_cpu_at(va, PTW_OOM_CTX_SIZE);
+   uint32_t counter;
+
+   ptw_oom.renders++;
+   if (!c) {
+      ptw_oom.unread++;
+      return;
+   }
+   counter = *(const volatile uint32_t *)c;
+   if (!counter)
+      return;
+   ptw_oom.with_ir++;
+   ptw_oom.ir_total += counter;
+   if (counter > ptw_oom.ir_max)
+      ptw_oom.ir_max = counter;
+   if (ptw_oom.dumped < 12) {
+      uint64_t f[3], td, dump;
+      uint32_t bmin, bmax;
+      const uint64_t *t, *s;
+
+      ptw_oom.dumped++;
+      for (int i = 0; i < 3; i++)
+         memcpy(&f[i], c + 4 + i * 16 + 8, 8);
+      memcpy(&bmin, c + 52, 4);
+      memcpy(&bmax, c + 56, 4);
+      memcpy(&td, c + 60, 8);
+      memcpy(&dump, c + 68, 8);
+      DebugPrintf("panthor-wddm: oomctx 0x%llx: IR %u, fbd first 0x%llx middle 0x%llx last 0x%llx, "
+                  "bbox 0x%08x..0x%08x, tiler_desc 0x%llx, dump 0x%llx\n",
+                  (unsigned long long)va, counter, (unsigned long long)f[0], (unsigned long long)f[1],
+                  (unsigned long long)f[2], bmin, bmax, (unsigned long long)td, (unsigned long long)dump);
+      t = td ? ptw_cpu_at(td, 64) : NULL;
+      if (t)
+         DebugPrintf("panthor-wddm: oomctx tiler_desc: polygon_list 0x%llx w1 0x%llx w2 0x%llx w3 0x%llx "
+                     "w4 0x%llx completed 0x%llx 0x%llx w7 0x%llx\n",
+                     (unsigned long long)t[0], (unsigned long long)t[1], (unsigned long long)t[2],
+                     (unsigned long long)t[3], (unsigned long long)t[4], (unsigned long long)t[5],
+                     (unsigned long long)t[6], (unsigned long long)t[7]);
+      else
+         DebugPrintf("panthor-wddm: oomctx tiler_desc 0x%llx not mapped\n", (unsigned long long)td);
+      s = dump ? ptw_cpu_at(dump, 64) : NULL;
+      if (s)
+         DebugPrintf("panthor-wddm: oomctx save area: %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                     (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2],
+                     (unsigned long long)s[3], (unsigned long long)s[4], (unsigned long long)s[5],
+                     (unsigned long long)s[6], (unsigned long long)s[7]);
+   }
+}
+
+/* The renders done so far; a summary now and again. */
+static void
+ptw_oom_poll(void)
+{
+   uint64_t before = ptw_oom.renders;
+
+   while (ptw_oom_tail != ptw_oom_head && s_done(1, ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].seq)) {
+      ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va);
+      ptw_oom_tail++;
+   }
+   if (ptw_oom.renders / 256 != before / 256)
+      DebugPrintf("panthor-wddm: oom: %llu renders read (%llu streams without r76, %llu unmapped), "
+                  "%llu with incremental rendering, %llu passes, at most %llu in one\n",
+                  (unsigned long long)ptw_oom.renders, (unsigned long long)ptw_oom.no_ctx,
+                  (unsigned long long)ptw_oom.unread, (unsigned long long)ptw_oom.with_ir,
+                  (unsigned long long)ptw_oom.ir_total, (unsigned long long)ptw_oom.ir_max);
+}
+
+static void
+ptw_oom_add(uint64_t addr, uint32_t size, uint64_t seq)
+{
+   uint64_t va = ptw_oom_ctx_of(addr, size);
+
+   ptw_oom.streams_seen++;
+   if (!va) {
+      ptw_oom.no_ctx++;
+      return;
+   }
+   if (ptw_oom_head - ptw_oom_tail == PTW_OOM_PEND) {
+      ptw_oom_read(ptw_oom_pend[ptw_oom_tail % PTW_OOM_PEND].va);   /* oldest, done or not */
+      ptw_oom_tail++;
+   }
+   ptw_oom_pend[ptw_oom_head % PTW_OOM_PEND].va = va;
+   ptw_oom_pend[ptw_oom_head % PTW_OOM_PEND].seq = seq;
+   ptw_oom_head++;
+}
+
 #define PTW_ARRAY_OK(len, a, elem) \
    (!(a)->count || ((a)->stride >= sizeof(elem) && (a)->array && (a)->array <= (len) && \
                     (uint64_t)(a)->count * (a)->stride <= (len) - (a)->array))
@@ -1964,6 +2102,13 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          r = ptw_render(cmds, n);
          if (r)
             return r;
+      }
+      ptw_oom_poll();
+      for (uint32_t i = 0; i < a->queue_submits.count; i++) {
+         const struct drm_panthor_queue_submit *qs =
+            (const void *)(b + a->queue_submits.array + (size_t)i * a->queue_submits.stride);
+         if (qs->stream_size)
+            ptw_oom_add(qs->stream_addr, qs->stream_size, wseq);
       }
       /* Each signal goes with the last render made, or with what was
        * already submitted for a submission with no stream. */
