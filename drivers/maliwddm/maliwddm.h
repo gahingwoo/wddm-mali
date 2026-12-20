@@ -20,6 +20,7 @@
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
+#include "rk_usbc_port.h"
 #include "perfdata_calc.h"
 #include "scale.h"
 #include "dual_calc.h"
@@ -175,6 +176,16 @@ typedef struct _MW_DP {
     ULONG DclkKhz;
     ULONG Starts, RbPending;    /* MwDpStart calls (RK3588); poll-thread readbacks left (DpRb2) */
     ULONG AuxResets, GoneMisses; /* RK3588: AUX block resets while the sink was gone, polls without it */
+    /* UsbcDp 2 (usbcport.c): hot-plug with rkusbcpd. HotPlug keeps the DP
+     * child when nothing was there at start; PhyHeld while rkusbcpd sets
+     * the PHY up (no PMA access); Port is its last state (PortLock). */
+    BOOLEAN HotPlug;
+    PCALLBACK_OBJECT PortObj;
+    PVOID PortReg;
+    KSPIN_LOCK PortLock;
+    RK_USBC_PORT_STATE Port;
+    volatile LONG PortPending, PhyHeld;
+    ULONG PortPhyGen, PortRetry, PortStarts, PhyPrepares, PhyBusy;
     UCHAR Dpcd[16];
     MW_DP_CAPS Caps;
     MW_DP_TRAIN Train;
@@ -1137,6 +1148,13 @@ void MwDpUnmap(MW_ADAPTER *A);
 void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix);
 void MwDpAuxRecover(MW_ADAPTER *A);
 BOOLEAN MwDpRefreshCaps(MW_ADAPTER *A);
+
+/* usbcport.c (UsbcDp 2: DP hot-plug with rkusbcpd) */
+#define MW_USBC_NONE    0u
+#define MW_USBC_GONE    1u      /* the alt mode is gone: disconnect now */
+void MwUsbcPortOpen(MW_ADAPTER *A);
+void MwUsbcPortClose(MW_ADAPTER *A);
+ULONG MwUsbcPortPoll(MW_ADAPTER *A);
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
 
 /* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when
