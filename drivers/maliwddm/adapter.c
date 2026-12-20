@@ -1434,8 +1434,13 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     UNREFERENCED_PARAMETER(Action);
-    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.R88 && a->Hdmi.Extend)
-        MwHpdChildPower(a, Uid, State == PowerDeviceD0);    /* RK3588 HdmiExtend: the panel's child only */
+    /* HdmiExtend: only the panel's child drives the backlight. RK3588 as
+     * board-tested; RK3576 on a DSI boot only (its UsbcDp on an HDMI boot
+     * also sets Extend and keeps the old rule). The RK3566 has no
+     * backlight of ours. */
+    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.Extend && !a->Hdmi.R68 &&
+        (a->Hdmi.R88 || a->Hdmi.Dsi))
+        MwHpdChildPower(a, Uid, State == PowerDeviceD0);
     else if (Uid != DISPLAY_ADAPTER_HW_ID)
         MwBacklightPower(a, State == PowerDeviceD0);
     else if (a != NULL) {

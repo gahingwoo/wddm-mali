@@ -401,12 +401,13 @@ static void Indicate(MW_ADAPTER *A, BOOLEAN Connected)
         IndicateOne(A, 0, FALSE, L"Hpd_IndicatePanel");
 }
 
-/* RK3588 with HdmiExtend: SetPowerState on a child. Only the panel's
- * child (0) drives the backlight; the HDMI child's power (Windows powers
- * a monitor down and up around "Second screen only" and back) used to
- * switch the panel's backlight as well, which left the panel dark after
- * Extend on the board. The panel is lit only while it has a port (not
- * HDMI alone). Trace: R88_ChildPower (child << 8 | on). */
+/* HdmiExtend (RK3588 and RK3576): SetPowerState on a child. Only the
+ * panel's child (0) drives the backlight; the HDMI child's power (Windows
+ * powers a monitor down and up around "Second screen only" and back) used
+ * to switch the panel's backlight as well, which left the panel dark
+ * after Extend on the TaishanPi 4M. The RK3576 has the same children and
+ * the same DDI path. The panel is lit only while it has a port (not HDMI
+ * alone). Trace: R88_ChildPower (child << 8 | on), on both SoCs. */
 void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
 {
     MW_HDMI *H = &A->Hdmi;

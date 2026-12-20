@@ -36,6 +36,10 @@ chosen. With HDMI unplugged the hardware is as it is without `HdmiExtend`.
 | HDMI alone | both | panel to VP2, backlight on |
 | panel on VP0 | HDMI alone | backlight off, HDMI mode set |
 
+Outside these steps only the panel's child (0) drives the backlight:
+Windows powering the HDMI child down or up (around "Second screen only")
+leaves it alone, as on the RK3588 (`R88_ChildPower` traces it).
+
 VP2 for the panel: dclk_vp2_src = CPLL / 15 (66.67 MHz), DCLK_VP2 on it,
 `OVL_LAYER_SEL(2)` 0xfff1, the three VP2 mixers with the firmware's
 values, BG_DLY 16; Esmart1 on port 2, AXI bus 0, read IDs 0x12/0x13,
