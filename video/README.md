@@ -113,9 +113,9 @@ All made with `-f lavfi -i testsrc=size=WxH:rate=25 -frames:v N -pix_fmt yuv420p
 
 `tests/vdec-host/reglog.md5` holds, per test stream, the md5 of the
 register log vdpu383test writes with `tests/vdec-host/vdpu383test-reglog.patch`
-applied (woa-rockchip a16bd9a):
+applied (woa-rockchip 78fa7a2, branch r88-av1):
 
-    vdpu383test --null decode tests/data/STREAM --dxva-only [--av1-synth 1] --reglog log.txt
+    vdpu383test --null decode tests/data/STREAM --dxva-only [--av1-synth 1] [--ip 381|981] --reglog log.txt
 
 The log is each register file with its addresses as buffer and offset
 (`strm`, `aux`, `rcb`, `colmv0`, `colmv1`, `sN` the surface of DXVA index
