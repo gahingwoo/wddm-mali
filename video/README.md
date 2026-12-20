@@ -31,7 +31,11 @@ board test are in [docs/VIDEO-DECODE.md](../docs/VIDEO-DECODE.md).
   builder when the driver reports ip 381. HEVC Main and VP9 profile 0
   for the VDPU381 (`lib/vdpu381_hevc.*`, `lib/vdpu381_vp9.*`), the shared
   HEVC RPS table writer and `vdpu383_ioctl.h` (interface 6) are from
-  woa-rockchip d873c83. Keep the files
+  woa-rockchip d873c83. The RK3588 AV1 decoder's builder
+  (`lib/vpu981_av1*`, ported from mainline's rockchip_vpu981_hw_av1_dec.c),
+  `vdpu383_ioctl.h` (interface 7, ip 981, `\\.\VPU981`) and
+  `vdpu383_check.h` (its register and address check) are from woa-rockchip
+  6b61cc6 (branch r88-av1); vdec.c sends AV1 there on the RK3588. Keep the files
   identical to that tree; sha256 at the copy:
 
 ```
@@ -57,8 +61,13 @@ e0e62f53651b80e9009b41df1e83958067f84cd3b0ded9ef6afaf00d3d698568  lib/vdpu383_vp
 10eca42edffed73a2869bbbf57f1732d353742ba9a341829d8313d0f1eebc007  lib/vdpu383_av1.c
 81d91d1a583f3a8f336f9d81051fc49c27141b4e8e26f3f590a7e99e5d633681  lib/vdpu383_av1.h
 a4294a22a13b5fa5eadbd1ab5ec8452a7a89e6937bf318a72d7f1abb0a9976d2  lib/vdpu383_av1_cdf.c
-a93543bca20cfd1baab0fa685897490e229a8dc4c97a98b5eab19d95144bd2cb  vdpu383_ioctl.h
-3e68e74493499429fa0624e4f0530cecc303219a1b96feb147be044703ce5ccf  vdpu383_check.h
+cd248b6a02b551e5b01a2a867af2881fb89807c3b017cac46c7e58bf8eeb26f6  lib/vpu981_av1.c
+9b387883575b9fede0f83c3e50db9c7f852e8b7902f3a6ae3315aced2455e769  lib/vpu981_av1.h
+eb608a3d7a834bded9899e55bd69cf18a35eb9392a2fa0d5e7dde82d0e01fecb  lib/vpu981_av1_cdf.c
+b9e25833c2fd27dca7b3b8eeeab9bac5bb0f0c9c13e8262e6b3055f3e91a2c41  lib/vpu981_av1_cdf.h
+f5046dd88aa77f67d742c84ffcb1656650c8aae9ad789df129afcae338be8d6f  lib/vpu981_av1_regs.h
+27ba85c115ecf370f5ce19b2ce93d75e631792f46d918cdf7e0501f8bfe9c25d  vdpu383_ioctl.h
+143a115bfd8b2faae297711512e9572948964ef483ce5cb6ec72781dfc93957a  vdpu383_check.h
 fa934aab5719c7271eab227328871a62f1f8f735fb50560fc46d5cdb4c362760  vdpu383_import.h
 ```
 
@@ -77,6 +86,8 @@ states it):
 | `lib/vdpu383_av1.c` (registers, global record, buffer handling) | ported from MPP hal_av1d_vdpu383.c, hal_av1d_com.c, codec/dec/av1 | Apache-2.0 OR MIT, used as MIT; the file GPL-2.0-only |
 | `lib/vdpu383_av1_cdf.c` (default CDFs) | MPP hal_av1d_com.c | Apache-2.0 OR MIT, used as MIT; the file GPL-2.0-only |
 | `lib/vdpu381_vp9.c` (compressed header reader, registers) | ported from MPP vp9d_codec.c and hal_vp9d_vdpu381.c | Apache-2.0 OR MIT, used as MIT; the file GPL-2.0-only. The delta record follows MPP's hal_vp9d_com.c (Apache-2.0 only), written fresh |
+| `lib/vpu981_av1.c`, `lib/vpu981_av1_regs.h`, `lib/vpu981_av1_cdf.h` (RK3588 AV1 decoder) | ported from mainline Linux drivers/media/platform/verisilicon, Collabora | GPL-2.0-only |
+| `lib/vpu981_av1_cdf.c` (default CDF tables) | mainline Linux rockchip_av1_entropymode.c, Alliance for Open Media | BSD-2-Clause |
 | the rest of `lib/`, `vdpu383_ioctl.h`, `vdpu383_check.h` | written for woa-rockchip | GPL-2.0-only |
 
 ## The parsers and test streams

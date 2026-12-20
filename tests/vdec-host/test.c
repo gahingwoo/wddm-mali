@@ -449,7 +449,7 @@ static void kmd_attacks(void)
     CHECK(escape(&proc_a, 0, IOCTL_VDPU383_RUN, &in, sizeof(in), sizeof(VDPU383_RUN_OUT), &c) == (long)0xC000000D);
     memset(&c, 0, sizeof(c));
     c.Code = MW_ESCAPE_VDEC_CALL;
-    c.Version = 2;
+    c.Version = 3;            /* 1 and 2 (VDEC_KMD_VERSION_VPU981) are known */
     c.Ioctl = IOCTL_VDPU383_GET_INFO;
     c.OutSize = sizeof(VDPU383_INFO);
     CHECK(fk_escape(&proc_a, 1, &c, sizeof(c)) == (long)0xC000000D);
@@ -536,10 +536,14 @@ int main(int argc, char **argv)
         fk_set_run_delay_us(300);       /* so that pictures do queue up */
     }
     /* --ip 381: the RK3588's VDPU381, from the fake (without --kmd) or the
-     * fake driver's VDPU383_INFO.ip (with it) */
-    if (ip == 381)
+     * fake driver's VDPU383_INFO.ip (with it). --ip 981: the same, with
+     * its AV1 decoder there (\\.\VPU981), which takes the AV1 decoders */
+    if (ip == 381 || ip == 981)
         setenv("D3D10UMD_VDEC_FAKE_IP", "381", 1);
-    fk_set_ip(ip);
+    if (ip == 981)
+        setenv("D3D10UMD_VDEC_FAKE_AV1D", "1", 1);
+    fk_set_ip(ip == 981 ? 381 : ip);
+    fk_set_av1d(ip == 981);
     if (import_fail) {
         char v[16];
         snprintf(v, sizeof v, "%u", import_fail);
@@ -606,9 +610,15 @@ int main(int argc, char **argv)
         printf("async: %u pictures queued\n", st.async);
     CHECK(st.async == (async_mode && codec == VDEC_CODEC_H264 ? zc_in : 0u));
     /* the decoder the backend found, and on the VDPU381 no codec but H.264 */
-    CHECK(st.ip == ip);
+    CHECK(st.ip == (ip == 981 ? 381u : ip));
+    if (ip == 981) {
+        CHECK(vdec_codec_available(VDEC_CODEC_AV1) && vdec_codec_available(VDEC_CODEC_H264));
+        printf("RK3588 AV1 decoder: AV1 offered\n");
+    }
     if (ip == 381) {
-        /* no AV1 on the VDPU381, and no VP9 below 32x32 (V381_VP9_MIN_SIZE) */
+        /* no AV1 on the VDPU381 without the AV1 decoder, and no VP9 below
+         * 32x32 (V381_VP9_MIN_SIZE) */
+        CHECK(!vdec_codec_available(VDEC_CODEC_AV1));
         char e[160] = "";
         vdec *x = vdec_create(VDEC_CODEC_AV1, 176, 144, NULL, e, sizeof(e));
         CHECK(x == NULL);

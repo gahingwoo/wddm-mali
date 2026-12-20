@@ -115,7 +115,7 @@ typedef struct vdec_stats {
     unsigned path;              /* VDEC_PATH_* */
     unsigned kmd_calls;         /* escapes to maliwddm made by this process */
     unsigned session_runs;      /* vdpu383.sys's decodes through sessions (all processes), 0 if unknown */
-    unsigned ip;                /* the decoder: 383 (RK3576 VDPU383) or 381 (RK3588 VDPU381, H.264 only) */
+    unsigned ip;                /* the decoder: 383 (RK3576 VDPU383) or 381 (RK3588 VDPU381; AV1 there on its AV1 decoder) */
     unsigned async;             /* pictures queued to the worker thread (D3D10UMD_VDEC_ASYNC) */
 } vdec_stats;
 
@@ -141,6 +141,11 @@ typedef struct vdec_target {
 /* 1 when a decoder can be opened in this process (the device or the fake);
  * cached after the first call. */
 int vdec_available(void);
+
+/* 1 when a decoder of this codec can be made: vdec_available(), and on the
+ * RK3588 for AV1 its separate AV1 decoder answering (\\.\VPU981, ip 981;
+ * the KMD path asks through VDEC_KMD_VERSION_VPU981). */
+int vdec_codec_available(vdec_codec codec);
 
 /*
  * The escape to maliwddm for VDEC_PATH_KMD (vdec_kmd.h): data is a

@@ -1,0 +1,34 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: AV1 on the RK3588's AV1 decoder
+
+On the RK3588, video/vdec.c decodes AV1 on the separate AV1 decoder
+(vdpu383.sys's \Device\VPU981) with video/vdpu383/lib/vpu981_av1.c and
+vpu981_av1_cdf.c, copied from woa-rockchip. The AV1 profile is offered
+only when vdec_codec_available() says that decoder answers, so firmware
+or a driver without it leaves the profile out instead of failing
+CreateVideoDecoder.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -140,5 +140,5 @@
+ CodecOffered(vdec_codec codec)
+ {
+    unsigned mask = g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL;
+-   return (mask >> codec) & 1;
++   return ((mask >> codec) & 1) && vdec_codec_available(codec);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -43,6 +43,8 @@ libd3d10umd = static_library(
+     'video/vdpu383/lib/vdpu381_h264.c',
+     'video/vdpu383/lib/vdpu381_hevc.c',
+     'video/vdpu383/lib/vdpu381_vp9.c',
++    'video/vdpu383/lib/vpu981_av1.c',
++    'video/vdpu383/lib/vpu981_av1_cdf.c',
+   ),
+   c_args : _c_args_d3d10umd,
+   cpp_args : _c_args_d3d10umd,
