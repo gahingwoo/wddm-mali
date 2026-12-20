@@ -27,9 +27,10 @@
  * table (V381_VP9_OPT_MPP_UPDATE_BUF for MPP's); two co-located MV buffers
  * used in turn; a reference that is not a surface is the current picture;
  * the previous segment map is cleared before an intra or error resilient
- * frame and after a size change. Also: register 78 (last tile size) is the
- * frame's length less both headers, as mainline's rk3399 VP9 driver writes
- * it (MPP subtracts only the compressed header: V381_VP9_OPT_MPP_LASTTILE);
+ * frame and after a size change. Register 78 (last tile size) is MPP's,
+ * the frame's length less the compressed header: the exact last tile
+ * length (mainline's rk3399 driver, V381_VP9_OPT_EXACT_LASTTILE) left
+ * frames of a few bytes (vp90-2-02-size-08x08) failing on the board;
  * register 132 (error reference) is the current picture (MPP: 0); the
  * timeout is mainline's by picture size (MPP: 0x3ffff).
  *
@@ -626,6 +627,19 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
     }
     valid_ctx = s->ctx_valid[ctx];
     last_prob = valid_ctx ? V381_VP9_AUX_CTX_OFF(ctx) : V381_VP9_AUX_DEFPROB_OFF;
+    if (valid_ctx && V383_VP9_FRAME_TYPE(pp) && V383_VP9_INTRA_ONLY(pp) && !err &&
+        (in->options & V381_VP9_OPT_INTRA_DEFAULT_COEF)) {
+        /* context 0, with skip and tx (bytes 58..72) and the coefficient
+         * probabilities (176..2223) of the default table (the layout of
+         * v383_vp9_write_probs()) */
+        unsigned char *hy = in->aux_cpu + V381_VP9_AUX_HYBRID_OFF;
+        const unsigned char *c0 = in->aux_cpu + V381_VP9_AUX_CTX_OFF(0);
+        const unsigned char *df = in->aux_cpu + V381_VP9_AUX_DEFPROB_OFF;
+
+        for (i = 0; i < V381_VP9_DELTA_BYTES; i++)
+            hy[i] = ((i >= 58 && i <= 72) || (i >= 176 && i <= 2223)) ? df[i] : c0[i];
+        last_prob = V381_VP9_AUX_HYBRID_OFF;
+    }
 
     /* segment maps: register 168 the previous one, 169 the one this frame
      * writes (MPP's swap); the previous one cleared where the
@@ -703,8 +717,8 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
          ((pp->width == s->last_width && pp->height == s->last_height) << 19);
     reg_set(rf, 75, v);
     reg_set(rf, 76, h->tx_mode | ((unsigned int)h->reference_mode << 3));
-    reg_set(rf, 78, (in->options & V381_VP9_OPT_MPP_LASTTILE) ? in->stream_len - pp->first_partition_size :
-                    in->stream_len - uh - pp->first_partition_size);
+    reg_set(rf, 78, (in->options & V381_VP9_OPT_EXACT_LASTTILE) ? in->stream_len - uh - pp->first_partition_size :
+                    in->stream_len - pp->first_partition_size);
 
     for (i = 0; i < 3; i++) {
         int sl = ref_slot(pp, i);

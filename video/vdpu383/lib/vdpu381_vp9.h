@@ -58,7 +58,8 @@ extern "C" {
 #define V381_VP9_AUX_CTX_OFF(i)     (0x0A000 + (i) * 0x2000)   /* frame contexts 0..3 */
 #define V381_VP9_AUX_SEGID_OFF(i)   (0x12000 + (i) * 0x48000)  /* segment maps 0, 1 */
 #define V381_VP9_SEGID_BYTES        (73728 * 4)                /* 32 bytes per 64x64: 8192 x 4608 */
-#define V381_VP9_AUX_SIZE           0xA2000
+#define V381_VP9_AUX_HYBRID_OFF     0xA2000     /* V381_VP9_OPT_INTRA_DEFAULT_COEF's table */
+#define V381_VP9_AUX_SIZE           0xA4000
 
 /* What the compressed header says: tx_mode, reference_select (0 single,
  * 1 compound, 2 per block) and per probability whether it is updated and
@@ -101,7 +102,11 @@ typedef struct V381_Vp9State {
 /* Choices for which MPP and the VP9 specification differ (vdpu381_vp9.c). */
 #define V381_VP9_OPT_MPP_INTRA_RESET    0x01    /* as V383_VP9_OPT_MPP_INTRA_RESET */
 #define V381_VP9_OPT_MPP_UPDATE_BUF     0x02    /* as V383_VP9_OPT_MPP_UPDATE_BUF */
-#define V381_VP9_OPT_MPP_LASTTILE       0x04    /* register 78 as MPP: length - compressed header */
+#define V381_VP9_OPT_EXACT_LASTTILE     0x04    /* register 78: the last tile's length, not MPP's
+                                                 * (length - compressed header) */
+#define V381_VP9_OPT_INTRA_DEFAULT_COEF 0x08    /* an intra-only frame starts from context 0 with
+                                                 * default skip, tx and coefficient probabilities
+                                                 * (what MPP's default table holds then) */
 
 typedef struct V381_Vp9Input {
     const V383_DXVA_PicParams_VP9 *pp;
