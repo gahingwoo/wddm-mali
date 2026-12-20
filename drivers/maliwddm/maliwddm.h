@@ -347,6 +347,7 @@ typedef struct _MW_HDMI {
     ULONG R88HdmiVp, R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
     BOOLEAN R88MixOn;
     BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
+    ULONG LastRotOffer;         /* Dual_RotOffer, logged when it changes */
     PUCHAR R88Ctl[2], R88Phy[2], R88PhyGrf[2], R88VopGrf;
     struct {
         ULONG DspCtrl, MipiCtrl, ColorBar, ClkCtrl, PreScan, PostHAct, PostVAct, PostScl, PostSclCtrl;

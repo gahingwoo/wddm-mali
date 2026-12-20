@@ -1342,6 +1342,12 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                     upd.ContentTransformation.RotationSupport.Rotate180 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate270 = 1;
                 }
+                /* RK3588 Dual_RotOffer: target | source << 8 | rotation
+                 * offered << 16, when it changes. */
+                if (A->Hdmi.R88 && A->Hdmi.Extend)
+                    LogOnChange(A, L"Dual_RotOffer", &A->Hdmi.LastRotOffer,
+                                (path->VidPnTargetId & 0xFF) | (path->VidPnSourceId & 0xFF) << 8 |
+                                    (upd.ContentTransformation.RotationSupport.Rotate90 ? 1u : 0) << 16);
                 Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport);
             }
             r = ti->pfnUpdatePathSupportInfo(topo, &upd);
@@ -1798,7 +1804,8 @@ static BOOLEAN RotIdentity(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R)
 /* The checks MwHpdIsSupportedVidPn makes of its one path, for any source:
  * 0 fine, 2 the target has no modes, 3 the pinned source size is none of
  * the target's, 4 the pinned target mode is not ours, 5 the pinned source
- * and target sizes differ. */
+ * and target sizes differ; on the RK3588 with the panel also 1, the panel
+ * on a source other than 0 (MwDualPanelSourceOk). */
 static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp,
                             const D3DKMDT_VIDPN_PRESENT_PATH *Path)
 {
@@ -1808,6 +1815,8 @@ static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMD
     BOOLEAN any;
     LONG t;
 
+    if (A->Hdmi.R88 && A->Hdmi.Dsi && !MwDualPanelSourceOk(Path->VidPnSourceId, Path->VidPnTargetId))
+        return 1;
     if (n == 0)
         return 2;
     if (PinnedSource(V, Vp, Path->VidPnSourceId, &w, &h)) {

@@ -111,6 +111,17 @@ MW_HC_INLINE unsigned MwDualPanelVpFor(int PanelOn, int HdmiOn, unsigned Cur)
     return Cur;
 }
 
+/* The RK3588 with the panel (hpd.c DualPathReason): the panel only on
+ * source 0. Rotation is the adapter's and source 0's alone (A->RotDeg;
+ * source 1's copies and presents are never turned), so a panel on another
+ * source could not rotate: Windows greys "Display orientation" out and the
+ * panel stays in portrait. Refused there, Windows puts it on source 0; the
+ * second display is on source 1, or alone on either. */
+MW_HC_INLINE int MwDualPanelSourceOk(unsigned Src, unsigned Tgt)
+{
+    return Tgt != MW_DUAL_PANEL || Src == 0;
+}
+
 /* ---- the steps from one arrangement to the next ----
  *
  * hpd.c carries them out in this order, each under HwLock:

@@ -83,7 +83,10 @@ firmware's overlay is not that shape, `R88_DualOff` says why and the
 driver stays single-source with `HdmiExclusive`.
 
 The panel child is `D3DKMDT_VOT_INTERNAL` and always connected, so Windows
-keeps the touchscreen on it. Rotation stays on source 0.
+keeps the touchscreen on it. Rotation is source 0's, so a path with the
+panel on another source is refused (`Dual_IsSup` path reason 1) and
+Windows puts the panel on source 0, where all four orientations are
+offered (`Dual_RotOffer`).
 
 Trace: `R88_HdmiVp` (0 with HdmiExtend), `R88_LayerSel`, `R88_DualWin`,
 `R88_DualOff` (1 VP0 already has layers, 2 VP1 has fewer than two, 3 no

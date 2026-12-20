@@ -300,6 +300,16 @@ static void test_windows(void)
     CHECK(MwEsmartLayerId(0, 0) != 0xF && MwEsmartLayerId(1, 2) != 0xF, "windows allowed on their ports");
 }
 
+static void test_panel_source0(void)
+{
+    CHECK(MwDualPanelSourceOk(0, MW_DUAL_PANEL), "panel on source 0");
+    CHECK(!MwDualPanelSourceOk(1, MW_DUAL_PANEL), "panel on source 1 refused");
+    CHECK(!MwDualPanelSourceOk(2, MW_DUAL_PANEL), "panel on source 2 refused");
+    CHECK(MwDualPanelSourceOk(0, MW_DUAL_HDMI) && MwDualPanelSourceOk(1, MW_DUAL_HDMI) &&
+              MwDualPanelSourceOk(1, 2),
+          "the other displays on any source");
+}
+
 static void test_source_of(void)
 {
     MW_DUAL_SRCSIZE s[2] = { { 1, 800, 1280 }, { 1, 2560, 1440 } };
@@ -323,6 +333,7 @@ int main(void)
     test_topology();
     test_steps();
     test_windows();
+    test_panel_source0();
     test_source_of();
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
