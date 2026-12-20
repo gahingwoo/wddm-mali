@@ -576,6 +576,9 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
         return V383_E_INVALID;
     if (DIV_UP(pp->width, 64u) * DIV_UP(pp->height, 64u) * 32 > V381_VP9_SEGID_BYTES)
         return V383_E_UNSUPPORTED;
+    if ((pp->width < V381_VP9_MIN_SIZE || pp->height < V381_VP9_MIN_SIZE) &&
+        !(in->options & V381_VP9_OPT_ALLOW_TINY))
+        return V383_E_UNSUPPORTED;
     if (pp->log2_tile_cols > 6 || pp->log2_tile_rows > 2)
         return V383_E_INVALID;
     cur = V383_PIC_INDEX(pp->CurrPic);
@@ -665,7 +668,8 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
     reg_set(rf, 9, 2);                                  /* dec_mode: VP9 */
     reg_set(rf, 11, (1u << 1) | (1u << 5) | (1u << 6) | (1u << 24));
                                                         /* dec_clkgate_e, dec_timeout_e, buf_empty_en, pix_range_det_e */
-    reg_set(rf, 12, (1u << 1) | (1u << 7));             /* colmv_compress_en, wait_reset_en */
+    reg_set(rf, 12, ((in->options & V381_VP9_OPT_COLMV_RAW) ? 0 : (1u << 1)) | (1u << 7));
+                                                        /* colmv_compress_en, wait_reset_en */
     reg_set(rf, 13, 1u | (!V383_VP9_FRAME_TYPE(pp) ? (1u << 24) : 0));
                                                         /* timeout_mode, cur_pic_is_idr */
     reg_set(rf, 16, v381_vp9_stream_read_len(in->stream_len));
@@ -768,7 +772,28 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
     reg_set(rf, 130, in->surfaces[cur].dma);
     colmv_cur = s->frames ? !s->colmv_last : 0;
     colmv_prev = s->frames ? s->colmv_last : colmv_cur;
-    reg_set(rf, 131, in->colmv_dma[colmv_cur]);
+    if (in->options & V381_VP9_OPT_SURFACE_COLMV) {
+        /* hal_vp9d_vdpu34x.c: pre_mv moves to the previous frame's only
+         * when this frame may use it; the first frame reads its own */
+        unsigned int mine = in->surfaces[cur].colmv_dma;
+
+        if (!intra && !err && s->last_show_frame && s->mv_base)
+            s->pre_mv = s->mv_base;
+        if (!s->pre_mv)
+            s->pre_mv = mine;
+        reg_set(rf, 131, mine);
+        reg_set(rf, 170, s->pre_mv);
+        for (i = 0; i < 3; i++)
+            reg_set(rf, 181 + i, has_ref[i] ? in->surfaces[ref[i]].colmv_dma : mine);
+        s->mv_base = mine;
+    } else {
+        reg_set(rf, 131, in->colmv_dma[colmv_cur]);
+        reg_set(rf, 170, in->colmv_dma[colmv_prev]);
+        for (i = 0; i < 3; i++)
+            reg_set(rf, 181 + i, in->colmv_dma[colmv_prev]);
+    }
+    if (in->options & V381_VP9_OPT_CLEAR_COUNTS)
+        v_zero(in->aux_cpu + V381_VP9_AUX_COUNT_OFF, V381_VP9_COUNT_BYTES);
     reg_set(rf, 132, in->surfaces[cur].dma);
     v381_set_rcb(rf, in->rcb_dma, pp->width, pp->height);
 
@@ -776,12 +801,10 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
     reg_set(rf, 162, in->aux_dma + last_prob);
     for (i = 0; i < 3; i++) {
         reg_set(rf, 164 + i, in->surfaces[ref[i]].dma);
-        reg_set(rf, 181 + i, in->colmv_dma[colmv_prev]);
     }
     reg_set(rf, 167, in->aux_dma + V381_VP9_AUX_COUNT_OFF);
     reg_set(rf, 168, in->aux_dma + V381_VP9_AUX_SEGID_OFF(last_map));
     reg_set(rf, 169, in->aux_dma + V381_VP9_AUX_SEGID_OFF(cur_map));
-    reg_set(rf, 170, in->colmv_dma[colmv_prev]);
     reg_set(rf, 172, in->aux_dma + ((refresh || (in->options & V381_VP9_OPT_MPP_UPDATE_BUF)) ?
                                     V381_VP9_AUX_CTX_OFF(ctx) : V381_VP9_AUX_SCRATCH_OFF));
 

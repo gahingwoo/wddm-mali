@@ -91,6 +91,7 @@ typedef struct V381_Vp9State {
     signed char    last_ref_deltas[4];
     signed char    last_mode_deltas[2];
     unsigned int   last_width, last_height;
+    unsigned int   mv_base, pre_mv;     /* V381_VP9_OPT_SURFACE_COLMV: MPP's mv_base_addr, pre_mv_base_addr */
     /* the decoder's frame numbers (MPP's multi-core bookkeeping) */
     unsigned int   poc;
     unsigned int   col_ref_poc, segid_ref_poc, prob_ref_poc[4];
@@ -107,6 +108,17 @@ typedef struct V381_Vp9State {
 #define V381_VP9_OPT_INTRA_DEFAULT_COEF 0x08    /* an intra-only frame starts from context 0 with
                                                  * default skip, tx and coefficient probabilities
                                                  * (what MPP's default table holds then) */
+#define V381_VP9_OPT_SURFACE_COLMV      0x10    /* MPP's co-located MVs: one buffer per surface
+                                                 * (V383_Surface.colmv_dma), registers 181..183
+                                                 * the references' own, 170 MPP's pre_mv */
+#define V381_VP9_OPT_COLMV_RAW          0x20    /* colmv compression off (register 12 bit 1) */
+#define V381_VP9_OPT_CLEAR_COUNTS       0x40    /* zero the symbol count buffer before each frame */
+#define V381_VP9_OPT_ALLOW_TINY         0x80    /* decode frames under V381_VP9_MIN_SIZE anyway */
+
+/* Frames narrower or lower than this are refused (V383_E_UNSUPPORTED): on
+ * the TaishanPi 4M every inter frame of the vp90-2-02-size vectors with a
+ * side of 8 to 18 decoded wrong (key frames right), 32 and up right. */
+#define V381_VP9_MIN_SIZE               32
 
 typedef struct V381_Vp9Input {
     const V383_DXVA_PicParams_VP9 *pp;
@@ -126,8 +138,9 @@ typedef struct V381_Vp9Input {
     unsigned int   rcb_dma;             /* v381_rcb_size() bytes */
     unsigned int   colmv_dma[2];        /* two of v381_vp9_colmv_size() bytes, kept between frames */
 
-    /* Surfaces, indexed by DXVA Index7Bits, all with the same strides
-     * (colmv_dma unused), NV12. */
+    /* Surfaces, indexed by DXVA Index7Bits, all with the same strides,
+     * NV12; colmv_dma (v381_vp9_colmv_size() bytes) only with
+     * V381_VP9_OPT_SURFACE_COLMV. */
     const V383_Surface *surfaces;
     unsigned int   num_surfaces;
     unsigned int   hor_stride;          /* bytes, multiple of 16 */
