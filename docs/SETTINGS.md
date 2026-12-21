@@ -120,6 +120,7 @@ Read at adapter start. Details in [G610-M4.md](G610-M4.md).
 |---|---|---|
 | `CsfGpu` | 1 | 0: the GPU stays off. The desktop is still copied to the screen; nothing renders. |
 | `CsfHangTest` | 0 | 1: allows `m5test csf hang`, the TDR test. Read at each request. |
+| `G610Vulkan` | 0 | 1: a Vulkan program may have a CS group of its own with several queues, at most four at once ([VULKAN.md](VULKAN.md) section 11). 0: panvk finds no device on the G610. |
 | `IgnorePmu` | 0 | 1: start the GPU even when the PMU says PD_GPU is off. |
 
 ## Parameters (service key)
