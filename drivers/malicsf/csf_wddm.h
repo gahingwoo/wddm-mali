@@ -15,6 +15,12 @@
  *    queue (csf_group_submit, the panthor ring sequence) and is done when
  *    the queue's seqno passes its last job. One without jobs (a present, a
  *    paging buffer) is done when the one before it is.
+ *  - Client groups (Vulkan, docs/VULKAN.md): a driver that needs several
+ *    queues that run beside each other (Mesa's panvk: vertex/tiler,
+ *    fragment, compute, which wait for each other on the GPU) asks for a
+ *    group of its own through the escape. It sits beside the shared group,
+ *    in the same VM. Its DMA buffers take their place in the same fence
+ *    order.
  *  - TDR: csf_wddm_reset ends the group and makes a new one in the same VM;
  *    if the firmware does not acknowledge the TERMINATE, or the new group
  *    does not start, the MCU is rebooted (csf_fini, csf_init) and the VM
@@ -31,6 +37,8 @@
 #define CSF_WDDM_DEPTH          64      /* submissions in flight */
 #define CSF_WDDM_RING           65536   /* the queue's ring: 512 jobs */
 #define CSF_WDDM_MAX_CMDS       16      /* MW_MAX_CSF_COMMANDS */
+#define CSF_WDDM_CLIENTS        4       /* client groups at once, of the 8 CSG slots */
+#define CSF_WDDM_CLIENT_QUEUES  4       /* queues in one */
 
 /* csf_wddm.state */
 #define CSF_WDDM_UP             0x1u
@@ -42,11 +50,26 @@ struct csf_wddm_cmd {
     u32 stream_size;
     u32 queue;
     u32 gen;                    /* reset_gen + 1 when the UMD context was made; 0: any */
+    u32 client;                 /* 0: the shared group (queue 0 only), else a client group's handle */
+    u32 after_all;              /* client groups: not before every job this WDDM device's client
+                                 * groups had when the DMA buffer came is done */
 };
 
 struct csf_wddm_sub {
     u32 fence;
     u64 seqno;                  /* the queue's seqno of its last job; 0: needs nothing */
+    u32 client;                 /* not 0: a client group's, done by cseq instead */
+    u64 cseq[CSF_WDDM_CLIENT_QUEUES];
+};
+
+/* A client group. handle is never used twice, so a DMA buffer that comes
+ * after the group has gone finds nothing. */
+struct csf_wddm_client {
+    u32 handle;                 /* 0: the entry is free, or (group not 0) waits for a full reset */
+    u32 group;                  /* the core's handle, 0 none */
+    u32 nqueues;
+    const void *owner;          /* the WDDM device */
+    u32 sync[CSF_WDDM_CLIENT_QUEUES];   /* a timeline syncobj per queue: its jobs' seqnos */
 };
 
 struct csf_wddm_map {
@@ -79,6 +102,10 @@ struct csf_wddm {
     struct csf_wddm_map *maps;  /* sorted by va */
     u32 nmaps, cap;
     struct csf_wddm_heap heaps[CSF_HEAP_MAX];
+    struct csf_wddm_client clients[CSF_WDDM_CLIENTS];
+    u32 client_max;             /* set by the caller after csf_wddm_init; 0: no client groups */
+    u32 client_serial;
+    int full_next;              /* a client group's TERMINATE was not acknowledged */
     struct csf_mem hang;        /* csf_wddm_hang's stream, until the reset */
     u64 hang_va;
     struct csf_mem probe;       /* csf_wddm_probe's stream and control word */
@@ -91,6 +118,9 @@ struct csf_wddm {
     u32 cs_faults_seen, mmu_faults_seen, hangs, probes;
     u32 stale;                  /* DMA buffers not run: built before the last reset */
     u32 recoveries;             /* groups replaced by csf_wddm_recover, without a TDR */
+    u32 clients_made, clients_refused;
+    u32 client_jobs;            /* also counted in jobs */
+    u32 client_dropped;         /* DMA buffers for a client group that had ended or gone */
     /* CSF_WDDM_FLUSH_*: set by the caller after csf_wddm_init. */
     u32 flush_mode;
 };
@@ -141,8 +171,14 @@ u32 csf_wddm_busy(const struct csf_wddm *w);
  * back (CSF_WDDM_DEAD). */
 int csf_wddm_reset(struct csf_wddm *w);
 
+/* The queues of client group handle if it is owner's, else 0. Without the
+ * lock: an entry of owner's is only made and destroyed by owner's own calls
+ * (or a reset, after which csf_wddm_submit finds nothing). */
+u32 csf_wddm_client_queues(const struct csf_wddm *w, const void *owner, u32 handle);
+
 /* MW_CSF_OP_DRM: DEV_QUERY, TILER_HEAP_CREATE, TILER_HEAP_DESTROY,
- * VM_GET_STATE. owner is the WDDM device the request came from. */
+ * VM_GET_STATE, and GROUP_CREATE, GROUP_DESTROY and GROUP_GET_STATE for
+ * client groups (-MK_EPERM while client_max is 0). owner is the WDDM device the request came from. */
 s32 csf_wddm_drm(struct csf_wddm *w, const void *owner, u32 nr, u8 *b, usize len);
 
 /* A test of the TDR path (docs/G610-M4.md): a job that never finishes, a
@@ -168,7 +204,7 @@ int csf_wddm_probe_done(struct csf_wddm *w, struct csf_wddm_probe *out);
  * moves on, so the UMD starts its contexts again, as after a TDR. */
 int csf_wddm_recover(struct csf_wddm *w, u32 *fence);
 
-/* The device is gone: its heaps go too. */
+/* The device is gone: its client groups and heaps go too. */
 void csf_wddm_owner_gone(struct csf_wddm *w, const void *owner);
 
 #endif

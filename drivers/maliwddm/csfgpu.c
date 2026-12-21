@@ -633,8 +633,10 @@ static void Work(MW_CSF *c)
         for (u32 i = 0; i < n; i++) {
             cmds[i].stream_addr = in->Cmds[i].StreamAddr;
             cmds[i].stream_size = in->Cmds[i].StreamSize;
-            cmds[i].queue = in->Cmds[i].Queue;
+            cmds[i].queue = in->Cmds[i].Queue & MW_CSF_QUEUE_MASK;
             cmds[i].gen = in->Cmds[i].Gen;
+            cmds[i].client = in->Cmds[i].Group;
+            cmds[i].after_all = (in->Cmds[i].Queue & MW_CSF_QUEUE_AFTER_ALL) != 0;
         }
         if ((c->Hooks.FlushMode & 2) && n)
             (void)csf_gpu_flush(&c->Dev);
@@ -985,6 +987,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     OsLock(c);
     r = csf_wddm_init(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize);
     c->W.flush_mode = (c->Hooks.FlushMode & 1) ? CSF_WDDM_FLUSH_NO_SKIP : 0;
+    c->W.client_max = c->Hooks.ClientGroups ? CSF_WDDM_CLIENTS : 0;
     OsUnlock(c);
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);
     Log(c, L"CsfInitResult", (ULONG)r);
@@ -1096,7 +1099,12 @@ ULONG MwCsfBusy(MW_CSF *c)
     return c != NULL && c->Busy > 0 ? (ULONG)c->Busy : 0;
 }
 
-NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages)
+ULONG MwCsfGroupQueues(const MW_CSF *c, const void *Owner, ULONG Handle)
+{
+    return c != NULL ? csf_wddm_client_queues(&c->W, Owner, Handle) : 0;
+}
+
+NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN Uncached)
 {
     u64 *pa;
     int r;
@@ -1109,7 +1117,8 @@ NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages)
     for (ULONG i = 0; i < Pages; i++)
         pa[i] = (u64)Pfn[i] << PAGE_SHIFT;
     OsLock(c);
-    r = csf_wddm_map(&c->W, Va, pa, Pages, 0);     /* read, write, execute, GPU-cached */
+    /* read, write, execute, and GPU-cached unless asked not to */
+    r = csf_wddm_map(&c->W, Va, pa, Pages, Uncached ? CSF_BIND_MAP_UNCACHED : 0);
     if (c->Hooks.FlushMode & 4)
         (void)csf_gpu_flush(&c->Dev);
     OsUnlock(c);
@@ -1157,7 +1166,8 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
     d->GpuId = c->Dev.info.gpu_id;
     d->ResetGen = c->W.reset_gen;
     d->State = ((c->W.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
-               ((c->W.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0);
+               ((c->W.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
+               (c->W.client_max != 0 ? MW_CSF_STATE_GROUPS : 0);
     switch (d->Op) {
     case MW_CSF_OP_INFO:
         d->Result = 0;
@@ -1230,6 +1240,12 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfInRefused", c->InRefused);
     Log(c, L"CsfStale", w->stale);
     Log(c, L"CsfRecoveries", w->recoveries);
+    if (w->client_max != 0) {
+        Log(c, L"CsfClientGroups", w->clients_made);
+        Log(c, L"CsfClientRefused", w->clients_refused);
+        Log(c, L"CsfClientJobs", w->client_jobs);
+        Log(c, L"CsfClientDropped", w->client_dropped);
+    }
     Log(c, L"CsfOomGrown", d->oom_grown);
     Log(c, L"CsfOomRefused", d->oom_refused);
     Log(c, L"CsfWorkMaxMs", c->WorkMaxMs);

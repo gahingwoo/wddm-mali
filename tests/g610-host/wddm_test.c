@@ -659,13 +659,313 @@ static void test_escape(void)
     CHECK_EQ(vm->heaps[hc.handle & 0xffff].used, 0);
     CHECK_EQ(csf_wddm_drm(&t.w, &owner_a, MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY, (u8 *)&hd, sizeof(hd)),
              -MK_EINVAL);
-    CHECK_EQ(csf_wddm_drm(&t.w, &owner_a, MALIKM_NR_PANTHOR_GROUP_CREATE, (u8 *)&hd, sizeof(hd)), -MK_ENOSYS);
+    CHECK_EQ(csf_wddm_drm(&t.w, &owner_a, MALIKM_NR_PANTHOR_VM_CREATE, (u8 *)&hd, sizeof(hd)), -MK_ENOSYS);
     {
         struct csf_vm_get_state_args st = {7, 1};
 
         CHECK_EQ(csf_wddm_drm(&t.w, &owner_a, MALIKM_NR_PANTHOR_VM_GET_STATE, (u8 *)&st, sizeof(st)), 0);
         CHECK_EQ(st.state, 0);
     }
+    stop(&t);
+}
+
+/* ---- client groups (Vulkan) ---- */
+
+/* GROUP_CREATE as the shim sends panvk's: n queues of 64 KiB, every core. */
+static s32 client_make(struct wctx *t, const void *owner, u32 n, u32 *handle)
+{
+    struct {
+        struct csf_group_create_args a;
+        struct csf_queue_create q[8];
+    } m;
+    s32 r;
+
+    memset(&m, 0, sizeof(m));
+    for (u32 i = 0; i < n; i++) {
+        m.q[i].priority = 1;
+        m.q[i].ringbuf_size = 65536;
+    }
+    m.a.queues.stride = sizeof(m.q[0]);
+    m.a.queues.count = n;
+    m.a.queues.array = sizeof(m.a);
+    m.a.max_compute_cores = m.a.max_fragment_cores = 4;
+    m.a.max_tiler_cores = 1;
+    m.a.priority = 1;
+    m.a.compute_core_mask = m.a.fragment_core_mask = 0x50005;
+    m.a.tiler_core_mask = 1;
+    m.a.vm_id = 77;             /* the UMD's own number */
+    r = csf_wddm_drm(&t->w, owner, MALIKM_NR_PANTHOR_GROUP_CREATE, (u8 *)&m, sizeof(m));
+    *handle = r ? 0 : m.a.group_handle;
+    return r;
+}
+
+static s32 client_state(struct wctx *t, const void *owner, u32 handle)
+{
+    struct csf_group_get_state_args a = {handle, 0, 0, 0};
+    s32 r = csf_wddm_drm(&t->w, owner, MALIKM_NR_PANTHOR_GROUP_GET_STATE, (u8 *)&a, sizeof(a));
+
+    CHECK_EQ(a.group_handle, handle);
+    return r ? r : (s32)a.state;
+}
+
+/* A stream at offset of the stream allocation, built instruction by
+ * instruction. SW_*: words in the data allocation. */
+struct strm {
+    struct alloc *cs;
+    u32 off, n;
+};
+
+static struct strm strm_at(struct alloc *cs, u32 off)
+{
+    struct strm s = {cs, off, 0};
+
+    return s;
+}
+
+static void emit(struct strm *s, u64 ins)
+{
+    ((u64 *)((u8 *)s->cs->mem.kva + s->off))[s->n++] = ins;
+}
+
+static void emit_store(struct strm *s, u64 va, u32 v)
+{
+    emit(s, g610_cs_move48(80, va));
+    emit(s, g610_cs_move32(10, v));
+    emit(s, g610_cs_store_multiple(10, 80, 1, 0));
+    emit(s, g610_cs_wait(1));
+}
+
+static void emit_add(struct strm *s, u64 va)
+{
+    emit(s, g610_cs_move48(80, va));
+    emit(s, g610_cs_move48(82, 1));
+    emit(s, g610_cs_sync_add64(80, 82, 0, 0, 0, 0));
+}
+
+/* SYNC_WAIT64 until [va] > v. */
+static void emit_wait(struct strm *s, u64 va, u32 v)
+{
+    emit(s, g610_cs_move48(80, va));
+    emit(s, g610_cs_move48(82, v));
+    emit(s, op(53) | 80ull << 40 | 82ull << 32 | 1ull << 28);
+}
+
+/* [to] = [from], for "the job before it had run". */
+static void emit_copy(struct strm *s, u64 from, u64 to)
+{
+    emit(s, g610_cs_move48(80, from));
+    emit(s, op(20) | 10ull << 48 | 80ull << 40 | 1ull << 16);   /* LOAD_MULTIPLE r10 */
+    emit(s, g610_cs_wait(1));
+    emit(s, g610_cs_move48(80, to));
+    emit(s, g610_cs_store_multiple(10, 80, 1, 0));
+    emit(s, g610_cs_wait(1));
+}
+
+static struct csf_wddm_cmd strm_cmd(const struct strm *s, u32 client, u32 queue, u32 after_all)
+{
+    struct csf_wddm_cmd c;
+
+    memset(&c, 0, sizeof(c));
+    c.stream_addr = s->cs->va + s->off;
+    c.stream_size = s->n * 8;
+    c.client = client;
+    c.queue = queue;
+    c.after_all = after_all;
+    return c;
+}
+
+static void test_client_groups(void)
+{
+    struct wctx t;
+    struct alloc cs, data;
+    struct csf_wddm_cmd c[3];
+    struct strm v, f, k;
+    volatile u32 *d;
+    int owner_a, owner_b, slot;
+    u32 g1 = 0, g2 = 0, h[4], fence;
+
+    puts("== csf_wddm: client groups are refused until allowed; one belongs to its device");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    d = data.mem.kva;
+    CHECK_EQ(client_make(&t, &owner_a, 3, &g1), -MK_EPERM);
+    t.w.client_max = CSF_WDDM_CLIENTS;
+    CHECK_EQ(client_make(&t, NULL, 3, &g1), -MK_EINVAL);
+    CHECK_EQ(client_make(&t, &owner_a, 1, &g1), -MK_EINVAL);    /* one queue: the shared group's */
+    CHECK_EQ(client_make(&t, &owner_a, 5, &g1), -MK_EINVAL);
+    CHECK_EQ(client_make(&t, &owner_a, 3, &g1), 0);
+    CHECK(g1 != 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_a, g1), 3);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_b, g1), 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_a, 0), 0);
+    CHECK_EQ(client_state(&t, &owner_a, g1), 0);
+    CHECK_EQ(client_state(&t, &owner_b, g1), -MK_EINVAL);
+    slot = t.w.f.groups[t.w.clients[0].group - 1]->slot;
+    CHECK(slot > 0);
+
+    puts("== csf_wddm: streams of one DMA buffer that wait for each other both ways, on three queues");
+    v = strm_at(&cs, 0);                /* waits for the compute stream, then lets it go on */
+    emit_wait(&v, VA_DATA + 0x100, 0);
+    emit_store(&v, VA_DATA, 1);
+    emit_add(&v, VA_DATA + 0x140);
+    f = strm_at(&cs, 0x400);            /* after both */
+    emit_wait(&f, VA_DATA + 0x180, 0);
+    emit_store(&f, VA_DATA + 4, 2);
+    k = strm_at(&cs, 0x800);
+    emit_add(&k, VA_DATA + 0x100);
+    emit_wait(&k, VA_DATA + 0x140, 0);
+    emit_copy(&k, VA_DATA, VA_DATA + 8);
+    emit_add(&k, VA_DATA + 0x180);
+    c[0] = strm_cmd(&v, g1, 0, 1);      /* after_all must not make them wait for each other */
+    c[1] = strm_cmd(&f, g1, 1, 1);
+    c[2] = strm_cmd(&k, g1, 2, 1);
+    CHECK_EQ(csf_wddm_submit(&t.w, 1, c, 3), 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 2, NULL, 0), 0);
+    CHECK_EQ(poll_for(&t, 10, 100), 2);
+    CHECK_EQ(d[0], 1);
+    CHECK_EQ(d[1], 2);
+    CHECK_EQ(d[2], 1);
+    CHECK_EQ(t.w.client_jobs, 3);
+    CHECK_EQ(t.h.sim.csg[slot].cs[0].calls, 1);
+    CHECK_EQ(t.h.sim.csg[slot].cs[1].calls, 1);
+    CHECK_EQ(t.h.sim.csg[slot].cs[2].calls, 1);
+    /* A DMA buffer is for one group. */
+    c[1].client = 0;
+    CHECK_EQ(csf_wddm_submit(&t.w, 3, c, 2), -MK_EINVAL);
+    c[1] = strm_cmd(&f, 0, 1, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 3, &c[1], 1), -MK_EINVAL);
+
+    puts("== csf_wddm: after_all holds a job until everything before it, on another queue and group, is done");
+    CHECK_EQ(client_make(&t, &owner_a, 3, &g2), 0);
+    memset(data.mem.kva, 0, 4096);
+    v = strm_at(&cs, 0);
+    emit_wait(&v, VA_DATA + 0x100, 0);
+    emit_store(&v, VA_DATA, 0x55);
+    k = strm_at(&cs, 0x400);
+    emit_copy(&k, VA_DATA, VA_DATA + 4);
+    f = strm_at(&cs, 0x800);
+    emit_copy(&f, VA_DATA, VA_DATA + 8);
+    c[0] = strm_cmd(&v, g1, 0, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 10, c, 1), 0);
+    c[0] = strm_cmd(&k, g1, 2, 1);
+    CHECK_EQ(csf_wddm_submit(&t.w, 11, c, 1), 0);
+    c[0] = strm_cmd(&f, g2, 2, 1);
+    CHECK_EQ(csf_wddm_submit(&t.w, 12, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 10, 100), 0);
+    CHECK_EQ(csf_wddm_busy(&t.w), 3);
+    CHECK_EQ(t.h.sim.csg[slot].cs[2].calls, 1);         /* not in the ring yet */
+    /* The shared group runs meanwhile (and lets the first go here); its
+     * fence still comes last. */
+    v = strm_at(&cs, 0xc00);
+    emit_store(&v, VA_DATA + 12, 0x77);
+    c[0] = strm_cmd(&v, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 13, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 10, 100), 0);
+    CHECK_EQ(d[3], 0x77);
+    v = strm_at(&cs, 0x1000);
+    emit_add(&v, VA_DATA + 0x100);
+    c[0] = strm_cmd(&v, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 14, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 20, 100), 14);
+    CHECK_EQ(d[0], 0x55);
+    CHECK_EQ(d[1], 0x55);
+    CHECK_EQ(d[2], 0x55);
+
+    puts("== csf_wddm: a client group's fatal error ends that group alone; its fences complete");
+    v = strm_at(&cs, 0);
+    emit_wait(&v, VA_DATA + 0x200, 0);  /* never: ended with the group */
+    k = strm_at(&cs, 0x400);
+    emit(&k, op(200));                  /* no such instruction */
+    f = strm_at(&cs, 0x800);
+    emit_store(&f, VA_DATA + 16, 0x99);
+    c[0] = strm_cmd(&v, g1, 0, 0);
+    c[1] = strm_cmd(&k, g1, 2, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 20, c, 2), 0);
+    c[0] = strm_cmd(&f, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 21, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 10, 100), 21);
+    CHECK_EQ(d[4], 0x99);
+    CHECK(client_state(&t, &owner_a, g1) & CSF_GROUP_STATE_FATAL_FAULT);
+    CHECK_EQ(client_state(&t, &owner_a, g2), 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(t.w.reset_gen, 0);
+    /* What still comes for it does not run; its fence completes. */
+    f = strm_at(&cs, 0x800);
+    emit_store(&f, VA_DATA + 16, 0x9a);
+    c[0] = strm_cmd(&f, g1, 1, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 22, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 22);
+    CHECK_EQ(d[4], 0x99);
+    CHECK_EQ(t.w.client_dropped, 1);
+
+    puts("== csf_wddm: at most four; they go with their device, and a late DMA buffer finds nothing");
+    CHECK_EQ(client_make(&t, &owner_b, 3, &h[0]), 0);
+    CHECK_EQ(client_make(&t, &owner_b, 2, &h[1]), 0);
+    CHECK_EQ(client_make(&t, &owner_b, 3, &h[2]), -MK_ENOSPC);
+    CHECK_EQ(t.w.clients_refused, 1);
+    csf_wddm_owner_gone(&t.w, &owner_a);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_a, g1), 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_a, g2), 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_b, h[0]), 3);
+    CHECK_EQ(client_make(&t, &owner_b, 3, &h[2]), 0);
+    CHECK(h[2] != g1 && h[2] != g2);
+    c[0].client = g2;
+    CHECK_EQ(csf_wddm_submit(&t.w, 30, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 30);
+    CHECK_EQ(d[4], 0x99);
+    {
+        struct csf_group_destroy_args a = {h[2], 0};
+
+        CHECK_EQ(csf_wddm_drm(&t.w, &owner_a, MALIKM_NR_PANTHOR_GROUP_DESTROY, (u8 *)&a, sizeof(a)), -MK_EINVAL);
+        CHECK_EQ(csf_wddm_drm(&t.w, &owner_b, MALIKM_NR_PANTHOR_GROUP_DESTROY, (u8 *)&a, sizeof(a)), 0);
+        CHECK_EQ(csf_wddm_drm(&t.w, &owner_b, MALIKM_NR_PANTHOR_GROUP_DESTROY, (u8 *)&a, sizeof(a)), -MK_EINVAL);
+    }
+
+    puts("== csf_wddm: a TDR ends client groups too; an unacknowledged TERMINATE of one is a full reset");
+    v = strm_at(&cs, 0);
+    emit_wait(&v, VA_DATA + 0x200, 0);
+    c[0] = strm_cmd(&v, h[0], 0, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 40, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    CHECK_EQ(t.w.resets_group, 1);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_b, h[0]), 0);
+    CHECK_EQ(client_make(&t, &owner_b, 3, &h[0]), 0);
+    c[0].client = h[0];
+    CHECK_EQ(csf_wddm_submit(&t.w, 41, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);
+    t.h.sim.cfg.csg_no_terminate_ack = 1;
+    csf_wddm_owner_gone(&t.w, &owner_b);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);  /* the GPU may still be in its memory */
+    CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    fence = 0;
+    CHECK_EQ(csf_wddm_recover(&t.w, &fence), 1);
+    t.h.sim.cfg.csg_no_terminate_ack = 0;
+    CHECK_EQ(fence, 41);
+    CHECK_EQ(t.w.resets_full, 1);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+
+    puts("== csf_wddm: an MMU fault of a client group is everyone's (one VM): recovered, and it starts again");
+    CHECK_EQ(client_make(&t, &owner_b, 3, &h[0]), 0);
+    v = strm_at(&cs, 0);
+    emit_store(&v, 0x7000000000ull, 1);
+    c[0] = strm_cmd(&v, h[0], 1, 0);
+    CHECK_EQ(csf_wddm_submit(&t.w, 50, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 1000) == 50 || (t.w.state & CSF_WDDM_HUNG), 1);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    (void)csf_wddm_recover(&t.w, &fence);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(client_state(&t, &owner_b, h[0]), -MK_EINVAL);
+    CHECK_EQ(client_make(&t, &owner_b, 3, &h[0]), 0);
+    v = strm_at(&cs, 0);
+    emit_store(&v, VA_DATA + 20, 0x42);
+    c[0] = strm_cmd(&v, h[0], 1, 1);
+    CHECK_EQ(csf_wddm_submit(&t.w, 51, c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 51);
+    CHECK_EQ(d[5], 0x42);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
     stop(&t);
 }
 
@@ -705,6 +1005,7 @@ int main(int argc, char **argv)
     test_mmu_fault();
     test_recover();
     test_escape();
+    test_client_groups();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

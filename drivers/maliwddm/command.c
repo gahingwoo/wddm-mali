@@ -152,7 +152,7 @@ NTSTATUS APIENTRY MwDestroyDevice(IN_CONST_HANDLE hDevice)
 {
     MW_DEVICE *dev = (MW_DEVICE *)hDevice;
 
-    /* its tiler heaps go (CSF: they were made through its escapes) */
+    /* its groups and tiler heaps go (CSF: made through its escapes) */
     MwCsfOwnerGone(dev->Adapter->Csf, dev);
     /* its video decoder session ends: buffers and imports (vdecproxy.c) */
     MwVdecKmdDeviceGone((MW_DEVICE *)hDevice);
@@ -227,16 +227,25 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         /* MW_CSF_COMMANDs, two MW_COMMAND slots each, kept as they are:
          * Count counts the slots. */
         MW_CSF_COMMAND *out = (MW_CSF_COMMAND *)priv->Commands;
+        ULONG group = 0, queues = 1;
         if (count % 2 != 0)
             return STATUS_INVALID_PARAMETER;
         __try {
             for (ULONG i = 0; i < count / 2; i++) {
                 MW_CSF_COMMAND c = ((const MW_CSF_COMMAND *)Arg->pCommand)[i];
-                if (c.Type != MW_CMD_CSF || c.Queue != 0 || c.StreamAddr == 0 || (c.StreamAddr & 63) != 0 ||
+                /* Queue 0 of the shared group, or a queue of one group
+                 * this device made (MW_CSF_COMMAND.Group). */
+                if (i == 0 && c.Group != 0) {
+                    group = c.Group;
+                    queues = MwCsfGroupQueues(ctx->Device->Adapter->Csf, ctx->Device, group);
+                }
+                if (c.Group != group || (c.Queue & MW_CSF_QUEUE_MASK) >= queues ||
+                    (c.Queue & ~(group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL : 0u)) != 0)
+                    return STATUS_INVALID_PARAMETER;
+                if (c.Type != MW_CMD_CSF || c.StreamAddr == 0 || (c.StreamAddr & 63) != 0 ||
                     c.StreamSize == 0 || (c.StreamSize & 7) != 0)
                     return STATUS_INVALID_PARAMETER;
-                c.Reserved = 0;         /* Gen is kept: csf_wddm_submit compares it */
-                out[i] = c;
+                out[i] = c;             /* Gen is kept: csf_wddm_submit compares it */
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return STATUS_INVALID_USER_BUFFER;
@@ -1933,6 +1942,7 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
+    H->ClientGroups = MwSetting(A, L"G610Vulkan", 0) != 0;
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)

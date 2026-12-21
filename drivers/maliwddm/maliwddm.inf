@@ -221,8 +221,9 @@ HKR,,OpenGLFlagsWow,%REG_DWORD%,1
 ; through DXGI): the full path of the ICD's JSON manifest, for 64-bit
 ; processes. %13% is the driver store directory of this package. No
 ; VulkanDriverNameWow: there is no 32-bit build. panvk itself still turns the
-; G52 down unless PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set, so with this
-; entry and nothing else a program sees no Vulkan device.
+; GPU down unless PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set (and on the RK3588
+; the setting G610Vulkan is 1), so with this entry and nothing else a program
+; sees no Vulkan device.
 HKR,,VulkanDriverName,%REG_MULTI_SZ%,%13%\malivk.json
 ; The Khronos loader reads this from the adapter's key (D3DKMTQueryAdapterInfo
 ; with KMTQAITYPE_QUERYREGISTRY, and through the device's software key with

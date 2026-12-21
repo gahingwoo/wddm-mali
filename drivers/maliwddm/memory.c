@@ -632,7 +632,7 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
          * a buffer holds shaders is known only to Mesa's VM_BIND, which
          * does not reach the KMD here; docs/G610-M4.md). */
         if (a->Csf != NULL)
-            st = MwCsfMap(a->Csf, alloc->GpuVa, pfn, pages);
+            st = MwCsfMap(a->Csf, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_GPU_UNCACHED) != 0);
         else
             st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
         alloc->Mapped = NT_SUCCESS(st);

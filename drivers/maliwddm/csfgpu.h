@@ -40,6 +40,9 @@ typedef struct _MW_CSF_HOOKS {
      * bit 1 a full L2 and LSC clean and invalidate before every DMA buffer;
      * bit 2 the same after every aperture map and unmap. */
     ULONG FlushMode;
+    /* The setting G610Vulkan: 1 lets a process make groups of its own with
+     * several queues (MW_CSF_STATE_GROUPS, docs/VULKAN.md). */
+    ULONG ClientGroups;
 } MW_CSF_HOOKS;
 
 /* The object, touching no hardware. Regs is the GPU's register block,
@@ -82,8 +85,13 @@ void MwCsfProbe(MW_CSF *C, ULONG64 Va, ULONG Value, MW_CSF_PROBE_OUT *Out);
  * what the GPU wrote is in memory afterwards. PASSIVE or APC level. */
 NTSTATUS MwCsfFlushCaches(MW_CSF *C);
 
-/* An allocation's pages at its VA, and away again. */
-NTSTATUS MwCsfMap(MW_CSF *C, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages);
+/* The queues of the group Handle if the WDDM device Owner made it, else 0:
+ * what a render may name. Any IRQL. */
+ULONG MwCsfGroupQueues(const MW_CSF *C, const void *Owner, ULONG Handle);
+
+/* An allocation's pages at its VA, and away again. Uncached: for the GPU
+ * (MW_ALLOC_GPU_UNCACHED). */
+NTSTATUS MwCsfMap(MW_CSF *C, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN Uncached);
 void MwCsfUnmap(MW_CSF *C, ULONG64 Va);
 
 /* A TDR: what is queued and running is dropped, the GPU brought back
