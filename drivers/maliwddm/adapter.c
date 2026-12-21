@@ -1816,6 +1816,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11",
                              MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ? 1 : 0;
+    /* UmdCompute (default 0, not run on a board): D3D11 compute shaders in
+     * the processes that have feature level 11_0 (docs/D3D11-FL11.md). */
+    u.Compute = MwSetting(A, L"UmdCompute", 0) == 1 ? 1 : 0;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;

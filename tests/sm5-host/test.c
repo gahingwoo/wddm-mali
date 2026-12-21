@@ -1,0 +1,689 @@
+/*
+ * Compute shaders written as shader model 5 tokens, through the D3D11
+ * frontend's parser and translator (ShaderParse.c, ShaderTGSI.c of Mesa's
+ * d3d10umd with mesa-patches/), run by Mesa's TGSI interpreter, and what
+ * they leave in memory compared with what Direct3D says they must.
+ *
+ * The token format is d3d11TokenizedProgramFormat.hpp's (Windows SDK). The
+ * end-to-end counterpart, HLSL through the D3D11 runtime against WARP, is
+ * tools/windows/cstest.cpp.
+ *
+ * SPDX-License-Identifier: GPL-2.0
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ShaderParse.h"
+#include "ShaderDump.h"
+#include "tgsi/tgsi_exec.h"
+#include "tgsi/tgsi_ureg.h"
+#include "tgsi/tgsi_dump.h"
+#include "util/format/u_format.h"
+#include "util/u_cpu_detect.h"
+
+/* ------------------------------------------- what the files expect */
+
+static int verbose;
+
+void
+DebugPrintf(const char *format, ...)
+{
+   va_list ap;
+   if (!verbose)
+      return;
+   va_start(ap, format);
+   vprintf(format, ap);
+   va_end(ap);
+}
+void DebugTraceEntry(const char *f) { }
+void AssertFail(const char *e, const char *f, unsigned l, const char *fn) { printf("%s:%u %s\n", f, l, e); abort(); }
+void dx10_shader_dump_tokens(const unsigned *code) { }
+void _debug_vprintf(const char *format, va_list ap) { vprintf(format, ap); }
+
+/* Asked for by the half float conversions on x86: no special instructions. */
+struct _util_cpu_caps_state_t _util_cpu_caps_state;
+void _util_cpu_detect_once(void) { _util_cpu_caps_state.detect_done = 1; }
+
+/* For the format's name in a TGSI dump: the generated table is large. */
+const struct util_format_description *
+util_format_description(enum pipe_format format)
+{
+   static const struct util_format_description d = { .name = "format", .short_name = "format" };
+   return &d;
+}
+
+/* --------------------------------------------------- the assembler */
+
+static unsigned code[4096], n, op_at;
+
+enum { X, Y, Z, W };
+#define SWZ(a, b, c, d) ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(a, b, c, d)
+#define NOSWZ SWZ(X, Y, Z, W)
+#define T_TEMP D3D10_SB_OPERAND_TYPE_TEMP
+#define T_UAV D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW
+#define T_SRV D3D10_SB_OPERAND_TYPE_RESOURCE
+#define T_TGSM D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY
+#define T_ID D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID
+#define T_GROUP D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID
+#define T_LOCAL D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP
+#define T_FLAT D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED
+#define NEG 0x100     /* of a source: negated */
+
+static void
+begin(void)
+{
+   n = 0;
+   code[n++] = ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(D3D11_SB_COMPUTE_SHADER, 5, 0);
+   code[n++] = 0;
+}
+
+static void op(unsigned opcode, unsigned bits) { op_at = n; code[n++] = ENCODE_D3D10_SB_OPCODE_TYPE(opcode) | bits; }
+static void end(void) { code[op_at] |= ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(n - op_at); }
+static void dword(unsigned v) { code[n++] = v; }
+
+static unsigned
+operand(unsigned type, int dims)
+{
+   return ENCODE_D3D10_SB_OPERAND_TYPE(type) |
+          ENCODE_D3D10_SB_OPERAND_INDEX_DIMENSION(dims);
+}
+
+/* A register with a write mask (0: a declaration's or an atomic's, with no
+ * components); index < 0: a register with no number. */
+static void
+dst(unsigned type, int index, unsigned mask)
+{
+   unsigned t = operand(type, index < 0 ? D3D10_SB_OPERAND_INDEX_0D : D3D10_SB_OPERAND_INDEX_1D);
+   if (mask)
+      t |= ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+           ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+           ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT);
+   dword(t);
+   if (index >= 0)
+      dword(index);
+}
+
+static void
+src(unsigned type, int index, unsigned swizzle)
+{
+   bool neg = type & NEG;
+   type &= ~NEG;
+   dword(operand(type, index < 0 ? D3D10_SB_OPERAND_INDEX_0D : D3D10_SB_OPERAND_INDEX_1D) |
+         ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+         ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+         swizzle | ENCODE_D3D10_SB_OPERAND_EXTENDED(neg));
+   if (neg)
+      dword(ENCODE_D3D10_SB_EXTENDED_OPERAND_MODIFIER(D3D10_SB_OPERAND_MODIFIER_NEG));
+   if (index >= 0)
+      dword(index);
+}
+
+static void
+imm1(unsigned v)
+{
+   dword(operand(D3D10_SB_OPERAND_TYPE_IMMEDIATE32, D3D10_SB_OPERAND_INDEX_0D) |
+         ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+   dword(v);
+}
+
+static void
+imm4(unsigned a, unsigned b, unsigned c, unsigned d)
+{
+   dword(operand(D3D10_SB_OPERAND_TYPE_IMMEDIATE32, D3D10_SB_OPERAND_INDEX_0D) |
+         ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT));
+   dword(a); dword(b); dword(c); dword(d);
+}
+
+/* x0[index + base] or icb[index + base], the index a component of a register. */
+static void
+indexed(unsigned type, int first, unsigned base, unsigned rel_type, int rel, unsigned comp,
+        unsigned mask, unsigned swizzle)
+{
+   int dims = first >= 0 ? D3D10_SB_OPERAND_INDEX_2D : D3D10_SB_OPERAND_INDEX_1D;
+   int d = first >= 0 ? 1 : 0;
+   bool one = rel_type == T_FLAT;
+   dword(operand(type, dims) |
+         ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+         (mask ? ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                 ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT)
+               : ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                 swizzle) |
+         ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(d, D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE));
+   if (first >= 0)
+      dword(first);
+   dword(base);
+   dword(operand(rel_type, rel < 0 ? D3D10_SB_OPERAND_INDEX_0D : D3D10_SB_OPERAND_INDEX_1D) |
+         (one ? ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT)
+              : ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(comp)));
+   if (rel >= 0)
+      dword(rel);
+}
+
+static void group(unsigned x, unsigned y, unsigned z) { op(D3D11_SB_OPCODE_DCL_THREAD_GROUP, 0); dword(x); dword(y); dword(z); end(); }
+static void temps(unsigned t) { op(D3D10_SB_OPCODE_DCL_TEMPS, 0); dword(t); end(); }
+static void input(unsigned type, unsigned mask) { op(D3D10_SB_OPCODE_DCL_INPUT, 0); dst(type, -1, mask); end(); }
+static void uav_raw(int u) { op(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW, 0); dst(T_UAV, u, 0); end(); }
+static void uav_struct(int u, unsigned s) { op(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED, 0); dst(T_UAV, u, 0); dword(s); end(); }
+static void srv_raw(int t) { op(D3D11_SB_OPCODE_DCL_RESOURCE_RAW, 0); dst(T_SRV, t, 0); end(); }
+static void srv_struct(int t, unsigned s) { op(D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED, 0); dst(T_SRV, t, 0); dword(s); end(); }
+static void
+uav_typed(int u, unsigned dim, unsigned ret)
+{
+   op(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED, ENCODE_D3D10_SB_RESOURCE_DIMENSION(dim));
+   dst(T_UAV, u, 0);
+   dword(ret * 0x1111);
+   end();
+}
+static void op0(unsigned o) { op(o, 0); end(); }
+
+/* ----------------------------------------------------- the machine */
+
+static struct { unsigned *data; unsigned bytes; } uav[8], srv[8];
+static unsigned counters[8];
+/* Typed views: 8x8 texels of one or four words, whatever the target. */
+static struct { unsigned texel[8][8][4]; unsigned w, h; enum pipe_format seen; } img[8];
+
+static struct Shader_cs_info info;
+
+static void *
+lookup(const struct tgsi_buffer *b, uint32_t unit, uint32_t *size)
+{
+   *size = 0;
+   if (unit >= info.num_buffers)
+      return NULL;
+   unsigned i = info.buffers[unit].index;
+   switch (info.buffers[unit].kind) {
+   case SHADER_CS_BUFFER_UAV: *size = uav[i].bytes; return uav[i].data;
+   case SHADER_CS_BUFFER_SRV: *size = srv[i].bytes; return srv[i].data;
+   default: *size = 4; return &counters[i];
+   }
+}
+
+static unsigned *
+texel(const struct tgsi_image_params *p, int s, int t)
+{
+   unsigned y = p->tgsi_tex_instr == TGSI_TEXTURE_BUFFER || p->tgsi_tex_instr == TGSI_TEXTURE_1D ? 0 : t;
+   img[p->unit].seen = p->format;
+   return (unsigned)s < img[p->unit].w && y < img[p->unit].h ? img[p->unit].texel[y][s] : NULL;
+}
+
+static void
+image_load(const struct tgsi_image *i, const struct tgsi_image_params *p, const int s[4],
+           const int t[4], const int r[4], const int sm[4], float rgba[4][4])
+{
+   for (int j = 0; j < 4; j++) {
+      unsigned *px = texel(p, s[j], t[j]);
+      for (int c = 0; c < 4; c++)
+         ((unsigned *)rgba[c])[j] = px ? (c ? c == 3 : px[0]) : 0;
+   }
+}
+
+static void
+image_store(const struct tgsi_image *i, const struct tgsi_image_params *p, const int s[4],
+            const int t[4], const int r[4], const int sm[4], float rgba[4][4])
+{
+   for (int j = 0; j < 4; j++) {
+      unsigned *px = texel(p, s[j], t[j]);
+      if (px && (p->execmask & (1 << j)))
+         for (int c = 0; c < 4; c++)
+            px[c] = ((unsigned *)rgba[c])[j];
+   }
+}
+
+static void
+image_op(const struct tgsi_image *i, const struct tgsi_image_params *p, enum tgsi_opcode o,
+         const int s[4], const int t[4], const int r[4], const int sm[4], float rgba[4][4],
+         float rgba2[4][4])
+{
+   for (int j = 0; j < 4; j++) {
+      unsigned *px = texel(p, s[j], t[j]), v = ((unsigned *)rgba[0])[j], old = 0;
+      if (px && (p->execmask & (1 << j))) {
+         old = px[0];
+         if (o == TGSI_OPCODE_ATOMUADD)
+            px[0] += v;
+         else if (o == TGSI_OPCODE_ATOMCAS)
+            px[0] = old == v ? ((unsigned *)rgba2[0])[j] : old;
+         else
+            abort();
+      }
+      ((unsigned *)rgba[0])[j] = old;
+   }
+}
+
+static void
+image_dims(const struct tgsi_image *i, const struct tgsi_image_params *p, int dims[4])
+{
+   dims[0] = img[p->unit].w;
+   dims[1] = img[p->unit].h;
+   dims[2] = dims[3] = 0;
+}
+
+static struct tgsi_buffer buffer = { lookup };
+static struct tgsi_image image = { image_load, image_store, image_op, image_dims };
+
+static const struct tgsi_token *
+finish(void)
+{
+   op0(D3D10_SB_OPCODE_RET);
+   code[1] = n;
+   return Shader_tgsi_translate_compute(code, &info);
+}
+
+/* As softpipe_launch_grid. */
+static bool
+dispatch(unsigned gx, unsigned gy, unsigned gz)
+{
+   const struct tgsi_token *tokens = finish();
+   if (!tokens)
+      return false;
+   if (verbose)
+      tgsi_dump(tokens, 0);
+
+   unsigned bw = info.block[0], bh = info.block[1], bd = info.block[2];
+   unsigned threads = ((bw + 3) / 4) * bh * bd, idx = 0;
+   struct tgsi_exec_machine **m = calloc(threads, sizeof *m);
+   char *local = calloc(1, info.shared_size + 1);
+
+   for (unsigned z = 0; z < bd; z++)
+      for (unsigned y = 0; y < bh; y++)
+         for (unsigned x = 0; x < bw; x += 4, idx++) {
+            m[idx] = tgsi_exec_machine_create(MESA_SHADER_COMPUTE);
+            m[idx]->LocalMem = local;
+            m[idx]->LocalMemSize = info.shared_size;
+            m[idx]->NonHelperMask = (1 << (bw - x < 4 ? bw - x : 4)) - 1;
+            tgsi_exec_machine_bind_shader(m[idx], tokens, NULL, &image, &buffer);
+            int sv = m[idx]->SysSemanticToIndex[TGSI_SEMANTIC_THREAD_ID];
+            for (int j = 0; j < 4 && sv != -1; j++) {
+               m[idx]->SystemValue[sv].xyzw[0].i[j] = x + j;
+               m[idx]->SystemValue[sv].xyzw[1].i[j] = y;
+               m[idx]->SystemValue[sv].xyzw[2].i[j] = z;
+            }
+         }
+   for (unsigned g = 0; g < gx * gy * gz; g++) {
+      bool again = false, first = true;
+      do {
+         again = false;
+         for (unsigned i = 0; i < threads; i++) {
+            int sv = m[i]->SysSemanticToIndex[TGSI_SEMANTIC_BLOCK_ID];
+            for (int j = 0; j < 4 && sv != -1 && first; j++) {
+               m[i]->SystemValue[sv].xyzw[0].i[j] = g % gx;
+               m[i]->SystemValue[sv].xyzw[1].i[j] = g / gx % gy;
+               m[i]->SystemValue[sv].xyzw[2].i[j] = g / gx / gy;
+            }
+            tgsi_exec_machine_run(m[i], first ? 0 : m[i]->pc);
+            again |= m[i]->pc != -1;
+         }
+         first = false;
+      } while (again);
+   }
+   for (unsigned i = 0; i < threads; i++) {
+      tgsi_exec_machine_bind_shader(m[i], NULL, NULL, NULL, NULL);
+      tgsi_exec_machine_destroy(m[i]);
+   }
+   free(m);
+   free(local);
+   ureg_free_tokens(tokens);
+   return true;
+}
+
+/* ------------------------------------------------------- the tests */
+
+static unsigned mem_u[2][64], mem_t[2][64];
+static int failed;
+
+static void
+reset(void)
+{
+   memset(mem_u, 0xcd, sizeof mem_u);
+   for (int i = 0; i < 64; i++) {
+      mem_t[0][i] = 100 + i;
+      mem_t[1][i] = 1000 + i;
+   }
+   for (int i = 0; i < 2; i++) {
+      uav[i].data = mem_u[i]; uav[i].bytes = sizeof mem_u[i];
+      srv[i].data = mem_t[i]; srv[i].bytes = sizeof mem_t[i];
+   }
+   memset(counters, 0, sizeof counters);
+   memset(img, 0, sizeof img);
+   img[0].w = 8; img[0].h = 8;
+   begin();
+}
+
+static void
+check(const char *what, const unsigned *got, const unsigned *want, unsigned count)
+{
+   for (unsigned i = 0; i < count; i++)
+      if (got[i] != want[i]) {
+         printf("FAIL %s: word %u is 0x%x, not 0x%x\n", what, i, got[i], want[i]);
+         failed++;
+         return;
+      }
+   printf("ok   %s\n", what);
+}
+
+static void
+check_that(const char *what, bool ok)
+{
+   printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+   failed += !ok;
+}
+
+#define GUARD 0xcdcdcdcdu
+
+static void
+test_ids(void)
+{
+   /* u0[flat * 16 + group.x * 96] = (id.x, id.y, id.z, flat) in groups of 3x2x1 */
+   unsigned want[64];
+   reset();
+   uav_raw(0); input(T_ID, 7); input(T_GROUP, 1); input(T_FLAT, 0); temps(1); group(3, 2, 1);
+   op(D3D10_SB_OPCODE_IMAD, 0); dst(T_TEMP, 0, 1); src(T_GROUP, -1, NOSWZ); imm1(6); src(T_FLAT, -1, SWZ(X, X, X, X)); end();
+   op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 1); src(T_TEMP, 0, NOSWZ); imm1(4); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 7); src(T_TEMP, 0, NOSWZ); src(T_ID, -1, NOSWZ); end();
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 1); src(T_TEMP, 0, NOSWZ); imm1(12); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); src(T_TEMP, 0, NOSWZ); src(T_FLAT, -1, SWZ(X, X, X, X)); end();
+   bool ran = dispatch(2, 1, 1);
+   for (int i = 0; i < 64; i++)
+      want[i] = GUARD;
+   for (unsigned g = 0; g < 2; g++)
+      for (unsigned f = 0; f < 6; f++) {
+         unsigned *w = &want[(g * 6 + f) * 4];
+         w[0] = g * 3 + f % 3; w[1] = f / 3; w[2] = 0; w[3] = f;
+      }
+   check_that("ids: translated", ran);
+   check("ids: vThreadID, vThreadGroupID, flattened, raw stores", mem_u[0], want, 64);
+}
+
+static void
+test_structured(void)
+{
+   /* struct { uint a, b, c; } t1 (stride 12) -> u0 (stride 8):
+    * u0[i] = (t1[i].c, t1[i].a); the swizzle picks words from the address on */
+   unsigned want[8];
+   reset();
+   srv_struct(1, 12); uav_struct(0, 8); input(T_ID, 1); temps(1); group(4, 1, 1);
+   op(D3D11_SB_OPCODE_LD_STRUCTURED, 0); dst(T_TEMP, 0, 3); src(T_ID, -1, SWZ(X, X, X, X)); imm1(0); src(T_SRV, 1, SWZ(Z, X, X, X)); end();
+   op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_UAV, 0, 3); src(T_ID, -1, SWZ(X, X, X, X)); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   dispatch(1, 1, 1);
+   for (unsigned i = 0; i < 4; i++) {
+      want[i * 2] = 1000 + i * 3 + 2;
+      want[i * 2 + 1] = 1000 + i * 3;
+   }
+   check("structured: t# to u#, swizzle", mem_u[0], want, 8);
+   check_that("structured: t1 and u0 are two buffers",
+              info.num_buffers == 2 && info.buffers[0].kind == SHADER_CS_BUFFER_SRV &&
+              info.buffers[0].index == 1 && info.buffers[1].kind == SHADER_CS_BUFFER_UAV &&
+              info.buffers[1].index == 0);
+}
+
+static void
+test_bounds(void)
+{
+   /* a load past the end reads 0, a store there writes nothing, bufinfo */
+   unsigned want[8] = { 0, 103, 256, 21, GUARD, GUARD, GUARD, GUARD };
+   reset();
+   srv_raw(0); srv_struct(1, 12); uav_raw(0); uav_raw(1); temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_LD_RAW, 0); dst(T_TEMP, 0, 1); imm1(256); src(T_SRV, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_LD_RAW, 0); dst(T_TEMP, 0, 2); imm1(12); src(T_SRV, 0, SWZ(X, X, X, X)); end();
+   op(D3D11_SB_OPCODE_BUFINFO, 0); dst(T_TEMP, 0, 4); src(T_SRV, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_BUFINFO, 0); dst(T_TEMP, 0, 8); src(T_SRV, 1, NOSWZ); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 15); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 1, 1); imm1(256); imm1(7); end();
+   dispatch(1, 1, 1);
+   check("bounds: reads past the end, bufinfo", mem_u[0], want, 8);
+   check("bounds: a store past the end", mem_u[1], want + 4, 4);
+}
+
+static void
+test_atomics(void)
+{
+   /* 8 threads: u0[0] += id; u0[1] = max; each gets the old u0[2]++;
+    * cmp_exch on u0[3]: one thread wins */
+   unsigned total = 0, seen = 0;
+   reset();
+   memset(mem_u, 0, sizeof mem_u);
+   uav_raw(0); uav_struct(1, 8); input(T_ID, 1); temps(1); group(8, 1, 1);
+   op(D3D11_SB_OPCODE_ATOMIC_IADD, 0); dst(T_UAV, 0, 0); imm1(0); src(T_ID, -1, SWZ(X, X, X, X)); end();
+   op(D3D11_SB_OPCODE_ATOMIC_UMAX, 0); dst(T_UAV, 0, 0); imm1(4); src(T_ID, -1, SWZ(X, X, X, X)); end();
+   op(D3D11_SB_OPCODE_IMM_ATOMIC_IADD, 0); dst(T_TEMP, 0, 1); dst(T_UAV, 0, 0); imm1(8); imm1(1); end();
+   op(D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH, 0); dst(T_TEMP, 0, 2); dst(T_UAV, 0, 0); imm1(12); imm1(0); imm1(5); end();
+   op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_UAV, 1, 3); src(T_ID, -1, SWZ(X, X, X, X)); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   /* a structured atomic: index id.x (as (id.x, 4)) */
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 1); src(T_ID, -1, NOSWZ); end();
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 2); imm1(4); end();
+   op(D3D11_SB_OPCODE_ATOMIC_OR, 0); dst(T_UAV, 1, 0); src(T_TEMP, 0, NOSWZ); imm1(0x100); end();
+   dispatch(1, 1, 1);
+   const unsigned want[4] = { 28, 7, 8, 5 };
+   check("atomics: iadd, umax, imm iadd, cmp_exch", mem_u[0], want, 4);
+   for (int i = 0; i < 8; i++) {
+      seen |= 1u << mem_u[1][i * 2];
+      total += (mem_u[1][i * 2 + 1] & 0xff) == 0;
+   }
+   check_that("atomics: every old value once, one winner", seen == 0xff && total == 1);
+   check_that("atomics: on a structure's member", (mem_u[1][1] & 0x100) && (mem_u[1][15] & 0x100));
+}
+
+static void
+test_counter(void)
+{
+   /* append: u0[alloc] = id; then consume twice from u1's counter */
+   unsigned want[4] = { 6, 5, 4, 3 };
+   unsigned seen = 0;
+   reset();
+   uav_struct(0, 4); input(T_ID, 1); temps(1); group(5, 1, 1);
+   op(D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC, 0); dst(T_TEMP, 0, 1); dst(T_UAV, 0, 0); end();
+   op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_UAV, 0, 1); src(T_TEMP, 0, NOSWZ); imm1(0); src(T_ID, -1, SWZ(X, X, X, X)); end();
+   counters[0] = 2;
+   dispatch(1, 1, 1);
+   for (int i = 2; i < 7; i++)
+      seen |= 1u << (mem_u[0][i] & 31);
+   check_that("counter: append from 2", counters[0] == 7 && seen == 0x1f && mem_u[0][1] == GUARD && mem_u[0][7] == GUARD);
+
+   reset();
+   uav_struct(0, 4); uav_struct(1, 4); input(T_ID, 1); temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME, 0); dst(T_TEMP, 0, 1); dst(T_UAV, 1, 0); end();
+   op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_UAV, 0, 1); src(T_ID, -1, SWZ(X, X, X, X)); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   counters[1] = 7;
+   dispatch(4, 1, 1);
+   check("counter: consume from 7", mem_u[0], want, 4);
+}
+
+static void
+test_shared(void)
+{
+   /* g0[id] = id * 3; barrier; u0[group * 8 + id] = g0[7 - id]. g1 before it
+    * keeps g0 off address 0. A write past g0 stays inside g0. */
+   unsigned want[16];
+   reset();
+   uav_raw(0); input(T_LOCAL, 1); input(T_ID, 1); temps(1); group(8, 1, 1);
+   op(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW, 0); dst(T_TGSM, 1, 0); dword(16); end();
+   op(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED, 0); dst(T_TGSM, 0, 0); dword(4); dword(8); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_TGSM, 1, 15); imm1(0); imm4(9, 9, 9, 9); end();
+   op(D3D10_SB_OPCODE_IMUL, 0); dword(operand(D3D10_SB_OPERAND_TYPE_NULL, D3D10_SB_OPERAND_INDEX_0D)); dst(T_TEMP, 0, 1); src(T_LOCAL, -1, NOSWZ); imm1(3); end();
+   op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_TGSM, 0, 1); src(T_LOCAL, -1, SWZ(X, X, X, X)); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_SYNC, D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY); end();
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 1); src(T_LOCAL | NEG, -1, SWZ(X, X, X, X)); imm1(7); end();
+   op(D3D11_SB_OPCODE_LD_STRUCTURED, 0); dst(T_TEMP, 0, 1); src(T_TEMP, 0, NOSWZ); imm1(0); src(T_TGSM, 0, SWZ(X, X, X, X)); end();
+   op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 2); src(T_ID, -1, SWZ(X, X, X, X)); imm1(2); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); src(T_TEMP, 0, SWZ(X, X, X, X)); end();
+   dispatch(2, 1, 1);
+   for (unsigned i = 0; i < 16; i++)
+      want[i] = (7 - i % 8) * 3;
+   check("groupshared: written, synced, read reversed", mem_u[0], want, 16);
+   check_that("groupshared: 48 bytes", info.shared_size == 48);
+
+   reset();
+   uav_raw(0); temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED, 0); dst(T_TGSM, 0, 0); dword(8); dword(2); end();
+   op(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW, 0); dst(T_TGSM, 1, 0); dword(4); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_TGSM, 1, 1); imm1(0); imm1(77); end();
+   op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_TGSM, 0, 1); imm1(2); imm1(0); imm1(5); end();
+   op(D3D11_SB_OPCODE_LD_RAW, 0); dst(T_TEMP, 0, 1); imm1(0); src(T_TGSM, 1, NOSWZ); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   dispatch(1, 1, 1);
+   check_that("groupshared: a write past one variable leaves the next", mem_u[0][0] == 77);
+}
+
+static void
+test_indexed(void)
+{
+   /* x0[flat] = id * 10, read back at 3 - id, plus icb[id + 1].y */
+   static const unsigned icb[] = { 1, 2, 0, 0,  3, 4, 0, 0,  5, 6, 0, 0,  7, 8, 0, 0,  9, 10, 0, 0 };
+   unsigned want[8];
+   reset();
+   dword(ENCODE_D3D10_SB_CUSTOMDATA_CLASS(D3D10_SB_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER));
+   dword(2 + 20);
+   for (int i = 0; i < 20; i++)
+      dword(icb[i]);
+   uav_raw(0); input(T_ID, 1); input(T_FLAT, 0); temps(2);
+   op(D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP, 0); dword(0); dword(4); dword(4); end();
+   group(4, 1, 1);
+   for (int i = 0; i < 4; i++) {
+      op(D3D10_SB_OPCODE_MOV, 0);
+      dword(operand(D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP, D3D10_SB_OPERAND_INDEX_2D) |
+            ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+            ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(0xf << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
+      dword(0); dword(i);
+      imm4(500 + i, 0, 0, 0);
+      end();
+   }
+   op(D3D10_SB_OPCODE_IMAD, 0); dst(T_TEMP, 0, 1); src(T_ID, -1, SWZ(X, X, X, X)); imm1(10); imm1(0); end();
+   op(D3D10_SB_OPCODE_MOV, 0); indexed(D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP, 0, 0, T_FLAT, -1, X, 1, 0); src(T_TEMP, 0, NOSWZ); end();
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 2); src(T_ID | NEG, -1, SWZ(X, X, X, X)); imm1(3); end();
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 4); indexed(D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP, 0, 0, T_TEMP, 0, Y, 0, SWZ(X, X, X, X)); end();
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 8); indexed(D3D10_SB_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER, -1, 1, T_ID, -1, X, 0, SWZ(Y, Y, Y, Y)); end();
+   op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 1); src(T_ID, -1, SWZ(X, X, X, X)); imm1(3); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 3); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 0, SWZ(Z, W, W, W)); end();
+   dispatch(1, 1, 1);
+   for (unsigned i = 0; i < 4; i++) {
+      want[i * 2] = 500 + 3 - i;
+      want[i * 2 + 1] = icb[(i + 1) * 4 + 1];
+   }
+   check("indexed: x#[vThreadIDInGroupFlattened] written, icb[id + 1]", mem_u[0], want, 8);
+}
+
+static void
+test_images(void)
+{
+   /* a write only typed view keeps no format; one that is read has it */
+   reset();
+   uav_typed(0, D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D, D3D10_SB_RETURN_TYPE_UNORM);
+   input(T_ID, 3); temps(1); group(4, 4, 1);
+   op(D3D11_SB_OPCODE_STORE_UAV_TYPED, 0); dst(T_UAV, 0, 15); src(T_ID, -1, SWZ(X, Y, Y, Y)); src(T_ID, -1, SWZ(Y, X, X, X)); end();
+   dispatch(1, 1, 1);
+   check_that("typed: stored at (x, y)", img[0].texel[2][3][0] == 2 && img[0].texel[2][3][1] == 3 && img[0].texel[4][4][0] == 0);
+   check_that("typed: a store names no format", img[0].seen == PIPE_FORMAT_NONE && info.images == 1 && info.num_buffers == 0);
+
+   reset();
+   uav_typed(0, D3D10_SB_RESOURCE_DIMENSION_BUFFER, D3D10_SB_RETURN_TYPE_UINT);
+   uav_raw(0 + 1); input(T_ID, 1); temps(1); group(4, 1, 1);
+   op(D3D11_SB_OPCODE_IMM_ATOMIC_IADD, 0); dst(T_TEMP, 0, 1); dst(T_UAV, 0, 0); imm1(2); imm1(10); end();
+   op(D3D11_SB_OPCODE_SYNC, D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GROUP); end();
+   op(D3D11_SB_OPCODE_LD_UAV_TYPED, 0); dst(T_TEMP, 0, 1); imm4(2, 2, 2, 2); src(T_UAV, 0, NOSWZ); end();
+   op(D3D10_SB_OPCODE_RESINFO, ENCODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(D3D10_SB_RESINFO_INSTRUCTION_RETURN_UINT)); dst(T_TEMP, 0, 2); imm1(0); src(T_UAV, 0, SWZ(X, X, X, X)); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 1, 3); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   dispatch(1, 1, 1);
+   const unsigned want[2] = { 40, 8 };
+   check("typed: atomics, a load, its size", mem_u[1], want, 2);
+   check_that("typed: read as R32_UINT", img[0].seen == PIPE_FORMAT_R32_UINT);
+}
+
+static void
+test_carry(void)
+{
+   unsigned want[8] = { 4, 1, 0xfffffffb, 1, 7, 3, 0, 0 };
+   reset();
+   memset(mem_u, 0, sizeof mem_u);
+   uav_raw(0); temps(3); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_UADDC, 0); dst(T_TEMP, 0, 1); dst(T_TEMP, 0, 2); imm1(0xffffffff); imm1(5); end();
+   op(D3D11_SB_OPCODE_USUBB, 0); dst(T_TEMP, 0, 4); dst(T_TEMP, 0, 8); imm1(0); imm1(5); end();
+   op(D3D11_SB_OPCODE_SWAPC, 0); dst(T_TEMP, 1, 1); dst(T_TEMP, 1, 2); imm1(1); imm1(3); imm1(7); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 15); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 3); imm1(16); src(T_TEMP, 1, NOSWZ); end();
+   dispatch(1, 1, 1);
+   check("uaddc, usubb, swapc", mem_u[0], want, 8);
+}
+
+static void
+test_branches(void)
+{
+   /* branches no thread, some and every thread take, nested, in a loop:
+    * r0.x counts up to id.x + 1, r0.y collects */
+   unsigned want[4];
+   reset();
+   uav_raw(0); input(T_ID, 1); temps(2); group(4, 1, 1);
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 15); imm4(0, 0, 0, 0); end();
+   op0(D3D10_SB_OPCODE_LOOP);
+   op(D3D10_SB_OPCODE_UGE, 0); dst(T_TEMP, 1, 1); src(T_ID, -1, SWZ(X, X, X, X)); src(T_TEMP, 0, SWZ(X, X, X, X)); end();
+   op(D3D10_SB_OPCODE_BREAKC, ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_ZERO)); src(T_TEMP, 1, SWZ(X, X, X, X)); end();
+   op(D3D10_SB_OPCODE_IEQ, 0); dst(T_TEMP, 1, 2); src(T_TEMP, 0, SWZ(X, X, X, X)); imm1(99); end();
+   op(D3D10_SB_OPCODE_IF, ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO)); src(T_TEMP, 1, SWZ(Y, Y, Y, Y)); end();
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 2); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); imm1(1000); end();     /* none */
+   op0(D3D10_SB_OPCODE_ELSE);
+   op(D3D10_SB_OPCODE_IEQ, 0); dst(T_TEMP, 1, 2); src(T_TEMP, 0, SWZ(X, X, X, X)); imm1(2); end();
+   op(D3D10_SB_OPCODE_IF, ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO)); src(T_TEMP, 1, SWZ(Y, Y, Y, Y)); end();
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 2); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); imm1(100); end();
+   op0(D3D10_SB_OPCODE_ENDIF);
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 2); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); imm1(1); end();
+   op0(D3D10_SB_OPCODE_ENDIF);
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 1); src(T_TEMP, 0, SWZ(X, X, X, X)); imm1(1); end();
+   op0(D3D10_SB_OPCODE_ENDLOOP);
+   op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 1); src(T_ID, -1, SWZ(X, X, X, X)); imm1(2); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); end();
+   dispatch(1, 1, 1);
+   for (unsigned i = 0; i < 4; i++)
+      want[i] = i + 1 + (i >= 2 ? 100 : 0);
+   check("branches no thread takes, in a loop", mem_u[0], want, 4);
+}
+
+static void
+test_refused(void)
+{
+   reset();
+   uav_raw(0); temps(1);
+   check_that("refused: no thread group", !dispatch(1, 1, 1));
+
+   reset();
+   uav_raw(0); temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_F32TOF16, 0); dst(T_TEMP, 0, 1); imm1(0); end();
+   check_that("refused: f32tof16", !dispatch(1, 1, 1));
+
+   reset();
+   uav_raw(0); temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_DADD, 0); dst(T_TEMP, 0, 3); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 0, NOSWZ); end();
+   check_that("refused: doubles", !dispatch(1, 1, 1));
+
+   reset();
+   temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 3, 1); imm1(0); imm1(1); end();
+   check_that("refused: an undeclared u#", !dispatch(1, 1, 1));
+
+   reset();
+   temps(1); group(1, 1, 1);
+   op(D3D10_SB_OPCODE_SWITCH, 0); imm1(1); end();
+   op0(D3D10_SB_OPCODE_DEFAULT); op0(D3D10_SB_OPCODE_BREAK); op0(D3D10_SB_OPCODE_ENDSWITCH);
+   check_that("switch: only for a driver that takes TGSI", dispatch(1, 1, 1) && info.needs_tgsi_driver);
+}
+
+int
+main(int argc, char **argv)
+{
+   verbose = argc > 1 && !strcmp(argv[1], "-v");
+   test_ids();
+   test_structured();
+   test_bounds();
+   test_atomics();
+   test_counter();
+   test_shared();
+   test_indexed();
+   test_images();
+   test_carry();
+   test_branches();
+   test_refused();
+   printf("%s\n", failed ? "FAILED" : "PASS");
+   return failed != 0;
+}

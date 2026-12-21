@@ -320,7 +320,12 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[4];
+    mw_u32 Reserved[3];                 /* taken from the front */
+    mw_u32 Compute;                     /* UmdCompute: 1 compute shaders and unordered
+                                         * access views where the UMD offers 11_0, and
+                                         * 11_0 for cstest.exe, the test of them (Mesa
+                                         * patch 0124, docs/D3D11-FL11.md); 0 none
+                                         * (default 0) */
 } MW_UMD_ADAPTER_INFO;
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0

@@ -1,0 +1,578 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] tgsi-to-nir: atomics, shared memory, barriers and sizes for compute shaders
+
+tgsi_to_nir took a compute shader's LOAD and STORE on buffers and images
+and stopped the process at anything else ("unknown TGSI opcode", or an
+assertion). It now also takes what shader model 5 compute shaders come to
+in TGSI:
+
+- the ATOM* instructions on buffers, images and shared memory, and LOAD
+  and STORE on shared memory (TGSI_FILE_MEMORY);
+- MEMBAR, RESQ, SVIEWINFO (Direct3D's resinfo, missing for every stage)
+  and TGSI_SEMANTIC_GRID_SIZE;
+- an indexed read of the immediates, Direct3D's immediate constant buffer.
+
+A buffer access that does not lie whole in the buffer, and an atomic
+outside an image, reads zero and writes nothing, as Direct3D promises and
+softpipe does. An unbound buffer has size 0. nir_lower_robust_access is not
+used: its buffer loads read offset 0 instead, which an unbound buffer does
+not have.
+
+Image loads and stores carry the value's type: from the instruction's
+format, or where it names none from the declaration's. Bifrost picks the
+register format from it. For a driver with nir_images_as_deref false the
+derefs become indices, as gl_nir_lower_images does for GLSL.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index 89fdb95..b46142f 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -84,6 +84,9 @@ struct ttn_compile {
+    nir_variable *samplers[PIPE_MAX_SAMPLERS];
+    nir_variable *images[PIPE_MAX_SHADER_IMAGES];
+    nir_variable *ssbo[PIPE_MAX_SHADER_BUFFERS];
++   /* The format each image was declared with: what an access that names no
++    * format takes its value type from. */
++   enum pipe_format image_formats[PIPE_MAX_SHADER_IMAGES];
+    uint32_t ubo_sizes[PIPE_MAX_CONSTANT_BUFFERS];
+ 
+    unsigned num_samplers;
+@@ -244,8 +247,13 @@ ttn_emit_declaration(struct ttn_compile *c)
+       /* Nothing to record for system values. */
+    } else if (file == TGSI_FILE_BUFFER) {
+       /* Nothing to record for buffers. */
++   } else if (file == TGSI_FILE_MEMORY) {
++      /* Nothing to record: the driver is told the size of shared memory. */
+    } else if (file == TGSI_FILE_IMAGE) {
+-      /* Nothing to record for images. */
++      for (i = 0; i < array_size; i++) {
++         assert(decl->Range.First + i < PIPE_MAX_SHADER_IMAGES);
++         c->image_formats[decl->Range.First + i] = decl->Image.Format;
++      }
+    } else if (file == TGSI_FILE_SAMPLER) {
+       /* Nothing to record for samplers. */
+    } else if (file == TGSI_FILE_SAMPLER_VIEW) {
+@@ -609,8 +617,20 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+       break;
+ 
+    case TGSI_FILE_IMMEDIATE:
+-      src = nir_src_for_ssa(c->imm_defs[index]);
+-      assert(!indirect);
++      if (indirect) {
++         /* Direct3D's immediate constant buffer: a run of immediates read
++          * through an index. Selects, as for the temporaries above; an
++          * index past the end reads the first one. */
++         nir_def *offset = ttn_src_for_indirect(c, indirect);
++         nir_def *value = c->imm_defs[index];
++
++         for (unsigned i = index + 1; i < c->next_imm; i++)
++            value = nir_bcsel(b, nir_ieq_imm(b, offset, i - index),
++                              c->imm_defs[i], value);
++         src = nir_src_for_ssa(value);
++      } else {
++         src = nir_src_for_ssa(c->imm_defs[index]);
++      }
+       assert(!dim);
+       break;
+ 
+@@ -660,6 +680,9 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+       case TGSI_SEMANTIC_BLOCK_SIZE:
+          load = nir_load_workgroup_size(b);
+          break;
++      case TGSI_SEMANTIC_GRID_SIZE:
++         load = nir_load_num_workgroups(b);
++         break;
+       case TGSI_SEMANTIC_CS_USER_DATA_AMD:
+          load = nir_load_user_data_amd(b);
+          break;
+@@ -864,6 +887,7 @@ ttn_get_src(struct ttn_compile *c, struct tgsi_full_src_register *tgsi_fsrc,
+    } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
+               tgsi_src->File == TGSI_FILE_SAMPLER_VIEW ||
+               tgsi_src->File == TGSI_FILE_IMAGE ||
++              tgsi_src->File == TGSI_FILE_MEMORY ||
+               tgsi_src->File == TGSI_FILE_BUFFER) {
+       /* Only the index of the resource gets used in texturing, and it will
+        * handle looking that up on its own instead of using the nir_alu_src.
+@@ -1018,6 +1042,17 @@ ttn_barrier(nir_builder *b)
+    nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
+ }
+ 
++/* MEMBAR: every kind of memory, whichever the operand names. The drivers
++ * this path feeds only keep the compiler from moving accesses across it. */
++static void
++ttn_membar(nir_builder *b)
++{
++   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
++               .memory_semantics = NIR_MEMORY_ACQ_REL,
++               .memory_modes = nir_var_mem_ssbo | nir_var_image | nir_var_mem_shared |
++                               nir_var_mem_global);
++}
++
+ static void
+ ttn_kill(nir_builder *b)
+ {
+@@ -1728,11 +1763,74 @@ ttn_txq(struct ttn_compile *c, nir_def **src)
+                                 &qlv->def, 3);
+ }
+ 
++/* SVIEWINFO: what TXQ is to a sampler, for a sampler view. */
++static nir_def *
++ttn_sviewinfo(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   const struct tgsi_src_register *sv = &tgsi_inst->Src[1].Register;
++   unsigned sview = sv->Index;
++
++   assert(sv->File == TGSI_FILE_SAMPLER_VIEW);
++
++   unsigned target = sview < c->num_samp_types ? c->sview_targets[sview] : TGSI_TEXTURE_2D;
++   nir_alu_type sampler_type =
++      sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
++   enum glsl_sampler_dim dim;
++   bool is_shadow, is_array;
++   get_texture_info(target, &dim, &is_shadow, &is_array);
++
++   nir_variable *var = get_sampler_var(c, sview, dim, is_shadow, is_array,
++                                       base_type_for_alu_type(sampler_type), nir_texop_txs);
++   nir_deref_instr *deref = nir_build_deref_var(b, var);
++   /* Buffers and multisample textures have one level and take no lod. */
++   bool has_lod = dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS;
++
++   nir_tex_instr *txs = nir_tex_instr_create(b->shader, has_lod ? 2 : 1);
++   txs->op = nir_texop_txs;
++   txs->dest_type = nir_type_uint32;
++   txs->can_speculate = true;
++   txs->sampler_dim = dim;
++   txs->is_shadow = is_shadow;
++   txs->is_array = is_array;
++   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
++   if (has_lod)
++      txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], X));
++   nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
++   nir_builder_instr_insert(b, &txs->instr);
++
++   nir_def *levels = nir_imm_int(b, 1);
++   if (has_lod) {
++      nir_tex_instr *qlv = nir_tex_instr_create(b->shader, 1);
++      qlv->op = nir_texop_query_levels;
++      qlv->dest_type = nir_type_uint32;
++      qlv->can_speculate = true;
++      qlv->sampler_dim = dim;
++      qlv->is_shadow = is_shadow;
++      qlv->is_array = is_array;
++      qlv->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
++      nir_def_init(&qlv->instr, &qlv->def, 1, 32);
++      nir_builder_instr_insert(b, &qlv->instr);
++      levels = &qlv->def;
++   }
++
++   nir_def *res = nir_vector_insert_imm(b, nir_pad_vector_imm_int(b, &txs->def, 0, 4), levels, 3);
++   unsigned swz[4] = { sv->SwizzleX, sv->SwizzleY, sv->SwizzleZ, sv->SwizzleW };
++   return nir_swizzle(b, res, swz, 4);
++}
++
++/* The format of an image access: the instruction's, or the declaration's
++ * where the instruction names none (Direct3D's typed stores, whose
++ * declaration has the value type and not the format in memory). */
+ static enum glsl_base_type
+-get_image_base_type(struct tgsi_full_instruction *tgsi_inst)
++get_image_base_type(struct ttn_compile *c, struct tgsi_full_instruction *tgsi_inst,
++                    unsigned index)
+ {
+-   const struct util_format_description *desc =
+-      util_format_description(tgsi_inst->Memory.Format);
++   enum pipe_format format = tgsi_inst->Memory.Format;
++   if (format == PIPE_FORMAT_NONE)
++      format = c->image_formats[index];
++   const struct util_format_description *desc = util_format_description(format);
+ 
+    if (desc->channel[0].pure_integer) {
+       if (desc->channel[0].type == UTIL_FORMAT_TYPE_SIGNED)
+@@ -1760,131 +1858,207 @@ get_mem_qualifier(struct tgsi_full_instruction *tgsi_inst)
+    return access;
+ }
+ 
++static bool
++ttn_atomic_op(unsigned opcode, bool is_float, nir_atomic_op *op)
++{
++   switch (opcode) {
++   case TGSI_OPCODE_ATOMUADD: *op = nir_atomic_op_iadd; return true;
++   case TGSI_OPCODE_ATOMFADD: *op = nir_atomic_op_fadd; return true;
++   case TGSI_OPCODE_ATOMXCHG: *op = nir_atomic_op_xchg; return true;
++   case TGSI_OPCODE_ATOMCAS:  *op = nir_atomic_op_cmpxchg; return true;
++   case TGSI_OPCODE_ATOMAND:  *op = nir_atomic_op_iand; return true;
++   case TGSI_OPCODE_ATOMOR:   *op = nir_atomic_op_ior; return true;
++   case TGSI_OPCODE_ATOMXOR:  *op = nir_atomic_op_ixor; return true;
++   case TGSI_OPCODE_ATOMUMIN: *op = nir_atomic_op_umin; return true;
++   case TGSI_OPCODE_ATOMUMAX: *op = nir_atomic_op_umax; return true;
++   case TGSI_OPCODE_ATOMIMIN: *op = nir_atomic_op_imin; return true;
++   case TGSI_OPCODE_ATOMIMAX: *op = nir_atomic_op_imax; return true;
++   default: return false;
++   }
++}
++
++/* The components of an image's size. */
++static unsigned
++ttn_image_coords(enum glsl_sampler_dim dim, bool is_array)
++{
++   unsigned n = glsl_get_sampler_dim_coordinate_components(dim) + is_array;
++
++   return dim == GLSL_SAMPLER_DIM_CUBE && !is_array ? n - 1 : n;
++}
++
++/*
++ * LOAD, STORE and the atomics on shader buffers, shared memory and images.
++ *
++ * An access to a shader buffer that does not lie whole in it, and an atomic
++ * outside an image, reads zero and writes nothing, as tgsi_exec does and Direct3D promises; a buffer
++ * that is not bound has size 0. (nir_lower_robust_access is not enough:
++ * its loads read offset 0 instead, which an unbound buffer does not have.)
++ * Shared memory is not checked: the frontend keeps its addresses inside.
++ */
+ static nir_def *
+ ttn_mem(struct ttn_compile *c, nir_def **src)
+ {
+    nir_builder *b = &c->build;
+    struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+-   nir_intrinsic_instr *instr = NULL;
+-   unsigned resource_index, addr_src_index, file;
+-
+-   switch (tgsi_inst->Instruction.Opcode) {
+-   case TGSI_OPCODE_LOAD:
+-      assert(!tgsi_inst->Src[0].Register.Indirect);
+-      resource_index = tgsi_inst->Src[0].Register.Index;
+-      file = tgsi_inst->Src[0].Register.File;
+-      addr_src_index = 1;
+-      break;
+-   case TGSI_OPCODE_STORE:
++   unsigned opcode = tgsi_inst->Instruction.Opcode;
++   bool load = opcode == TGSI_OPCODE_LOAD;
++   bool store = opcode == TGSI_OPCODE_STORE;
++   unsigned write_mask = tgsi_inst->Dst[0].Register.WriteMask;
++   unsigned resource_index, file;
++   nir_def *addr, *res = NULL;
++   nir_atomic_op atomic = nir_atomic_op_iadd;
++   bool swap = opcode == TGSI_OPCODE_ATOMCAS;
++
++   if (store) {
+       assert(!tgsi_inst->Dst[0].Register.Indirect);
+       resource_index = tgsi_inst->Dst[0].Register.Index;
+       file = tgsi_inst->Dst[0].Register.File;
+-      addr_src_index = 0;
+-      break;
+-   default:
+-      UNREACHABLE("unexpected memory opcode");
++      addr = src[0];
++   } else {
++      assert(!tgsi_inst->Src[0].Register.Indirect);
++      resource_index = tgsi_inst->Src[0].Register.Index;
++      file = tgsi_inst->Src[0].Register.File;
++      addr = src[1];
++      if (!load && !ttn_atomic_op(opcode, false, &atomic))
++         UNREACHABLE("unexpected memory opcode");
+    }
+ 
+-   if (file == TGSI_FILE_BUFFER) {
+-      nir_intrinsic_op op;
++   unsigned num_components = util_last_bit(write_mask);
++   enum gl_access_qualifier access = get_mem_qualifier(tgsi_inst);
+ 
+-      switch (tgsi_inst->Instruction.Opcode) {
+-      case TGSI_OPCODE_LOAD:
+-         op = nir_intrinsic_load_ssbo;
+-         break;
+-      case TGSI_OPCODE_STORE:
+-         op = nir_intrinsic_store_ssbo;
+-         break;
+-      default:
+-         UNREACHABLE("unexpected buffer opcode");
+-      }
++   if (file == TGSI_FILE_BUFFER) {
++      nir_def *block = nir_imm_int(b, resource_index);
++      nir_def *offset = ttn_channel(b, addr, X);
++      unsigned bytes = load || store ? num_components * 4 : 4;
+ 
+       add_ssbo_var(c, resource_index);
+ 
+-      instr = nir_intrinsic_instr_create(b->shader, op);
+-      instr->num_components = util_last_bit(tgsi_inst->Dst[0].Register.WriteMask);
+-      nir_intrinsic_set_access(instr, get_mem_qualifier(tgsi_inst));
+-      nir_intrinsic_set_align(instr, 4, 0);
+-
+-      unsigned i = 0;
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE)
+-         instr->src[i++] = nir_src_for_ssa(nir_swizzle(b, src[1], SWIZ(X, Y, Z, W),
+-                                                       instr->num_components));
+-      instr->src[i++] = nir_src_for_ssa(nir_imm_int(b, resource_index));
+-      instr->src[i++] = nir_src_for_ssa(ttn_channel(b, src[addr_src_index], X));
+-
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE)
+-         nir_intrinsic_set_write_mask(instr, tgsi_inst->Dst[0].Register.WriteMask);
+-
+-   } else if (file == TGSI_FILE_IMAGE) {
+-      nir_intrinsic_op op;
+-
+-      switch (tgsi_inst->Instruction.Opcode) {
+-      case TGSI_OPCODE_LOAD:
+-         op = nir_intrinsic_image_deref_load;
+-         break;
+-      case TGSI_OPCODE_STORE:
+-         op = nir_intrinsic_image_deref_store;
+-         break;
+-      default:
+-         UNREACHABLE("unexpected file opcode");
++      nir_def *size = nir_get_ssbo_size(b, 32, block);
++      nir_def *inside = nir_iand(b, nir_uge_imm(b, size, bytes),
++                                 nir_uge(b, nir_iadd_imm(b, size, -(int64_t)bytes), offset));
++      /* Made before the if: only phis may follow it. */
++      nir_def *zero = nir_imm_zero(b, load ? num_components : 1, 32);
++      nir_push_if(b, inside);
++      if (load) {
++         res = nir_load_ssbo(b, num_components, 32, block, offset, .access = access,
++                             .align_mul = 4, .align_offset = 0);
++      } else if (store) {
++         nir_store_ssbo(b, nir_trim_vector(b, src[1], num_components), block, offset,
++                        .write_mask = write_mask, .access = access,
++                        .align_mul = 4, .align_offset = 0);
++      } else if (swap) {
++         res = nir_ssbo_atomic_swap(b, 32, block, offset, ttn_channel(b, src[2], X),
++                                    ttn_channel(b, src[3], X), .atomic_op = atomic,
++                                    .access = access);
++      } else {
++         res = nir_ssbo_atomic(b, 32, block, offset, ttn_channel(b, src[2], X),
++                               .atomic_op = atomic, .access = access);
+       }
+-
+-      instr = nir_intrinsic_instr_create(b->shader, op);
+-
+-      /* Set the image variable dereference. */
++      nir_pop_if(b, NULL);
++      if (res)
++         res = nir_if_phi(b, res, zero);
++   } else if (file == TGSI_FILE_MEMORY) {
++      nir_def *offset = ttn_channel(b, addr, X);
++
++      assert(resource_index == TGSI_MEMORY_TYPE_SHARED);
++      if (load) {
++         res = nir_load_shared(b, num_components, 32, offset, .align_mul = 4, .align_offset = 0);
++      } else if (store) {
++         nir_store_shared(b, nir_trim_vector(b, src[1], num_components), offset,
++                          .write_mask = write_mask, .align_mul = 4, .align_offset = 0);
++      } else if (swap) {
++         res = nir_shared_atomic_swap(b, 32, offset, ttn_channel(b, src[2], X),
++                                      ttn_channel(b, src[3], X), .atomic_op = atomic);
++      } else {
++         res = nir_shared_atomic(b, 32, offset, ttn_channel(b, src[2], X), .atomic_op = atomic);
++      }
++   } else if (file == TGSI_FILE_IMAGE) {
+       enum glsl_sampler_dim dim;
+       bool is_array;
+       get_texture_info(tgsi_inst->Memory.Texture, &dim, NULL, &is_array);
+ 
+-      enum glsl_base_type base_type = get_image_base_type(tgsi_inst);
+-      enum gl_access_qualifier access = get_mem_qualifier(tgsi_inst);
+-
+-      nir_variable *image =
+-         get_image_var(c, resource_index,
+-                       dim, is_array, base_type, access,
+-                       tgsi_inst->Memory.Format);
+-      nir_deref_instr *image_deref = nir_build_deref_var(b, image);
+-      const struct glsl_type *type = image_deref->type;
+-
+-      nir_intrinsic_set_access(instr, image_deref->var->data.access);
+-
+-      instr->src[0] = nir_src_for_ssa(&image_deref->def);
+-      instr->src[1] = nir_src_for_ssa(src[addr_src_index]);
+-
+-      /* Set the sample argument, which is undefined for single-sample images. */
+-      if (glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_MS) {
+-         instr->src[2] = nir_src_for_ssa(ttn_channel(b, src[addr_src_index], W));
++      enum glsl_base_type base_type = get_image_base_type(c, tgsi_inst, resource_index);
++      enum pipe_format format = tgsi_inst->Memory.Format;
++      nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base_type);
++      nir_variable *image = get_image_var(c, resource_index, dim, is_array, base_type, access,
++                                          format);
++      nir_def *deref = &nir_build_deref_var(b, image)->def;
++
++      /* The sample argument is undefined for single-sample images. */
++      nir_def *sample = dim == GLSL_SAMPLER_DIM_MS ? ttn_channel(b, addr, W)
++                                                   : nir_undef(b, 1, 32);
++      access |= image->data.access;
++
++      if (load) {
++         res = nir_image_deref_load(b, num_components, 32, deref, addr, sample,
++                                    nir_imm_int(b, 0) /* LOD */,
++                                    .image_dim = dim, .image_array = is_array, .format = format,
++                                    .access = access, .dest_type = type);
++      } else if (store) {
++         /* A formatted store writes every component the format has. */
++         nir_image_deref_store(b, deref, addr, sample, src[1], nir_imm_int(b, 0) /* LOD */,
++                               .image_dim = dim, .image_array = is_array, .format = format,
++                               .access = access, .src_type = type);
+       } else {
+-         instr->src[2] = nir_src_for_ssa(nir_undef(b, 1, 32));
+-      }
+-
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_LOAD) {
+-         instr->src[3] = nir_src_for_ssa(nir_imm_int(b, 0)); /* LOD */
+-      }
+-
+-      unsigned num_components = util_last_bit(tgsi_inst->Dst[0].Register.WriteMask);
+-
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE) {
+-         instr->src[3] = nir_src_for_ssa(nir_swizzle(b, src[1], SWIZ(X, Y, Z, W),
+-                                                     num_components));
+-         instr->src[4] = nir_src_for_ssa(nir_imm_int(b, 0)); /* LOD */
++         /* Loads and stores leave the bounds to the texture unit. Panfrost
++          * makes an atomic a plain memory one on the texel's address, which
++          * is no address outside the image: checked here, as a buffer's. */
++         nir_def *size = nir_image_deref_size(b, ttn_image_coords(dim, is_array), 32, deref,
++                                              nir_imm_int(b, 0), .image_dim = dim,
++                                              .image_array = is_array, .format = format,
++                                              .access = access);
++         nir_def *zero = nir_imm_int(b, 0);
++         nir_push_if(b, nir_ball(b, nir_ult(b, nir_trim_vector(b, addr, size->num_components),
++                                            size)));
++         if (swap)
++            res = nir_image_deref_atomic_swap(b, 32, deref, addr, sample,
++                                              ttn_channel(b, src[2], X), ttn_channel(b, src[3], X),
++                                              .image_dim = dim, .image_array = is_array,
++                                              .format = format, .access = access,
++                                              .atomic_op = atomic);
++         else
++            res = nir_image_deref_atomic(b, 32, deref, addr, sample, ttn_channel(b, src[2], X),
++                                         .image_dim = dim, .image_array = is_array,
++                                         .format = format, .access = access, .atomic_op = atomic);
++         nir_pop_if(b, NULL);
++         res = nir_if_phi(b, res, zero);
+       }
+-
+-      instr->num_components = num_components;
+    } else {
+       UNREACHABLE("unexpected file");
+    }
+ 
+-
+-   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_LOAD) {
+-      nir_def_init(&instr->instr, &instr->def, instr->num_components, 32);
+-      nir_builder_instr_insert(b, &instr->instr);
+-      return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+-   } else {
+-      nir_builder_instr_insert(b, &instr->instr);
++   if (!res)
+       return NULL;
++   /* An atomic returns one value, for whichever component asks. */
++   return load ? nir_pad_vector_imm_int(b, res, 0, 4) : nir_replicate(b, res, 4);
++}
++
++/* RESQ: a shader buffer's size in bytes, or an image's dimensions. */
++static nir_def *
++ttn_resq(struct ttn_compile *c)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   unsigned index = tgsi_inst->Src[0].Register.Index;
++
++   if (tgsi_inst->Src[0].Register.File == TGSI_FILE_BUFFER) {
++      add_ssbo_var(c, index);
++      return nir_replicate(b, nir_get_ssbo_size(b, 32, nir_imm_int(b, index)), 4);
+    }
++
++   assert(tgsi_inst->Src[0].Register.File == TGSI_FILE_IMAGE);
++   enum glsl_sampler_dim dim;
++   bool is_array;
++   get_texture_info(tgsi_inst->Memory.Texture, &dim, NULL, &is_array);
++   nir_variable *image = get_image_var(c, index, dim, is_array,
++                                       get_image_base_type(c, tgsi_inst, index),
++                                       get_mem_qualifier(tgsi_inst), tgsi_inst->Memory.Format);
++   nir_def *size = nir_image_deref_size(b, ttn_image_coords(dim, is_array), 32, &nir_build_deref_var(b, image)->def,
++                                        nir_imm_int(b, 0), .image_dim = dim,
++                                        .image_array = is_array,
++                                        .format = tgsi_inst->Memory.Format,
++                                        .access = image->data.access);
++   return nir_pad_vector_imm_int(b, size, 0, 4);
+ }
+ 
+ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
+@@ -2222,11 +2396,34 @@ ttn_emit_instruction(struct ttn_compile *c)
+       dst = ttn_txq(c, src);
+       break;
+ 
++   case TGSI_OPCODE_SVIEWINFO:
++      dst = ttn_sviewinfo(c, src);
++      break;
++
+    case TGSI_OPCODE_LOAD:
+    case TGSI_OPCODE_STORE:
++   case TGSI_OPCODE_ATOMUADD:
++   case TGSI_OPCODE_ATOMFADD:
++   case TGSI_OPCODE_ATOMXCHG:
++   case TGSI_OPCODE_ATOMCAS:
++   case TGSI_OPCODE_ATOMAND:
++   case TGSI_OPCODE_ATOMOR:
++   case TGSI_OPCODE_ATOMXOR:
++   case TGSI_OPCODE_ATOMUMIN:
++   case TGSI_OPCODE_ATOMUMAX:
++   case TGSI_OPCODE_ATOMIMIN:
++   case TGSI_OPCODE_ATOMIMAX:
+       dst = ttn_mem(c, src);
+       break;
+ 
++   case TGSI_OPCODE_RESQ:
++      dst = ttn_resq(c);
++      break;
++
++   case TGSI_OPCODE_MEMBAR:
++      ttn_membar(b);
++      break;
++
+    case TGSI_OPCODE_NOP:
+       break;
+ 
+@@ -2777,6 +2974,32 @@ lower_clipdistance_to_array(nir_shader *nir)
+    return progress;
+ }
+ 
++/*
++ * Image derefs to indices, for the drivers that ask for it
++ * (nir_images_as_deref false), as gl_nir_lower_images does for GLSL. The
++ * images here are plain variables with a binding, never arrays.
++ */
++static bool
++lower_image_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_image_deref_size:
++      break;
++   default:
++      return false;
++   }
++
++   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_rewrite_image_intrinsic(intr, nir_imm_int(b, var->data.binding),
++                               nir_image_intrinsic_type_default);
++   return true;
++}
++
+ /**
+  * Finalizes the NIR in a similar way as st_glsl_to_nir does.
+  *
+@@ -2822,6 +3045,10 @@ ttn_finalize_nir(struct ttn_compile *c, struct pipe_screen *screen)
+    if (!c->cap_samplers_as_deref)
+       NIR_PASS(_, nir, nir_lower_samplers);
+ 
++   if (c->num_images && !screen->caps.nir_images_as_deref)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
++               nir_metadata_control_flow, NULL);
++
+    if (screen->finalize_nir) {
+       screen->finalize_nir(screen, nir, true);
+    } else {
