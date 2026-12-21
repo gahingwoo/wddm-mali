@@ -354,21 +354,21 @@ static NTSTATUS Xfer(MW_ADAPTER *A, ULONG Port, BOOLEAN Read, BOOLEAN LenFromDev
     KeWaitForSingleObject(&H->HwLock, Executive, KernelMode, FALSE, NULL);
     if (H->Busy || (H->R88 && H->R88Port != Port)) {
         st = STATUS_GRAPHICS_I2C_NOT_SUPPORTED;
-        goto out;
+        goto done;
     }
     if (!FindPins(A, Port, &b)) {
         st = STATUS_GRAPHICS_I2C_NOT_SUPPORTED;
-        goto out;
+        goto done;
     }
     BusEnter(&b);
     if (!BusClear(&b) || !Start(&b)) {
         st = STATUS_GRAPHICS_I2C_DEVICE_DOES_NOT_EXIST;
-        goto leave;
+        goto unmux;
     }
     r = WriteByte(&b, (UCHAR)(MW_DDCCI_ADDR << 1 | (Read ? 1 : 0)));
     if (r != 1) {
         st = STATUS_GRAPHICS_I2C_DEVICE_DOES_NOT_EXIST;
-        goto stop;
+        goto stop_bus;
     }
     if (!Read) {
         for (ULONG i = 0; i < Len; i++) {
@@ -397,12 +397,12 @@ static NTSTATUS Xfer(MW_ADAPTER *A, ULONG Port, BOOLEAN Read, BOOLEAN LenFromDev
             }
         }
     }
-stop:
+stop_bus:
     Stop(&b);
-leave:
+unmux:
     BusLeave(&b);
     MwHdmiDdcReset(A);
-out:
+done:
     BusUnmap(&b);
     if (b.StretchMax > H->DdcStretchMax)
         H->DdcStretchMax = b.StretchMax;
