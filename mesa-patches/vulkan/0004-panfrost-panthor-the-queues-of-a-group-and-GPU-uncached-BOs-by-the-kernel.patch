@@ -1,0 +1,60 @@
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+index 35d3eec..5866144 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -91,6 +91,10 @@ struct panthor_kmod_dev {
+    /* The kernel assigns GPU VAs (DRM_CAP_PANTHOR_KMD_VA). */
+    bool kmd_va;
+ 
++   /* BOs are mapped by the kernel at creation, and
++    * DRM_PANTHOR_BO_KMD_GPU_UNCACHED says how. */
++   bool kmd_bo_uncached;
++
+    /* Cached device properties. Filled at device creation time. */
+    struct {
+       struct drm_panthor_gpu_info gpu;
+@@ -332,6 +336,12 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
+    panthor_dev->kmd_va =
+       drmGetCap(fd, DRM_CAP_PANTHOR_KMD_VA, &kmd_va) == 0 && kmd_va == 1;
+ 
++   uint64_t group_queues = 0;
++   panthor_dev->kmd_bo_uncached =
++      panthor_dev->kmd_va &&
++      drmGetCap(fd, DRM_CAP_PANTHOR_GROUP_QUEUES, &group_queues) == 0 &&
++      group_queues > 1;
++
+    pan_kmod_dev_init(&panthor_dev->base, fd, flags, drv_info, &panthor_kmod_ops,
+                      allocator);
+    panthor_dev_query_props(panthor_dev);
+@@ -419,6 +429,10 @@ panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       .exclusive_vm_id = panthor_vm ? panthor_vm->base.handle : 0,
+    };
+ 
++   if ((flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED) &&
++       container_of(dev, struct panthor_kmod_dev, base)->kmd_bo_uncached)
++      req.flags |= DRM_PANTHOR_BO_KMD_GPU_UNCACHED;
++
+    int ret = pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_BO_CREATE, &req);
+    if (ret) {
+       mesa_loge("DRM_IOCTL_PANTHOR_BO_CREATE failed (err=%d)", errno);
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.h b/src/panfrost/lib/kmod/panthor_kmod.h
+index 4592259..1e01d23 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.h
++++ b/src/panfrost/lib/kmod/panthor_kmod.h
+@@ -42,6 +42,16 @@ struct drm_panthor_csif_info;
+ #define DRM_CAP_PANTHOR_KMD_VA            0x4d4b0001
+ #define DRM_PANTHOR_VM_BIND_OP_MAP_KMD_VA (1u << 27)
+ 
++/* Not in the Linux uAPI either: such a kernel driver may share one queue
++ * between everyone (its groups then have one queue), or make a real group
++ * for whoever asks for several. drmGetCap(DRM_CAP_PANTHOR_GROUP_QUEUES) says
++ * how many queues a group may have. One that answers more than 1 also maps
++ * a BO created with DRM_PANTHOR_BO_KMD_GPU_UNCACHED uncached for the GPU:
++ * where the kernel maps BOs when they are created, the bind's
++ * DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED comes too late. */
++#define DRM_CAP_PANTHOR_GROUP_QUEUES      0x4d4b0002
++#define DRM_PANTHOR_BO_KMD_GPU_UNCACHED   (1u << 27)
++
+ struct pan_kmod_bo;
+ struct pan_kmod_dev;
+ struct pan_kmod_vm;

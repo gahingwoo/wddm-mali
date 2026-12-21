@@ -13,7 +13,7 @@
 // adapter's key, or VK_DRIVER_FILES). Without an argument: malivk_arm64.dll
 // next to the tool, else "loader".
 //
-// panvk turns the G52 (Bifrost v7) down unless
+// panvk turns the G52 (Bifrost v7), and on Windows the G610, down unless
 // PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set; the tool sets it in its own
 // environment before the driver is loaded.
 //
@@ -29,6 +29,8 @@
 //   - a fill and a copy of a buffer, checked on the CPU;
 //   - a render pass that clears a 256x256 image, copied to a buffer and
 //     checked;
+//   - 32 compute dispatches in 32 submits, each reading what the one before
+//     wrote and held back only by a semaphore, checked at the end;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
 //     the rate.
@@ -119,6 +121,17 @@ DFN(vkGetSwapchainImagesKHR);
 DFN(vkAcquireNextImageKHR);
 DFN(vkQueuePresentKHR);
 DFN(vkDeviceWaitIdle);
+DFN(vkCreateShaderModule);
+DFN(vkCreateDescriptorSetLayout);
+DFN(vkCreatePipelineLayout);
+DFN(vkCreateComputePipelines);
+DFN(vkCreateDescriptorPool);
+DFN(vkAllocateDescriptorSets);
+DFN(vkUpdateDescriptorSets);
+DFN(vkCmdBindPipeline);
+DFN(vkCmdBindDescriptorSets);
+DFN(vkCmdPushConstants);
+DFN(vkCmdDispatch);
 DFN(vkDestroySwapchainKHR);
 DFN(vkDestroyDevice);
 
@@ -190,6 +203,17 @@ load_device_fns(VkDevice d)
    L(vkCreateRenderPass);
    L(vkCreateFramebuffer);
    L(vkResetCommandBuffer);
+   L(vkCreateShaderModule);
+   L(vkCreateDescriptorSetLayout);
+   L(vkCreatePipelineLayout);
+   L(vkCreateComputePipelines);
+   L(vkCreateDescriptorPool);
+   L(vkAllocateDescriptorSets);
+   L(vkUpdateDescriptorSets);
+   L(vkCmdBindPipeline);
+   L(vkCmdBindDescriptorSets);
+   L(vkCmdPushConstants);
+   L(vkCmdDispatch);
    L(vkCreateSemaphore);
    L(vkDeviceWaitIdle);
    L(vkDestroyDevice);
@@ -478,6 +502,169 @@ view_of(VkImage img, VkFormat fmt)
    VkImageView v;
    CHECK(pvkCreateImageView(dev, &vi, NULL, &v));
    return v;
+}
+
+// #version 450
+// layout(local_size_x = 64) in;
+// layout(set = 0, binding = 0) readonly buffer In { uint a[]; };
+// layout(set = 0, binding = 1) writeonly buffer Out { uint b[]; };
+// layout(push_constant) uniform Pc { uint k; };
+// void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] * k + i; }
+static const uint32_t compute_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x0000002c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+   0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+   0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+   0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x0000000b, 0x0000000b, 0x0000001c,
+   0x00040047, 0x00000010, 0x00000006, 0x00000004, 0x00030047, 0x00000011, 0x00000003, 0x00040048,
+   0x00000011, 0x00000000, 0x00000019, 0x00050048, 0x00000011, 0x00000000, 0x00000023, 0x00000000,
+   0x00030047, 0x00000013, 0x00000019, 0x00040047, 0x00000013, 0x00000021, 0x00000001, 0x00040047,
+   0x00000013, 0x00000022, 0x00000000, 0x00040047, 0x00000017, 0x00000006, 0x00000004, 0x00030047,
+   0x00000018, 0x00000003, 0x00040048, 0x00000018, 0x00000000, 0x00000018, 0x00050048, 0x00000018,
+   0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000001a, 0x00000018, 0x00040047, 0x0000001a,
+   0x00000021, 0x00000000, 0x00040047, 0x0000001a, 0x00000022, 0x00000000, 0x00030047, 0x0000001f,
+   0x00000002, 0x00050048, 0x0000001f, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000002b,
+   0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
+   0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000009, 0x00000006, 0x00000003, 0x00040020,
+   0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b,
+   0x00000006, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x0003001d,
+   0x00000010, 0x00000006, 0x0003001e, 0x00000011, 0x00000010, 0x00040020, 0x00000012, 0x00000002,
+   0x00000011, 0x0004003b, 0x00000012, 0x00000013, 0x00000002, 0x00040015, 0x00000014, 0x00000020,
+   0x00000001, 0x0004002b, 0x00000014, 0x00000015, 0x00000000, 0x0003001d, 0x00000017, 0x00000006,
+   0x0003001e, 0x00000018, 0x00000017, 0x00040020, 0x00000019, 0x00000002, 0x00000018, 0x0004003b,
+   0x00000019, 0x0000001a, 0x00000002, 0x00040020, 0x0000001c, 0x00000002, 0x00000006, 0x0003001e,
+   0x0000001f, 0x00000006, 0x00040020, 0x00000020, 0x00000009, 0x0000001f, 0x0004003b, 0x00000020,
+   0x00000021, 0x00000009, 0x00040020, 0x00000022, 0x00000009, 0x00000006, 0x0004002b, 0x00000006,
+   0x00000029, 0x00000040, 0x0004002b, 0x00000006, 0x0000002a, 0x00000001, 0x0006002c, 0x00000009,
+   0x0000002b, 0x00000029, 0x0000002a, 0x0000002a, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+   0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c,
+   0x0004003d, 0x00000006, 0x0000000f, 0x0000000e, 0x00060041, 0x0000001c, 0x0000001d, 0x0000001a,
+   0x00000015, 0x0000000f, 0x0004003d, 0x00000006, 0x0000001e, 0x0000001d, 0x00050041, 0x00000022,
+   0x00000023, 0x00000021, 0x00000015, 0x0004003d, 0x00000006, 0x00000024, 0x00000023, 0x00050084,
+   0x00000006, 0x00000025, 0x0000001e, 0x00000024, 0x00050080, 0x00000006, 0x00000027, 0x00000025,
+   0x0000000f, 0x00060041, 0x0000001c, 0x00000028, 0x00000013, 0x00000015, 0x0000000f, 0x0003003e,
+   0x00000028, 0x00000027, 0x000100fd, 0x00010038,
+};
+
+// x = x * k + i, 32 times over a buffer pair. Every step is a submit of its
+// own that waits for the step before by a binary semaphore alone, so a wait
+// the driver loses shows in the result. 1 if the result is wrong.
+static int
+compute_test(VkFence fence)
+{
+   const uint32_t words = 64 * 1024, steps = 32;
+   hbuf b[2];
+   for (int i = 0; i < 2; i++) {
+      b[i] = host_buffer(words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      for (uint32_t w = 0; w < words; w++)
+         ((uint32_t *)b[i].map)[w] = i ? 0 : w ^ 0x5a5a;
+   }
+   VkDescriptorSetLayoutBinding lb[2] = {};
+   for (uint32_t i = 0; i < 2; i++) {
+      lb[i].binding = i;
+      lb[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      lb[i].descriptorCount = 1;
+      lb[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+   }
+   VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+   li.bindingCount = 2;
+   li.pBindings = lb;
+   VkDescriptorSetLayout dsl;
+   CHECK(pvkCreateDescriptorSetLayout(dev, &li, NULL, &dsl));
+   VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+   VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &dsl;
+   pli.pushConstantRangeCount = 1;
+   pli.pPushConstantRanges = &pr;
+   VkPipelineLayout pl;
+   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &pl));
+   VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+   smi.codeSize = sizeof(compute_spv);
+   smi.pCode = compute_spv;
+   VkShaderModule sm;
+   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &sm));
+   VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+   cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   cpi.stage.module = sm;
+   cpi.stage.pName = "main";
+   cpi.layout = pl;
+   VkPipeline pipe;
+   CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
+   VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+   VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+   dpi.maxSets = 2;
+   dpi.poolSizeCount = 1;
+   dpi.pPoolSizes = &ps;
+   VkDescriptorPool dp;
+   CHECK(pvkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+   VkDescriptorSet set[2];
+   for (int i = 0; i < 2; i++) {
+      VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      dai.descriptorPool = dp;
+      dai.descriptorSetCount = 1;
+      dai.pSetLayouts = &dsl;
+      CHECK(pvkAllocateDescriptorSets(dev, &dai, &set[i]));
+      VkDescriptorBufferInfo bi[2] = {{b[i].buf, 0, VK_WHOLE_SIZE}, {b[!i].buf, 0, VK_WHOLE_SIZE}};
+      VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      wr.dstSet = set[i];
+      wr.descriptorCount = 2;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wr.pBufferInfo = bi;
+      pvkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+   }
+   VkSemaphore sem[32];
+   VkSemaphoreCreateInfo semi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+   for (uint32_t s = 0; s < steps; s++)
+      CHECK(pvkCreateSemaphore(dev, &semi, NULL, &sem[s]));
+
+   LARGE_INTEGER freq, t0, t;
+   QueryPerformanceFrequency(&freq);
+   QueryPerformanceCounter(&t0);
+   for (uint32_t s = 0; s < steps; s++) {
+      const uint32_t k = 3 + 2 * s;
+      VkCommandBuffer cb = begin_cmd();
+      pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set[s & 1], 0, NULL);
+      pvkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &k);
+      pvkCmdDispatch(cb, words / 64, 1, 1);
+      if (s == steps - 1) {
+         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                               &mb, 0, NULL, 0, NULL);
+      }
+      CHECK(pvkEndCommandBuffer(cb));
+      const VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      si.waitSemaphoreCount = s ? 1 : 0;
+      si.pWaitSemaphores = s ? &sem[s - 1] : NULL;
+      si.pWaitDstStageMask = &ws;
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cb;
+      si.signalSemaphoreCount = 1;
+      si.pSignalSemaphores = &sem[s];
+      CHECK(pvkQueueSubmit(queue, 1, &si, s == steps - 1 ? fence : VK_NULL_HANDLE));
+   }
+   CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
+   CHECK(pvkResetFences(dev, 1, &fence));
+   QueryPerformanceCounter(&t);
+
+   const uint32_t *got = (const uint32_t *)b[steps & 1].map;
+   uint32_t bad = 0, first = UINT32_MAX;
+   for (uint32_t w = 0; w < words; w++) {
+      uint32_t x = w ^ 0x5a5a;
+      for (uint32_t s = 0; s < steps; s++)
+         x = x * (3 + 2 * s) + w;
+      if (got[w] != x && bad++ == 0)
+         first = w;
+   }
+   printf("compute, %u chained submits: %s (%u of %u words wrong, first %d; %.1f ms)%s\n", steps,
+          bad ? "WRONG" : "ok", bad, words, (int)first,
+          (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart,
+          emulated && bad ? ", not judged: emulated" : "");
+   return bad && !emulated;
 }
 
 static LRESULT CALLBACK
@@ -978,6 +1165,8 @@ main(int argc, char **argv)
       if (bad && !emulated)
          gpu_bad = 1;
    }
+
+   gpu_bad |= compute_test(fence);
 
    int win = 0;
    if (window_s > 0) {

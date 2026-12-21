@@ -1,0 +1,279 @@
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 3a213a1..58daec5 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -31,6 +31,7 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    const bool tracing_enabled = PANVK_DEBUG(TRACE);
++   const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
+    struct panvk_desc_ringbuf *ringbuf = &queue->render_desc_ringbuf;
+ 
+    panvk_pool_free_mem(&ringbuf->syncobj);
+@@ -38,7 +39,7 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+    if (dev->debug.decode_ctx && ringbuf->addr.dev) {
+       pandecode_inject_free(dev->debug.decode_ctx, ringbuf->addr.dev,
+                             ringbuf->size);
+-      if (!tracing_enabled)
++      if (!tracing_enabled && !auto_va)
+          pandecode_inject_free(dev->debug.decode_ctx,
+                                ringbuf->addr.dev + ringbuf->size,
+                                ringbuf->size);
+@@ -52,7 +53,7 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+          .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+          .va = {
+             .start = ringbuf->addr.dev,
+-            .size = ringbuf->size * (tracing_enabled ? 2 : 1),
++            .size = ringbuf->size * (tracing_enabled && !auto_va ? 2 : 1),
+          },
+       };
+ 
+@@ -60,8 +61,10 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+       assert(!ret);
+ 
+-      panvk_as_free(dev, dev->as.priv_heap, ringbuf->addr.dev,
+-                    ringbuf->size * 2);
++      if (!auto_va) {
++         panvk_as_free(dev, dev->as.priv_heap, ringbuf->addr.dev,
++                       ringbuf->size * 2);
++      }
+    }
+ 
+    if (ringbuf->addr.host) {
+@@ -78,6 +81,7 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    const bool tracing_enabled = PANVK_DEBUG(TRACE);
++   const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
+    uint32_t flags = panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP);
+    struct panvk_desc_ringbuf *ringbuf = &queue->render_desc_ringbuf;
+    uint64_t dev_addr = 0;
+@@ -91,6 +95,16 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+              util_is_power_of_two_nonzero(ringbuf->size));
+    } else {
+       ringbuf->size = RENDER_DESC_RINGBUF_SIZE;
++
++      /* Where the kernel places BOs, one cannot be mapped twice in a row.
++       * The second half is then memory of its own. That does for the ring:
++       * an allocation that starts before the end runs on into the second
++       * half, whoever writes or reads it does so through the address it
++       * starts at, and the space it takes is counted against the ring as
++       * if it had wrapped, so that nobody else is in the second half until
++       * it has been released. */
++      if (auto_va)
++         ringbuf->size *= 2;
+    }
+ 
+    ringbuf->bo =
+@@ -110,8 +124,12 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+    /* We choose the alignment to guarantee that we won't ever cross a 4G
+     * boundary when accessing the mapping. This way we can encode the wraparound
+     * using 32-bit operations. */
+-   dev_addr = panvk_as_alloc(dev, dev->as.priv_heap, ringbuf->size * 2,
+-                             ringbuf->size * 2);
++   if (auto_va) {
++      dev_addr = PAN_KMOD_VM_MAP_AUTO_VA;
++   } else {
++      dev_addr = panvk_as_alloc(dev, dev->as.priv_heap, ringbuf->size * 2,
++                                ringbuf->size * 2);
++   }
+ 
+    if (!dev_addr)
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+@@ -145,13 +163,21 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+    /* If tracing is enabled, we keep the second part of the mapping unmapped
+     * to serve as a guard region. */
+    ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, vm_ops,
+-                          tracing_enabled ? 1 : ARRAY_SIZE(vm_ops));
++                          tracing_enabled || auto_va ? 1 : ARRAY_SIZE(vm_ops));
+    if (ret) {
+-      panvk_as_free(dev, dev->as.priv_heap, dev_addr, ringbuf->size * 2);
++      if (!auto_va)
++         panvk_as_free(dev, dev->as.priv_heap, dev_addr, ringbuf->size * 2);
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to GPU map ringbuf BO");
+    }
+ 
++   /* The address the kernel chose. */
++   if (auto_va)
++      dev_addr = vm_ops[0].va.start;
++
++   /* The wraparound is computed on the low 32 bits. */
++   assert(dev_addr >> 32 == (dev_addr + ringbuf->size - 1) >> 32);
++
+    ringbuf->addr.dev = dev_addr;
+ 
+    panvk_address_binding_report(dev, NULL, ringbuf->addr.dev, ringbuf->size,
+@@ -160,7 +186,7 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+    if (dev->debug.decode_ctx) {
+       pandecode_inject_mmap(dev->debug.decode_ctx, ringbuf->addr.dev,
+                             ringbuf->addr.host, ringbuf->size, NULL);
+-      if (!tracing_enabled)
++      if (!tracing_enabled && !auto_va)
+          pandecode_inject_mmap(dev->debug.decode_ctx,
+                                ringbuf->addr.dev + ringbuf->size,
+                                ringbuf->addr.host, ringbuf->size, NULL);
+@@ -214,8 +240,10 @@ finish_subqueue_tracing(struct panvk_gpu_queue *queue,
+          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+       assert(!ret);
+ 
+-      panvk_as_free(dev, dev->as.priv_heap, subq->tracebuf.addr.dev,
+-                    subq->tracebuf.size + pgsize);
++      if (!(dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
++         panvk_as_free(dev, dev->as.priv_heap, subq->tracebuf.addr.dev,
++                       subq->tracebuf.size + pgsize);
++      }
+    }
+ 
+    if (subq->tracebuf.addr.host) {
+@@ -267,10 +295,15 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+                           "Failed to CPU map tracebuf");
+    }
+ 
+-   /* Add a guard page. */
++   /* Add a guard page (not where the kernel places BOs). */
++   const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
+    uint64_t pgsize = panvk_get_gpu_page_size(dev);
+-   dev_addr = panvk_as_alloc(dev, dev->as.priv_heap,
+-                             subq->tracebuf.size + pgsize, pgsize);
++   if (auto_va) {
++      dev_addr = PAN_KMOD_VM_MAP_AUTO_VA;
++   } else {
++      dev_addr = panvk_as_alloc(dev, dev->as.priv_heap,
++                                subq->tracebuf.size + pgsize, pgsize);
++   }
+ 
+    if (!dev_addr)
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+@@ -293,13 +326,15 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+    int ret =
+       pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &vm_op, 1);
+    if (ret) {
+-      panvk_as_free(dev, dev->as.priv_heap, dev_addr,
+-                    subq->tracebuf.size + pgsize);
++      if (!auto_va) {
++         panvk_as_free(dev, dev->as.priv_heap, dev_addr,
++                       subq->tracebuf.size + pgsize);
++      }
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to GPU map ringbuf BO");
+    }
+ 
+-   subq->tracebuf.addr.dev = dev_addr;
++   subq->tracebuf.addr.dev = vm_op.va.start;
+ 
+    panvk_address_binding_report(dev, NULL, subq->tracebuf.addr.dev,
+                                 subq->tracebuf.size,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index d87e518..3a5d2b8 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -43,6 +43,7 @@
+ #include "pan_props.h"
+ 
+ #include "genxml/gen_macros.h"
++#include "kmod/panthor_kmod.h"
+ 
+ #define PER_ARCH_FUNCS(_ver)                                                   \
+    void panvk_v##_ver##_get_physical_device_extensions(                        \
+@@ -339,8 +340,13 @@ get_device_heaps(struct panvk_physical_device *device,
+          host_cached_not_coherent_type;
+    }
+ 
++#ifdef _WIN32
++   /* The addresses maliwddm hands out lie below 4 GB. */
++   const uint64_t request_va = 1ull << 32;
++#else
+    const uint64_t request_va =
+       PANVK_DEBUG(NO_EXTENDED_VA_RANGE) ? 1ull << 32 : 1ull << 48;
++#endif
+    device->memory.max_supported_va =
+       pan_clamp_to_usable_va_range(device->kmod.dev, request_va);
+ 
+@@ -444,6 +450,28 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    case 10:
+    case 12:
+    case 13:
++#ifdef _WIN32
++      /* Conformant on Linux's panthor, new on maliwddm: opt-in, as v7. */
++      if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
++         result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                               "WARNING: panvk is not well-tested on Windows, "
++                               "pass PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
++                               "if you know what you're doing.");
++         goto fail;
++      }
++      /* Vertex/tiler, fragment and compute streams wait for each other: they
++       * need a group with a queue each. */
++      {
++         uint64_t queues = 0;
++         if (drmGetCap(device->kmod.dev->fd, DRM_CAP_PANTHOR_GROUP_QUEUES,
++                       &queues) || queues < 3) {
++            result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                                  "the kernel driver gives no group with three "
++                                  "queues: set maliwddm's G610Vulkan to 1");
++            goto fail;
++         }
++      }
++#endif
+       break;
+ 
+    default:
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 803cc6b..09f0e8e 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -418,6 +418,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    uint64_t user_va_end = physical_device->memory.max_supported_va;
+    uint32_t vm_flags = PAN_ARCH < 10 ? PAN_KMOD_VM_FLAG_AUTO_VA : 0;
+ 
++#ifdef _WIN32
++   /* maliwddm has one GPU address space for every process and gives each BO
++    * its address when it is created (DRM_CAP_PANTHOR_KMD_VA). */
++   vm_flags = PAN_KMOD_VM_FLAG_AUTO_VA;
++#endif
++
+    device->kmod.vm =
+       pan_kmod_vm_create(device->kmod.dev, vm_flags,
+                          user_va_start, user_va_end - user_va_start);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 8b0a7c8..d665c47 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -297,7 +297,13 @@ panvk_per_arch(get_physical_device_features)(
+    const struct panvk_instance *instance,
+    const struct panvk_physical_device *device, struct vk_features *features)
+ {
++   /* Windows: a BO is mapped once, at the address the kernel gave it, so
++    * there is nothing to bind sparsely. This also hides the bind queue. */
++#ifdef _WIN32
++   bool has_sparse = false;
++#else
+    bool has_sparse = PAN_ARCH >= 10;
++#endif
+ 
+    *features = (struct vk_features){
+       /* Vulkan 1.0 */
+@@ -782,8 +788,10 @@ get_api_version()
+ static VkConformanceVersion
+ get_conformance_version()
+ {
++#ifndef _WIN32   /* tested on Linux only */
+    if (PAN_ARCH == 10)
+       return (VkConformanceVersion){1, 4, 1, 2};
++#endif
+ 
+    return (VkConformanceVersion){0, 0, 0, 0};
+ }
+@@ -868,8 +876,10 @@ panvk_per_arch(get_physical_device_properties)(
+       /* A cache line. */
+       .bufferImageGranularity = 64,
+       /* The entire user-allocatable VA range. */
++#ifndef _WIN32   /* no sparse binding there */
+       .sparseAddressSpaceSize =
+          pan_kmod_dev_query_user_va_range(device->kmod.dev).size,
++#endif
+       .maxBoundDescriptorSets = MAX_SETS,
+       .maxPerStageDescriptorSamplers = MAX_PER_STAGE_SAMPLERS,
+       .maxPerStageDescriptorUniformBuffers = MAX_PER_STAGE_UNIFORM_BUFFERS,

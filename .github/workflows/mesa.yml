@@ -1485,8 +1485,9 @@ jobs:
           path: out/
 
   vulkan:
-    # Vulkan: Mesa's panvk for the G52 (Bifrost v7, Vulkan 1.0, behind
-    # PAN_I_WANT_A_BROKEN_VULKAN_DRIVER), on the same libdrm shim as the
+    # Vulkan: Mesa's panvk for the G52 (Bifrost v7, Vulkan 1.0) and the
+    # RK3588's G610 (v10, CSF), behind PAN_I_WANT_A_BROKEN_VULKAN_DRIVER,
+    # on the same libdrm shim as the
     # Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). The configuration is
     # the OpenGL ICD's ARM64 one plus -Dvulkan-drivers=panfrost, and the
     # patches in mesa-patches/vulkan/ go on after the shared series; only
@@ -1581,9 +1582,11 @@ jobs:
             if (-not ($ex -contains $n)) { throw "$n is not exported" }
           }
           # The manifest the INF names in VulkanDriverName; the DLL is next to
-          # it in the driver store, so the path is relative.
+          # it in the driver store, so the path is relative. The version is
+          # the most the DLL offers (1.4 on the G610), as in Mesa's own
+          # manifest; the device says what it has (1.0 on the G52).
           $api = (Get-Content mesa\include\vulkan\vulkan_core.h | Select-String '#define VK_HEADER_VERSION (\d+)').Matches[0].Groups[1].Value
-          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_arm64.dll'; library_arch = '64'; api_version = "1.0.$api" } }
+          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_arm64.dll'; library_arch = '64'; api_version = "1.4.$api" } }
           $m | ConvertTo-Json | Set-Content -Encoding ascii out\malivk.json
           Get-Content out\malivk.json
           cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe.exe
@@ -1632,7 +1635,13 @@ jobs:
           $env:MALIKM_FAKE = '1'
           $env:PANVK_DEBUG = 'startup'
           $k = Run-Vk 'fake' '--emulated --window 3'
-          Remove-Item Env:MALIKM_FAKE, Env:PANVK_DEBUG
+          # 3. The same on an emulated G610: panvk's CSF backend on the
+          # Panthor uAPI, three queues in a group, addresses from the kernel.
+          $env:MALIKM_FAKE_GPU = 'g610'
+          $g = Run-Vk 'fakeg610' '--emulated --window 3'
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:PANVK_DEBUG
+          $gout = (Get-Content fakeg610.out -ErrorAction SilentlyContinue) -join "`n"
+          $gerr = (Get-Content fakeg610.err -ErrorAction SilentlyContinue) -join "`n"
           $kout = (Get-Content fake.out -ErrorAction SilentlyContinue) -join "`n"
           $kerr = (Get-Content fake.err -ErrorAction SilentlyContinue) -join "`n"
 
@@ -1642,6 +1651,15 @@ jobs:
           if ($kout -notmatch 'Mali-G52') { throw 'the device is not the Mali-G52' }
           if ($kerr -notmatch 'malikm-fake: submit') { throw 'panvk submitted no job' }
           if ($kout -notmatch 'window: \d+ frames') { throw 'no frames were presented' }
+          if ($g -eq 'hang') { throw 'vkprobe on the emulated G610 hung' }
+          if ($g -ne 0) { throw "vkprobe on the emulated G610 failed ($g)" }
+          if ($gout -notmatch 'Mali-G610') { throw 'the device is not the Mali-G610' }
+          if ($gout -notmatch 'apiVersion 1\.4\.') { throw 'the G610 is not a Vulkan 1.4 device' }
+          foreach ($q in 0, 1, 2) {
+            if ($gerr -notmatch "malikm-fake: submit \d+ \(g610\) group \d+ queue $q stream=0x[1-9a-f]") { throw "no stream on queue $q of the G610" }
+          }
+          if ($gerr -match 'malikm-fake: g610: (map|stream|waits on)') { throw 'the emulated G610 complained (stderr above)' }
+          if ($gout -notmatch 'window: \d+ frames') { throw 'no frames were presented on the emulated G610' }
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1650,6 +1668,7 @@ jobs:
           path: |
             nodev.*
             fake.*
+            fakeg610.*
             *-hang.txt
             *-crash.txt
             build.log
