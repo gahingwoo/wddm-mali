@@ -78,6 +78,19 @@ the first 2.4 probe on the TaishanPi 4M was refused this way. The build
 now stamps both from one value (`MwVersion`, maliwddm.vcxproj), and the
 package job fails if they differ.
 
+With that fixed (2026-12-22, 26300), dxgkrnl started the 4M at 2.4 and
+asked QAI 26 and 27, then removed the adapter about 0.5 s later, after
+the panel's descriptors, QAI 20 and 19 and RecommendMonitorModes, before
+any VidPN call. The cause is not found yet. dxgkrnl decides QAI 26 on
+`DXGK_DRIVERCAPS.WDDMVersion` (2.4 and up), the file version check and
+the DDI table on the DDI interface. `wddm-probe set 2000 caps2400`
+(`WddmProbeCaps`) reports 2.4 in the caps over the 2.0 interface: if
+that boot keeps its desktop, Task Manager gets the temperature without
+2.4's DDI table, and the teardown is on the interface side.
+
+On the RK3588 a refused probe now falls back to the default 2.0
+(`WddmFellToDefault` 1), not to 1.3, which gives a black desktop there.
+
 What dxgkrnl checks differently at 2.4 and the driver already handles:
 `DXGK_NODEMETADATA.Flags` reserved bits must be clear (the driver zeroes
 the structure); the brightness interface is asked as version 3 first

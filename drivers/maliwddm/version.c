@@ -98,6 +98,8 @@ ULONG MwDdiInterface = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
 ULONG MwWddmProbe;              /* the 2.x version in effect (WddmProbe's or the default), 0 at 1.3 */
 BOOLEAN MwWddmDefault;          /* MwWddmProbe is the default, no WddmProbe value */
 BOOLEAN MwWddmRk3588;           /* GPU0 is an RK3588's: Mw2DefaultFor's default */
+BOOLEAN MwWddmFellToDefault;    /* a refused probe landed on the default (Mw2ProbeFallsToDefault) */
+ULONG MwWddmCapsOverride;       /* WddmProbeCaps in effect, 0 none */
 ULONG MwWddmProbeResult;        /* see MW_PROBE_* in maliwddm.h */
 ULONG MwWddmFallbackReason;     /* MW2_REASON_*: why this boot is 1.3 (m5test wddm, pcw.c) */
 
@@ -264,14 +266,34 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
          * desktop. The boot journal of that boot (Probe\Boot<n>) is left
          * alone for reading. WddmProbeFellBackBuild keeps a default that
          * fell back at 1.3 until another package is installed. */
-        if (in.Want != 0)
+        if (in.Want != 0) {
             ParamDelete(L"WddmProbe");
+            ParamDelete(L"WddmProbeCaps");
+        }
         ParamWrite(L"WddmProbeArmed", 0);
         ParamWrite(L"WddmProbeFellBack", out.Wanted);
         ParamWrite(L"WddmProbeFellBackBuild", (ULONG)MW_BUILD);
         ParamWrite(L"WddmProbeFellBackBoot", ParamRead(L"ProbeBoots", 0));
         ParamWrite(L"WddmProbeFellBackReason", out.Reason);
         MwWddmFallbackReason = out.Reason;
+        /* The RK3588 lands on its default, not on 1.3 (wddm2plan.h). */
+        if (Mw2ProbeFallsToDefault(MwWddmRk3588, in.Want, in.Default)) {
+            const MW_WDDM_LEVEL *d = FindLevel(in.Default);
+            if (d != NULL) {
+                MW2_BOOT_IN din = in;
+
+                din.Want = 0;
+                din.Known = 1;
+                din.Armed = 0;
+                Mw2BootDecide(&din, &out);
+                if (out.Result == MW_PROBE_ACTIVE) {
+                    level = d;
+                    in = din;
+                    MwWddmFellToDefault = TRUE;
+                    ParamWrite(L"WddmProbeFellToDefault", din.Default);
+                }
+            }
+        }
     }
     if (out.Arm) {
         ParamWrite(L"WddmProbeStage", MW2_STAGE_ARMED);
@@ -286,6 +308,13 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
 
     MwWddmVersion = level->Caps;
     MwDdiInterface = level->Interface;
+    /* WddmProbeCaps (wddm2plan.h Mw2CapsOverride): another DRIVERCAPS
+     * version over this interface, for an explicit probe only. */
+    MwWddmCapsOverride = Mw2CapsOverride(in.Want, ParamRead(L"WddmProbeCaps", 0), level->Caps);
+    if (MwWddmCapsOverride != 0 && FindLevel(MwWddmCapsOverride) != NULL)
+        MwWddmVersion = MwWddmCapsOverride;
+    else
+        MwWddmCapsOverride = 0;
     MwWddmProbe = out.Wanted;     /* "in effect": WddmProbe's value, or the default */
     MwWddmDefault = in.Want == 0;
     /* Wddm2LocalBudget 0 ("nonlocalbudget"): the segment in the non-local
@@ -310,8 +339,9 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     boots = ParamRead(L"ProbeBoots", 0) + 1;
     ParamWrite(L"ProbeBoots", boots);
     MwBcInit(RegistryPath, boots, Mw2JournalMax(in.Want, ParamRead(L"ProbeJournalMax", 0xFFFFFFFF)));
-    MwBc("DriverEntry: WddmProbe 0x%x%hs armed (keep %u), interface 0x%x, shape %u, budget %u, local budget %u, build %u",
-         MwWddmProbe, MwWddmDefault ? " (the default)" : "", in.Keep, MwDdiInterface, MwWddm2Shape, MwWddm2Budget, MwWddm2LocalBudget, (ULONG)MW_BUILD);
+    MwBc("DriverEntry: WddmProbe 0x%x%hs%hs armed (keep %u), interface 0x%x, caps 0x%x, shape %u, budget %u, local budget %u, build %u",
+         MwWddmProbe, MwWddmDefault ? " (the default)" : "", MwWddmFellToDefault ? " (a refused probe fell back to it)" : "",
+         in.Keep, MwDdiInterface, MwWddmVersion, MwWddm2Shape, MwWddm2Budget, MwWddm2LocalBudget, (ULONG)MW_BUILD);
     MwBc("plan: nodes %u, paging node %u (engine %u), VPR paging node %u, GpuMmu %u, VA %u, "
          "TDR %u, segment aperture %u cpuvisible %u apptarget %u nonlocal %u local %u (flags 0x%x), "
          "CalibrateGpuClock+SetStablePowerState %u (interface needs them: %u), "

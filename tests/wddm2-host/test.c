@@ -487,6 +487,33 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    /* A refused probe on the RK3588 lands on 2.0, elsewhere on 1.3. */
+    CHECK(Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_2_0), "RK3588: 2.4 falls back to 2.0");
+    CHECK(Mw2ProbeFallsToDefault(1, 0x2100u, MW2_WDDM_2_0), "RK3588: 2.1 falls back to 2.0");
+    CHECK(!Mw2ProbeFallsToDefault(0, 0x2400u, MW2_WDDM_2_0), "RK3576: 2.4 falls back to 1.3 as before");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0x2000u, MW2_WDDM_2_0), "RK3588: an explicit 2.0 is the default itself");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0x1300u, MW2_WDDM_2_0), "RK3588: 0x1300 asks for 1.3");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0, MW2_WDDM_2_0), "RK3588: the default is not a probe");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_1_3), "no 2.x default: nothing to land on");
+    {
+        /* The decision a fall-back-to-default boot takes: the default,
+         * armed, as a fresh default boot. */
+        MW2_BOOT_IN in = { 0, MW2_WDDM_2_0, 1, 0, 0, 0x2400u, 7, 7, MW2_STAGE_STARTED, 0, 0 };
+        MW2_BOOT_OUT out;
+        Mw2BootDecide(&in, &out);
+        CHECK(out.Result == MW2_RESULT_ACTIVE && out.Wanted == MW2_WDDM_2_0 && out.Arm,
+              "after a refused 2.4 the default 2.0 runs armed (result %u wanted 0x%x arm %u)",
+              out.Result, out.Wanted, out.Arm);
+    }
+    /* WddmProbeCaps (Mw2CapsOverride). */
+    CHECK(Mw2CapsOverride(0x2000u, 0x2400u, 0x2000u) == 0x2400u, "2.0 interface, 2.4 caps");
+    CHECK(Mw2CapsOverride(0, 0x2400u, 0x2000u) == 0, "never for the default");
+    CHECK(Mw2CapsOverride(0x2000u, 0, 0x2000u) == 0, "none asked");
+    CHECK(Mw2CapsOverride(0x2400u, 0x2400u, 0x2400u) == 0, "not the interface's own");
+    CHECK(Mw2CapsOverride(0x2400u, 0x2200u, 0x2400u) == 0, "never below the interface");
+    CHECK(Mw2CapsOverride(0x2000u, 0x2600u, 0x2000u) == 0, "not above 2.5");
+    CHECK(Mw2CapsOverride(0x2000u, 0x2450u, 0x2000u) == 0, "not a WDDM version");
+    CHECK(Mw2CapsOverride(0x2000u, 0x3000u, 0x2000u) == 0, "not 3.x");
     /* dxgkrnl's DriverVer/file version check (Mw2FileVersionChecked). */
     CHECK(!Mw2FileVersionChecked(0x4002u), "1.3 is not checked");
     CHECK(!Mw2FileVersionChecked(0x5023u), "2.0's 0x5023 is not checked (why 2.0 starts)");

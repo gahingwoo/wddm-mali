@@ -43,6 +43,34 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
     return Rk3588 ? MW2_WDDM_DEFAULT_RK3588 : MW2_WDDM_DEFAULT;
 }
 
+/* Where a refused explicit WddmProbe lands. Elsewhere 1.3, as always. On
+ * the RK3588 1.3 is no fallback at all (a black desktop: the G610's path
+ * was only ever brought up at 2.0, 2026-12-22), so a probe other than the
+ * default falls back to the default, armed and judged as the default. */
+static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned Default)
+{
+    return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Want != Default && Default >= MW2_WDDM_2_0;
+}
+
+/* WddmProbeCaps: DXGK_DRIVERCAPS.WDDMVersion of its own, with the DDI
+ * interface of WddmProbe's version. dxgkrnl keys its checks on either:
+ * the file version check and the DRIVER_INITIALIZATION_DATA size on the
+ * interface; the performance caps (QAI 26, "D3DKMT version 2400",
+ * ADAPTER_RENDER::Initialize) and the colorimetry query (QAI 19, 0x2200)
+ * on the caps. WddmProbe 0x2000 with WddmProbeCaps 0x2400 asks dxgkrnl
+ * for the temperature caps with the 2.0 DDI table, which is how the two
+ * are told apart on the board. Taken only with an explicit WddmProbe, only
+ * above the interface's own version and at most 2.5 (dxgkrnl 28000 refuses
+ * caps above 2.5 with an interface up to 0xA00B). 0: no override. */
+static __inline unsigned Mw2CapsOverride(unsigned Want, unsigned WantCaps, unsigned LevelCaps)
+{
+    if (Want == 0 || WantCaps == 0 || WantCaps <= LevelCaps || WantCaps > 0x2500u)
+        return 0;
+    if ((WantCaps & 0xFFu) != 0 || (WantCaps >> 12) != 2u)
+        return 0;                   /* 0x2100, 0x2200, ... 0x2500 */
+    return WantCaps;
+}
+
 #define MW2_RESULT_NONE         0   /* 1.3 is the version wanted (WddmProbe 0x1300, or a 1.3 default) */
 #define MW2_RESULT_ACTIVE       1   /* a 2.x version in effect, WddmProbe's or the default */
 #define MW2_RESULT_FELL_BACK    2   /* the last boot with it never confirmed: 1.3 */
