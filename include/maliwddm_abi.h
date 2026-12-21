@@ -320,7 +320,11 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[4];
+    mw_u32 Primary10;                   /* Hdmi10Bit 1 on the RK3576: 1 maliwddm scans
+                                         * out A2B10G10R10 primaries, so the UMD makes
+                                         * an R10G10B10A2 swap chain's buffers the
+                                         * primaries (Mesa patch 0130); 0 as before */
+    mw_u32 Reserved[3];
 } MW_UMD_ADAPTER_INFO;
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0

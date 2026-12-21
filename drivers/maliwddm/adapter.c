@@ -1804,6 +1804,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11",
                              MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ? 1 : 0;
+    /* Hdmi10Bit 1 on the RK3576: a full-screen R10G10B10A2 swap chain's
+     * buffers are the primaries themselves (Mesa patch 0130). */
+    u.Primary10 = A->Hdmi.Switch && A->Hdmi.TenPrimaries ? 1 : 0;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;

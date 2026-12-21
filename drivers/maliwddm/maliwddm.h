@@ -18,6 +18,7 @@
 #include "csfgpu.h"
 #include "rotate.h"
 #include "hdmi_calc.h"
+#include "deep_calc.h"
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
 #include "r88dvfs_calc.h"
@@ -435,6 +436,12 @@ typedef struct _MW_HDMI {
      * what the firmware left on VP2, written back for the panel. */
     BOOLEAN R88, R88Dsi, R88Fixed;
     ULONG R88FwKind, R88FwPort, R88Port, R88Win, R88Switches;
+    /* Hdmi10Bit (deep_calc.h, docs/HDR10.md). Deep the setting (MW_DEEP_*),
+     * TenPrimaries 10-bit primaries are taken (RK3576), DeepMaxKhz this
+     * sink's TMDS limit at 10 bits (0: 8 bits only), Bpc the depth of the
+     * mode on the wire, BpcWant the one its mode set asked for first. */
+    ULONG Deep, DeepMaxKhz, Bpc, BpcWant;
+    BOOLEAN TenPrimaries;
     ULONG R88IfEn, R88IfCtrl;   /* what DSP_IF_EN and DSP_IF_CTRL hold now */
     /* HdmiExtend (DSI boot): HDMI on R88HdmiVp (VP2 without it, VP0 with
      * it) through R88ExtWin; R88MixPortSel/LayerSel the overlay that puts
@@ -678,6 +685,9 @@ struct _MW_ADAPTER {
     volatile BOOLEAN Scaled;
     volatile UINT ScrW, ScrH, ScrHow;
     ULONG WinVir;
+    /* Hdmi10Bit (scanout.c): Esmart0 reads 10-bit pixels now; flips of them. */
+    BOOLEAN WinTen;
+    ULONG TenFlips;
     ULONG SclApplied, SclFlips;
     BOOLEAN SclResume;
     /* The committed path's content rotation in degrees, counter-clockwise:
@@ -1258,6 +1268,9 @@ BOOLEAN MwScanUsable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 #define MW_SCAN_WHY_NOT_MAPPED  2   /* the primary has no VOP2 address */
 #define MW_SCAN_WHY_ROTATED     3   /* the driver has to turn it */
 #define MW_SCAN_WHY_SIZE        4   /* HdmiHpd 3: entered, but not the size VP0 shows now */
+#define MW_SCAN_WHY_FORMAT      5   /* a 10-bit primary for a window that is 8-bit only (Hdmi10Bit) */
+void MwScanWin8(MW_ADAPTER *A);
+void MwCopyRow8(void *Dst, const void *Src, ULONG N, const struct _MW_ALLOCATION *P);
 void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why);
 void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
 /* HdmiDuplicate (hpd.c): the second display's copy of a source-0 flip

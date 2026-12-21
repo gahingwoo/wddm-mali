@@ -1,0 +1,172 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: 10-bit primaries where maliwddm scans them out
+
+A full-screen R10G10B10A2 swap chain's buffers were never the primaries
+themselves: the frame was read back and copied into an 8-bit one. With
+maliwddm's Hdmi10Bit 1 on the RK3576 (MW_UMD_ADAPTER_INFO.Primary10) they
+are rendered into and flipped as the BGRA8 ones are, and the kernel
+driver is told their format (D3DDDIFMT_A2B10G10R10, red in the low bits),
+which its VOP2 window then reads. Without the KMD's word nothing changes.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index a50ac6a..4342ae3 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -80,7 +80,8 @@ struct MaliUmdInfo {
+    UINT Msaa;                    /* UmdMsaa; 0 from a KMD that had a reserved word here */
+    UINT Redirect;                /* UmdRedirect; 0 from a KMD that had a reserved word here */
+    UINT ReportFl11;              /* UmdReportFL11; 0 from a KMD that had a reserved word here */
+-   UINT Reserved[4];
++   UINT Primary10;               /* Hdmi10Bit; 0 from a KMD that had a reserved word here */
++   UINT Reserved[3];
+ };
+ #define MALI_UMD_INFO_MAGIC 0x3149574Du
+ 
+@@ -91,7 +92,7 @@ static bool EffectiveFl11(unsigned setting);
+ static unsigned
+ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+             unsigned *pRedirect = NULL, unsigned *pVideo = NULL, bool *pFl11 = NULL,
+-            bool *pKmd = NULL)
++            bool *pKmd = NULL, bool *pPrimary10 = NULL)
+ {
+    MaliUmdInfo info = {};
+    D3DDDICB_QUERYADAPTERINFO q = {};
+@@ -106,6 +107,8 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       *pVideo = 0;
+    if (pFl11)
+       *pFl11 = false;
++   if (pPrimary10)
++      *pPrimary10 = false;
+ 
+    if (pOpenData->pAdapterCallbacks && pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb) {
+       q.pPrivateDriverData = &info;
+@@ -121,6 +124,11 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       if (pRedirect && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= offsetof(MaliUmdInfo, Redirect) + sizeof(UINT) && info.Redirect <= 3)
+          *pRedirect = info.Redirect;
++      /* Hdmi10Bit 1 on the RK3576 (0 by default): the KMD scans out
++       * R10G10B10A2 primaries (Resource.cpp, CreateResource). */
++      if (pPrimary10 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
++          info.Size >= offsetof(MaliUmdInfo, Primary10) + sizeof(UINT))
++         *pPrimary10 = info.Primary10 == 1;
+       /* UmdVideo (0 by default): the D3D11.1 and video DDIs, in the
+        * processes VideoEffective names. */
+       if (pVideo && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+@@ -288,7 +296,8 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
+ 
+    pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
+    pAdaptor->ddi = QueryUmdDdi(pOpenData, &pAdaptor->msaa, &pAdaptor->redirect,
+-                               &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd);
++                               &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
++                               &pAdaptor->primary10);
+    pOpenData->hAdapter.pDrvPrivate = pAdaptor;
+ 
+    pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 343efda..b0a9600 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -206,6 +206,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+    pDevice->screen = screen;
+    pDevice->pipe = pipe;
+    pDevice->msaa = pAdapter->msaa;
++   pDevice->primary10 = pAdapter->primary10;
+    pDevice->video = pAdapter->video;
+    pDevice->ddi11_1 = pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION;
+    pDevice->fl11 = pAdapter->fl11;
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 0208815..2d27680 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -695,8 +695,12 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+     * allocation over without reading the frame back and copying it. That
+     * needs the layout the kernel driver shows a primary with: 32 bits a
+     * pixel, blue first, one level, rows at the pitch told here, which is
+-    * the driver's for a linear surface and is checked below.
++    * the driver's for a linear surface and is checked below. Red first at
++    * 10 bits as well, where the kernel driver says its display reads that
++    * (Device::primary10); elsewhere such a frame is copied, as before.
+     */
++   const bool ten_bit = templat.format == PIPE_FORMAT_R10G10B10A2_UNORM &&
++                        CastDevice(hDevice)->primary10;
+    bool direct = false;
+    unsigned direct_pitch = 0;
+    if (pCreateResource->pPrimaryDesc && !shared && templat.target == PIPE_TEXTURE_2D &&
+@@ -704,14 +708,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+        (templat.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+         templat.format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+         templat.format == PIPE_FORMAT_B8G8R8A8_SRGB ||
+-        templat.format == PIPE_FORMAT_B8G8R8X8_SRGB) &&
++        templat.format == PIPE_FORMAT_B8G8R8X8_SRGB || ten_bit) &&
+        PrimaryRenderedInto()) {
+       direct = true;
+       direct_pitch = align(templat.width0 * 4, 64);
+       templat.bind |= PIPE_BIND_SHARED;
+       d3d10_primary_begin_create(CastDevice(hDevice)->hDevice, hRTResource.handle,
+                                  templat.width0, templat.height0, direct_pitch,
+-                                 pCreateResource->pPrimaryDesc->VidPnSourceId);
++                                 pCreateResource->pPrimaryDesc->VidPnSourceId, ten_bit);
+    }
+ 
+    pResource->resource = screen->resource_create(screen, &templat);
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 5b0be1c..404f825 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -74,6 +74,8 @@ struct Adapter
+    bool fl11;
+    /* maliwddm answered the adapter query (false: the software driver path). */
+    bool kmd;
++   /* maliwddm scans out R10G10B10A2 primaries (its Hdmi10Bit). */
++   bool primary10;
+ };
+ 
+ 
+@@ -100,6 +102,7 @@ struct Device
+    struct pipe_screen *screen;
+    struct pipe_context *pipe;
+    unsigned msaa;               /* the adapter's (Adapter::msaa) */
++   bool primary10;              /* the adapter's (Adapter::primary10) */
+    unsigned video;              /* the adapter's (Adapter::video) */
+    bool ddi11_1;                /* created on the D3D11.1 interface */
+    bool fl11;                   /* the adapter's (Adapter::fl11) */
+@@ -308,7 +311,7 @@ enum {
+ };
+ /* Primaries the driver renders into; see Resource.cpp. */
+ void d3d10_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
+-                                unsigned pitch, unsigned vidpn_source);
++                                unsigned pitch, unsigned vidpn_source, int ten_bit);
+ void d3d10_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource);
+ /* The surface a windowed present is blted from by the kernel driver: the
+  * buffer the driver creates between this and d3d10_shared_end. */
+diff --git a/src/gallium/targets/d3d10umd/d3d10_gdi.c b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+index 6ce62a2..24719dd 100644
+--- a/src/gallium/targets/d3d10umd/d3d10_gdi.c
++++ b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+@@ -240,7 +240,7 @@ void malikm_shared_destroy(void *hRTDevice, void *hRTResource);
+ long malikm_present_allocation(void *hRTDevice, unsigned src_allocation, unsigned dst_allocation,
+                                void *dxgi_context);
+ void malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
+-                                 unsigned pitch, unsigned vidpn_source);
++                                 unsigned pitch, unsigned vidpn_source, int ten_bit);
+ void malikm_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource);
+ void malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
+ int malikm_wait_idle(void *hRTDevice);
+@@ -277,12 +277,12 @@ d3d10_vdec_export(void *hRTDevice, unsigned gem, unsigned long long *token, unsi
+  * d3d10_shared_end is the runtime's primary allocation. See malikm_drm.c. */
+ void
+ d3d10_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
+-                           unsigned pitch, unsigned vidpn_source)
++                           unsigned pitch, unsigned vidpn_source, int ten_bit)
+ {
+ #ifdef GALLIUM_PANFROST
+-   malikm_primary_begin_create(hRTDevice, hRTResource, w, h, pitch, vidpn_source);
++   malikm_primary_begin_create(hRTDevice, hRTResource, w, h, pitch, vidpn_source, ten_bit);
+ #else
+-   (void)hRTDevice; (void)hRTResource; (void)w; (void)h; (void)pitch; (void)vidpn_source;
++   (void)hRTDevice; (void)hRTResource; (void)w; (void)h; (void)pitch; (void)vidpn_source; (void)ten_bit;
+ #endif
+ }
+ 
