@@ -273,7 +273,7 @@ int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cm
         return -MK_EINVAL;
     for (i = 0; i < n; i++)
         if (cmds[i].client != cmds[0].client ||
-            cmds[i].queue >= (cmds[i].client ? CSF_WDDM_CLIENT_QUEUES : 1) || !cmds[i].stream_addr ||
+            cmds[i].queue >= (cmds[i].client ? CSF_WDDM_CLIENT_QUEUES : 1u) || !cmds[i].stream_addr ||
             (cmds[i].stream_addr & 63) || !cmds[i].stream_size || (cmds[i].stream_size & 7))
             return -MK_EINVAL;
     /* Built before the last reset: dxgkrnl held it, or the worker had not

@@ -37,8 +37,8 @@
 #define CSF_WDDM_DEPTH          64      /* submissions in flight */
 #define CSF_WDDM_RING           65536   /* the queue's ring: 512 jobs */
 #define CSF_WDDM_MAX_CMDS       16      /* MW_MAX_CSF_COMMANDS */
-#define CSF_WDDM_CLIENTS        4       /* client groups at once, of the 8 CSG slots */
-#define CSF_WDDM_CLIENT_QUEUES  4       /* queues in one */
+#define CSF_WDDM_CLIENTS        4u      /* client groups at once, of the 8 CSG slots */
+#define CSF_WDDM_CLIENT_QUEUES  4u      /* queues in one */
 
 /* csf_wddm.state */
 #define CSF_WDDM_UP             0x1u

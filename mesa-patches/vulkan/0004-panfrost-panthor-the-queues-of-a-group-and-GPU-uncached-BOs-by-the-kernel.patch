@@ -1,5 +1,5 @@
 diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
-index 35d3eec..5866144 100644
+index 35d3eec..1cebf38 100644
 --- a/src/panfrost/lib/kmod/panthor_kmod.c
 +++ b/src/panfrost/lib/kmod/panthor_kmod.c
 @@ -91,6 +91,10 @@ struct panthor_kmod_dev {
@@ -13,7 +13,20 @@ index 35d3eec..5866144 100644
     /* Cached device properties. Filled at device creation time. */
     struct {
        struct drm_panthor_gpu_info gpu;
-@@ -332,6 +336,12 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
+@@ -205,6 +209,12 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
+       props->supported_bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+    }
+ 
++   /* Not on wddm-mali: WDDM maps every buffer write-combined for the CPU, and
++    * the cache maintenance a cached mapping takes (CTR_EL0, DC CVAC) traps in
++    * Windows user mode. */
++   if (panthor_dev->kmd_va)
++      props->supported_bo_flags &= ~PAN_KMOD_BO_FLAG_WB_MMAP;
++
+    if (pan_kmod_driver_version_at_least(&panthor_dev->base.driver, 1, 9))
+       props->supported_vm_op_flags |= PAN_KMOD_VM_OP_OP_MAP_SPARSE;
+ 
+@@ -332,6 +342,12 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
     panthor_dev->kmd_va =
        drmGetCap(fd, DRM_CAP_PANTHOR_KMD_VA, &kmd_va) == 0 && kmd_va == 1;
  
@@ -26,7 +39,7 @@ index 35d3eec..5866144 100644
     pan_kmod_dev_init(&panthor_dev->base, fd, flags, drv_info, &panthor_kmod_ops,
                       allocator);
     panthor_dev_query_props(panthor_dev);
-@@ -419,6 +429,10 @@ panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
+@@ -419,6 +435,10 @@ panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
        .exclusive_vm_id = panthor_vm ? panthor_vm->base.handle : 0,
     };
  

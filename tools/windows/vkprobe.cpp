@@ -132,6 +132,8 @@ DFN(vkCmdBindPipeline);
 DFN(vkCmdBindDescriptorSets);
 DFN(vkCmdPushConstants);
 DFN(vkCmdDispatch);
+DFN(vkDestroyPipeline);
+DFN(vkDestroyShaderModule);
 DFN(vkDestroySwapchainKHR);
 DFN(vkDestroyDevice);
 
@@ -214,6 +216,8 @@ load_device_fns(VkDevice d)
    L(vkCmdBindDescriptorSets);
    L(vkCmdPushConstants);
    L(vkCmdDispatch);
+   L(vkDestroyPipeline);
+   L(vkDestroyShaderModule);
    L(vkCreateSemaphore);
    L(vkDeviceWaitIdle);
    L(vkDestroyDevice);
@@ -650,6 +654,8 @@ compute_test(VkFence fence)
    CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
    CHECK(pvkResetFences(dev, 1, &fence));
    QueryPerformanceCounter(&t);
+   pvkDestroyPipeline(dev, pipe, NULL);
+   pvkDestroyShaderModule(dev, sm, NULL);
 
    const uint32_t *got = (const uint32_t *)b[steps & 1].map;
    uint32_t bad = 0, first = UINT32_MAX;

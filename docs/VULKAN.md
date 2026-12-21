@@ -412,6 +412,7 @@ queue for everyone.
 | VM_BIND at addresses of its own | the KMD picks an address when a buffer is created | panvk takes the KMD's addresses, as on the G52 |
 | the descriptor ring mapped twice in a row | one mapping per buffer | a buffer of twice the size: an allocation runs over the end instead of wrapping |
 | buffers uncached for the GPU (events, query results) | everything cached | `MW_ALLOC_GPU_UNCACHED`, set when the buffer is created |
+| CPU-cached buffers, with cache maintenance from user mode | WDDM maps them write-combined, and Windows traps the instructions | not offered: memory types as in section 5 |
 | sparse binding | nothing to bind | not offered |
 | tiler heaps | already there | unchanged |
 
