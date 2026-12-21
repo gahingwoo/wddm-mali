@@ -119,7 +119,7 @@ status bits in 4:0 (bit 0 LEVEL_INT, 2 IHPD, 3 PORT_LEVEL), HDMI1's in
 
 ## HDMI audio jack and monitor name
 
-With `HdmiAudioJack` (on by default) the driver sends the HDMI port's state
+With `HdmiAudioJack` 1 (off by default) the driver sends the HDMI port's state
 to the audio driver through the callback object `\Callback\RkHdmiSink0`
 (`drivers/maliwddm/rk_hdmi_sink.h`, the same file in woa-rockchip): plugged
 or not (the debounced HPD), whether the monitor takes audio (an HDMI VSDB
@@ -130,6 +130,17 @@ when nothing is connected or the monitor has no speakers, and names it after
 the monitor. If the EDID could not be read, the endpoint stays connected.
 Code: `hdmisink.c`. RK3576 audio only for now: on the RK3588 the HDMI audio
 driver is worproject's, which does not listen. Not run on a board yet.
+
+To turn it on, set both sides from an elevated PowerShell and restart:
+
+```powershell
+$gpu = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters'
+Set-ItemProperty $gpu HdmiAudioJack 1 -Type DWord        # maliwddm
+$snd = 'HKLM:\SYSTEM\CurrentControlSet\Enum\CSAUDIO\RK&CLTR\27D50000\Device Parameters'
+Set-ItemProperty $snd HdmiJack 1 -Type DWord             # csaudiork3x on SAI6
+```
+
+Either one at 0 (or removed) keeps the endpoint connected all the time.
 
 Trace: `Sink_On`, `Sink_Open`, `Sink_State` (port, connected bit 4, audio
 bit 5, EDID bit 6, audio descriptors 11:8, ELD bytes 31:16), `Sink_Id`

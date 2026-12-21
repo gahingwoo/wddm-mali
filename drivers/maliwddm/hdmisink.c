@@ -35,8 +35,9 @@ static VOID SinkCallback(PVOID Context, PVOID Code, PVOID Arg)
     InterlockedIncrement((volatile LONG *)&H->SinkQueries);
 }
 
-/* From MwHpdStart, before the poll thread. HdmiAudioJack (default 1): 0
- * publishes nothing, and the audio endpoint stays connected as before. */
+/* From MwHpdStart, before the poll thread. HdmiAudioJack (default 0
+ * until it has run on a board): 0 publishes nothing, and the audio endpoint
+ * stays connected as before. csaudiork3x's HdmiJack must be 1 too. */
 void MwSinkOpen(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -45,7 +46,7 @@ void MwSinkOpen(MW_ADAPTER *A)
     NTSTATUS st;
 
     H->SinkOn = FALSE;
-    if (H->R68 || MwSetting(A, L"HdmiAudioJack", 1) == 0) {
+    if (H->R68 || MwSetting(A, L"HdmiAudioJack", 0) == 0) {
         MwLog(A, L"Sink_On", 0);
         return;
     }
