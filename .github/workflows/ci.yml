@@ -180,6 +180,8 @@ jobs:
         run: make -C tests/dual-host run
       - name: maliwddm's DisplayPort over USB-C, UsbcDp (dp_calc.h)
         run: make -C tests/dp-host run
+      - name: maliwddm's ELD and DDC/CI arithmetic, HDMI audio jack and monitor brightness (sink_calc.h)
+        run: make -C tests/sink-host run
       - name: maliwddm's RK3566 display path (rk3568_calc.h)
         run: make -C tests/rk3568-host run
       - name: maliwddm's RK3588 HDMI hot-plug (rk3588_hdmi_calc.h)

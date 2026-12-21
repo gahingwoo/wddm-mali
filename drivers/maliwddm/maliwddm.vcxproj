@@ -81,6 +81,8 @@
     <ClCompile Include="dp.c" />
     <ClCompile Include="vop2x.c" />
     <ClCompile Include="usbcport.c" />
+    <ClCompile Include="hdmisink.c" />
+    <ClCompile Include="ddcci.c" />
     <ClCompile Include="version.c" />
     <ClCompile Include="probe.c" />
     <ClCompile Include="wddm2x.c" />

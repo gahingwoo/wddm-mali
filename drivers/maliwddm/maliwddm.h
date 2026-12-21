@@ -22,6 +22,8 @@
 #include "gpuclk_calc.h"
 #include "r88dvfs_calc.h"
 #include "rk_usbc_port.h"
+#include "rk_hdmi_sink.h"
+#include "sink_calc.h"
 #include "perfdata_calc.h"
 #include "scale.h"
 #include "dual_calc.h"
@@ -296,6 +298,7 @@ typedef struct _MW_HDMI {
     /* What DDC returned (StateLock). */
     UCHAR Edid[MW_EDID_MAX];
     ULONG EdidSize;
+    ULONG EdidGen;              /* +1 on every UpdateEdid (hdmisink.c) */
     MW_SINK Sink;
     UCHAR BootEdid[128];
     BOOLEAN HaveBootEdid;
@@ -407,6 +410,25 @@ typedef struct _MW_HDMI {
     BOOLEAN Sources3;
 
     MW_DP Dp;
+
+    /* HdmiAudioJack (hdmisink.c, rk_hdmi_sink.h): the monitor's presence
+     * and ELD for the HDMI audio driver, through \Callback\RkHdmiSink0.
+     * SinkPub is what was published per port (SinkLock, which the
+     * callback's QUERY takes); SinkConn/SinkGen/SinkPort the poll
+     * thread's last view. */
+    BOOLEAN SinkOn;
+    PCALLBACK_OBJECT SinkObj;
+    PVOID SinkReg;
+    KSPIN_LOCK SinkLock;
+    RK_HDMI_SINK_STATE SinkPub[2];
+    BOOLEAN SinkConn;
+    ULONG SinkEdidGen, SinkPort, SinkNotifies, SinkQueries;
+
+    /* DdcCi (ddcci.c): DDC/CI over the HDMI DDC pins driven as GPIOs.
+     * DdcPinIdx: the last candidate found (sink_calc.h), for the trace. */
+    BOOLEAN DdcCiOn, DdcProbed;
+    LONG DdcPinIdx;
+    ULONG DdcXfers, DdcFails, DdcLastStatus, DdcStretchMax;
 
     /* RK3566/RK3568 (rk356x.c), behind MK_SOC_CAP_RK3568_DISPLAY and the
      * Rk356xDisplay setting (on by default; 0: the firmware framebuffer
@@ -1335,6 +1357,11 @@ BOOLEAN MwDpRefreshCaps(MW_ADAPTER *A);
 void MwUsbcPortOpen(MW_ADAPTER *A);
 void MwUsbcPortClose(MW_ADAPTER *A);
 ULONG MwUsbcPortPoll(MW_ADAPTER *A);
+void MwSinkOpen(MW_ADAPTER *A);     /* hdmisink.c */
+void MwSinkClose(MW_ADAPTER *A);
+void MwSinkPoll(MW_ADAPTER *A);
+NTSTATUS MwDdcCiQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);    /* ddcci.c */
+void MwHdmiDdcReset(MW_ADAPTER *A); /* hdmi.c: the controller's I2C master, after ddcci.c used the pins */
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
 
 /* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when

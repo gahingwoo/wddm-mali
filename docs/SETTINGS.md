@@ -84,6 +84,8 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiHpdPollMs` | 200 | HPD poll period, 50 to 2000. |
 | `HdmiHpdDebounceMs` | 1000 | A level counts after holding this long, 300 to 10000. |
 | `HdmiAudio` | 1 | 0: no audio setup after a mode set. |
+| `HdmiAudioJack` | 1 | Tells the HDMI audio driver (woa-rockchip csaudiork3x) whether a monitor is plugged in, whether it takes audio, and its name, through `\Callback\RkHdmiSink0`. Needs `HdmiHpd` 1 or more. 0: nothing is sent and the audio endpoint always shows as connected, as before. See [HDMI-HPD.md](HDMI-HPD.md#hdmi-audio-jack-and-monitor-name). |
+| `DdcCi` | 0 | 1: DDC/CI on the HDMI output, so the Windows monitor API (brightness, contrast) can reach the monitor. The DDC pins are switched to GPIO for each transfer. Read when Windows asks for the I2C interface (adapter start). See [HDMI-HPD.md](HDMI-HPD.md#ddcci-monitor-brightness). |
 | `HdmiDiag` | 0 | 1: VP0 colour bars after the mode set. 2: eight bars and a white frame in the driver's framebuffer. |
 | `HdmiExclusive` | 1 | Level 3 on a DSI boot: the panel is reported gone while HDMI is connected. 0: report both (HDMI stays black with one source). Ignored with `HdmiExtend` 1. |
 | `HdmiDefault60` | 1 | Level 3: the preferred mode is the largest size at the rate nearest 60 Hz. 0: the monitor's preferred timing. |

@@ -1519,7 +1519,8 @@ static VOID APIENTRY MwUnload(VOID)
     MwBcClose();
 }
 
-/* The brightness interface, for an internal panel only (backlight.c). */
+/* The brightness interface, for an internal panel only (backlight.c),
+ * and the I2C interface for DDC/CI (ddcci.c). */
 static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTERFACE Qi)
 {
     NTSTATUS st = MwBacklightQueryInterface((MW_ADAPTER *)Context, Qi);
@@ -1527,6 +1528,9 @@ static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTE
     /* Windows' passive cooling of the RK3588's GPU, GpuDvfs on (r88dvfs.c). */
     if (!NT_SUCCESS(st))
         st = MwR88DvfsQueryInterface((MW_ADAPTER *)Context, Qi);
+    /* DDC/CI for the monitor configuration API, with DdcCi set (ddcci.c). */
+    if (!NT_SUCCESS(st))
+        st = MwDdcCiQueryInterface((MW_ADAPTER *)Context, Qi);
     /* Which interface was asked for and refused (P1: a 2.0 boot logged
      * Fail_QueryInterface 0xc00000bb, of an unknown interface). */
     if (!NT_SUCCESS(st) && Qi != NULL && Qi->InterfaceType != NULL) {
