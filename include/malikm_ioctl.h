@@ -110,6 +110,13 @@ typedef signed __int64   mk_s64;
 #define MALIKM_CAP_PANTHOR_KMD_VA       0x4d4b0001
 #define MALIKM_PANTHOR_VM_BIND_OP_MAP_KMD_VA (1u << 27)
 
+/* How many queues a group may have (mesa-patches/vulkan/0004, for panvk's
+ * CSF backend). A driver that answers more than 1 also takes this BO_CREATE
+ * flag: map the BO uncached for the GPU. maliwddm maps a BO when it is
+ * created, before VM_BIND could ask for it. */
+#define MALIKM_CAP_PANTHOR_GROUP_QUEUES 0x4d4b0002
+#define MALIKM_PANTHOR_BO_GPU_UNCACHED  (1u << 27)
+
 /* IOCTL_MALIKM_MAP of Offset 0 on a Panthor device: the user MMIO page,
  * read-only, whose first word is LATEST_FLUSH_ID. Mesa maps
  * DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET (1 << 43 when long is 32 bits),

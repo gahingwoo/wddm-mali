@@ -23,5 +23,5 @@
 | [EDGE-PRESENT.md](EDGE-PRESENT.md) | Edge and Chrome presenting; the UMD log |
 | [VIDEO-DECODE.md](VIDEO-DECODE.md) | D3D11 video decode on the VDPU383 |
 | [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) | What Chrome and Edge need for hardware decode |
-| [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results |
+| [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results on the G52, the Mali-G610 |
 | [OPENCL.md](OPENCL.md) | OpenCL through rusticl on Panfrost: the ICD, board results |
