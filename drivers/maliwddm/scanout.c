@@ -408,6 +408,8 @@ void MwScanStart(MW_ADAPTER *A)
     A->ScanReady = TRUE;
     A->Vx.BufMapped = cur != 0;
     A->Scaled = FALSE;
+    A->WinTen = FALSE;
+    A->TenFlips = 0;
     A->WinVir = A->Fb.Pitch / 4;
     MwLog(A, L"ScanSlotBytes", A->ScanSlotBytes);
     /* On from the start unless the setting says 0 (m5test scan 4, or
@@ -427,6 +429,49 @@ fail:
     A->ScanTables = NULL;
 }
 
+/* ---- 10-bit primaries (Hdmi10Bit, deep_calc.h, docs/HDR10.md) ----
+ *
+ * RK3576 only: an Esmart window there reads linear 10-bit RGB
+ * (rockchip_vop2_reg.c formats_rk3576_esmart). Esmart0, the window HDMI
+ * is shown through, takes the format of whatever it is pointed at: a
+ * 10-bit primary, or an 8-bit one or a framebuffer. REGION0_CTRL is
+ * written only when that changes, in the same config done as the address;
+ * with no 10-bit primary nothing here is ever written. */
+static BOOLEAN IsTen(const MW_ALLOCATION *P)
+{
+    return P != NULL && P->Format == D3DDDIFMT_A2B10G10R10;
+}
+
+static BOOLEAN TenWindow(MW_ADAPTER *A, ULONG Mst)
+{
+    return A->Hdmi.Switch && A->Hdmi.TenPrimaries && Mst == VOP_ESMART0_YRGB_MST;
+}
+
+static void WinFormat(MW_ADAPTER *A, ULONG Mst, BOOLEAN Ten)
+{
+    if (!TenWindow(A, Mst) || A->WinTen == Ten)
+        return;
+    A->WinTen = Ten;
+    W(A, MW_ESMART_BASE(0) + MW_ESMART_REGION0_CTRL, MwDeepWinCtrl(Ten));
+}
+
+/* Esmart0 back to 8 bits, for a mode set about to point it at a
+ * framebuffer (hdmi.c VpProgram). HwLock held. */
+void MwScanWin8(MW_ADAPTER *A)
+{
+    if (A->WinTen && A->VopVa != NULL)
+        WinFormat(A, VOP_ESMART0_YRGB_MST, FALSE);
+}
+
+/* A row of N pixels of P into an 8-bit surface. */
+void MwCopyRow8(void *Dst, const void *Src, ULONG N, const MW_ALLOCATION *P)
+{
+    if (IsTen(P))
+        MwDeepRow((mwh_u32 *)Dst, (const mwh_u32 *)Src, N);
+    else
+        RtlCopyMemory(Dst, Src, (SIZE_T)N * 4);
+}
+
 /* Back to the firmware framebuffer. Any IRQL. */
 void MwScanToFb(MW_ADAPTER *A)
 {
@@ -438,6 +483,7 @@ void MwScanToFb(MW_ADAPTER *A)
     }
     /* Source 0's window: Esmart0 on VP0 unless HdmiExtend has the panel,
      * source 0's, on VP2. */
+    WinFormat(A, A->Win0Mst, FALSE);
     W(A, A->Win0Mst, A->Fb.PhysicAddress.LowPart);
     W(A, VOP_CFG_DONE, A->Win0Cfg);
     A->ScanShowing = FALSE;
@@ -460,6 +506,8 @@ ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
         return MW_SCAN_WHY_NOT_MAPPED;
     if (MwFlipDegrees(A, P) != 0)
         return MW_SCAN_WHY_ROTATED;
+    if (IsTen(P) && !TenWindow(A, A->Win0Mst))
+        return MW_SCAN_WHY_FORMAT;
     if (A->Hdmi.Switch && (P->Width != A->Fb.Width || P->Height != A->Fb.Height || P->Pitch != A->Fb.Pitch))
         return MW_SCAN_WHY_SIZE;
     /* Smaller source modes: only a primary of the size the window reads
@@ -684,6 +732,9 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
         if (A->Scaled)
             A->SclFlips++;
     }
+    WinFormat(A, A->Win0Mst, IsTen(P));
+    if (IsTen(P))
+        A->TenFlips++;
     W(A, A->Win0Mst, P->ScanIova);
     W(A, VOP_CFG_DONE, A->Win0Cfg);
     A->ScanShowing = TRUE;
@@ -706,6 +757,8 @@ ULONG MwScanXWhy(MW_ADAPTER *A, const MW_SRC2 *S, MW_ALLOCATION *P)
         return MW_SCAN_WHY_NOT_MAPPED;
     if (P->Width != S->FbW || P->Height != S->FbH || P->Pitch != S->FbPitch)
         return MW_SCAN_WHY_SIZE;
+    if (IsTen(P) && !TenWindow(A, S->WinMst))
+        return MW_SCAN_WHY_FORMAT;
     return 0;
 }
 
@@ -719,6 +772,9 @@ BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
 {
     if (MwScanXWhy(A, S, P) != 0 || A->Hdmi.Busy || A->Hdmi.Hold)
         return FALSE;
+    WinFormat(A, S->WinMst, IsTen(P));
+    if (IsTen(P))
+        A->TenFlips++;
     W(A, S->WinMst, P->ScanIova);
     W(A, VOP_CFG_DONE, S->WinCfg);
     S->Showing = TRUE;
@@ -736,6 +792,7 @@ void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
 {
     if (!A->Hdmi.Extend || !A->ScanReady || !S->Showing || S->WinMst == 0 || A->Hdmi.Busy || A->Hdmi.Hold)
         return;
+    WinFormat(A, S->WinMst, FALSE);
     W(A, S->WinMst, S->FbPa.LowPart);
     W(A, VOP_CFG_DONE, S->WinCfg);
     S->Showing = FALSE;
@@ -757,6 +814,7 @@ void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa)
 {
     if (A->VopVa == NULL || Mst == 0)
         return;
+    WinFormat(A, Mst, FALSE);
     W(A, Mst, Pa);
     W(A, VOP_CFG_DONE, Cfg);
 }

@@ -959,7 +959,9 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             ULONG *d = (ULONG *)(dst + (SIZE_T)y * dstPitch) + r.left;
             if (Op->Kind == MW_PRESENT_BLT) {
                 const ULONG *s = (const ULONG *)(src + (SIZE_T)(y + dy) * srcPitch) + r.left + dx;
-                RtlCopyMemory(d, s, (SIZE_T)(r.right - r.left) * 4);
+                /* Everything here is 8-bit, except a 10-bit primary
+                 * (Hdmi10Bit) as the source. */
+                MwCopyRow8(d, s, (ULONG)(r.right - r.left), Op->Src);
                 A->PresentBltBytes += (ULONG64)(r.right - r.left) * 4;
             } else {
                 for (LONG x = 0; x < r.right - r.left; x++)
@@ -1549,7 +1551,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
                 A->Pt.FlushLit++;
         }
         for (ULONG y = 0; y < h; y++)
-            RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+            MwCopyRow8(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, w, P);
         PtAfter(A, A->FbVa, (LONG)A->Fb.Pitch, &r);
     }
     MwHpdCloneCopy(A, P, src);              /* HdmiDuplicate's second display */

@@ -908,7 +908,8 @@ static const USHORT CmnFixed[][2] = {
     { 0x4C, 0x01 }, { 0x4D, 0x64 }, { 0x4E, 0x34 }, { 0x4F, 0x00 }, { 0x50, 0x00 },
 };
 
-static NTSTATUS PhyRopllCmnConfig(MW_HDMI *H, const MW_ROPLL *Cfg, ULONG *Status)
+/* Bpc: the pixel clock the PHY gives the VOP2 is the TMDS rate * 8 / Bpc. */
+static NTSTATUS PhyRopllCmnConfig(MW_HDMI *H, const MW_ROPLL *Cfg, ULONG Bpc, ULONG *Status)
 {
     Hw(H->PhyGrf, GRF_HDPTX_CON0, HDPTX_MODE_SEL, 0);        /* HDMI, not DP */
     PhyPrePowerUp(H);
@@ -952,7 +953,7 @@ static NTSTATUS PhyRopllCmnConfig(MW_HDMI *H, const MW_ROPLL *Cfg, ULONG *Status
     PhyW(H, 0x84, 0x20);
     PhyW(H, 0x85, 0x03);
     PhyBits(H, 0x86, 0xF0, (ULONG)Cfg->Sdiv << 4);              /* PLL_PCG_POSTDIV_SEL */
-    PhyBits(H, 0x86, 0x0E, 0);                                  /* PLL_PCG_CLK_SEL: 8 bpc */
+    PhyBits(H, 0x86, 0x0E, MwDeepPcgSel(Bpc));                  /* PLL_PCG_CLK_SEL: 0 at 8 bpc */
     PhyBits(H, 0x86, 0x01, 0x01);                               /* PLL_PCG_CLK_EN */
     PhyW(H, 0x87, 0x04);
     PhyW(H, 0x89, 0x00);
@@ -1080,6 +1081,9 @@ static BOOLEAN VpStandby(MW_HDMI *H)
 static void VpProgram(MW_HDMI *H, const MW_TIMING *T, BOOLEAN Dsi, ULONG FbAddr, ULONG Pitch,
                       const MW_VP_REGS *R)
 {
+    /* The framebuffer is 8-bit: the window back to that if it showed a
+     * 10-bit primary (Hdmi10Bit). */
+    MwScanWin8(CONTAINING_RECORD(H, MW_ADAPTER, Hdmi));
     if (Dsi) {
         /* HDMI0 off the port (EN, CLK_OUT_EN, MUX 0), then MIPI0 on. */
         VopW(H, VOP_HDMI0_IF_CTRL, MW_IF_CFG_DONE_IMD | (R->IfCtrl & 0x30));
@@ -1216,8 +1220,9 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
 {
     MW_HDMI *H = M->H;
     PUCHAR c = H->Ctl;
-    ULONG bitrate = T->Clock * 10, st = 0;
-    BOOLEAN scr = MwHdmiScrambled(T);
+    /* The rate on the wire: the pixel clock * 10, * 1.25 at 10 bpc. */
+    ULONG bitrate = MwDeepBitRate(T->Clock, H->Bpc), st = 0;
+    BOOLEAN scr = bitrate > MW_HDMI_TMDS14_MAX_KHZ * 10;
     MW_ROPLL cfg;
     NTSTATUS s;
 
@@ -1235,7 +1240,7 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
 
     /* [3] the PHY PLL. */
     Step(M, 3);
-    s = PhyRopllCmnConfig(H, &cfg, &st);
+    s = PhyRopllCmnConfig(H, &cfg, H->Bpc, &st);
     MwLog(M->A, L"Mset_PllStatus", st);
     if (!NT_SUCCESS(s))
         return s;
@@ -1262,15 +1267,15 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
         MwVxVpOn(CONTAINING_RECORD(H, MW_ADAPTER, Hdmi), 0, R->DspCtrl);
     }
 
-    /* [4d] TMDS, not FRL; [5] RGB, 8 bpc; [6] HDCP2 bypass; [7] HDMI, not
-     * DVI (forced, as the firmware does); [7b] no scrambling. R88: the
-     * colour format and depth in VO1_GRF_CON3 / CON6 (Rk3588SetColorFormat:
-     * RGB, 8 bpc); FRL is never set there. */
+    /* [4d] TMDS, not FRL; [5] RGB, 8 bpc, or 10 (Hdmi10Bit); [6] HDCP2
+     * bypass; [7] HDMI, not DVI (forced, as the firmware does); [7b] no
+     * scrambling. R88: the colour format and depth in VO1_GRF_CON3 / CON6
+     * (dw_hdmi_qp_rk3588_enc_init); FRL is never set there. */
     if (H->R88) {
-        Hw(H->Vo0Grf, R88H_GRF_VO1_COLOR(H->R88Port), 0xFFu, 0);
+        Hw(H->Vo0Grf, R88H_GRF_VO1_COLOR(H->R88Port), 0xFFu, MwDeepGrf(H->Bpc));
     } else {
         Hw(H->Vo0Grf, VO0_GRF_SOC_CON1, 1u << 0, 0);
-        Hw(H->Vo0Grf, VO0_GRF_SOC_CON8, 0xFFu << 4, 0);
+        Hw(H->Vo0Grf, VO0_GRF_SOC_CON8, 0xFFu << 4, MwDeepGrf(H->Bpc) << 4);
     }
     Mod(c, HDCP2LOGIC_CONFIG0, HDCP2_BYPASS, HDCP2_BYPASS);
     Mod(c, LINK_CONFIG0, 0, OPMODE_FRL | OPMODE_FRL_4LANES | OPMODE_DVI);
@@ -1424,7 +1429,7 @@ static BOOLEAN AudioMclk(MW_HDMI *H)
 static ULONG AudioSetup(MW_HDMI *H, const MW_TIMING *T)
 {
     PUCHAR c = H->Ctl;
-    ULONG cts = MwAudioCts(T->Clock), v;
+    ULONG cts = MwAudioCts(MwDeepTmdsKhz(T->Clock, H->Bpc)), v;
     const ULONG all = PKTSCHED_ACR_TX_EN | PKTSCHED_AUDS_TX_EN | PKTSCHED_AMD_TX_EN | PKTSCHED_AUDI_TX_EN;
 
     v = Rd(c, GLOBAL_SWDISABLE);
@@ -1477,17 +1482,13 @@ static void LogWritten(MW_ADAPTER *A, const MW_TIMING *T, const MW_VP_REGS *R, U
  * held off (Hdmi.Busy). Trace: Mset_Step (1 clocks, 2 port, 3 PLL, 4 dclk,
  * 7 SCDC, 10 lanes, 11 audio, 12 done), Mset_Status, Mset_PllStatus,
  * Mset_LaneStatus, Mset_Clock, Mset_Size, Aud_Status, Aud_Cts. */
-NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
+static NTSTATUS R76ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
 {
     MW_HDMI *H = &A->Hdmi;
     MSET m;
     MW_VP_REGS r;
     NTSTATUS st;
     BOOLEAN held;
-    if (A->Hdmi.R68)
-        return MwR68ModeSet(A, T, FbAddr, Pitch);
-    if (A->Hdmi.R88)
-        return R88ModeSet(A, T, FbAddr, Pitch);
 
     RtlZeroMemory(&m, sizeof(m));
     m.A = A;
@@ -1501,6 +1502,7 @@ NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pi
         return STATUS_DEVICE_NOT_READY;
     }
     MwVpRegs(T, FALSE, &r);
+    r.DspCtrl = MwDeepDspCtrl(r.DspCtrl, H->Bpc, H->TenPrimaries);
     LogWritten(A, T, &r, FbAddr, Pitch);
     Step(&m, 1);
     HdmiClocks(H);
@@ -1535,6 +1537,31 @@ NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pi
     }
     MwLog(A, L"Mset_Status", (ULONG)st);
     return st;
+}
+
+/* The HDMI mode set, by SoC, at the depth this sink and timing get
+ * (deep_calc.h MwDeepBpc; 8 with Hdmi10Bit off). One that fails at 10
+ * bits is done again at 8. BpcWant is what was asked for, so that a commit
+ * of the same timing tells a sink that takes another depth from a mode
+ * that fell back. Trace: Mset_Bpc, Mset_Tmds (kHz on the wire),
+ * Mset_BpcFellBack (the status 10 bits failed with). */
+NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
+{
+    MW_HDMI *H = &A->Hdmi;
+    NTSTATUS st;
+
+    if (H->R68)
+        return MwR68ModeSet(A, T, FbAddr, Pitch);
+    H->Bpc = H->BpcWant = MwDeepBpc(T, H->DeepMaxKhz);
+    for (;;) {
+        MwLog(A, L"Mset_Bpc", H->Bpc);
+        MwLog(A, L"Mset_Tmds", MwDeepTmdsKhz(T->Clock, H->Bpc));
+        st = H->R88 ? R88ModeSet(A, T, FbAddr, Pitch) : R76ModeSet(A, T, FbAddr, Pitch);
+        if (NT_SUCCESS(st) || st == STATUS_DEVICE_NOT_READY || H->Bpc == 8)
+            return st;
+        MwLog(A, L"Mset_BpcFellBack", (ULONG)st);
+        H->Bpc = 8;
+    }
 }
 
 /* The one VOP2 read the trace makes: VP0's interrupt raw status, the
@@ -2142,6 +2169,7 @@ static NTSTATUS R88ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULON
         MwR88VpRegsOn(T, H->R88Snap.DspCtrl, R88H_EXT_VP, &r);
     else
         MwR88VpRegs(T, H->R88Snap.DspCtrl, &r);
+    r.DspCtrl = MwDeepDspCtrl(r.DspCtrl, H->Bpc, H->TenPrimaries);
     LogWritten(A, T, &r, FbAddr, Pitch);
     Step(&m, 1);
     HdmiClocks(H);

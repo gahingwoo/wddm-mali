@@ -167,6 +167,17 @@ void MwHpdSettings(MW_ADAPTER *A)
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */
     H->ScrambleSetting = !H->R68 && MwSetting(A, L"HdmiScrambling", 1) != 0;    /* RK3566: up to 340 MHz */
     MwLog(A, L"Hpd_Scrambling", H->ScrambleSetting);
+    /* Hdmi10Bit (deep_calc.h, docs/HDR10.md), off by default: 10 bits a
+     * component on HDMI where the EDID and the TMDS rate allow it. 1 also
+     * takes 10-bit primaries, on the RK3576 alone: the RK3588's VOP2 reads
+     * 10-bit RGB only as AFBC (rockchip_vop2_mod_supported). */
+    H->Deep = H->R68 ? MW_DEEP_OFF : MwDeepSetting(MwSetting(A, L"Hdmi10Bit", MW_DEEP_OFF));
+    H->TenPrimaries = H->Deep == MW_DEEP_ON && H->Level >= 3 && !H->R88 && MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY);
+    H->DeepMaxKhz = 0;
+    H->Bpc = H->BpcWant = 8;
+    MwLog(A, L"Deep_Setting", H->Deep | (H->TenPrimaries ? 0x10u : 0));
+    if (H->Deep != MW_DEEP_OFF)
+        MwLog(A, L"Mset_BpcFellBack", 0);
     /* 3840x2160 by default: a 33 MB framebuffer, which MwHpdReserve
      * lowers to 2560x1600 when that much contiguous memory is not there. */
     /* RK3566: without the IOMMU (the default) every HDMI frame is a CPU
@@ -257,6 +268,14 @@ static void LogEdid(MW_ADAPTER *A)
     MwLog(A, L"Edid_Bytes", H->EdidSize);
     MwLog(A, L"Edid_Id", H->EdidSize ? ((ULONG)e[8] << 24 | (ULONG)e[9] << 16 | (ULONG)e[10] << 8 | e[11]) : 0);
     MwLog(A, L"Edid_Sink", H->Sink.IsHdmi | H->Sink.Scdc << 1 | H->Sink.BasicAudio << 2 | H->Sink.RgbQs << 3);
+    {
+        /* What the sink says of 10 bits and HDR (MwDeepSinkWord), whatever
+         * Hdmi10Bit is, and the 10-bit TMDS limit in use (0: 8 bits only). */
+        MW_DEEP_SINK s;
+        MwDeepSink(e, H->EdidSize, &s);
+        MwLog(A, L"Edid_Deep", MwDeepSinkWord(&s));
+        MwLog(A, L"Deep_MaxKhz", H->DeepMaxKhz);
+    }
     MwLog(A, L"Edid_Modes", H->ModeCount);
     if (H->ModeCount != 0) {
         MwLog(A, L"Edid_Mode0", (ULONG)H->Modes[0].HDisplay << 16 | H->Modes[0].VDisplay);
@@ -324,6 +343,7 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
         n = MwHdmiModesHf(H->Edid, H->EdidSize, H->ResMaxPixels, m, MW_HDMI_MODES, H->ScrambleSetting);
     if (H->R68)
         n = MwR68Filter(m, n);              /* what the HPLL and dw-hdmi can drive */
+    H->DeepMaxKhz = MwDeepMaxKhz(H->Edid, H->EdidSize, H->Deep, H->ScrambleSetting);
     H->ModeCount = 0;
     if (same) {
         MW_TIMING fw = H->FwTiming, known;
@@ -488,7 +508,7 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
         L"Blts", L"Fills", L"LastPresent", L"LastPresentSrc", L"LastPresentDst", L"Ref", L"SharedRef",
         L"ToFbFrom", L"FbSkips", L"VisOff1Ms", L"VisOff2Ms", L"VisOff3Ms", L"VisOff4Ms", L"VisOffN",
         L"Mmu0", L"Mmu1", L"Fault", L"Faults", L"PagingOffs",
-        L"Fixes", L"Fault0", L"Fault0St", L"Fault0Pte", L"FaultPte", L"DescRefFix", L"Ms" };
+        L"Fixes", L"Fault0", L"Fault0St", L"Fault0Pte", L"FaultPte", L"DescRefFix", L"Ten", L"Ms" };
     ULONG v[ARRAYSIZE(names)], fault = 0, k = 0;
     WCHAR buf[48];
     UNICODE_STRING us;
@@ -554,6 +574,7 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
     v[k++] = A->ScanFault0Pte;
     v[k++] = A->ScanFaultPte;
     v[k++] = (ULONG)H->DescRefFixes;
+    v[k++] = (A->WinTen ? 1u : 0) | A->TenFlips << 1;   /* Hdmi10Bit: the window reads 10 bits now; such flips */
     v[k++] = (ULONG)(KeQueryInterruptTime() / 10000);
     for (ULONG i = 0; i < k; i++) {
         RtlInitEmptyUnicodeString(&us, buf, sizeof(buf));
@@ -1213,6 +1234,24 @@ static UINT StrideFor(MW_ADAPTER *A, UINT W, UINT H2)
     return (W == H->FwFb.Width && H2 == H->FwFb.Height) ? H->FwFb.Pitch : W * 4;
 }
 
+/* Whether the source mode pinned on Src is a 10-bit one (Hdmi10Bit). */
+static BOOLEAN PinnedTen(const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, D3DDDI_VIDEO_PRESENT_SOURCE_ID Src)
+{
+    D3DKMDT_HVIDPNSOURCEMODESET set;
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
+    const D3DKMDT_VIDPN_SOURCE_MODE *p = NULL;
+    BOOLEAN ten = FALSE;
+
+    if (!NT_SUCCESS(V->pfnAcquireSourceModeSet(Vp, Src, &set, &si)))
+        return FALSE;
+    if (NT_SUCCESS(si->pfnAcquirePinnedModeInfo(set, &p)) && p != NULL) {
+        ten = p->Type == D3DKMDT_RMT_GRAPHICS && p->Format.Graphics.PixelFormat == D3DDDIFMT_A2B10G10R10;
+        si->pfnReleaseModeInfo(set, p);
+    }
+    V->pfnReleaseSourceModeSet(Vp, set);
+    return ten;
+}
+
 static BOOLEAN PinnedSource(const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, D3DDDI_VIDEO_PRESENT_SOURCE_ID Src,
                             UINT *W, UINT *H2)
 {
@@ -1260,8 +1299,14 @@ static LONG PinnedTarget(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_H
     return idx;
 }
 
+/* Each size once, as A8R8G8B8; and as A2B10G10R10 after it where TenKhz
+ * (the sink's 10-bit TMDS limit, 0: never) gives that size a 10-bit
+ * timing (deep_calc.h MwDeepOffer). That one is for a full-screen
+ * R10G10B10A2 swap chain; the desktop's GDI-compatible format is the
+ * 8-bit one. */
 static NTSTATUS AddSourceModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp,
-                               D3DDDI_VIDEO_PRESENT_SOURCE_ID Src, const MW_TIMING *M, ULONG N, LONG Only)
+                               D3DDDI_VIDEO_PRESENT_SOURCE_ID Src, const MW_TIMING *M, ULONG N, LONG Only,
+                               ULONG TenKhz)
 {
     D3DKMDT_HVIDPNSOURCEMODESET set;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
@@ -1273,6 +1318,7 @@ static NTSTATUS AddSourceModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3D
     for (ULONG i = 0; i < N && NT_SUCCESS(st); i++) {
         D3DKMDT_VIDPN_SOURCE_MODE *mode;
         BOOLEAN dup = FALSE;
+        ULONG formats;
         if (Only >= 0 && (M[i].HDisplay != M[Only].HDisplay || M[i].VDisplay != M[Only].VDisplay))
             continue;
         for (ULONG k = 0; k < i; k++)
@@ -1280,22 +1326,28 @@ static NTSTATUS AddSourceModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3D
                 dup = TRUE;
         if (dup)
             continue;
-        st = si->pfnCreateNewModeInfo(set, &mode);
-        if (!NT_SUCCESS(st))
-            break;
-        mode->Type = D3DKMDT_RMT_GRAPHICS;
-        mode->Format.Graphics.PrimSurfSize.cx = M[i].HDisplay;
-        mode->Format.Graphics.PrimSurfSize.cy = M[i].VDisplay;
-        mode->Format.Graphics.VisibleRegionSize = mode->Format.Graphics.PrimSurfSize;
-        mode->Format.Graphics.Stride = StrideFor(A, M[i].HDisplay, M[i].VDisplay);
-        mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-        mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-        mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-        st = si->pfnAddMode(set, mode);
-        if (!NT_SUCCESS(st)) {
-            si->pfnReleaseModeInfo(set, mode);
-            if (st == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
-                st = STATUS_SUCCESS;
+        formats = MwDeepOffer(M, N, Only, M[i].HDisplay, M[i].VDisplay, TenKhz) ? 2 : 1;
+        for (ULONG f = 0; f < formats && NT_SUCCESS(st); f++) {
+            st = si->pfnCreateNewModeInfo(set, &mode);
+            if (!NT_SUCCESS(st))
+                break;
+            mode->Type = D3DKMDT_RMT_GRAPHICS;
+            mode->Format.Graphics.PrimSurfSize.cx = M[i].HDisplay;
+            mode->Format.Graphics.PrimSurfSize.cy = M[i].VDisplay;
+            mode->Format.Graphics.VisibleRegionSize = mode->Format.Graphics.PrimSurfSize;
+            mode->Format.Graphics.Stride = StrideFor(A, M[i].HDisplay, M[i].VDisplay);
+            mode->Format.Graphics.PixelFormat = f != 0 ? D3DDDIFMT_A2B10G10R10 : D3DDDIFMT_A8R8G8B8;
+            mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+            mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+            st = si->pfnAddMode(set, mode);
+            if (!NT_SUCCESS(st)) {
+                si->pfnReleaseModeInfo(set, mode);
+                /* A 10-bit mode refused is that mode gone, not the set. */
+                if (f != 0)
+                    MwLog(A, L"Fail_AddTenMode", (ULONG)st);
+                if (f != 0 || st == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
+                    st = STATUS_SUCCESS;
+            }
         }
     }
     if (NT_SUCCESS(st))
@@ -1307,7 +1359,7 @@ static NTSTATUS AddSourceModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3D
 
 static NTSTATUS AddTargetModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp,
                                D3DDDI_VIDEO_PRESENT_TARGET_ID Tgt, const MW_TIMING *M, ULONG N,
-                               BOOLEAN SizePinned, UINT W, UINT H2)
+                               BOOLEAN SizePinned, UINT W, UINT H2, ULONG DeepKhz)
 {
     D3DKMDT_HVIDPNTARGETMODESET set;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *ti;
@@ -1330,6 +1382,12 @@ static NTSTATUS AddTargetModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3D
          * alone, also when the source size pinned leaves it out. */
         Signal(A, &M[i], &mode->VideoSignalInfo);
         mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+        /* The depths the wire can have, for Windows to know: the fields
+         * exist from interface 2.2 (d3dkmdt.h; below it the whole word is
+         * Preference). Only with Hdmi10Bit on. */
+        if (DeepKhz != 0 && MwDdiInterface >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            mode->WireFormatAndPreference.Rgb = MwDeepBpc(&M[i], DeepKhz) == 10
+                ? D3DKMDT_BITS_PER_COMPONENT_08 | D3DKMDT_BITS_PER_COMPONENT_10 : D3DKMDT_BITS_PER_COMPONENT_08;
         st = ti->pfnAddMode(set, mode);
         if (!NT_SUCCESS(st)) {
             ti->pfnReleaseModeInfo(set, mode);
@@ -1444,6 +1502,8 @@ NTSTATUS MwHpdIsSupportedVidPn(MW_ADAPTER *A, DXGKARG_ISSUPPORTEDVIDPN *Arg)
 }
 
 
+static BOOLEAN RotIdentity(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R);
+
 /* RK3588 Dual_RotOffer (the panel's path, target 0) and Dual_RotOffer1
  * (any other target's), when they change: target | source << 8 | rotation
  * offered << 16 | the clone's second display << 17 | the path's rotation
@@ -1502,6 +1562,11 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
         BOOLEAN srcPinned = PinnedSource(v, vp, path->VidPnSourceId, &w, &h), any;
         LONG tgt;
         NTSTATUS r = STATUS_SUCCESS;
+        /* Hdmi10Bit: HDMI's 10-bit limit, for this path; and 10-bit
+         * primaries only unrotated (the CPU's rotation is 8-bit). */
+        ULONG deep = path->VidPnTargetId == A->Hdmi.HdmiChild ? A->Hdmi.DeepMaxKhz : 0;
+        ULONG ten = A->Hdmi.TenPrimaries && RotIdentity(path->ContentTransformation.Rotation) ? deep : 0;
+        BOOLEAN tenPinned = ten != 0 && srcPinned && PinnedTen(v, vp, path->VidPnSourceId);
 
         if (scaled)
             n = CloneModes(A, m, n);
@@ -1514,12 +1579,12 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                     (tgt >= 0 ? 1u << 10 : 0) | (n & 0xF) << 16 | ((w / 8) & 0xFFF) << 20);
 
         if (!srcPivot && !srcPinned && n != 0 && !scaled) {
-            r = AddSourceModes(A, v, vp, path->VidPnSourceId, m, n, any ? tgt : -1);
+            r = AddSourceModes(A, v, vp, path->VidPnSourceId, m, n, any ? tgt : -1, ten);
             if (!NT_SUCCESS(r))
                 MwLog(A, L"Fail_HpdAddSourceMode", (ULONG)r);
         }
         if (NT_SUCCESS(r) && !tgtPivot && !any && n != 0) {
-            r = AddTargetModes(A, v, vp, path->VidPnTargetId, m, n, srcPinned && !scaled, w, h);
+            r = AddTargetModes(A, v, vp, path->VidPnTargetId, m, n, srcPinned && !scaled, w, h, deep);
             if (!NT_SUCCESS(r))
                 MwLog(A, L"Fail_HpdAddTargetMode", (ULONG)r);
         }
@@ -1550,7 +1615,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                  * rotation lets Windows rotate the duplicated desktop. */
                 if (scaled || (A->Hdmi.R88 && A->Hdmi.Dsi && A->Hdmi.Extend
                         ? path->VidPnTargetId == MW_DUAL_PANEL  /* RK3588: the panel, on any source */
-                        : !(A->Hdmi.Extend && path->VidPnSourceId != 0))) {
+                        : !(A->Hdmi.Extend && path->VidPnSourceId != 0) && !tenPinned)) {
                     upd.ContentTransformation.RotationSupport.Rotate90 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate180 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate270 = 1;
@@ -1830,7 +1895,10 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     BOOLEAN prevRes = FALSE;
 
     RtlZeroMemory(&prev, sizeof(prev));
-    if (H->WireKind == MW_WIRE_HDMI && MwTimingEqual(&H->Wire, T))
+    /* Hdmi10Bit: the same timing to a sink that takes another depth (a
+     * monitor swapped for another) is a mode set. Off, both are 8. */
+    if (H->WireKind == MW_WIRE_HDMI && MwTimingEqual(&H->Wire, T) &&
+        (T->Fw || H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant))
         return STATUS_SUCCESS;
     if (T->Fw)                  /* the firmware's timing cannot be set again: its syncs are unknown */
         return STATUS_GRAPHICS_INVALID_VIDPN;
@@ -3088,7 +3156,7 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
             ULONG pitch = p->Pitch ? p->Pitch : w * 4;
             if ((SIZE_T)pitch * h <= p->Size) {
                 for (ULONG y = 0; y < h; y++)
-                    RtlCopyMemory(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+                    MwCopyRow8(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, w, p);
                 s->Copies++;
             } else {
                 s->CopySkips++;
