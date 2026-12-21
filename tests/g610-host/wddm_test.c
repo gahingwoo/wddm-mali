@@ -614,6 +614,150 @@ static void test_recover(void)
     stop(&t);
 }
 
+/*
+ * CsfIsolate (docs/G610-M4.md, TDR): one device's hung or faulting job
+ * ends the group; only that device's contexts start again, the others'
+ * work runs on the new group. The engine reset (DxgkDdiResetEngine) keeps
+ * the firmware and names the aborted packet; dxgkrnl resubmits the rest
+ * with new fences. The worker's own recovery puts them back itself.
+ */
+static void test_isolate(void)
+{
+    static int dev_a, dev_b;        /* two WDDM devices: a guilty, b innocent */
+    struct wctx t;
+    struct alloc cs, cs2, hang, data;
+    struct csf_wddm_cmd c = {0}, h = {0}, b = {0};
+    struct sim_cfg cfg;
+    u32 fence = 0, aborted = 0;
+
+    puts("== csf_wddm isolate: an engine reset ends the group, only the hung job's device starts again");
+    cfg = good_cfg();
+    cfg.stall_runs = 1;
+    CHECK_EQ(start(&t, cfg), 0);
+    t.w.isolate = 1;
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &cs2, VA_STREAM + 0x20000, 0x1000), 0);
+    CHECK_EQ(alloc_map(&t, &hang, VA_STREAM + 0x10000, 0x1000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    ((u64 *)hang.mem.kva)[0] = op(4);       /* RUN_COMPUTE, which never ends here */
+    h.stream_addr = hang.va;
+    h.stream_size = 8;
+    h.gen = 0 + 1;
+    c.stream_addr = VA_STREAM;
+    c.stream_size = stream_store(&cs, VA_DATA, 7);
+    c.gen = 0 + 1;
+    b.stream_addr = cs2.va;
+    b.stream_size = stream_store(&cs2, VA_DATA + 4, 0xb0);
+    b.gen = 0 + 1;
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 10, &dev_b, &c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 11, &dev_a, &h, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 12, &dev_b, &b, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 13, NULL, NULL, 0), 0);    /* a present */
+    CHECK_EQ(poll_for(&t, 20, 1000), 10);
+    CHECK_EQ(csf_wddm_busy(&t.w), 3);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+    CHECK_EQ(aborted, 11);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(t.w.reset_gen, 0);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_b), 0);
+    CHECK_EQ(t.w.resets_engine, 1);
+    CHECK_EQ(t.w.resets_full, 0);
+    CHECK_EQ(t.w.isolated, 1);
+    CHECK_EQ(t.h.sim.csg[0].terminates, 1);
+    CHECK_EQ(((u32 *)data.mem.kva)[1], 0);                         /* 12 never ran */
+    /* dxgkrnl resubmits what came after the aborted packet, new fences: b's runs, a's old one is stale. */
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 20, &dev_b, &b, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 20);
+    CHECK_EQ(((u32 *)data.mem.kva)[1], 0xb0);
+    c.stream_size = stream_store(&cs, VA_DATA, 9);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 21, &dev_a, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 21);
+    CHECK_EQ(t.w.stale, 1);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 7);
+    c.gen = 1 + 1;                                                  /* a's context, made again */
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 22, &dev_a, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 22);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 9);
+
+    puts("== csf_wddm isolate: the TDR test job blames the device that asked for it");
+    CHECK_EQ(csf_wddm_hang(&t.w), 0);
+    t.w.hang_owner = &dev_b;
+    b.stream_size = stream_store(&cs2, VA_DATA + 4, 0xb1);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 23, &dev_a, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 1000), 0);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+    CHECK_EQ(aborted, 0);                           /* no packet of dxgkrnl's: 23 waited behind it */
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_b), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 1);
+    CHECK_EQ(t.w.hang.size, 0);
+    /* m5test escapes on the adapter (no device): everyone's generation, as without isolate. */
+    CHECK_EQ(csf_wddm_hang(&t.w), 0);
+    CHECK_EQ(poll_for(&t, 2, 1000), 0);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+    CHECK_EQ(t.w.reset_gen, 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, NULL), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 2);
+
+    puts("== csf_wddm isolate: TERMINATE not acknowledged: the engine reset fails, the adapter reset reboots the MCU");
+    h.gen = 2 + 1;
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 24, &dev_a, &h, 1), 0);
+    CHECK_EQ(poll_for(&t, 2, 1000), 0);
+    t.h.sim.cfg.csg_no_terminate_ack = 1;
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), -MK_EIO);
+    CHECK_EQ(aborted, 24);
+    CHECK_EQ(t.w.resets_full, 0);
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);              /* DxgkDdiResetFromTimeout */
+    t.h.sim.cfg.csg_no_terminate_ack = 0;
+    CHECK_EQ(t.w.resets_full, 1);
+    CHECK_EQ(t.w.reset_gen, 2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_b), 3);        /* everyone's moved */
+    csf_wddm_owner_gone(&t.w, &dev_a);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 2);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &cs2);
+    alloc_free(&t, &hang);
+    alloc_free(&t, &data);
+    stop(&t);
+
+    puts("== csf_wddm isolate: an MMU fault: the worker's recovery runs the other device's work again");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    t.w.isolate = 1;
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &cs2, VA_STREAM + 0x20000, 0x1000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    c.stream_addr = VA_STREAM;
+    c.stream_size = stream_store(&cs, 0x7000000000ull, 1);         /* nothing there */
+    c.gen = 0 + 1;
+    b.stream_size = stream_store(&cs2, VA_DATA + 4, 0x31);
+    b.gen = 0 + 1;
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 30, &dev_a, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 1000), 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 31, &dev_b, &b, 1), 0);   /* refused by the ended group */
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 32, &dev_a, &b, 1), 0);   /* the guilty device's next */
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 33, NULL, NULL, 0), 0);
+    CHECK_EQ(poll_for(&t, 2, 1000), 0);
+    CHECK_EQ(csf_wddm_recover(&t.w, &fence), 1);
+    CHECK_EQ(fence, 30);
+    CHECK_EQ(t.w.replayed, 3);
+    CHECK_EQ(t.w.reset_gen, 0);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_b), 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(csf_wddm_vm(&t.w)->unusable, 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 33);
+    CHECK_EQ(((u32 *)data.mem.kva)[1], 0x31);
+    CHECK_EQ(t.w.stale, 1);                         /* 32 ran nothing */
+    CHECK_EQ(t.h.sim.csg[0].cs[0].calls + t.h.sim.csg[1].cs[0].calls >= 1, 1);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &cs2);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
 static void test_escape(void)
 {
     struct wctx t;
@@ -671,6 +815,8 @@ static void test_escape(void)
 
 /* ---- client groups (Vulkan) ---- */
 
+static u8 client_priority = 1;
+
 /* GROUP_CREATE as the shim sends panvk's: n queues of 64 KiB, every core. */
 static s32 client_make(struct wctx *t, const void *owner, u32 n, u32 *handle)
 {
@@ -690,7 +836,7 @@ static s32 client_make(struct wctx *t, const void *owner, u32 n, u32 *handle)
     m.a.queues.array = sizeof(m.a);
     m.a.max_compute_cores = m.a.max_fragment_cores = 4;
     m.a.max_tiler_cores = 1;
-    m.a.priority = 1;
+    m.a.priority = client_priority;
     m.a.compute_core_mask = m.a.fragment_core_mask = 0x50005;
     m.a.tiler_core_mask = 1;
     m.a.vm_id = 77;             /* the UMD's own number */
@@ -820,8 +966,8 @@ static void test_client_groups(void)
     c[0] = strm_cmd(&v, g1, 0, 1);      /* after_all must not make them wait for each other */
     c[1] = strm_cmd(&f, g1, 1, 1);
     c[2] = strm_cmd(&k, g1, 2, 1);
-    CHECK_EQ(csf_wddm_submit(&t.w, 1, c, 3), 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 2, NULL, 0), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 1, &owner_a, c, 3), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 2, &owner_a, NULL, 0), 0);
     CHECK_EQ(poll_for(&t, 10, 100), 2);
     CHECK_EQ(d[0], 1);
     CHECK_EQ(d[1], 2);
@@ -832,9 +978,9 @@ static void test_client_groups(void)
     CHECK_EQ(t.h.sim.csg[slot].cs[2].calls, 1);
     /* A DMA buffer is for one group. */
     c[1].client = 0;
-    CHECK_EQ(csf_wddm_submit(&t.w, 3, c, 2), -MK_EINVAL);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 3, &owner_a, c, 2), -MK_EINVAL);
     c[1] = strm_cmd(&f, 0, 1, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 3, &c[1], 1), -MK_EINVAL);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 3, &owner_a, &c[1], 1), -MK_EINVAL);
 
     puts("== csf_wddm: after_all holds a job until everything before it, on another queue and group, is done");
     CHECK_EQ(client_make(&t, &owner_a, 3, &g2), 0);
@@ -847,11 +993,11 @@ static void test_client_groups(void)
     f = strm_at(&cs, 0x800);
     emit_copy(&f, VA_DATA, VA_DATA + 8);
     c[0] = strm_cmd(&v, g1, 0, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 10, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 10, &owner_a, c, 1), 0);
     c[0] = strm_cmd(&k, g1, 2, 1);
-    CHECK_EQ(csf_wddm_submit(&t.w, 11, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 11, &owner_a, c, 1), 0);
     c[0] = strm_cmd(&f, g2, 2, 1);
-    CHECK_EQ(csf_wddm_submit(&t.w, 12, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 12, &owner_a, c, 1), 0);
     CHECK_EQ(poll_for(&t, 10, 100), 0);
     CHECK_EQ(csf_wddm_busy(&t.w), 3);
     CHECK_EQ(t.h.sim.csg[slot].cs[2].calls, 1);         /* not in the ring yet */
@@ -860,13 +1006,13 @@ static void test_client_groups(void)
     v = strm_at(&cs, 0xc00);
     emit_store(&v, VA_DATA + 12, 0x77);
     c[0] = strm_cmd(&v, 0, 0, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 13, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 13, &owner_a, c, 1), 0);
     CHECK_EQ(poll_for(&t, 10, 100), 0);
     CHECK_EQ(d[3], 0x77);
     v = strm_at(&cs, 0x1000);
     emit_add(&v, VA_DATA + 0x100);
     c[0] = strm_cmd(&v, 0, 0, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 14, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 14, &owner_a, c, 1), 0);
     CHECK_EQ(poll_for(&t, 20, 100), 14);
     CHECK_EQ(d[0], 0x55);
     CHECK_EQ(d[1], 0x55);
@@ -881,9 +1027,9 @@ static void test_client_groups(void)
     emit_store(&f, VA_DATA + 16, 0x99);
     c[0] = strm_cmd(&v, g1, 0, 0);
     c[1] = strm_cmd(&k, g1, 2, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 20, c, 2), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 20, &owner_a, c, 2), 0);
     c[0] = strm_cmd(&f, 0, 0, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 21, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 21, &owner_a, c, 1), 0);
     CHECK_EQ(poll_for(&t, 10, 100), 21);
     CHECK_EQ(d[4], 0x99);
     CHECK(client_state(&t, &owner_a, g1) & CSF_GROUP_STATE_FATAL_FAULT);
@@ -894,7 +1040,7 @@ static void test_client_groups(void)
     f = strm_at(&cs, 0x800);
     emit_store(&f, VA_DATA + 16, 0x9a);
     c[0] = strm_cmd(&f, g1, 1, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 22, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 22, &owner_a, c, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 100), 22);
     CHECK_EQ(d[4], 0x99);
     CHECK_EQ(t.w.client_dropped, 1);
@@ -911,7 +1057,7 @@ static void test_client_groups(void)
     CHECK_EQ(client_make(&t, &owner_b, 3, &h[2]), 0);
     CHECK(h[2] != g1 && h[2] != g2);
     c[0].client = g2;
-    CHECK_EQ(csf_wddm_submit(&t.w, 30, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 30, &owner_b, c, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 100), 30);
     CHECK_EQ(d[4], 0x99);
     {
@@ -926,14 +1072,14 @@ static void test_client_groups(void)
     v = strm_at(&cs, 0);
     emit_wait(&v, VA_DATA + 0x200, 0);
     c[0] = strm_cmd(&v, h[0], 0, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 40, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 40, &owner_b, c, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 100), 0);
     CHECK_EQ(csf_wddm_reset(&t.w), 0);
     CHECK_EQ(t.w.resets_group, 1);
     CHECK_EQ(csf_wddm_client_queues(&t.w, &owner_b, h[0]), 0);
     CHECK_EQ(client_make(&t, &owner_b, 3, &h[0]), 0);
     c[0].client = h[0];
-    CHECK_EQ(csf_wddm_submit(&t.w, 41, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 41, &owner_b, c, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 100), 0);
     t.h.sim.cfg.csg_no_terminate_ack = 1;
     csf_wddm_owner_gone(&t.w, &owner_b);
@@ -951,7 +1097,7 @@ static void test_client_groups(void)
     v = strm_at(&cs, 0);
     emit_store(&v, 0x7000000000ull, 1);
     c[0] = strm_cmd(&v, h[0], 1, 0);
-    CHECK_EQ(csf_wddm_submit(&t.w, 50, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 50, &owner_b, c, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 1000) == 50 || (t.w.state & CSF_WDDM_HUNG), 1);
     CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
     (void)csf_wddm_recover(&t.w, &fence);
@@ -961,9 +1107,188 @@ static void test_client_groups(void)
     v = strm_at(&cs, 0);
     emit_store(&v, VA_DATA + 20, 0x42);
     c[0] = strm_cmd(&v, h[0], 1, 1);
-    CHECK_EQ(csf_wddm_submit(&t.w, 51, c, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 51, &owner_b, c, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 100), 51);
     CHECK_EQ(d[5], 0x42);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
+/* Client groups beside G610Csg 1's two lanes, with CsfIsolate: who loses
+ * what when a group ends, and what goes on. */
+static void test_client_isolate(void)
+{
+    struct wctx t;
+    struct alloc cs, data;
+    struct csf_wddm_cmd c;
+    struct strm hold, bad, go, far, v;
+    volatile u32 *d;
+    int app, vk_a, vk_b, dwm;
+    u32 ga = 0, gb = 0, x = 0, fence = 0, aborted = 0;
+
+    puts("== csf_wddm: client groups beside two lanes; not at HIGH priority, not with G610Csg 2");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    d = data.mem.kva;
+    t.w.isolate = 1;
+    t.w.client_max = CSF_WDDM_CLIENTS;
+    CHECK_EQ(csf_wddm_set_lanes(&t.w, 2), 0);
+    t.w.preempt = 1;
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), -MK_EPERM);
+    t.w.preempt = 0;
+    client_priority = 2;
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), -MK_EINVAL);
+    client_priority = 1;
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), 0);
+    CHECK_EQ(client_make(&t, &vk_b, 3, &gb), 0);
+
+    hold = strm_at(&cs, 0);             /* until word 64 moves */
+    emit_wait(&hold, VA_DATA + 0x100, 0);
+    emit_store(&hold, VA_DATA, 1);
+    go = strm_at(&cs, 0x200);
+    emit_add(&go, VA_DATA + 0x100);
+    bad = strm_at(&cs, 0x400);
+    emit(&bad, op(200));
+    far = strm_at(&cs, 0x600);
+    emit_store(&far, 0x7000000000ull, 1);
+    v = strm_at(&cs, 0x800);
+    emit_store(&v, VA_DATA + 4, 2);
+
+    puts("== csf_wddm: isolation: a lane's fatal error leaves a Vulkan group running");
+    c = strm_cmd(&hold, ga, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 1, 0, &vk_a, NULL, &c, 1), 0);
+    c = strm_cmd(&bad, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 2, 0, &app, NULL, &c, 1), 0);
+    c = strm_cmd(&v, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 3, 1, &dwm, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);
+    CHECK_EQ(d[1], 2);                  /* dwm's ran meanwhile */
+    CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    CHECK_EQ(csf_wddm_recover(&t.w, &fence), 0);        /* all behind fence 1 */
+    CHECK_EQ(csf_wddm_busy(&t.w), 3);
+    CHECK_EQ(csf_wddm_gen(&t.w, &app), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_a), 0);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dwm), 0);
+    CHECK_EQ(client_state(&t, &vk_a, ga), 0);
+    c = strm_cmd(&go, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 4, 1, &dwm, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 10, 100), 4);
+    CHECK_EQ(d[0], 1);
+    CHECK_EQ(t.w.clients_lost, 0);
+
+    puts("== csf_wddm: isolation: a Vulkan group's own error needs no recovery and moves no generation");
+    c = strm_cmd(&bad, ga, 2, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 5, 0, &vk_a, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 5);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK(client_state(&t, &vk_a, ga) & CSF_GROUP_STATE_FATAL_FAULT);
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_a), 0);
+    CHECK_EQ(client_make(&t, &vk_a, 3, &x), 0);
+
+    puts("== csf_wddm: isolation: an MMU fault takes every Vulkan group, and says so to their devices only");
+    c = strm_cmd(&far, x, 1, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 6, 0, &vk_a, NULL, &c, 1), 0);
+    (void)poll_for(&t, 4, 1000);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    (void)csf_wddm_recover(&t.w, &fence);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(t.w.last_completed, 6);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(t.w.resets_full, 0);
+    CHECK_EQ(t.w.clients_lost, 2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_a), 1);     /* once: ga had ended before */
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_b), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &app), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dwm), 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &vk_b, gb), 0);
+    CHECK(client_state(&t, &vk_a, ga) & CSF_GROUP_STATE_FATAL_FAULT);
+    csf_wddm_owner_gone(&t.w, &vk_a);
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), 0);
+    CHECK_EQ(client_make(&t, &vk_b, 3, &gb), 0);
+
+    puts("== csf_wddm: isolation: ResetEngine blames the Vulkan group that hangs; an idle one stays");
+    ((volatile u32 *)data.mem.kva)[0x100 / 4] = 0;
+    d[1] = 0;
+    c = strm_cmd(&hold, ga, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 10, 0, &vk_a, NULL, &c, 1), 0);
+    c = strm_cmd(&v, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 11, 1, &dwm, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);
+    CHECK_EQ(d[1], 2);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+    CHECK_EQ(aborted, 10);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_a), 1);     /* its device went and came: 0, then this */
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_b), 1);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dwm), 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &vk_a, ga), 0);
+    CHECK_EQ(client_state(&t, &vk_b, gb), 0);
+    CHECK_EQ(t.w.clients_lost, 2);
+    /* What dxgkrnl sends again: the Vulkan buffer finds nothing, dwm's runs. */
+    d[1] = 0;
+    c = strm_cmd(&hold, ga, 0, 0);
+    c.gen = 1;
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 12, 0, &vk_a, NULL, &c, 1), 0);
+    c = strm_cmd(&v, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 13, 1, &dwm, NULL, &c, 1), 0);
+    c = strm_cmd(&v, gb, 1, 1);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 14, 0, &vk_b, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 14);
+    CHECK_EQ(d[1], 2);
+
+    puts("== csf_wddm: isolation: ResetEngine for a lane's hang ends a busy Vulkan group: nothing runs after it");
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), 0);
+    c = strm_cmd(&hold, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 20, 0, &app, NULL, &c, 1), 0);
+    c = strm_cmd(&hold, gb, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 21, 0, &vk_b, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+    CHECK_EQ(aborted, 20);
+    CHECK_EQ(csf_wddm_gen(&t.w, &app), 2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_b), 2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &vk_a), 1);
+    CHECK_EQ(t.w.clients_lost, 3);
+    CHECK_EQ(client_state(&t, &vk_a, ga), 0);
+    /* Nothing is on the GPU that Busy (and the clock governor) does not
+     * count. */
+    for (u32 i = 0; i < CSF_FILE_GROUPS; i++)
+        CHECK(!t.w.f.groups[i] || !csf_group_busy(t.w.f.groups[i]));
+
+    puts("== csf_wddm: isolation: a Vulkan group that is not let go fails ResetEngine; the full reset is everyone's");
+    c = strm_cmd(&hold, ga, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 30, 0, &vk_a, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 0);
+    t.h.sim.cfg.csg_no_terminate_ack = 1;
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), -MK_EIO);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), -MK_EIO);
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    t.h.sim.cfg.csg_no_terminate_ack = 0;
+    CHECK_EQ(t.w.resets_full, 1);
+    CHECK_EQ(t.w.lanes, 2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dwm), 1);
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), 0);
+    /* The same through the worker's recovery, with nothing else wrong. */
+    t.h.sim.cfg.csg_no_terminate_ack = 1;
+    csf_wddm_owner_gone(&t.w, &vk_a);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    CHECK_EQ(csf_wddm_recover(&t.w, &fence), 0);
+    t.h.sim.cfg.csg_no_terminate_ack = 0;
+    CHECK_EQ(t.w.resets_full, 2);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    d[1] = 0;
+    c = strm_cmd(&v, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 40, 1, &dwm, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), 40);
+    CHECK_EQ(d[1], 2);
+
+    puts("== csf_wddm: stop with a Vulkan group's work on the GPU");
+    CHECK_EQ(client_make(&t, &vk_a, 3, &ga), 0);
+    c = strm_cmd(&hold, ga, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 41, 0, &vk_a, NULL, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 2, 100), 0);
     alloc_free(&t, &cs);
     alloc_free(&t, &data);
     stop(&t);
@@ -1004,8 +1329,10 @@ int main(int argc, char **argv)
     test_probe();
     test_mmu_fault();
     test_recover();
+    test_isolate();
     test_escape();
     test_client_groups();
+    test_client_isolate();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -425,8 +425,20 @@ buffer.
 
 A command names its group and queue (`MW_CSF_COMMAND`); Render refuses a
 group the device did not make. A GPU error in a Vulkan group ends that group
-alone and the program gets `VK_ERROR_DEVICE_LOST`. An MMU fault still
-resets everyone's group: there is one address space.
+alone and the program gets `VK_ERROR_DEVICE_LOST`. An MMU fault still ends
+every group: there is one address space.
+
+With the other settings of the G610:
+
+- `G610Csg` 1: dwm's group has a higher priority than any Vulkan group, so
+  its frames get the cores first. A Vulkan program cannot ask for that
+  priority.
+- `G610Csg` 2: no Vulkan groups. Its preemption hands back unfinished work,
+  and a Vulkan group's cannot be taken up again.
+- `CsfIsolate` 1: another program's GPU error leaves a Vulkan program
+  running. A TDR ends every Vulkan group with work queued, whoever caused
+  it, because that work cannot be run a second time; idle ones stay.
+- `GpuDvfs`: Vulkan work counts as load like any other.
 
 ### Limits
 
@@ -436,13 +448,13 @@ resets everyone's group: there is one address space.
 - One DMA buffer that runs longer than 2 s is a TDR, which every program
   sees. Compute programs must split their work.
 - dxgkrnl reports fences in order, so the desktop waits for a long Vulkan
-  job. Preemption by suspending a group does not cover Vulkan groups.
+  job, also with `G610Csg` 1.
 
 ### Tests without a board
 
 - `tests/g610-host` (`csf-wddm-host`): the KMD's groups on a simulated G610:
   streams that wait for each other, waits across queues and groups, errors,
-  resets, late DMA buffers.
+  resets, late DMA buffers, and `CsfIsolate` with `G610Csg` 1.
 - `tests/panthor-shim-host`: panvk's queue calls through the shim to that
   KMD, with one DMA buffer at a time on the GPU.
 - `mesa.yml`, "Vulkan ICD, panvk (ARM64)": `vkprobe` on the emulated G610.
@@ -450,7 +462,8 @@ resets everyone's group: there is one address space.
 
 ### Board test
 
-TaishanPi 4M, package of this branch, both switches above set. Stop at the
+TaishanPi 4M, package of this branch, both switches above set, `G610Csg` 1
+and `CsfIsolate` 1. Stop at the
 first failure and collect the program's output, a run with `MALIKM_TRACE=1`,
 `C:\mali\log\*-vk.txt`, `reg export` of the `maliwddm` trace key and
 Display events 4101.
@@ -468,7 +481,12 @@ Display events 4101.
    model (`llama-bench -ngl 99`). It ends, and the text makes sense.
 7. `vkcube` next to FurMark and Edge for five minutes: no TDR, no black
    window.
-8. After it: `CsfRecoveries` and `CsfClientDropped` 0, `CsfResetsFull` 0, no
-   event 4101. `d3d11diff` and FurMark's score as before.
+8. Isolation: with `CsfHangTest` 1 and `vkcube` running, `m5test csf
+   hangdev`. The screen stops for about 2 s; FurMark or Edge go on. `vkcube`
+   may end with a lost device (`CsfClientsLost` 1); started again, it runs.
+   Then `CsfHangTest` 0.
+9. After a boot with only steps 2 to 7: `CsfRecoveries` and `CsfClientDropped` 0, `CsfResetsFull` 0, no
+   event 4101. `d3d11diff` and FurMark's score as before. With `GpuDvfs` 1,
+   `GpuDvfsMHz` goes up under `vkcube` and down after it.
 
 Back out: `G610Vulkan` 0 and a reboot.

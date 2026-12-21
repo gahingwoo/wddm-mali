@@ -126,7 +126,7 @@ int kmd_escape(void *data, uint32_t size)
     if (size < sizeof(*d) || d->Code != MW_ESCAPE_CSF)
         return -1;
     d->GpuId = host.dev.info.gpu_id;
-    d->ResetGen = w.reset_gen;
+    d->ResetGen = csf_wddm_gen(&w, &device);
     d->State = ((w.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
                ((w.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
                (w.client_max != 0 ? MW_CSF_STATE_GROUPS : 0);
@@ -159,8 +159,8 @@ static void work(void)
                 c[i].client = m->Group;
                 c[i].after_all = (m->Queue & MW_CSF_QUEUE_AFTER_ALL) != 0;
             }
-            if (csf_wddm_submit(&w, packets[phead].fence, c, packets[phead].n)) {
-                fprintf(stderr, "csf_wddm_submit refused a render\n");
+            if (csf_wddm_submit_full(&w, packets[phead].fence, 0, &device, NULL, c, packets[phead].n)) {
+                fprintf(stderr, "csf_wddm_submit_full refused a render\n");
                 exit(1);
             }
             submitted_fence = packets[phead].fence;

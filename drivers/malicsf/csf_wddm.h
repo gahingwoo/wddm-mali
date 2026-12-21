@@ -4,8 +4,9 @@
  * docs/G610-M4.md). The WDDM driver for the Mali-G610 drives the malicsf
  * core (csf_*.c) as a client of its own: one kernel file, one VM for every
  * process (WDDM 2.0 physical mode, as on the G52), one group with one queue
- * in one CSG slot. dxgkrnl orders the submissions; this keeps them in that
- * order and says which fence is done.
+ * in one CSG slot (or two, one per lane: csf_wddm_set_lanes). dxgkrnl
+ * orders the submissions; this keeps them in that order and says which
+ * fence is done.
  *
  *  - Allocations: maliwddm reserves each allocation's VA when it is created
  *    and maps its pages there when VidMm makes it resident
@@ -18,7 +19,7 @@
  *  - Client groups (Vulkan, docs/VULKAN.md): a driver that needs several
  *    queues that run beside each other (Mesa's panvk: vertex/tiler,
  *    fragment, compute, which wait for each other on the GPU) asks for a
- *    group of its own through the escape. It sits beside the shared group,
+ *    group of its own through the escape. It sits beside the lanes' groups,
  *    in the same VM. Its DMA buffers take their place in the same fence
  *    order.
  *  - TDR: csf_wddm_reset ends the group and makes a new one in the same VM;
@@ -50,16 +51,35 @@ struct csf_wddm_cmd {
     u32 stream_size;
     u32 queue;
     u32 gen;                    /* reset_gen + 1 when the UMD context was made; 0: any */
-    u32 client;                 /* 0: the shared group (queue 0 only), else a client group's handle */
+    u32 client;                 /* 0: the lane's group (queue 0 only), else a client group's handle */
     u32 after_all;              /* client groups: not before every job this WDDM device's client
                                  * groups had when the DMA buffer came is done */
 };
 
+/* Lanes (the setting G610Csg, docs/G610-M4.md): with one, every context
+ * shares one group, as in M4. With two, the high-priority contexts (dwm)
+ * have a group of their own, at a higher CSG priority, beside everyone
+ * else's; the firmware gives the higher one the cores first. dxgkrnl's
+ * fences stay in order across both. */
+#define CSF_WDDM_LANES          2
+#define CSF_WDDM_LANE_NORMAL    0
+#define CSF_WDDM_LANE_HIGH      1
+/* Not a lane: a client group's submission (csf_wddm_sub.client). */
+#define CSF_WDDM_LANE_CLIENT    2
+
 struct csf_wddm_sub {
     u32 fence;
-    u64 seqno;                  /* the queue's seqno of its last job; 0: needs nothing */
-    u32 client;                 /* not 0: a client group's, done by cseq instead */
-    u64 cseq[CSF_WDDM_CLIENT_QUEUES];
+    u8 lane;
+    u64 seqno;                  /* the lane queue's seqno of its last job; 0: needs nothing */
+    u64 first;                  /* the seqno of its first job; 0: it has none */
+    u64 pin;                    /* the normal lane's seqno it also waits for (hang test, probe); 0: none */
+    u32 client;                 /* lane CLIENT: the group's handle, done by cseq instead of seqno */
+    u64 cseq[CSF_WDDM_CLIENT_QUEUES];   /* each queue's seqno of its last job; 0: none */
+    const void *owner;          /* the WDDM device it came from; NULL: none (paging) */
+    const void *ctx;            /* the WDDM context (NULL: paging), for a resubmission */
+    u32 sig;                    /* its commands, hashed */
+    u32 ncmds;                  /* its commands, kept for csf_wddm_recover's isolation */
+    struct csf_wddm_cmd cmds[CSF_WDDM_MAX_CMDS];
 };
 
 /* A client group. handle is never used twice, so a DMA buffer that comes
@@ -68,8 +88,43 @@ struct csf_wddm_client {
     u32 handle;                 /* 0: the entry is free, or (group not 0) waits for a full reset */
     u32 group;                  /* the core's handle, 0 none */
     u32 nqueues;
+    u32 ended;                  /* it ended by itself: nobody else's reset is to blame */
     const void *owner;          /* the WDDM device */
     u32 sync[CSF_WDDM_CLIENT_QUEUES];   /* a timeline syncobj per queue: its jobs' seqnos */
+};
+
+/* A DMA buffer handed back by a preemption (csf_wddm_preempt) whose jobs
+ * stay in its lane's suspended ring: dxgkrnl submits it again with a new
+ * fence, and that submission takes these seqnos instead of running it
+ * again. */
+struct csf_wddm_pre {
+    const void *ctx;
+    u32 sig;
+    u8 lane;
+    u64 seqno, first, pin;
+    u64 at_us;                  /* when it was handed back */
+};
+
+/* A handed-back buffer with jobs still in the ring not submitted again by
+ * then is given up: its lane's group is ended, never run on (csf_wddm.c,
+ * pre_give_up). One whose jobs had finished is forgotten after the second
+ * bound. */
+#define CSF_WDDM_PRE_MAX_US     1000000ull
+#define CSF_WDDM_PRE_DONE_MAX_US 2000000ull
+
+/* Why a handed-back buffer was given up (csf_wddm.preempt_giveup). */
+#define CSF_WDDM_GIVEUP_TIMEOUT  0  /* not submitted again in CSF_WDDM_PRE_MAX_US */
+#define CSF_WDDM_GIVEUP_MISMATCH 1  /* its context submitted something else first */
+#define CSF_WDDM_GIVEUP_GONE     2  /* its context was destroyed */
+#define CSF_WDDM_GIVEUP_OVERFLOW 3  /* no room for a newer preemption's */
+#define CSF_WDDM_GIVEUPS         4
+
+/* A device that had work running when the group ended (isolation): its
+ * reset generation is reset_gen + lost. */
+#define CSF_WDDM_OWNERS         64
+struct csf_wddm_lost {
+    const void *owner;
+    u32 lost;
 };
 
 struct csf_wddm_map {
@@ -90,12 +145,14 @@ struct csf_wddm {
     usize fw_size;
     struct csf_file f;
     int file_open;
-    u32 vm_id, group;
+    u32 vm_id, group;           /* group: the normal lane's */
+    u32 high_group;             /* the high lane's, 0 with one lane */
+    u32 lanes;                  /* 1 or 2: csf_wddm_set_lanes */
     u32 state;
 
     struct csf_wddm_sub q[CSF_WDDM_DEPTH];
     u32 head, count;
-    u64 last_seqno;             /* of the newest job, 0 since the last reset */
+    u64 pin;                    /* the normal lane's seqno every later fence waits for, 0 since the last reset */
     u32 last_submitted, last_completed;
     int any_completed;
 
@@ -107,7 +164,8 @@ struct csf_wddm {
     u32 client_serial;
     int full_next;              /* a client group's TERMINATE was not acknowledged */
     struct csf_mem hang;        /* csf_wddm_hang's stream, until the reset */
-    u64 hang_va;
+    u64 hang_va, hang_seqno;
+    const void *hang_owner;     /* set by the caller after csf_wddm_hang: the device that asked */
     struct csf_mem probe;       /* csf_wddm_probe's stream and control word */
     u64 probe_va, probe_seqno;
     u32 probe_value;
@@ -118,11 +176,40 @@ struct csf_wddm {
     u32 cs_faults_seen, mmu_faults_seen, hangs, probes;
     u32 stale;                  /* DMA buffers not run: built before the last reset */
     u32 recoveries;             /* groups replaced by csf_wddm_recover, without a TDR */
-    u32 clients_made, clients_refused;
-    u32 client_jobs;            /* also counted in jobs */
-    u32 client_dropped;         /* DMA buffers for a client group that had ended or gone */
     /* CSF_WDDM_FLUSH_*: set by the caller after csf_wddm_init. */
     u32 flush_mode;
+    /* Fault isolation (the setting CsfIsolate, docs/SETTINGS.md): set by
+     * the caller after csf_wddm_init. 0: a reset moves reset_gen, and every
+     * device's contexts start again. 1: a group reset moves only the
+     * generation of the device whose job was running (lost[]), the others'
+     * contexts and queued work go on. A full reset always moves reset_gen. */
+    u32 isolate;
+    struct csf_wddm_lost lost[CSF_WDDM_OWNERS];
+    u32 resets_engine;          /* csf_wddm_reset_engine that kept the firmware */
+    u32 isolated;               /* resets that moved one device's generation only */
+    u32 replayed;               /* DMA buffers csf_wddm_recover put on the new group again */
+    u32 lane_jobs[CSF_WDDM_LANES];
+    u32 clients_made, clients_refused;
+    u32 clients_lost;           /* ended by a reset that was not for them */
+    u32 client_jobs;            /* also counted in jobs */
+    u32 client_dropped;         /* DMA buffers for a client group that had ended or gone */
+
+    /* Preemption by CSG SUSPEND (G610Csg 2): set by the caller. */
+    u32 preempt;
+    struct csf_wddm_pre pre[CSF_WDDM_DEPTH];
+    u32 npre;
+    u32 preempts, preempt_handed_back, preempt_resubmits, preempt_orphans;
+    u32 preempt_suspends, preempt_suspend_fails, preempt_resumes, preempt_resume_fails;
+    u32 preempt_not_now;        /* csf_group_suspend said -MK_EBUSY */
+    u32 preempt_max_us;         /* the longest csf_wddm_preempt */
+    u32 preempt_giveup[CSF_WDDM_GIVEUPS];   /* not done when given up, by why */
+    u32 preempt_expired_done;   /* done when given up: nothing lost */
+    u32 preempt_dropped;        /* not done, on a lane that was ended: run anew when they come */
+    u32 preempt_lane_ends;      /* groups ended by a give-up */
+    u32 preempt_jobless;        /* handed back with no jobs: not parked */
+    u32 preempt_resubmit_max_us;    /* the longest from hand-back to its resubmission */
+    u32 lane_end;               /* lanes a give-up marked, for lanes_end */
+    u64 resume_busy_since[CSF_WDDM_LANES];  /* a resume found no free slot since then */
 };
 
 /* Every job's start flush is made: LATEST_FLUSH_ID is not passed, so the
@@ -143,6 +230,11 @@ int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os
                   usize fw_size);
 void csf_wddm_fini(struct csf_wddm *w);
 
+/* Two lanes (n 2) or one (n 1). With two, the high lane's group is made
+ * now (and again at every reset). 0, or the errno of the group: the
+ * backend stays at one lane. */
+int csf_wddm_set_lanes(struct csf_wddm *w, u32 n);
+
 /* The VM the allocations go into, for its user range. */
 struct csf_vm *csf_wddm_vm(struct csf_wddm *w);
 
@@ -158,6 +250,47 @@ void csf_wddm_unmap(struct csf_wddm *w, u64 va);
  * gen is from before the last reset runs nothing (stale): its UMD context
  * is being made again, and its tiler heap may be gone. */
 int csf_wddm_submit(struct csf_wddm *w, u32 fence, const struct csf_wddm_cmd *cmds, u32 n);
+/* The same, from a WDDM device (owner): its gen is checked against that
+ * device's generation (csf_wddm_gen). */
+int csf_wddm_submit_owned(struct csf_wddm *w, u32 fence, const void *owner, const struct csf_wddm_cmd *cmds,
+                          u32 n);
+/* The one submission every other is: from the WDDM device owner and its
+ * context ctx (both NULL for paging buffers), at priority prio (0 normal,
+ * 1 high: the high lane when there are two). The commands are copied
+ * (csf_wddm_recover replays them with isolate). With preempt set, a buffer
+ * of ctx that a preemption handed back and that comes again with the same
+ * commands is not run again: its jobs are still in the suspended ring, and
+ * the new fence completes with them. */
+int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *owner, const void *ctx,
+                         const struct csf_wddm_cmd *cmds, u32 n);
+/* A buffer whose commands name a client group (all the same one, and
+ * owner's) runs there whatever prio says; preempt does not know these. */
+/* Shorter forms of it, for the tests. */
+int csf_wddm_submit_prio(struct csf_wddm *w, u32 fence, u32 prio, const struct csf_wddm_cmd *cmds, u32 n);
+int csf_wddm_submit_ctx(struct csf_wddm *w, u32 fence, u32 prio, const void *ctx,
+                        const struct csf_wddm_cmd *cmds, u32 n);
+
+/* dxgkrnl's preemption request (DxgkDdiPreemptCommand), at the cut: every
+ * submission not done yet is handed back. Each lane with work left is
+ * suspended first (CSG SUSPEND), so nothing of what is handed back runs
+ * until it is submitted again; the caller then reports DMA_PREEMPTED with
+ * the last completed fence. Call csf_wddm_poll first, for the fences that
+ * are done. Returns the number handed back (0 if nothing was queued).
+ * Negative: nothing is handed back and the submissions stay queued, so
+ * DMA_PREEMPTED must wait until they are done (the M4 answer, at idle):
+ * -MK_EBUSY when a group may not be suspended now (csf_group_suspend; ask
+ * again after a csf_service), -MK_ETIMEDOUT when a lane's SUSPEND was not
+ * acknowledged: that group is ended, for the worker's recovery or
+ * dxgkrnl's TDR. */
+int csf_wddm_preempt(struct csf_wddm *w);
+
+/* The WDDM context is gone: what a preemption handed back of it will not
+ * come again. */
+void csf_wddm_context_gone(struct csf_wddm *w, const void *ctx);
+
+/* The reset generation the escape reports to owner (MW_ESCAPE_CSF_DATA
+ * ResetGen): reset_gen, plus the device's own losses with isolate. */
+u32 csf_wddm_gen(const struct csf_wddm *w, const void *owner);
 
 /* Interrupts and timeouts: csf_service, then the submissions that are done.
  * 1 and *fence (the newest done) if any completed since the last call. */
@@ -171,14 +304,34 @@ u32 csf_wddm_busy(const struct csf_wddm *w);
  * back (CSF_WDDM_DEAD). */
 int csf_wddm_reset(struct csf_wddm *w);
 
+/* DxgkDdiResetEngine with isolate (Microsoft Learn: DxgkDdiResetEngine,
+ * "TDR changes in Windows 8"): the group is ended and made again, the
+ * firmware kept. Every submission is dropped (dxgkrnl resubmits what came
+ * after the aborted one). *aborted is the fence of the oldest submission
+ * not done (the one the stream was running: jobs run one after the other),
+ * 0 if none; its device's generation moves on, nobody else's. 0, or
+ * -MK_EIO when the TERMINATE was not acknowledged or the new group did not
+ * start: then nothing more is done here, and the caller fails the DDI so
+ * that dxgkrnl resets the adapter (csf_wddm_reset, the MCU again). */
+/* With two lanes both groups are made again; *aborted is the oldest
+ * submission not done on either, and the running job of its lane is the
+ * one blamed. */
+/* Client groups count too: the oldest not done may be one's, and then its
+ * device is blamed. A client group with work queued cannot run it again
+ * (its streams keep state in the queues' registers), so it ends in any
+ * case and its device's generation moves on; an idle one stays. */
+int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted);
+
 /* The queues of client group handle if it is owner's, else 0. Without the
  * lock: an entry of owner's is only made and destroyed by owner's own calls
- * (or a reset, after which csf_wddm_submit finds nothing). */
+ * (or a reset, after which csf_wddm_submit_full finds nothing). */
 u32 csf_wddm_client_queues(const struct csf_wddm *w, const void *owner, u32 handle);
 
 /* MW_CSF_OP_DRM: DEV_QUERY, TILER_HEAP_CREATE, TILER_HEAP_DESTROY,
  * VM_GET_STATE, and GROUP_CREATE, GROUP_DESTROY and GROUP_GET_STATE for
- * client groups (-MK_EPERM while client_max is 0). owner is the WDDM device the request came from. */
+ * client groups (-MK_EPERM while client_max is 0 or preempt is set: a
+ * preemption hands back what is not done, and only a lane's work can be
+ * taken up again). owner is the WDDM device the request came from. */
 s32 csf_wddm_drm(struct csf_wddm *w, const void *owner, u32 nr, u8 *b, usize len);
 
 /* A test of the TDR path (docs/G610-M4.md): a job that never finishes, a
@@ -201,7 +354,18 @@ int csf_wddm_probe_done(struct csf_wddm *w, struct csf_wddm_probe *out);
  * comes. Every submission still queued is done: the GPU no longer runs any
  * of it. 1 and *fence (the newest submitted) if any was queued, else 0;
  * nothing happens unless the group has ended (CSF_WDDM_HUNG). reset_gen
- * moves on, so the UMD starts its contexts again, as after a TDR. */
+ * moves on, so the UMD starts its contexts again, as after a TDR.
+ * With isolate, after a group reset that kept the firmware: the
+ * submissions up to the one that was running are done (*fence is its
+ * fence), only its device's generation moves on, and the ones after it
+ * run again on the new group (the guilty device's are stale and run
+ * nothing). */
+/* With two lanes and isolate, only the lanes whose group ended are reset;
+ * each replays its own later submissions, and the other lane goes on. A
+ * client group goes on too, unless it ended with them (an MMU fault: one
+ * VM): it is destroyed, and its device's generation moves on. One that ended
+ * by itself alone needs no recovery: its submissions are done, and
+ * GROUP_GET_STATE says it. */
 int csf_wddm_recover(struct csf_wddm *w, u32 *fence);
 
 /* The device is gone: its client groups and heaps go too. */

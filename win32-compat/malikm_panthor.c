@@ -2041,7 +2041,10 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       if (!a->group_handle || a->group_handle > PTW_GROUPS || !ptw_groups[a->group_handle - 1].used)
          return -MK_EINVAL;
       (void)ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info);
-      a->state = info.ResetGen != ptw_groups[a->group_handle - 1].gen || (info.State & MW_CSF_STATE_HUNG)
+      /* The shared group's trouble is not that of a group of its own: if its
+       * reset takes this one too, the generation says so. */
+      a->state = info.ResetGen != ptw_groups[a->group_handle - 1].gen ||
+                       ((info.State & MW_CSF_STATE_HUNG) && !ptw_groups[a->group_handle - 1].kmd)
                     ? DRM_PANTHOR_GROUP_STATE_TIMEDOUT : 0;
       a->fatal_queues = 0;
       if (!a->state && ptw_groups[a->group_handle - 1].kmd) {
