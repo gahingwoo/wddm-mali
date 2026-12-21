@@ -688,8 +688,11 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
          * minute, and at once when something gets stuck or stalls (adapter.c
          * MwTraceFlush; 2: every second, as before 2026-12-22). */
         if (MwTraceFlush >= 2 || Seconds <= 60 || stuck != W->WasStuck || stall != W->WasStall ||
-            (MwTraceFlush != 0 && (Seconds % 30) == 0))
+            (MwTraceFlush != 0 && (Seconds % 30) == 0)) {
+            ULONG64 t0 = MwTick();
             (void)ZwFlushKey(key);
+            MwHxSince(MW_HX_REG, 0, t0, 0, 2);
+        }
         ZwClose(key);
     }
 

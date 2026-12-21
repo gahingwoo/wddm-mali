@@ -793,6 +793,7 @@ int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *ow
     e->ctx = ctx;
     e->sig = sig;
     e->ncmds = n;
+    e->finished = 0;
     if (n)
         memcpy(e->cmds, cmds, (usize)n * sizeof(*cmds));
     /* Submitted again after a preemption: its jobs are in the lane's ring
@@ -865,6 +866,14 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     }
     w->cs_faults_seen = w->d->cs_faults;
     w->mmu_faults_seen = w->d->mmu_faults;
+    for (l = 0; w->finished && l < w->count; l++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + l) % CSF_WDDM_DEPTH];
+
+        if (!e->finished && sub_done(w, e)) {
+            e->finished = 1;
+            w->finished(e->fence, e->lane);
+        }
+    }
     while (w->count) {
         const struct csf_wddm_sub *e = &w->q[w->head];
 

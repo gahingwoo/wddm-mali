@@ -16,6 +16,7 @@
 #include "../common/maligpu.h"
 #include "maliwddm_abi.h"
 #include "csfgpu.h"
+#include "hitch.h"
 #include "rotate.h"
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
@@ -485,6 +486,7 @@ typedef struct _MW_DEVICE {
     /* Made by dwm.exe: on a CSF Mali with G610Csg 1 or 2 its contexts'
      * work goes to the high-priority group (csfgpu.h, docs/G610-M4.md). */
     BOOLEAN HighPriority;
+    ULONG Pid;                  /* the process that made it, for the hitch recorder */
     /* The video decoder's session for this device (vdecproxy.c), opened at
      * its first MW_ESCAPE_VDEC_CALL; under the adapter's VdecSessGate.
      * Vdec981: the RK3588 AV1 decoder's (VDEC_KMD_VERSION_VPU981). */

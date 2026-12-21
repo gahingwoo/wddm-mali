@@ -2973,6 +2973,7 @@ NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Ar
     MW_ALLOCATION *p = (MW_ALLOCATION *)Arg->hAllocation;
     LONG seq;
 
+    MwHx(MW_HX_FLIP, 0, Arg->VidPnSourceId, Arg->PrimaryAddress.QuadPart);
     s->ScanAddr = Arg->PrimaryAddress;
     s->ScanAlloc = p;
     s->Flips++;

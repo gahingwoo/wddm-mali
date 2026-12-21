@@ -154,6 +154,7 @@ void MwLogEnd(MW_ADAPTER *A, LONG Token, BOOLEAN Flush)
 {
     BOOLEAN dirty;
     HANDLE key;
+    ULONG64 t0;
 
     if (Token < 0)
         return;
@@ -163,13 +164,16 @@ void MwLogEnd(MW_ADAPTER *A, LONG Token, BOOLEAN Flush)
         return;
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
         return;
+    t0 = MwTick();
     (void)ZwFlushKey(key);
+    MwHxSince(MW_HX_REG, MW_HX_PID(), t0, 0, 1);
     ZwClose(key);
 }
 
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
 {
     LONG batch;
+    ULONG64 t0;
     HANDLE key, sub;
     UNICODE_STRING name, subName = RTL_CONSTANT_STRING(L"maliwddm");
     OBJECT_ATTRIBUTES oa;
@@ -190,12 +194,15 @@ void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
          * and the last value before one is the one that matters. In a
          * batch: once, at its end (MwLogEnd). */
         batch = LogBatchFind();
+        t0 = MwTick();
         if (batch >= 0)
             LogBatch[batch].Dirty = TRUE;
         else
             (void)ZwFlushKey(sub);
         /* In probe mode, again under Probe<version> (probe.c). */
         MwProbeMirror(sub, &name, Value, batch < 0);
+        if (batch < 0)
+            MwHxSince(MW_HX_REG, MW_HX_PID(), t0, 0, 0);
         ZwClose(sub);
     }
     ZwClose(key);
@@ -1402,6 +1409,12 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
     MwTraceFlush = MwSetting(a, L"TraceFlush", 1);
     TraceClearStale(a);
+    /* HitchMs (default 0, off): the hitch recorder's threshold (hitch.h). */
+    {
+        ULONG ms = MwSetting(a, L"HitchMs", 0);
+        if (ms != 0)
+            MwLog(a, L"HitchRecorder", (ULONG)MwHitchSet(ms));
+    }
     MwCommandSettings(a);
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
@@ -1634,6 +1647,7 @@ static VOID APIENTRY MwResetDevice(IN_CONST_PVOID Context)
 static VOID APIENTRY MwUnload(VOID)
 {
     MwPcwExit();
+    MwHitchFree();
     MwBcClose();
 }
 
@@ -2567,6 +2581,10 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_PERF_DATA))
             return STATUS_INVALID_PARAMETER;
         return EscapePerf(a, (MW_ESCAPE_PERF_DATA *)Esc->pPrivateDriverData);
+    case MW_ESCAPE_HITCH:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_HITCH_DATA))
+            return STATUS_INVALID_PARAMETER;
+        return MwHitchEscape((MW_ESCAPE_HITCH_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_UMD:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_UMD_DATA))
             return STATUS_INVALID_PARAMETER;
@@ -2786,6 +2804,7 @@ static NTSTATUS APIENTRY MwSetPointerShape(IN_CONST_HANDLE hAdapter, const DXGKA
         MwEnter(a_, L"Enter_" MW_W(#Name));                                    \
         st_ = Mw##Name Args;                                                   \
         MwProfEnd(&a_->Prof[Slot], t0_);                                       \
+        MwHitchDdi(Slot, t0_);                                                 \
         return MwDdiExit(&S_##Name, MwRet(a_, L"Fail_" MW_W(#Name), st_));     \
     }
 #define TRACE_ADAPTER_P(Name, Proto, Args, Slot) TRACE_PROF(Name, Proto, Args, (MW_ADAPTER *)hAdapter, Slot)

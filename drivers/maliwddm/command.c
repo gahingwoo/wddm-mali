@@ -177,6 +177,7 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
      * dxgkrnl (WDDM 2.0) tells the KMD no context priority; the process
      * that makes the device is the caller (CreateDevice runs in it). */
     dev->HighPriority = IsDwm();
+    dev->Pid = MW_HX_PID();
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -1030,6 +1031,7 @@ static void NotifyCompleted(MW_ADAPTER *A, ULONG Fence)
     n.DmaCompleted.NodeOrdinal = 0;
     n.DmaCompleted.EngineOrdinal = 0;
     MwRing(MW_RING_DMA_DONE, 0, Fence);
+    MwHitchDone(Fence);
     A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
     A->LastNotifiedFence = Fence;
     A->LastNotifiedNode = 0;
@@ -1086,6 +1088,8 @@ static void FinishPreempt(MW_ADAPTER *A)
     n.DmaPreempted.EngineOrdinal = 0;
     MwRing(MW_RING_PREEMPTED, 0, A->PreemptFence);
     A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+    MwHx(MW_HX_PREEMPTED, 0, A->PreemptFence, A->LastCompletedFence);
+    MwHitchForget();
     A->PreemptAnswered++;
     A->PreemptPending = FALSE;
     MwTickAdd(&A->PreemptTicks, &A->PreemptMaxTicks, A->PreemptTick);
@@ -1141,6 +1145,7 @@ static void Kick(MW_ADAPTER *A)
         A->Running = TRUE;
         A->JobStart = KeQueryInterruptTime();
         A->JobStartTick = MwTick();
+        MwHx(MW_HX_START, 0, s->FenceId, 0);
         /* A bubble: this chain could have started when the last one ended. */
         if (A->LastJobEndTick != 0 && s->SubmitTick != 0 && s->SubmitTick <= A->LastJobEndTick)
             Sample(A, A->JobStartTick - A->LastJobEndTick, &A->GapCount, &A->GapTicks, &A->GapMaxTicks,
@@ -1281,6 +1286,14 @@ typedef struct {
     NTSTATUS Status;
 } MW_SYNC;
 
+static void HitchSubmitted(const MW_SUBMISSION *S, BOOLEAN Done)
+{
+    const MW_DEVICE *d = S->Ctx != NULL ? S->Ctx->Device : NULL;
+
+    MwHitchSubmitted(S->FenceId, S->Info, d != NULL ? d->Pid : 0, (BOOLEAN)(d != NULL && d->HighPriority),
+                     Done, S->SubmitTick);
+}
+
 static BOOLEAN SyncSubmit(PVOID Context)
 {
     MW_SYNC *s = (MW_SYNC *)Context;
@@ -1328,6 +1341,7 @@ static BOOLEAN SyncSubmit(PVOID Context)
         r->SubmitTick = a->LastSubmitTick;
         r->DoneTick = 0;
     }
+    HitchSubmitted(s->New, FALSE);
     Kick(a);
     if (a->NeedDpc) {
         a->NeedDpc = FALSE;
@@ -1572,6 +1586,14 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
      * there can be. */
     if (a->LastVsyncTick != 0)
         MwTickAdd(&a->VsyncTicks, &a->VsyncGapMaxTicks, a->LastVsyncTick);
+    if (MwHitchOn != NULL) {
+        ULONG64 now = MwTick(), last = a->LastVsyncTick;
+
+        MwHx(MW_HX_VSYNC, 0, last != 0 ? MwHxUs(now - last, a->PerfHz) : 0, (ULONG)a->FlipSeq);
+        if (last != 0)
+            MwHitchWait(MW_HITCH_VSYNC, 0, last, now);
+        MwHitchService();
+    }
     a->LastVsyncTick = MwTick();
     p = a->ScanAlloc;
     /* Compare flips, not allocations. On the TaishanPi 3M the compositor
@@ -1615,6 +1637,7 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
             a->ReportedSeq = shown;
             if (ft != 0) {
                 MwTickAdd(&a->FlipShowTicks, &a->FlipShowMaxTicks, ft);
+                MwHitchWait(MW_HITCH_FLIP, 0, ft, MwTick());
                 a->FlipShows++;
             }
         }
@@ -1888,6 +1911,7 @@ static BOOLEAN SyncCsfSubmitted(PVOID Context)
     r->Info = s->New->Info;
     r->SubmitTick = a->LastSubmitTick;
     r->DoneTick = 0;
+    HitchSubmitted(s->New, (BOOLEAN)(a->Node0Notifies != 0 && !FenceBefore(a->LastCompletedFence, s->New->FenceId)));
     return TRUE;
 }
 
@@ -2100,6 +2124,7 @@ static BOOLEAN SyncPreempt(PVOID Context)
     MW_ADAPTER *a = p->A;
 
     a->PreemptRequests++;
+    MwHx(MW_HX_PREEMPT, 0, p->Fence, 0);
     if (a->PreemptPending)
         a->PreemptOverlap++;            /* answered once, with the newer fence */
     else
@@ -2124,6 +2149,7 @@ static BOOLEAN SyncCsfPreempt(PVOID Context)
     MW_ADAPTER *a = p->A;
 
     a->PreemptRequests++;
+    MwHx(MW_HX_PREEMPT, 0, p->Fence, 0);
     if (a->PreemptPending)
         a->PreemptOverlap++;
     else
@@ -2323,6 +2349,7 @@ static BOOLEAN SyncReset(PVOID Context)
      * point saved in a context refers to GPU state the reset discards. */
     a->PreemptPending = FALSE;
     a->StopAsked = FALSE;
+    MwHitchForget();
     a->ResetGen++;
     if (a->Gpu.Regs != NULL) {
         a->Gpu.Resets++;
@@ -2342,6 +2369,7 @@ static BOOLEAN SyncCsfReset(PVOID Context)
     TdrSnap(a);
     a->NeedDpc = FALSE;
     a->PreemptPending = FALSE;
+    MwHitchForget();
     a->ResetGen++;
     return TRUE;
 }
@@ -2542,6 +2570,8 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
 
+    ULONG64 t0 = MwTick();
+
     if (Type != DXGK_INTERRUPT_CRTC_VSYNC)
         return STATUS_SUCCESS;
     if (a->Hdmi.Switch)
@@ -2563,6 +2593,7 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
      * needs the vsync back (the period was even written, and the hive
      * flushed, before the timer was armed). */
     MwVsyncLogQueue(a);
+    MwHxSince(MW_HX_VSYNCCTL, MW_HX_PID(), t0, 0, Enable ? 1 : 0);
     return STATUS_SUCCESS;
 }
 
