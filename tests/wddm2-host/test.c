@@ -487,6 +487,12 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    /* dxgkrnl's DriverVer/file version check (Mw2FileVersionChecked). */
+    CHECK(!Mw2FileVersionChecked(0x4002u), "1.3 is not checked");
+    CHECK(!Mw2FileVersionChecked(0x5023u), "2.0's 0x5023 is not checked (why 2.0 starts)");
+    CHECK(Mw2FileVersionChecked(0x6003u), "2.1 is checked");
+    CHECK(Mw2FileVersionChecked(0x9006u), "2.4's 0x9006 is checked (the 4M's refused probe)");
+    CHECK(Mw2FileVersionChecked(0xB004u), "3.x is checked");
     /* The RK3588's own default (Mw2DefaultFor): elsewhere the common one;
      * on the RK3588 a version this driver knows, 2.0 until the 2.4 probe
      * confirmed on a 4M. */

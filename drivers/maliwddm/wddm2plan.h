@@ -430,6 +430,24 @@ static __inline unsigned Mw2NeedsPowerDdis(unsigned DdiInterface)
     return DdiInterface >= MW2_DDI_WDDM2_0_M2_2_1;
 }
 
+/* ---- the file version: DriverVer's, from 2.1 on ----
+ * dxgkrnl 10.0.28000.3779 (amd64, public symbols), at AddDevice, before
+ * the miniport is asked for any interface (DpiFdoInitializeFdo): from
+ * interface 0x6000 on, for a full (not compute-only) adapter, it reads the
+ * .sys file's VS_FIXEDFILEINFO (DxgkpGetFileVersion; a .sys without a
+ * version resource reads as 0) and compares FileVersionMS/LS with the
+ * four numbers of the INF's DriverVer. A difference fails the add with
+ * STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182, CM_PROB_FAILED_ADD), after
+ * a 0x193 live dump. 2.0's 0x5023 is below it, which is why 2.0 started
+ * and the 2.4 probe never reached StartDevice on the TaishanPi 4M
+ * (2026-12-22). maliwddm.vcxproj stamps both from one MwVersion. */
+#define MW2_DDI_FILE_VERSION_CHECKED  0x6000u
+
+static __inline unsigned Mw2FileVersionChecked(unsigned DdiInterface)
+{
+    return DdiInterface >= MW2_DDI_FILE_VERSION_CHECKED;
+}
+
 /* ---- path-independent rotation: the Offset bits of a path ----
  * From interface 0x4003 (DXGKDDI_INTERFACE_VERSION_WDDM1_3_PATH_INDEPENDENT_
  * ROTATION) on, a present path's RotationSupport also carries Offset0..270,

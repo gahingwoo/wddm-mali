@@ -67,7 +67,16 @@ the one memory segment is an aperture segment.
 `WddmProbe` 0x2400 (interface 0x9006) uses the same arming and one-shot
 fallback as 2.0 ([WDDM2.md](WDDM2.md) 16.13 and 16.14). It adds only what
 dxgkrnl asks at 2.4: queries 26 and 27 at start, and the performance data
-through `D3DKMTQueryStatistics`. Task Manager does not need it.
+through `D3DKMTQueryStatistics`. Task Manager on 22621 does not need
+it; on 26100 and later it does (QAI 26, below).
+
+From interface 0x6000 (2.1) on, dxgkrnl checks at AddDevice that the
+.sys file version equals the INF's DriverVer, and fails the add with
+0xC0000182 (Code 31, StartDevice never called) when they differ. Until
+2026-12-22 maliwddm.sys had no version resource, which reads as 0.0.0.0:
+the first 2.4 probe on the TaishanPi 4M was refused this way. The build
+now stamps both from one value (`MwVersion`, maliwddm.vcxproj), and the
+package job fails if they differ.
 
 What dxgkrnl checks differently at 2.4 and the driver already handles:
 `DXGK_NODEMETADATA.Flags` reserved bits must be clear (the driver zeroes

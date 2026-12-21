@@ -415,6 +415,12 @@ jobs:
           $drv = 'pkg\maliwddm'
           New-Item -ItemType Directory -Force -Path $drv | Out-Null
           Copy-Item kmd\maliwddm\maliwddm.inf, kmd\maliwddm\maliwddm.sys, kmd\maliwddm\maliwddm.man $drv
+          # dxgkrnl fails AddDevice (0xC0000182) at WDDM 2.1 and up when the .sys
+          # file version is not DriverVer's (maliwddm.vcxproj MwVersion).
+          $dv = (Select-String -Path "$drv\maliwddm.inf" -Pattern '^DriverVer\s*=\s*[^,]*,\s*([0-9.]+)').Matches[0].Groups[1].Value
+          $fv = (Get-Item "$drv\maliwddm.sys").VersionInfo.FileVersionRaw.ToString()
+          Write-Host "maliwddm.sys file version $fv, DriverVer $dv"
+          if ($fv -ne $dv) { throw "maliwddm.sys file version $fv is not DriverVer $dv" }
           # The null driver for the display controller; a catalog of its own.
           Copy-Item drivers\maliwddm\malivop.inf $drv
           # The INF copies this to System32\maliumd.dll (see the INF for why

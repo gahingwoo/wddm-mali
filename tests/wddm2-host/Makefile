@@ -35,6 +35,9 @@ lint:
 	@grep -q 'in.FellBackBuild = ParamRead(L"WddmProbeFellBackBuild"' $(SRC)/version.c || { echo "FAIL: the sticky fallback is not read"; exit 1; }
 	@grep -q 'Mw2JournalMax(in.Want' $(SRC)/version.c || { echo "FAIL: the journal is not capped by Mw2JournalMax"; exit 1; }
 	@grep -q 'define MW_BC_SLOTS         MW2_JOURNAL_BOOTS' $(SRC)/probe.c || { echo "FAIL: journal boots not MW2_JOURNAL_BOOTS"; exit 1; }
+	@grep -q '<TimeStamp>$$(MwVersion)</TimeStamp>' $(SRC)/maliwddm.vcxproj || { echo "FAIL: DriverVer is not MwVersion"; exit 1; }
+	@grep -q 'MW_VER1=$$(MwVer1);MW_VER2=$$(MwVer2);MW_VER3=$$(MwVer3);MW_VER4=$$(MwVer4)' $(SRC)/maliwddm.vcxproj || { echo "FAIL: the rc does not get MwVersion"; exit 1; }
+	@grep -q '^FILEVERSION     MW_VER1, MW_VER2, MW_VER3, MW_VER4' $(SRC)/maliwddm.rc || { echo "FAIL: no file version of MwVersion in maliwddm.rc"; exit 1; }
 	@echo "lint: ok"
 
 run: wddm2-host lint

@@ -315,13 +315,15 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     MwBc("plan: nodes %u, paging node %u (engine %u), VPR paging node %u, GpuMmu %u, VA %u, "
          "TDR %u, segment aperture %u cpuvisible %u apptarget %u nonlocal %u local %u (flags 0x%x), "
          "CalibrateGpuClock+SetStablePowerState %u (interface needs them: %u), "
-         "rotation Offset0 %u (path-independent rotation: %u), AcquireHandleData %u",
+         "rotation Offset0 %u (path-independent rotation: %u), AcquireHandleData %u, "
+         "file version checked against DriverVer %u",
          MwPlan.Nodes, MwPlan.PagingNode, MwPlan.Engine[MwPlan.PagingNode], MwPlan.VprPagingNode,
          MwPlan.GpuMmu, MwPlan.VirtualAddressing, MwPlan.PerEngineTdr, MwPlan.SegAperture,
          MwPlan.SegCpuVisible, MwPlan.SegApplicationTarget, MwPlan.SegNonLocalBudget,
          MwPlan.SegLocalBudget, Mw2SegmentFlags(&MwPlan),
          MwPlan.PowerDdis, Mw2NeedsPowerDdis(MwDdiInterface),
-         MwPlan.RotationOffset0, Mw2PathIndependentRotation(MwDdiInterface), MwPlan.AcquireHandleData);
+         MwPlan.RotationOffset0, Mw2PathIndependentRotation(MwDdiInterface), MwPlan.AcquireHandleData,
+         Mw2FileVersionChecked(MwDdiInterface));
 }
 
 /* From MwRender. Counting only: the confirm is the watchdog's (below),
