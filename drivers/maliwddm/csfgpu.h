@@ -24,6 +24,9 @@ typedef struct _MW_CSF_HOOKS {
     void *Owner;
     /* A value for the device's registry trace. */
     void (*Log)(void *Owner, PCWSTR Name, ULONG Value);
+    /* Around many Log calls of one thread: one hive flush for all. */
+    LONG (*LogBegin)(void);
+    void (*LogEnd)(void *Owner, LONG Token);
     /* Every submission up to Fence is done (in order). */
     void (*Completed)(void *Owner, ULONG Fence);
     /* Nothing is left on the GPU: a preemption request may be answered. */

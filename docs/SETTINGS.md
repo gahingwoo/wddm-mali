@@ -42,7 +42,7 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
 | `UmdCopyBatch` | 1 | A GPU copy becomes a draw in the open batch, with no flush. |
 
-The last four reach running processes within about a second.
+The last four reach running processes within about two seconds.
 
 ### Video decode
 
@@ -112,6 +112,7 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `TimeSlice` | 0 | Time slice in ms with soft-stop preemption, at most 1000. 0: preempt only between DMA buffers. |
 | `PollMs` | 1 | Job status poll period while work is in flight, 1 to 50. |
 | `VsyncTimer` | 1 | The emulated vsync keeps the mode's own refresh period on a high-resolution timer. 0: a 16 ms timer, as before 2026-11-28. |
+| `TraceFlush` | 1 | How the driver's periodic trace values reach the disk. 0: Windows writes them out when it does. 1: one flush for each batch. 2: one flush for every value and one a second, as before 2026-12-22; only to compare, it makes the disk and the registry busy ([PERF.md](PERF.md#hitches)). |
 | `PreemptAnswer` | 1 | 0: ignore node-0 preemption requests at `TimeSlice` 0. For A/B tests only; it causes TDRs. |
 
 ### Mali-G610 (RK3588, `ACPI\RKCP7410`)

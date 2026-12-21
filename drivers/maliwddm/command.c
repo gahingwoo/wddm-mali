@@ -1691,7 +1691,7 @@ static BOOLEAN VsyncExArm(MW_ADAPTER *A)
     A->VsyncN = 0;
     InterlockedExchange64(&A->VsyncArmed, p);
     InterlockedIncrement(&A->VsyncRearms);
-    MwLog(A, L"VsyncPeriod100ns", (ULONG)p);
+    A->VsyncPeriod = p;         /* traced by the work item (MwVsyncLogQueue) */
     VsyncExNext(A);
     return TRUE;
 }
@@ -1995,6 +1995,11 @@ static void CsfIdle(void *Owner)
         (void)Synchronize(a, SyncCsfIdle, a);
 }
 
+static void CsfLogEnd(void *Owner, LONG Token)
+{
+    MwLogEnd((MW_ADAPTER *)Owner, Token, TRUE);
+}
+
 void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
 {
     RtlZeroMemory(H, sizeof(*H));
@@ -2004,6 +2009,8 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->Idle = CsfIdle;
     H->Preempted = CsfPreempted;
     H->Publish = MwPtPublishHook;
+    H->LogBegin = MwLogBegin;
+    H->LogEnd = CsfLogEnd;
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
@@ -2547,7 +2554,10 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
         KeCancelTimer(&a->VsyncTimer);
         VsyncExCancel(a);
     }
-    MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
+    /* Not written here: dxgkrnl waits for this DDI, and with it whoever
+     * needs the vsync back (the period was even written, and the hive
+     * flushed, before the timer was armed). */
+    MwVsyncLogQueue(a);
     return STATUS_SUCCESS;
 }
 

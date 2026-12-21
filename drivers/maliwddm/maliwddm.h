@@ -760,6 +760,7 @@ struct _MW_ADAPTER {
     volatile LONG VsyncInCb;    /* ExTimer callbacks running, for the stop */
     volatile LONG VsyncRearms;
     LONGLONG VsyncBase, VsyncN; /* interrupt time of tick 0, ticks since */
+    LONGLONG VsyncPeriod;       /* the period last armed, for the trace */
     ULONG VsyncLate;            /* ticks found already due, skipped */
     PHYSICAL_ADDRESS ScanAddr;
     struct _MW_ALLOCATION *volatile ScanAlloc;
@@ -903,6 +904,11 @@ struct _MW_ADAPTER {
     ULONG64 RestoreHoldMs;
     PIO_WORKITEM ClkLogItem;
     volatile LONG ClkLogQueued;
+    volatile LONG DeferWhy;     /* what the work item is to do (adapter.c, DWORK_*) */
+    volatile LONG UmdFlagsNow;  /* the UMD's switches as last read, 0 not yet */
+    ULONG64 UmdFlagsAt;
+    PCWSTR LastFailName;        /* the last DDI failure traced (MwRet) */
+    NTSTATUS LastFailStatus;
     /* dxgkrnl's performance queries, QAI 24 to 27 (adapter.c,
      * perfdata_calc.h): PerfData the setting (default 1, read at start),
      * PerfSeen one bit per type answered once (24 and 25 are journaled and
@@ -1131,6 +1137,10 @@ static __inline void MwTickAdd(ULONG64 *Sum, ULONG64 *Max, ULONG64 Since)
 
 /* ---- trace: Seen_<ddi>, Fail_<ddi> in the device's registry key ---- */
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value);
+/* Values between the two are flushed to disk once, not one by one. */
+extern ULONG MwTraceFlush;     /* the setting TraceFlush (adapter.c) */
+LONG MwLogBegin(void);
+void MwLogEnd(MW_ADAPTER *A, LONG Token, BOOLEAN Flush);
 void MwLogHook(void *Owner, PCWSTR Name, ULONG Value);
 void MwPtPublish(MW_ADAPTER *A);
 void MwVopPeek(MW_ADAPTER *A);
@@ -1229,6 +1239,7 @@ void MwGpuClkFallback(MW_ADAPTER *A);
 void MwGpuClkBetweenChains(MW_ADAPTER *A);
 void MwGpuClkResetFault(MW_ADAPTER *A);
 void MwTdrLogQueue(MW_ADAPTER *A);
+void MwVsyncLogQueue(MW_ADAPTER *A);
 #define MW_CLK_PENDING 0x80000000u
 extern PDRIVER_OBJECT MwDriverObject;
 void MwSetSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Value);

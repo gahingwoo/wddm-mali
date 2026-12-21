@@ -883,6 +883,7 @@ static VOID Tracer(PVOID Ctx)
     for (;;) {
         LARGE_INTEGER to;
         BOOLEAN stop = c->StopTracer != 0;
+        LONG batch = c->Hooks.LogBegin != NULL ? c->Hooks.LogBegin() : -1;
 
         for (;;) {
             MW_TRACE_ENT e = {0};
@@ -907,6 +908,8 @@ static VOID Tracer(PVOID Ctx)
             PublishNow(c);
         if (InterlockedExchange(&c->WantOwnerPublish, 0) && c->Hooks.Publish != NULL)
             c->Hooks.Publish(c->Hooks.Owner);
+        if (c->Hooks.LogEnd != NULL)
+            c->Hooks.LogEnd(c->Hooks.Owner, batch);
         if (stop)
             break;
         to.QuadPart = -10LL * 1000 * 1000;      /* 1 s */
