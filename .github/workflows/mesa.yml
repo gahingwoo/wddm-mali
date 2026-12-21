@@ -20,6 +20,7 @@ on:
       - 'tools/windows/fl11test.cpp'
       - 'tools/windows/minprectest.cpp'
       - 'tools/windows/indirecttest.cpp'
+      - 'tools/windows/cstest.cpp'
       - 'tools/windows/vdectest/**'
       - 'video/**'
       - 'drivers/malicsf/**'
@@ -133,6 +134,26 @@ jobs:
         with:
           name: mesa-d3d10umd-softpipe-arm64
           path: out/
+
+  sm5-host:
+    # mesa-patches/0120 and 0123: shader model 5 compute shaders as tokens,
+    # through the frontend's translator and Mesa's TGSI interpreter, no D3D
+    # runtime. cstest in the panfrost job is the end-to-end test.
+    name: Compute shaders through the translator (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Mesa source
+        run: |
+          git clone --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
+          for p in repo/mesa-patches/*.patch; do git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-mako python3-yaml
+      - name: sm5-host
+        run: |
+          make -C repo/tests/sm5-host header
+          make -C repo/tests/sm5-host run MESA="$PWD/mesa"
 
   libpan-spirv:
     # Panfrost precompiles a few OpenCL C kernels (libpan). mesa_clc needs
@@ -834,7 +855,12 @@ jobs:
           $r['fl11'] = Run-Ind 'fl11' 'msedge.exe' "`"$dll`" --type=gpu-process"
           $env:D3D10UMD_INDIRECT_CPU = '1'
           $r['fl11cpu'] = Run-Ind 'fl11cpu' 'msedge.exe' "`"$dll`" --type=gpu-process"
-          Remove-Item Env:D3D10UMD_INDIRECT_CPU, Env:D3D10UMD_UMDFL11
+          Remove-Item Env:D3D10UMD_INDIRECT_CPU
+          # With UmdCompute (0124) a compute shader writes the arguments,
+          # and DispatchIndirect runs its groups.
+          $env:D3D10UMD_UMDCOMPUTE = '1'
+          $r['fl11cs'] = Run-Ind 'fl11cs' 'msedge.exe' "`"$dll`" --type=gpu-process"
+          Remove-Item Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDFL11
           # UmdVideo's D3D11.1 device at 10_1, and the D3D10.1 DDI.
           $env:D3D10UMD_UMDVIDEO = '1'
           $r['video'] = Run-Ind 'video' 'mpv.exe' "`"$dll`""
@@ -866,6 +892,9 @@ jobs:
             if ($u[$k] -notmatch 'DrawInstancedIndirect: arguments at offset') { throw "indirecttest ${k}: the UMD's DrawInstancedIndirect was not reached" }
             if ($u[$k] -notmatch 'DrawIndexedInstancedIndirect: arguments at offset') { throw "indirecttest ${k}: the UMD's DrawIndexedInstancedIndirect was not reached" }
           }
+          foreach ($k in 'PASS DrawInstancedIndirect, compute shader', 'PASS DispatchIndirect') {
+            if ($r['fl11cs'] -ne 0 -or $t['fl11cs'] -notmatch $k) { throw "indirecttest fl11cs: no '$k' ($($r['fl11cs']))" }
+          }
           if ($u['fl11cpu'] -notmatch 'arguments at offset \d+ of a \d+-byte buffer \(read here\)') { throw 'D3D10UMD_INDIRECT_CPU was not taken' }
           foreach ($k in 'video', 'd3d10') {
             if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "indirecttest ${k}: expected 10_1 refusing the arguments buffer, exit 3 ($($r[$k]))" }
@@ -880,6 +909,83 @@ jobs:
             ind/indirecttest.exe
             ind-*.txt
             ind-*.err
+
+      - name: Compute shaders through the D3D11.1 interface (cstest, UmdCompute)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          # 0124: UmdCompute (D3D10UMD_UMDCOMPUTE stands in for it without a
+          # KMD) gives cstest.exe feature level 11_0 and compute shaders.
+          # Each case runs on WARP and on the driver, the memory compared:
+          # softpipe runs the TGSI; Panfrost on the emulated G52 and G610
+          # has to get every shader through tgsi_to_nir and the Bifrost and
+          # Valhall compilers and submit it, and nothing runs it.
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          cl /nologo /W3 /O2 /EHsc /MT tools\windows\cstest.cpp /Fe:out\cstest.exe
+          if ($LASTEXITCODE) { throw 'cstest build failed' }
+          New-Item -ItemType Directory -Force cst | Out-Null
+          Copy-Item out\cstest.exe cst\cstest.exe
+          Copy-Item out\cstest.exe cst\notcstest.exe
+          Copy-Item out\cstest.exe cst\msedge.exe
+          function Run-Cs($tag, $exe, $argl) {
+            if (Test-Path C:\mali\log) { Remove-Item -Recurse -Force C:\mali\log }
+            New-Item -ItemType Directory -Force C:\mali\log | Out-Null
+            $p = Start-Process -FilePath (Resolve-Path cst\$exe).Path -ArgumentList $argl -NoNewWindow -PassThru `
+                   -RedirectStandardOutput "cs-$tag.txt" -RedirectStandardError "cs-$tag.err"
+            if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
+            Write-Host "===== ${tag}: $exe $argl -> exit $c"
+            Get-Content "cs-$tag.txt", "cs-$tag.err" -ErrorAction SilentlyContinue | Select-String -NotMatch 'ioctl|  ->|malikm-fake' | Select-Object -Last 90 | Out-Host
+            Get-ChildItem C:\mali\log -File -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName } | Set-Content "cs-$tag-umd.txt"
+            Get-Content "cs-$tag-umd.txt" -ErrorAction SilentlyContinue | Select-String -CaseSensitive 'compute|refused|ddi-error|not carried out|XXX [a-z]' | Select-Object -First 40 | ForEach-Object { "  umd: $($_.Line)" } | Out-Host
+            return $c
+          }
+          $r = @{}
+          $env:GALLIUM_DRIVER = 'softpipe'
+          $env:D3D10UMD_UMDDDI = '101'
+          $env:D3D10UMD_KMT_WDDM = '1300'
+          $r['warp'] = Run-Cs 'warp' 'cstest.exe' 'warp'
+          # Off: 10_1 and nothing else, for this program too.
+          $r['off'] = Run-Cs 'off' 'cstest.exe' "`"$dll`""
+          # Chromium's GPU process at 11_0 without UmdCompute: no compute.
+          $env:D3D10UMD_UMDFL11 = '1'
+          $r['fl11off'] = Run-Cs 'fl11off' 'msedge.exe' "`"$dll`" off --type=gpu-process"
+          Remove-Item Env:D3D10UMD_UMDFL11
+          $env:D3D10UMD_UMDCOMPUTE = '1'
+          # On: no other program is given 11_0 for it.
+          $r['other'] = Run-Cs 'other' 'notcstest.exe' "`"$dll`""
+          $r['softpipe'] = Run-Cs 'softpipe' 'cstest.exe' "`"$dll`""
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          $r['g52'] = Run-Cs 'g52' 'cstest.exe' "`"$dll`" nocheck"
+          $env:MALIKM_FAKE_GPU = 'g610'
+          $r['g610'] = Run-Cs 'g610' 'cstest.exe' "`"$dll`" nocheck"
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
+          Remove-Item -Recurse -Force C:\mali\log
+
+          $t = @{}
+          foreach ($k in $r.Keys) { $t[$k] = (Get-Content "cs-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }
+          if ($r['warp'] -ne 0) { throw "cstest on WARP against WARP failed ($($r['warp'])): the test is wrong" }
+          foreach ($k in 'off', 'other') {
+            if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "cstest ${k}: expected 10_1 and no compute shaders, exit 3 ($($r[$k]))" }
+          }
+          if ($r['fl11off'] -ne 0 -or $t['fl11off'] -notmatch 'feature level 11_0') { throw "cstest fl11off: expected 11_0 without compute shaders ($($r['fl11off']))" }
+          foreach ($k in 'softpipe', 'g52', 'g610') {
+            if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done, 0 failed') { throw "cstest ${k} failed ($($r[$k]))" }
+            if ($t[$k] -notmatch 'feature level 11_0') { throw "cstest ${k}: not at 11_0" }
+          }
+          foreach ($k in 'g52', 'g610') {
+            $e = (Get-Content "cs-$k.err", "cs-$k.txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($e -notmatch 'malikm-fake: submit') { throw "cstest ${k}: nothing was submitted" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cstest-arm64
+          path: |
+            out/cstest.exe
+            cs-*.txt
+            cs-*.err
 
       - name: The runtime's view of the multisample answers (d3dprobe, MALIKM_FAKE)
         timeout-minutes: 10

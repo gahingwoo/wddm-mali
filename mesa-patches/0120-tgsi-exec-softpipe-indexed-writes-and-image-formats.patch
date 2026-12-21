@@ -1,0 +1,109 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] tgsi-exec, softpipe: indexed writes and image formats as Direct3D has them
+
+For the compute shaders of the d3d10umd frontend (0123, 0124), which run
+on softpipe on the CI runner and where no Mali is found:
+
+- An indexed write to a temporary (x0[r0.x] = ...) took the first
+  invocation's index for all four of a quad. Each now writes at its own.
+- The size of a texture's level (resinfo) was the first invocation's
+  level's for all four, too.
+- A store to an image names no format in TGSI made from Direct3D, whose
+  shaders do not know it. softpipe then took the resource's, which is R8
+  for a buffer and one member of the family for a typeless texture; it
+  takes the view's now.
+- A texture of one slice, and a cube, can be viewed as an array.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/tgsi/tgsi_exec.c b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+index 8bcf9c5..78d6755 100644
+--- a/src/gallium/auxiliary/tgsi/tgsi_exec.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+@@ -1768,6 +1768,28 @@ store_dest(struct tgsi_exec_machine *mach,
+    const unsigned execmask = mach->ExecMask;
+    int i;
+ 
++   /* An indexed temporary: each invocation of the quad has its own index
++    * (store_dest_dstret takes the first one's for all). */
++   if (reg->Register.Indirect && reg->Register.File == TGSI_FILE_TEMPORARY) {
++      union tgsi_exec_channel index, indir;
++
++      for (i = 0; i < TGSI_QUAD_SIZE; i++)
++         index.i[i] = reg->Indirect.Index;
++      fetch_src_file_channel(mach, reg->Indirect.File, reg->Indirect.Swizzle, &index, &ZeroVec,
++                             &indir);
++      for (i = 0; i < TGSI_QUAD_SIZE; i++) {
++         int t = reg->Register.Index + indir.i[i];
++         if (!(execmask & (1 << i)) || t < 0 || t >= TGSI_EXEC_NUM_TEMPS)
++            continue;
++         dst = &mach->Temps[t].xyzw[chan_index];
++         if (inst->Instruction.Saturate)
++            dst->f[i] = fminf(fmaxf(chan->f[i], 0.0f), 1.0f);
++         else
++            dst->i[i] = chan->i[i];
++      }
++      return;
++   }
++
+    dst = store_dest_dstret(mach, chan, reg, chan_index);
+    if (!dst)
+       return;
+@@ -2434,10 +2456,10 @@ exec_txq(struct tgsi_exec_machine *mach,
+ 
+    fetch_source(mach, &src, &inst->Src[0], TGSI_CHAN_X, TGSI_EXEC_DATA_INT);
+ 
+-   /* XXX: This interface can't return per-pixel values */
+-   mach->Sampler->get_dims(mach->Sampler, unit, src.i[0], result);
+-
++   /* The interface takes one level: asked again where one differs. */
+    for (i = 0; i < TGSI_QUAD_SIZE; i++) {
++      if (i == 0 || src.i[i] != src.i[i - 1])
++         mach->Sampler->get_dims(mach->Sampler, unit, src.i[i], result);
+       for (j = 0; j < 4; j++) {
+          r[j].i[i] = result[j];
+       }
+diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softpipe/sp_image.c
+index fb97e66..1ec95ad 100644
+--- a/src/gallium/drivers/softpipe/sp_image.c
++++ b/src/gallium/drivers/softpipe/sp_image.c
+@@ -104,7 +104,9 @@ has_compat_target(unsigned pipe_target, unsigned tgsi_target)
+          return true;
+       break;
+    case PIPE_TEXTURE_2D:
+-      if (tgsi_target == TGSI_TEXTURE_2D)
++      /* Direct3D views a texture of one slice as an array too. */
++      if (tgsi_target == TGSI_TEXTURE_2D ||
++          tgsi_target == TGSI_TEXTURE_2D_ARRAY)
+          return true;
+       break;
+    case PIPE_TEXTURE_RECT:
+@@ -118,6 +120,7 @@ has_compat_target(unsigned pipe_target, unsigned tgsi_target)
+       break;
+    case PIPE_TEXTURE_CUBE:
+       if (tgsi_target == TGSI_TEXTURE_CUBE ||
++          tgsi_target == TGSI_TEXTURE_2D_ARRAY ||
+           tgsi_target == TGSI_TEXTURE_2D)
+          return true;
+       break;
+@@ -134,6 +137,7 @@ has_compat_target(unsigned pipe_target, unsigned tgsi_target)
+    case PIPE_TEXTURE_CUBE_ARRAY:
+       if (tgsi_target == TGSI_TEXTURE_CUBE ||
+           tgsi_target == TGSI_TEXTURE_CUBE_ARRAY ||
++          tgsi_target == TGSI_TEXTURE_2D_ARRAY ||
+           tgsi_target == TGSI_TEXTURE_2D)
+          return true;
+       break;
+@@ -310,8 +314,11 @@ sp_tgsi_store(const struct tgsi_image *image,
+    if (!has_compat_target(spr->base.target, params->tgsi_tex_instr))
+       return;
+ 
++   /* No format in the shader (Direct3D's typed unordered access views name
++    * none for a store): the view's. The resource's own is R8 for a buffer
++    * and the typeless family's for a texture. */
+    if (params->format == PIPE_FORMAT_NONE)
+-      pformat = spr->base.format;
++      pformat = iview->format != PIPE_FORMAT_NONE ? iview->format : spr->base.format;
+ 
+    if (!get_dimensions(iview, spr, params->tgsi_tex_instr,
+                        pformat, &width, &height, &depth))

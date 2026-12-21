@@ -37,6 +37,7 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdMsaa` | 1 | Multisample answers. 0: none. 1: only in msedge.exe, chrome.exe, msedgewebview2.exe, d3dprobe.exe. 2: every process. 4 and 5 act as 1 and 2. Reboot to change. |
 | `UmdRedirect` | 3 at WDDM 2.x, 2 at 1.3 | DXGI redirection. 1: no process (at 2.x a D3D11 window then shows nothing). 2: the browsers above, by name. 3: every process. See [EDGE-PRESENT.md](EDGE-PRESENT.md). The files `C:\mali\noredirect` and `C:\mali\redirect` override it. |
 | `UmdReportFL11` | 1 | 0: off. 1: feature level 11_0 and the D3D11.1 interface for Chromium's GPU process only (`--type=gpu-process`). See [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md). |
+| `UmdCompute` | 0 | 1: Direct3D 11 compute shaders in the processes that have feature level 11_0 (Chromium's GPU process), and 11_0 for the test program `cstest.exe`. Applies to processes started afterwards. Not run on a board. See [D3D11-FL11.md](D3D11-FL11.md). |
 | `UmdCopyOnGpu` | 1 | Texture copies on the GPU. 0: on the CPU. |
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |

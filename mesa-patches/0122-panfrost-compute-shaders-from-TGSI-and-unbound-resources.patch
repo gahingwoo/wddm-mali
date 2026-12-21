@@ -1,0 +1,226 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: compute shaders from TGSI, and unbound resources that read zero
+
+create_compute_state takes TGSI, through tgsi_to_nir as the other stages
+do. The size of shared memory, which TGSI does not carry, comes from the
+state's static_shared_mem.
+
+Direct3D lets a shader run with nothing bound where it reads. The system
+values for the size of a texture, an image and a buffer dereferenced the
+missing resource; they are zero then, and tgsi_to_nir's bounds check keeps
+every access to such a buffer from running.
+
+On Bifrost:
+
+- A typed buffer view, read or written, lost the low six bits of its
+  offset, since an attribute buffer starts at a multiple of 64 bytes and
+  Direct3D's views start at any element. The rest goes into the
+  attribute's own offset. This was so for shader resource views in every
+  stage. Not seen on a board yet.
+- A writable one was as large as the whole buffer counted from the view's
+  start, so an access past the end could leave the allocation. It has the
+  view's size.
+- With the last image a shader uses unbound, the texel buffers after it
+  were one attribute off from what the shader was compiled for.
+
+nir_texop_query_levels was not lowered on Bifrost. The number of levels is
+the last word of the texture's size, which no size uses.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 752289d..61623c9 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1157,6 +1157,13 @@ panfrost_upload_txs_sysval(struct panfrost_batch *batch,
+    unsigned texidx = PAN_SYSVAL_ID_TO_TXS_TEX_IDX(sysvalid);
+    unsigned dim = PAN_SYSVAL_ID_TO_TXS_DIM(sysvalid);
+    bool is_array = PAN_SYSVAL_ID_TO_TXS_IS_ARRAY(sysvalid);
++
++   /* Direct3D reads the size of an unbound resource as zero. */
++   if (!ctx->sampler_views[st][texidx]) {
++      memset(uniform, 0, sizeof(*uniform));
++      return;
++   }
++
+    struct pipe_sampler_view *tex = &ctx->sampler_views[st][texidx]->base;
+ 
+    assert(dim);
+@@ -1170,6 +1177,8 @@ panfrost_upload_txs_sysval(struct panfrost_batch *batch,
+    }
+ 
+    uniform->i[0] = u_minify(tex->texture->width0, tex->u.tex.first_level);
++   /* The number of levels, which no size reaches: query_levels. */
++   uniform->i[3] = tex->u.tex.last_level - tex->u.tex.first_level + 1;
+ 
+    if (dim > 1)
+       uniform->i[1] = u_minify(tex->texture->height0, tex->u.tex.first_level);
+@@ -1225,6 +1234,12 @@ panfrost_upload_image_size_sysval(struct panfrost_batch *batch,
+ 
+    struct pipe_image_view *image = &ctx->images[st][idx];
+ 
++   /* As for an unbound texture. */
++   if (!image->resource) {
++      memset(uniform, 0, sizeof(*uniform));
++      return;
++   }
++
+    if (image->resource->target == PIPE_BUFFER) {
+       unsigned blocksize = util_format_get_blocksize(image->format);
+       uniform->i[0] = image->u.buf.size / blocksize;
+@@ -1250,7 +1265,13 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
+ {
+    struct panfrost_context *ctx = batch->ctx;
+ 
+-   assert(ctx->ssbo_mask[st] & (1 << ssbo_id));
++   /* An unbound buffer: size zero, so the shader's bounds check never lets
++    * an access through (tgsi_to_nir). */
++   if (!(ctx->ssbo_mask[st] & (1 << ssbo_id))) {
++      memset(uniform, 0, sizeof(*uniform));
++      return;
++   }
++
+    struct pipe_shader_buffer sb = ctx->ssbo[st][ssbo_id];
+ 
+    /* Compute address */
+@@ -2148,6 +2169,18 @@ emit_image_attribs(struct panfrost_context *ctx, mesa_shader_stage shader,
+          cfg.buffer_index = first_image_buf_index + (i * 2);
+          cfg.offset_enable = (PAN_ARCH <= 5);
+          cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
++#if PAN_ARCH >= 6
++         /* A buffer view starts at any element and the attribute buffer at
++          * a multiple of 64 bytes (emit_image_bufs): the rest here. */
++         const struct pipe_image_view *view = &ctx->images[shader][i];
++         if (!view->resource) {
++            /* used by the shader and not bound */
++            cfg.format = MALI_PACK_FMT(CONSTANT, 0000, L);
++         } else if (view->resource->target == PIPE_BUFFER && (view->u.buf.offset & 63)) {
++            cfg.offset_enable = true;
++            cfg.offset = view->u.buf.offset & 63;
++         }
++#endif
+       }
+    }
+ }
+@@ -2168,7 +2201,9 @@ emit_texbuf_attribs(struct panfrost_context *ctx, mesa_shader_stage shader,
+          enum pipe_format format = view->base.format;
+          pan_pack(attribs + i, ATTRIBUTE, cfg) {
+             cfg.buffer_index = first_texel_buf_index + i;
+-            cfg.offset_enable = false;
++            /* What the buffer's 64-byte alignment leaves (emit_texbuf_bufs). */
++            cfg.offset = view->base.u.buf.offset & 63;
++            cfg.offset_enable = cfg.offset != 0;
+             cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
+          }
+       } else {
+@@ -2240,9 +2275,11 @@ emit_image_bufs(struct panfrost_batch *batch, mesa_shader_stage shader,
+       if (is_buffer) {
+          pan_pack(bufs + (i * 2), ATTRIBUTE_BUFFER, cfg) {
+             cfg.type = MALI_ATTRIBUTE_TYPE_1D;
+-            cfg.pointer = rsrc->plane.base + offset;
++            cfg.pointer = rsrc->plane.base + (offset & ~63u);
+             cfg.stride = util_format_get_blocksize(image->format);
+-            cfg.size = rsrc->base.width0;
++            /* The view, not the buffer: an access past the view is dropped,
++             * and one past the buffer's end would leave the allocation. */
++            cfg.size = MIN2(image->u.buf.size, rsrc->base.width0 - offset) + (offset & 63);
+          }
+          continue;
+       }
+@@ -2312,9 +2349,9 @@ emit_texbuf_bufs(struct panfrost_context *ctx, mesa_shader_stage shader,
+ 
+       pan_pack(bufs + i, ATTRIBUTE_BUFFER, cfg) {
+          cfg.type = MALI_ATTRIBUTE_TYPE_1D;
+-         cfg.pointer = view->texel_buffer_base_ptr + pview->u.buf.offset;
++         cfg.pointer = view->texel_buffer_base_ptr + (pview->u.buf.offset & ~63u);
+          cfg.stride = util_format_get_blocksize(pview->format);
+-         cfg.size = pview->u.buf.size;
++         cfg.size = pview->u.buf.size + (pview->u.buf.offset & 63);
+       }
+    }
+ }
+@@ -2335,8 +2372,9 @@ panfrost_emit_image_texbuf_attribs(struct panfrost_batch *batch,
+ #if PAN_ARCH >= 6
+    /* For Bifrost, we can only output images if they are used in the shader to
+     * ensure the offset for texel buffers is correct. Therefore, we check the
+-    * mask here and ensure we emit attribs if the shader changes. */
+-   uint64_t image_mask = ctx->image_mask[type] & shader->info.images_used;
++    * mask here and ensure we emit attribs if the shader changes. All that are
++    * used, bound or not: the texel buffers come after the last one used. */
++   uint64_t image_mask = shader->info.images_used;
+    unsigned texbuf_count = BITSET_LAST_BIT(ctx->texture_buffer[type].mask);
+ #else
+    uint64_t image_mask = ctx->image_mask[type];
+diff --git a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+index 3cc1314..2d1783b 100644
+--- a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
++++ b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+@@ -147,7 +147,7 @@ uses_sysvals(unsigned arch, nir_shader *shader)
+                   return true;
+             } else if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+-               if (tex->op == nir_texop_txs)
++               if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels)
+                   return true;
+             }
+          }
+@@ -200,15 +200,22 @@ lower(nir_builder *b, nir_instr *instr, void *data)
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       old = &tex->def;
+ 
+-      if (tex->op != nir_texop_txs)
++      if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
+          return false;
+ 
++      /* The levels are the last word of the texture's size (Valhall reads
++       * both from the descriptor and never gets here). */
++      if (tex->op == nir_texop_query_levels)
++         offset = 12;
++
++      /* What nir_tex_instr_dest_size() says of a txs. */
++      unsigned dim = glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
++      if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++         dim = 2;
++
+       /* XXX: This is broken for dynamic indexing */
+       sysval = PAN_SYSVAL(TEXTURE_SIZE,
+-                          PAN_TXS_SYSVAL_ID(tex->texture_index,
+-                                            nir_tex_instr_dest_size(tex) -
+-                                               (tex->is_array ? 1 : 0),
+-                                            tex->is_array));
++                          PAN_TXS_SYSVAL_ID(tex->texture_index, dim, tex->is_array));
+    } else {
+       return false;
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+index 970a271..1f277c1 100644
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -734,12 +734,24 @@ panfrost_create_compute_state(struct pipe_context *pctx,
+                               const struct pipe_compute_state *cso)
+ {
+    struct panfrost_context *ctx = pan_context(pctx);
+-   struct panfrost_uncompiled_shader *so = panfrost_alloc_shader(cso->prog);
++   const nir_shader *prog = cso->prog;
++
++   /* The d3d10umd frontend's compute shaders are TGSI, as its other stages
++    * are. TGSI does not carry the size of shared memory; the CSO does. */
++   if (cso->ir_type == PIPE_SHADER_IR_TGSI) {
++      uint64_t slow_t0 = mali_slow_now();
++      nir_shader *nir = tgsi_to_nir(cso->prog, pctx->screen, false);
++      nir->info.shared_size = cso->static_shared_mem;
++      MALI_SLOW(slow_t0, "tgsi-to-nir", "%s, %u tokens",
++                mesa_shader_stage_name(nir->info.stage),
++                tgsi_num_tokens(cso->prog));
++      prog = nir;
++   }
++
++   struct panfrost_uncompiled_shader *so = panfrost_alloc_shader(prog);
+    struct panfrost_compiled_shader *v = panfrost_alloc_variant(so);
+    memset(v, 0, sizeof *v);
+ 
+-   assert(cso->ir_type == PIPE_SHADER_IR_NIR && "TGSI kernels unsupported");
+-
+    panfrost_shader_get(pctx->screen, &ctx->shaders, &ctx->descs, so,
+                        &ctx->base.debug, v, cso->static_shared_mem);
+ 
