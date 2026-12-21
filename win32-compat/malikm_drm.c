@@ -3237,6 +3237,9 @@ wbo_live(void)
    return n;
 }
 
+/* From malikm_panthor.c's BO_CREATE only: not a Panfrost flag. */
+#define PT_PF_BO_GPU_UNCACHED (1u << 27)
+
 static int
 wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 {
@@ -3272,6 +3275,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       memset(&priv, 0, sizeof(priv));
       priv.pi.Version = MW_ABI_VERSION;
       priv.pi.Flags = (a->flags & PANFROST_BO_NOEXEC) ? MW_ALLOC_NOEXEC : 0;
+      if (a->flags & PT_PF_BO_GPU_UNCACHED)
+         priv.pi.Flags |= MW_ALLOC_GPU_UNCACHED;
       priv.pi.Size = sz;
       ai.pPrivateDriverData = &priv;
       ai.PrivateDriverDataSize = sizeof(priv.pi);

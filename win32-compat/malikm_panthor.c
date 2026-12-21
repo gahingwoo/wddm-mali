@@ -28,6 +28,7 @@
 /* The Mesa side of the KMD-assigned VA extension (mesa-patches/0089). */
 typedef char pt_kmd_va_cap[(MALIKM_CAP_PANTHOR_KMD_VA == 0x4d4b0001) ? 1 : -1];
 typedef char pt_kmd_va_flag[(MALIKM_PANTHOR_VM_BIND_OP_MAP_KMD_VA == (1u << 27)) ? 1 : -1];
+typedef char pt_bo_flags[(MALIKM_PANTHOR_BO_GPU_UNCACHED & (DRM_PANTHOR_BO_NO_MMAP | DRM_PANTHOR_BO_WB_MMAP)) == 0 ? 1 : -1];
 typedef char pt_nr_check[(MALIKM_NR_PANTHOR_BO_QUERY_INFO == (DRM_IOCTL_PANTHOR_BO_QUERY_INFO & 0xff)) ? 1 : -1];
 typedef char pt_nr_check2[(MALIKM_NR_PANTHOR_DEV_QUERY == (DRM_IOCTL_PANTHOR_DEV_QUERY & 0xff)) ? 1 : -1];
 
@@ -855,6 +856,9 @@ pt_fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       case MALIKM_CAP_PANTHOR_KMD_VA:
          a->value = ptf_kmd_va();
          return 0;
+      case MALIKM_CAP_PANTHOR_GROUP_QUEUES:
+         a->value = 8;
+         return 0;
       default:
          return -MK_EINVAL;
       }
@@ -903,7 +907,8 @@ pt_fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       struct drm_panthor_bo_create *a = (void *)b;
       uint64_t sz = (a->size + 4095) & ~4095ull;
       uint32_t h = 0;
-      if (!sz || (a->flags & ~(uint32_t)(DRM_PANTHOR_BO_NO_MMAP | DRM_PANTHOR_BO_WB_MMAP)) ||
+      if (!sz || (a->flags & ~(uint32_t)(DRM_PANTHOR_BO_NO_MMAP | DRM_PANTHOR_BO_WB_MMAP |
+                                         MALIKM_PANTHOR_BO_GPU_UNCACHED)) ||
           (a->exclusive_vm_id && !ptf_vm(a->exclusive_vm_id)))
          return -MK_EINVAL;
       void *cpu = VirtualAlloc(NULL, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1149,19 +1154,24 @@ pt_fake_map(MALIKM_MAP *m)
  *                    (mesa-patches/0089's KMD-assigned VAs); a map at any
  *                    other VA is refused; unmaps are no-ops
  *   VM_CREATE        one VM, here; VM_GET_STATE asks the KMD
- *   GROUP_CREATE     a number here (one queue per group, as gallium makes
- *                    them); GROUP_GET_STATE says TIMEDOUT for a group made
- *                    before the last TDR
+ *   GROUP_CREATE     one queue, as gallium makes them: a number here.
+ *                    Several (panvk): a group of its own in the KMD, through
+ *                    the escape, if the KMD allows it (G610Vulkan,
+ *                    docs/VULKAN.md). GROUP_GET_STATE says TIMEDOUT for a
+ *                    group made before the last TDR
  *   GROUP_SUBMIT     one render of MW_CSF_COMMANDs, every live buffer in the
  *                    allocation list (as Panfrost's on maliwddm); the
- *                    group's queue state first (ptw_prologue), each
- *                    command stamped with the group's reset generation
+ *                    shared group's queue state first (ptw_prologue), each
+ *                    command stamped with the group's reset generation. For
+ *                    a group of its own, each command names its queue
  *   DEV_QUERY, TILER_HEAP_CREATE/DESTROY
  *                    MW_ESCAPE_CSF, carried as IOCTL_MALIKM_DRM carries them
  *   syncobjs         kept here: a point signals when the render it was
  *                    attached to completes (wseq, as the G52's binary
  *                    syncobjs); waits within a device are met by the queue's
- *                    order, a wait on another device's point waits for it
+ *                    order, a wait on another device's point waits for it;
+ *                    several queues have no such order: the stream after a
+ *                    wait is marked MW_CSF_QUEUE_AFTER_ALL
  *   LATEST_FLUSH_ID  a page of zeros: the KMD reads the register itself
  *
  * Under wddm_lock, with the device current (wddm_ioctl).
@@ -1207,6 +1217,11 @@ static struct {
    unsigned pro_dev;           /* the device it belongs to */
    uint64_t pro_va;
    uint32_t pro_size;
+   /* A group of its own in the KMD (several queues): no prologue. */
+   uint32_t kmd;               /* the KMD's handle, 0: the shared group */
+   unsigned kmd_dev;           /* the device it belongs to */
+   uint32_t nqueues;
+   uint32_t after;             /* queues whose next stream waits for all before it */
 } ptw_groups[PTW_GROUPS];
 static void *ptw_flush_page;
 
@@ -1249,12 +1264,17 @@ ptw_refresh(struct ptw_so *o)
    }
 }
 
+/* Point 0 is the newest fence, whatever kind it is (drm_syncobj_find_fence):
+ * the binary one if it was attached last, else the newest timeline point.
+ * panvk signals points of its queue's syncobj and hands on point 0. */
 static int
 ptw_ready(struct ptw_so *o, uint64_t point)
 {
-   if (!point)
-      return o->bin == 1 || (o->bin == 2 && ptw_seq_done(o->dev, o->bseq));
+   if (!point && o->bin)
+      return o->bin == 1 || ptw_seq_done(o->dev, o->bseq);
    ptw_refresh(o);
+   if (!point)
+      return !o->npend && o->done;
    return point <= o->done;
 }
 
@@ -1263,7 +1283,7 @@ static int
 ptw_submitted(const struct ptw_so *o, uint64_t point)
 {
    if (!point)
-      return o->bin != 0;
+      return o->bin != 0 || o->npend || o->done;
    return point <= o->done || (o->npend && o->pend[o->npend - 1].point >= point);
 }
 
@@ -1271,12 +1291,25 @@ ptw_submitted(const struct ptw_so *o, uint64_t point)
 static uint64_t
 ptw_seq_of(const struct ptw_so *o, uint64_t point)
 {
-   if (!point)
-      return o->bin == 2 ? o->bseq : 0;
+   if (!point) {
+      if (o->bin)
+         return o->bin == 2 ? o->bseq : 0;
+      return o->npend ? o->pend[o->npend - 1].seq : 0;
+   }
    for (uint32_t k = 0; k < o->npend; k++)
       if (o->pend[k].point >= point)
          return o->pend[k].seq;
    return 0;
+}
+
+/* No fence at all, as a new or reset syncobj. */
+static void
+ptw_so_clear(struct ptw_so *o)
+{
+   o->bin = 0;
+   o->bseq = 0;
+   o->done = 0;
+   o->npend = 0;
 }
 
 /* (o, point) signals when submission seq of the current device is done; 0:
@@ -1292,10 +1325,15 @@ ptw_attach(struct ptw_so *o, uint64_t point, uint64_t seq)
    }
    o->dev = (uint8_t)dev;
    if (!point) {
+      /* drm_syncobj_replace_fence(): the points go. */
+      ptw_so_clear(o);
       o->bin = seq ? 2 : 1;
       o->bseq = seq;
       return 0;
    }
+   /* drm_syncobj_add_point(): the newest fence is the point. */
+   o->bin = 0;
+   o->bseq = 0;
    if (!seq) {
       if (point > o->done)
          o->done = point;
@@ -1454,9 +1492,10 @@ ptw_signal_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a, 
 
 /* The wait operations of a submission: a point of another device that is
  * not done yet is waited for on the CPU (the KMD's queue orders one
- * device's renders, not two devices'). */
+ * device's renders, not two devices'). same_dev (for a group with several
+ * queues): set when one of this device's points is not done yet. */
 static int
-ptw_wait_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a)
+ptw_wait_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a, int *same_dev)
 {
    unsigned dev = (unsigned)(wactive - wdevs);
 
@@ -1480,6 +1519,12 @@ ptw_wait_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a)
          int r = ptw_wait_one(o, p, 0, 0, 1);
          if (r < 0)
             return r;
+      } else if (same_dev) {
+         /* With several queues the order does not meet it. */
+         if (!ptw_submitted(o, p))
+            return -MK_EINVAL;   /* nothing will signal it, as on Linux */
+         if (!ptw_ready(o, p))
+            *same_dev = 1;
       }
    }
    return 0;
@@ -1724,6 +1769,91 @@ ptw_group_free(uint32_t g)
    (!(a)->count || ((a)->stride >= sizeof(elem) && (a)->array && (a)->array <= (len) && \
                     (uint64_t)(a)->count * (a)->stride <= (len) - (a)->array))
 
+/* csf_wddm.h CSF_WDDM_CLIENT_QUEUES */
+#define PTW_KMD_QUEUES 4
+
+/*
+ * GROUP_SUBMIT of a group of its own (panvk's three queues). The array is in
+ * submission order. An entry's waits hold back what comes after it on its
+ * own queue: the next stream there, in this call or a later one, is marked
+ * AFTER_ALL, which waits for every earlier render of this device's own
+ * groups. (More than Linux waits for; within the device nothing can be
+ * later than the point waited for.) Signals go with the last render, as for
+ * the shared group.
+ *
+ * One render takes MW_MAX_CSF_COMMANDS. panvk gives a command buffer's
+ * streams one after the other, by rising queue index, and those may wait for
+ * each other on the GPU in any direction: they stay in one render, or the
+ * first could hold the GPU for one that dxgkrnl keeps until the first is
+ * done. Streams of an earlier command buffer never wait for a later one's.
+ */
+static int
+ptw_submit_own(uint32_t g, uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *subs)
+{
+   MW_CSF_COMMAND cmds[MW_MAX_CSF_COMMANDS];
+   uint32_t n = 0, run = 0;     /* cmds[run..n): rising queue indices */
+   int r;
+
+   if (ptw_groups[g].kmd_dev != (unsigned)(wactive - wdevs))
+      return -MK_EINVAL;
+   for (uint32_t i = 0; i < subs->count; i++) {
+      const struct drm_panthor_queue_submit *qs = (const void *)(b + subs->array + (size_t)i * subs->stride);
+      if (qs->queue_index >= ptw_groups[g].nqueues || (qs->stream_size == 0) != (qs->stream_addr == 0) ||
+          (qs->stream_addr & 63) || (qs->stream_size & 7))
+         return -MK_EINVAL;
+   }
+   for (uint32_t i = 0; i < subs->count; i++) {
+      const struct drm_panthor_queue_submit *qs = (const void *)(b + subs->array + (size_t)i * subs->stride);
+      int wait = 0;
+
+      r = ptw_wait_ops(b, len, &qs->syncs, &wait);
+      if (r)
+         return r;
+      if (wait)
+         ptw_groups[g].after |= 1u << qs->queue_index;
+      if (!qs->stream_size)
+         continue;
+      if (n > run && qs->queue_index <= (cmds[n - 1].Queue & MW_CSF_QUEUE_MASK))
+         run = n;
+      if (n == MW_MAX_CSF_COMMANDS) {
+         /* What is whole goes; the run that is not stays. A run is at most
+          * one stream per queue, so there is always something whole. */
+         uint32_t keep = n - run;
+         r = ptw_render(cmds, run);
+         if (r)
+            return r;
+         memmove(cmds, cmds + run, keep * sizeof(cmds[0]));
+         n = keep;
+         run = 0;
+      }
+      memset(&cmds[n], 0, sizeof(cmds[n]));
+      cmds[n].Type = MW_CMD_CSF;
+      cmds[n].Queue = qs->queue_index;
+      if (ptw_groups[g].after & 1u << qs->queue_index) {
+         cmds[n].Queue |= MW_CSF_QUEUE_AFTER_ALL;
+         ptw_groups[g].after &= ~(1u << qs->queue_index);
+      }
+      cmds[n].StreamAddr = qs->stream_addr;
+      cmds[n].StreamSize = qs->stream_size;
+      cmds[n].LatestFlush = qs->latest_flush;
+      cmds[n].Gen = ptw_groups[g].gen_ok ? ptw_groups[g].gen + 1 : 0;
+      cmds[n].Group = ptw_groups[g].kmd;
+      n++;
+   }
+   if (n) {
+      r = ptw_render(cmds, n);
+      if (r)
+         return r;
+   }
+   for (uint32_t i = 0; i < subs->count; i++) {
+      const struct drm_panthor_queue_submit *qs = (const void *)(b + subs->array + (size_t)i * subs->stride);
+      r = ptw_signal_ops(b, len, &qs->syncs, wseq);
+      if (r)
+         return r;
+   }
+   return 0;
+}
+
 static int pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len);
 
 /* Every Panthor call over maliwddm. A failure is logged (the first 32, and
@@ -1757,6 +1887,12 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       case MALIKM_CAP_PANTHOR_KMD_VA:
          a->value = 1;
          return 0;
+      case MALIKM_CAP_PANTHOR_GROUP_QUEUES: {
+         MW_ESCAPE_CSF_DATA info = {0};
+         a->value = ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info) == 0 && (info.State & MW_CSF_STATE_GROUPS)
+                       ? PTW_KMD_QUEUES : 1;
+         return 0;
+      }
       default:
          return -MK_EINVAL;
       }
@@ -1822,7 +1958,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       /* Executable or not is a matter of the bind; the KMD maps every
        * allocation executable on a CSF Mali. */
       pf.size = (uint32_t)sz;
-      pf.flags = 0;
+      pf.flags = (a->flags & MALIKM_PANTHOR_BO_GPU_UNCACHED) ? PT_PF_BO_GPU_UNCACHED : 0;
       r = wddm_drm(MALIKM_NR_PANFROST_CREATE_BO, (uint8_t *)&pf, sizeof(pf));
       if (r)
          return r;
@@ -1856,13 +1992,29 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       struct drm_panthor_group_create *a = (void *)b;
       MW_ESCAPE_CSF_DATA info = {0};
       uint32_t i;
-      if (a->vm_id != 1 || a->queues.count != 1)
+      uint32_t kmd = 0;
+      if (a->vm_id != 1 || !a->queues.count || !PTW_ARRAY_OK(len, &a->queues, struct drm_panthor_queue_create))
          return -MK_EINVAL;
       for (i = 0; i < PTW_GROUPS && ptw_groups[i].used; i++)
          ;
       if (i == PTW_GROUPS)
          return -MK_ENOSPC;
+      if (a->queues.count > 1) {
+         /* The generation is read after it: a reset in between makes the
+          * group look alive here, and the KMD then has none by its name. */
+         int r = ptw_escape(MW_CSF_OP_DRM, nr, b, len, NULL);
+         if (r) {
+            DebugPrintf("panthor-wddm: no group with %u queues (%d)%s\n", a->queues.count, r,
+                        r == -MK_EPERM ? ": maliwddm's G610Vulkan is 0" :
+                        r == -MK_ENOSPC ? ": all of them are in use" : "");
+            return r;
+         }
+         kmd = a->group_handle;
+      }
       memset(&ptw_groups[i], 0, sizeof(ptw_groups[i]));
+      ptw_groups[i].kmd = kmd;
+      ptw_groups[i].kmd_dev = (unsigned)(wactive - wdevs);
+      ptw_groups[i].nqueues = a->queues.count;
       ptw_groups[i].gen_ok = ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info) == 0;
       ptw_groups[i].used = 1;
       ptw_groups[i].gen = info.ResetGen;
@@ -1873,6 +2025,13 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       uint32_t h = ((struct drm_panthor_group_destroy *)b)->group_handle;
       if (!h || h > PTW_GROUPS || !ptw_groups[h - 1].used)
          return -MK_EINVAL;
+      if (ptw_groups[h - 1].kmd && ptw_groups[h - 1].kmd_dev == (unsigned)(wactive - wdevs)) {
+         /* Its renders first: dxgkrnl may still hold some, and the KMD ends
+          * the group at once. After a reset it is gone already. */
+         struct drm_panthor_group_destroy gd = {.group_handle = ptw_groups[h - 1].kmd};
+         (void)s_idle(1, ptw_groups[h - 1].kmd_dev);
+         (void)ptw_escape(MW_CSF_OP_DRM, nr, (uint8_t *)&gd, sizeof(gd), NULL);
+      }
       ptw_group_free(h - 1);
       return 0;
    }
@@ -1885,6 +2044,15 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       a->state = info.ResetGen != ptw_groups[a->group_handle - 1].gen || (info.State & MW_CSF_STATE_HUNG)
                     ? DRM_PANTHOR_GROUP_STATE_TIMEDOUT : 0;
       a->fatal_queues = 0;
+      if (!a->state && ptw_groups[a->group_handle - 1].kmd) {
+         struct drm_panthor_group_get_state gs = {.group_handle = ptw_groups[a->group_handle - 1].kmd};
+         if (ptw_escape(MW_CSF_OP_DRM, nr, (uint8_t *)&gs, sizeof(gs), NULL)) {
+            a->state = DRM_PANTHOR_GROUP_STATE_TIMEDOUT;    /* a reset took it */
+         } else {
+            a->state = gs.state;
+            a->fatal_queues = gs.fatal_queues;
+         }
+      }
       return 0;
    }
    case MALIKM_NR_PANTHOR_GROUP_SUBMIT: {
@@ -1914,13 +2082,15 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
             return -MK_EINVAL;
          }
       }
+      if (ptw_groups[a->group_handle - 1].kmd)
+         return ptw_submit_own(a->group_handle - 1, b, len, &a->queue_submits);
       for (uint32_t i = 0; i < a->queue_submits.count; i++) {
          const struct drm_panthor_queue_submit *qs =
             (const void *)(b + a->queue_submits.array + (size_t)i * a->queue_submits.stride);
          if (qs->queue_index != 0 || (qs->stream_size == 0) != (qs->stream_addr == 0) ||
              (qs->stream_addr & 63) || (qs->stream_size & 7))
             return -MK_EINVAL;
-         r = ptw_wait_ops(b, len, &qs->syncs);
+         r = ptw_wait_ops(b, len, &qs->syncs, NULL);
          if (r)
             return r;
       }
@@ -1999,8 +2169,8 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
             return -MK_EINVAL;
       for (uint32_t i = 0; i < a->count_handles; i++) {
          struct ptw_so *o = ptw_so(hs[i]);
+         ptw_so_clear(o);
          o->bin = nr == MALIKM_NR_SYNCOBJ_SIGNAL ? 1 : 0;
-         o->bseq = 0;
       }
       return 0;
    }
