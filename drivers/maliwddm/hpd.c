@@ -303,6 +303,7 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
     BOOLEAN same;
 
     Lock(&H->StateLock);
+    H->EdidGen++;
     RtlZeroMemory(H->Edid, sizeof(H->Edid));
     H->EdidSize = 0;
     RtlZeroMemory(&H->Sink, sizeof(H->Sink));
@@ -790,6 +791,8 @@ static VOID HpdThread(PVOID Context)
             DpPoll(a);
         if (H->R88)
             R88Select(a);
+        /* The last poll's plug, unplug or EDID to the HDMI audio driver. */
+        MwSinkPoll(a);
         hpd = MwHdmiReadHpd(a, &raw);
         H->Polls++;
         if (raw != H->LastRaw) {
@@ -978,6 +981,10 @@ void MwHpdStart(MW_ADAPTER *A)
     MwLog(A, L"Hpd_Children", H->Children);
     MwLog(A, L"Dual_On", H->Extend);
 
+    /* HdmiAudioJack: the state at start to the audio driver. */
+    MwSinkOpen(A);
+    MwSinkPoll(A);
+
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, HpdThread, A))) {
         if (!NT_SUCCESS(ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
@@ -1002,6 +1009,7 @@ void MwHpdStop(MW_ADAPTER *A)
         ObDereferenceObject(H->Thread);
         H->Thread = NULL;
     }
+    MwSinkClose(A);
     MwLog(A, L"Hpd_ModeSets", H->ModeSets);
     MwLog(A, L"Hpd_ModeSetFails", H->ModeSetFails);
     MwLog(A, L"Hpd_Restores", H->Restores);

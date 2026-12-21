@@ -664,6 +664,20 @@ static NTSTATUS ScdcRead(DDC *D, UCHAR Reg, UCHAR *Val)
     return DdcXfer(D, m, 2);
 }
 
+/* ddcci.c drove the DDC pins as GPIOs and gave them back: reset the
+ * controller's I2C master (I2CM_CONTROL0 bus clear, as DdcInit) so that it
+ * starts the next EDID or SCDC access from idle. Under HwLock; only with
+ * the block powered and clocked. */
+void MwHdmiDdcReset(MW_ADAPTER *A)
+{
+    ULONG gates;
+
+    if (A->Hdmi.R68 || A->Hdmi.Ctl == NULL || !MwHdmiPowered(A) || !Clocked(&A->Hdmi, &gates))
+        return;
+    Wr(A->Hdmi.Ctl, I2CM_CONTROL0, 0x01);
+    Wr(A->Hdmi.Ctl, MAINUNIT_1_INT_CLEAR, I2CM_OP_DONE | I2CM_NACK_RCVD);
+}
+
 /* DwHdmiQpConnectorGetEdid: the base block and up to four extensions, each
  * tried four times if its checksum is bad. PASSIVE_LEVEL, under HwLock.
  * Trace: Edid_Status, Edid_Timeouts, Edid_Nacks, Edid_Ms. */
