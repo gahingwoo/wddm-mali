@@ -30,6 +30,7 @@
 #include "dual_calc.h"
 #include "dp_calc.h"
 #include "rk3568_calc.h"
+#include "rk3568_scan.h"
 #include "rk3588_hdmi_calc.h"
 #include "rk3588_dp_calc.h"
 #include "vop2x_calc.h"
@@ -447,6 +448,20 @@ typedef struct _MW_HDMI {
 #define MW_R68_WINS 6
     ULONG R68WinPa[MW_R68_WINS], R68WinBytes[MW_R68_WINS];
     ULONG R68Wins;
+    ULONG R68WinOn;             /* bit n: WindowsAtStart's window n was on */
+    KSPIN_LOCK R68CfgLock;      /* REG_CFG_DONE, at HIGH_LEVEL (MwR68CfgDone) */
+    /* The VOP2's interrupt (rk356x.c, Rk356xVopIrq, default 0): needs the
+     * fourth interrupt of GPU0 (GSIV 180). R68IrqOn: the ISR takes it;
+     * R68InIsr: ISRs in it now. R68IrqPend: MwR68IrqTake's bits for
+     * R68Dpc. R68Vs*, by source: the flip the last frame start completed,
+     * and when that was (interrupt time, 0 never). */
+    BOOLEAN R68IrqSetting;
+    volatile LONG R68IrqOn, R68InIsr, R68IrqPend;
+    KDPC R68Dpc;
+    KSPIN_LOCK R68VsLock;       /* one vsync tick at a time: R68Dpc and the timer */
+    MW_R68_LATCH R68Latch[2];
+    volatile LONG64 R68VsAddr[2], R68VsLast[2];
+    volatile LONG R68IrqN, R68IrqVs[2], R68IrqFaults, R68IrqIdle, R68TimerVs[2];
 
     /* RK3588 (hdmi.c, rk3588_hdmi_calc.h, docs/HDMI-HPD.md): only with
      * HdmiHpd set to 1 or more; with it unset or 0 nothing of this runs
@@ -826,6 +841,7 @@ struct _MW_ADAPTER {
     ULONG Win0Vir;              /* the window's VIR register (Esmart0's but on the RK3588) */
     BOOLEAN ScanR88;            /* RK3588: the VOP2 at 0xFDD90000, the firmware's window (scanout.c) */
     BOOLEAN ScanReady, ScanPaging;
+    ULONG IrqLines;             /* interrupts in GPU0's resources (MapGpu) */
     volatile BOOLEAN ScanShowing;
     volatile LONG ScanOn;
     ULONG ScanFlips, ScanMaps, ScanToFbs, ScanMismatch, ScanNoSlot, ScanFaults, ScanFaultAddr;
@@ -835,7 +851,7 @@ struct _MW_ADAPTER {
      * its size, to compare with the framebuffer's. */
     BOOLEAN ScanSetting, ScanResume;
     ULONG ScanAutoOff;
-    /* RK3566 (scanout.c R68FaultCheck): translation turned off after
+    /* RK3566, RK3588 (scanout.c R68FaultOff, R68FaultCheck): translation turned off after
      * faults, pages entered at a fault, the first fault (address, status
      * with the instance in bit 31, our entry for it) and the last's entry. */
     ULONG ScanPagingOffs, ScanFixes;
@@ -1417,6 +1433,14 @@ ULONG MwR68VpRawStatus(MW_ADAPTER *A);
 int MwR68Win(MW_ADAPTER *A, ULONG Target, MW_DUAL_WIN *W);
 BOOLEAN MwR68PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
 void MwR68Readback(MW_ADAPTER *A, PCWSTR Prefix);
+void MwR68CfgDone(MW_ADAPTER *A, PUCHAR Vop, ULONG Val);
+MW_R68_IO MwR68Io(PUCHAR Vop);
+/* The VOP2's interrupt (Rk356xVopIrq): on and off with the device, its
+ * frame starts with DWM's vsync (ControlInterrupt), the ISR's part. */
+void MwR68IrqStart(MW_ADAPTER *A);
+void MwR68IrqStop(MW_ADAPTER *A);
+void MwR68IrqVsync(MW_ADAPTER *A, BOOLEAN On);
+BOOLEAN MwR68Isr(MW_ADAPTER *A);
 
 /* hpd.c: hot-plug as Windows sees it */
 void MwHpdSettings(MW_ADAPTER *A);

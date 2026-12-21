@@ -105,6 +105,15 @@ static __inline ULONG R(MW_ADAPTER *A, ULONG Off)
     return READ_REGISTER_ULONG((PULONG)(A->VopVa + Off));
 }
 
+/* A port's config done. RK3566: with the other ports' kept (rk356x.c). */
+static void CfgDone(MW_ADAPTER *A, ULONG Val)
+{
+    if (A->Hdmi.R68)
+        MwR68CfgDone(A, A->VopVa, Val);
+    else
+        W(A, VOP_CFG_DONE, Val);
+}
+
 /* The v2 entry: bits 31:12 of the address in place, 35:32 in 11:8, 39:36
  * in 7:4 (rk_mk_dte_v2 in Linux). */
 static ULONG Entry(ULONG64 Pa, ULONG Flags)
@@ -270,10 +279,15 @@ void MwScanStart(MW_ADAPTER *A)
      * default) the VOP2 reads physical addresses as the firmware left it:
      * the panel the firmware's framebuffer, HDMI the reserved one, both
      * contiguous, and every flip is a CPU copy into them (command.c, hpd.c
-     * MwDualCopy). On the board (2026-12-12) turning it on with the panel
-     * lit faulted on instance 1 and stalled both ports. */
+     * MwDualCopy). The board run that faulted with it on (2026-12-12) had
+     * HDMI on Esmart1, which reads Esmart0's buffer on the RK3566
+     * (rk3568_scan.h); it has not been tried with Smart0 since. */
     if (A->Hdmi.R68 && !A->Hdmi.R68Iommu) {
         MwLog(A, L"ScanOutIommu", 0);
+        return;
+    }
+    if (A->Hdmi.R68 && !MwR68ScanWindowsOk(A->Hdmi.R68WinOn)) {
+        MwLog(A, L"ScanMirrorWin", A->Hdmi.R68WinOn);
         return;
     }
     if (A->Hdmi.R68 || A->ScanR88) {
@@ -288,8 +302,13 @@ void MwScanStart(MW_ADAPTER *A)
             ULONG s1 = READ_REGISTER_ULONG((PULONG)(v + 0x100 + VMMU_STATUS));
             MmUnmapIoSpace(v, 0x200);
             MwLog(A, L"ScanMmuAtStart", (s0 & 0xFFFF) | s1 << 16);
-            if ((s0 | s1) & VMMU_STATUS_PAGING)
-                return;
+            if ((s0 | s1) & VMMU_STATUS_PAGING) {
+                /* RK3566: reset, which turns it off; the windows are on
+                 * buffers entered at their own addresses. */
+                MW_R68_IO io = MwR68Io(A->Hdmi.R68Vop);
+                if (!A->Hdmi.R68 || !MwR68MmuReset(&io))
+                    return;
+            }
         }
     }
     {
@@ -485,7 +504,7 @@ void MwScanToFb(MW_ADAPTER *A)
      * source 0's, on VP2. */
     WinFormat(A, A->Win0Mst, FALSE);
     W(A, A->Win0Mst, A->Fb.PhysicAddress.LowPart);
-    W(A, VOP_CFG_DONE, A->Win0Cfg);
+    CfgDone(A, A->Win0Cfg);
     A->ScanShowing = FALSE;
     A->ScanToFbs++;
     if (A->Hdmi.Switch)
@@ -542,10 +561,47 @@ static ULONG PteOf(MW_ADAPTER *A, ULONG Iova)
                      (SIZE_T)(((ULONG64)(dt[d] & 0xFFFFF000u) - (ULONG64)A->ScanTablesPa.QuadPart))))[(Iova >> 12) & 0x3FF];
 }
 
-/* RK3566: a page fault of either instance, from the vsync DPC, whether or
- * not scan-out is still on (board, 2026-12-12: after the first fault the
- * old check never ran again, and instance 1 stayed stalled on it with
- * paging on, status 0x28b, both screens black).
+/* RK3566: a page fault of either instance stops the fetch of both ports.
+ * The windows back on the framebuffers, and both instances reset, which
+ * ends the fault and the translation: the VOP2 reads the framebuffers at
+ * their physical addresses from the next frame, and flips are copied until
+ * the next start. For the frame in between it reads the slot's IO address
+ * as a physical one, which is DRAM. The first fault is kept for the trace.
+ * DISPATCH_LEVEL, under R68VsLock. */
+static void R68FaultOff(MW_ADAPTER *A)
+{
+    MW_R68_IO io;
+
+    if (!A->ScanReady || A->VopVa == NULL)
+        return;
+    io = MwR68Io(A->VopVa);
+    if (!MwR68MmuFaulted(&io))
+        return;
+    for (ULONG i = 0; i < 2; i++) {
+        ULONG st = R(A, MwR68Mmu(i) + VMMU_STATUS), addr;
+        if (!(st & VMMU_STATUS_FAULT))
+            continue;
+        addr = R(A, MwR68Mmu(i) + VMMU_PAGE_FAULT_ADDR);
+        A->ScanFaultPte = PteOf(A, addr & ~0xFFFu);
+        A->ScanFaultAddr = addr;
+        if (A->ScanFaults++ == 0) {
+            A->ScanFault0Addr = addr;
+            A->ScanFault0Status = st | i << 31;
+            A->ScanFault0Pte = A->ScanFaultPte;
+        }
+    }
+    if (InterlockedExchange(&A->ScanOn, 0))
+        A->ScanAutoOff++;
+    A->Hdmi.ToFbFrom = 5;
+    MwScanToFb(A);
+    MwScan2ToFb(A);
+    A->ScanPaging = !MwR68MmuReset(&io);
+    A->ScanPagingOffs++;
+}
+
+/* RK3588: a page fault of either instance, from the vsync DPC, whether or
+ * not scan-out is still on. (Written for the RK3566, board of 2026-12-12,
+ * which now has R68FaultOff.)
  *
  * The fault is recorded with our own entry for its address. A page
  * outside the slots whose table exists is entered at its own address and
@@ -624,7 +680,11 @@ void MwScanCheck(MW_ADAPTER *A)
     BOOLEAN fault = FALSE;
     ULONG addr = 0;
 
-    if (A->Hdmi.R68 || A->ScanR88) {
+    if (A->Hdmi.R68) {
+        R68FaultOff(A);
+        return;
+    }
+    if (A->ScanR88) {
         R68FaultCheck(A);
         return;
     }
@@ -736,7 +796,7 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
     if (IsTen(P))
         A->TenFlips++;
     W(A, A->Win0Mst, P->ScanIova);
-    W(A, VOP_CFG_DONE, A->Win0Cfg);
+    CfgDone(A, A->Win0Cfg);
     A->ScanShowing = TRUE;
     A->ScanFlips++;
     return TRUE;
@@ -776,7 +836,7 @@ BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
     if (IsTen(P))
         A->TenFlips++;
     W(A, S->WinMst, P->ScanIova);
-    W(A, VOP_CFG_DONE, S->WinCfg);
+    CfgDone(A, S->WinCfg);
     S->Showing = TRUE;
     S->ScanFlips++;
     return TRUE;
@@ -794,7 +854,7 @@ void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
         return;
     WinFormat(A, S->WinMst, FALSE);
     W(A, S->WinMst, S->FbPa.LowPart);
-    W(A, VOP_CFG_DONE, S->WinCfg);
+    CfgDone(A, S->WinCfg);
     S->Showing = FALSE;
     S->ToFbs++;
 }
@@ -816,7 +876,7 @@ void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa)
         return;
     WinFormat(A, Mst, FALSE);
     W(A, Mst, Pa);
-    W(A, VOP_CFG_DONE, Cfg);
+    CfgDone(A, Cfg);
 }
 
 /* A primary of one of the smaller source modes, with a stride Esmart0 can
@@ -846,7 +906,7 @@ static void WriteWindow(MW_ADAPTER *A, const MW_SCL_WIN *Win)
     W(A, MW_ESMART0_DSP_ST, Win->DspSt);
     W(A, MW_ESMART0_SCL_FACTOR, Win->SclFactor);
     W(A, MW_ESMART0_SCL_CTRL, Win->SclCtrl);
-    W(A, VOP_CFG_DONE, 0x00018001);
+    CfgDone(A, 0x00018001);
     A->ScanShowing = FALSE;
 }
 
@@ -1000,16 +1060,22 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
     if (D->Mode == 1) {
         if (!A->ScanPaging) {
             ULONG dte = Entry((ULONG64)A->ScanTablesPa.QuadPart, 1);
-            for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0) {
-                W(A, m + VMMU_DTE_ADDR, dte);
-                W(A, m + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
-                W(A, m + VMMU_INT_MASK, 0);
-                /* "Workaround for iommu blocked" in Linux: bit 31. */
-                W(A, m + VMMU_AUTO_GATING, R(A, m + VMMU_AUTO_GATING) | 0x80000000u);
+            if (A->Hdmi.R68) {
+                MW_R68_IO io = MwR68Io(A->VopVa);
+                KeMemoryBarrier();
+                A->ScanPaging = MwR68MmuOn(&io, dte, A->Hdmi.R68IrqOn != 0) != 0;
+            } else {
+                for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0) {
+                    W(A, m + VMMU_DTE_ADDR, dte);
+                    W(A, m + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
+                    W(A, m + VMMU_INT_MASK, 0);
+                    /* "Workaround for iommu blocked" in Linux: bit 31. */
+                    W(A, m + VMMU_AUTO_GATING, R(A, m + VMMU_AUTO_GATING) | 0x80000000u);
+                }
+                W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ENABLE_PAGING);
+                W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ENABLE_PAGING);
+                A->ScanPaging = WaitStatus(A, VMMU_STATUS_PAGING, VMMU_STATUS_PAGING);
             }
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ENABLE_PAGING);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ENABLE_PAGING);
-            A->ScanPaging = WaitStatus(A, VMMU_STATUS_PAGING, VMMU_STATUS_PAGING);
             /* RK3566: what each instance took, to compare with ScanDte. */
             if (A->Hdmi.R68 || A->ScanR88) {
                 MwLog(A, L"ScanDte", dte);
@@ -1029,14 +1095,19 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
             LARGE_INTEGER frames;
             frames.QuadPart = -500000;          /* 50 ms: the window has moved */
             KeDelayExecutionThread(KernelMode, FALSE, &frames);
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ENABLE_STALL);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ENABLE_STALL);
-            WaitStatus(A, VMMU_STATUS_STALL, VMMU_STATUS_STALL);
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_DISABLE_PAGING);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_DISABLE_PAGING);
-            A->ScanPaging = !WaitStatus(A, VMMU_STATUS_PAGING, 0);
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_DISABLE_STALL);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_DISABLE_STALL);
+            if (A->Hdmi.R68) {
+                MW_R68_IO io = MwR68Io(A->VopVa);
+                A->ScanPaging = !MwR68MmuOff(&io);
+            } else {
+                W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ENABLE_STALL);
+                W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ENABLE_STALL);
+                WaitStatus(A, VMMU_STATUS_STALL, VMMU_STATUS_STALL);
+                W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_DISABLE_PAGING);
+                W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_DISABLE_PAGING);
+                A->ScanPaging = !WaitStatus(A, VMMU_STATUS_PAGING, 0);
+                W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_DISABLE_STALL);
+                W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_DISABLE_STALL);
+            }
         }
     }
     D->Status = (A->ScanOn ? 1u : 0) | (A->ScanPaging ? 2u : 0) | (A->ScanShowing ? 4u : 0);

@@ -76,6 +76,9 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | Name | Default | Meaning |
 |---|---|---|
 | `ScanOut` | 1 | The VOP2 reads primaries directly. 0: every frame is copied into the firmware framebuffer. |
+| `Rk356xDisplay` | 1 | RK3566 only: the driver drives the VOP2 and HDMI. 0: the desktop is copied into the firmware framebuffer ([RK3566.md](RK3566.md)). |
+| `Rk356xIommu` | 0 | RK3566 only: 1, the VOP2 reads primaries directly on both displays. 0: every frame is copied. Not board-tested. |
+| `Rk356xVopIrq` | 0 | RK3566 only: 1, vsync from the VOP2's interrupt when the firmware lists it as GPU0's fourth, else the timer. Not board-tested. |
 | `ScaledModes` | 1 | Below `HdmiHpd` 3: smaller source modes, upscaled by the VOP2. 0: the firmware's size only. |
 | `RotateFlips` | 0 | At 180 degrees, the driver also rotates flips of the screen's own size. |
 | `HdmiHpd` | 3 on an HDMI boot, 0 on a DSI panel boot (RK3588: 3 on both) | 0: nothing. 1: poll HPD and read the EDID, trace only. 2: report plug, unplug and the EDID to Windows, no mode set. 3: the driver's own HDMI mode set and HDMI audio. A value set by hand wins over the boot default. |
@@ -92,7 +95,7 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiExtend` | 0 (RK3588: 1) | 1, on a DSI boot with `HdmiHpd` 3: panel and HDMI as an extended desktop. RK3588: HDMI on VP0 next to the panel, board-tested ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). 0: exclusive. |
 | `HdmiDuplicate` | 0 | RK3588 with the panel: 1 allows Duplicate (Win+P), the second display showing the panel's desktop scaled and letterboxed ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). Board-tested; leaving Duplicate parks the second display black. Known issue: an orientation change in Duplicate does not apply. |
 | `PanelEdid` | 0 (RK3588: 1) | RK3588 with the panel: gives the panel an EDID so Win+P "PC screen only" and "Second screen only" pick the panel and the external display. Side effect: Windows sees the panel as a new monitor once (scale may reset). |
-| `HdmiMaxPixels` | 8294400 (3840x2160) | Size of the level 3 framebuffer; larger modes are not offered. 1280x720 to 4096x2304. When that much contiguous memory is not there at start, 2560x1600 (`Hpd_ReserveFellBack`). |
+| `HdmiMaxPixels` | 8294400 (3840x2160; RK3566: 1920x1080, 2560x1440 with `Rk356xIommu` 1) | Size of the level 3 framebuffer; larger modes are not offered. 1280x720 to 4096x2304. When that much contiguous memory is not there at start, 2560x1600 (`Hpd_ReserveFellBack`). |
 | `HdmiScrambling` | 1 | Level 3: modes above 340 MHz TMDS (up to 600) with HDMI 2.0 scrambling, for a sink whose EDID has SCDC. 0: nothing above 340 MHz. |
 | `UsbcDp` | 0 | 1, on an HDMI boot with `HdmiHpd` 3: a monitor on USB-C (DisplayPort Alt Mode) as a second display. Needs the firmware option "USB-C DisplayPort (experimental)" too. RK3588: also as a third display next to the panel and HDMI (HdmiExtend). Board-tested on the RK3588 only. RK3588: 2 adds hot-plug with woa-rockchip's `rkusbcpd` (board-tested). [USBC-DP.md](USBC-DP.md). |
 | `HwCursor` | 0 | RK3576 and RK3588: 1 the VOP2 draws the mouse pointer ([CURSOR-GAMMA.md](CURSOR-GAMMA.md)); where it cannot, Windows draws it. Add 2: colour pointers are already premultiplied. Add 4: SetPointerPosition's X/Y is the hot spot. Add 8: pointer rows come bottom first. TaishanPi 4M: runs without errors, the look of the pointer not checked yet; not run on the RK3576. |
