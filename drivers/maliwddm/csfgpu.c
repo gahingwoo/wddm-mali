@@ -847,6 +847,13 @@ static VOID Worker(PVOID Ctx)
 {
     MW_CSF *c = C(Ctx);
 
+    /* Every fence of every process goes through this thread, dwm's among
+     * them. PsCreateSystemThread starts it at 8, the priority of an ordinary
+     * program's threads: with the processors taken by those, or by a
+     * foreground program's boosted ones, a finished frame waited for its
+     * turn, and WorkMaxMs, which times the rounds, did not see it. The
+     * copy thread (command.c) has had 15 from the start. */
+    (void)KeSetPriorityThread(KeGetCurrentThread(), (KPRIORITY)c->Hooks.WorkerPrio);
     while (!c->StopWorker) {
         LARGE_INTEGER to;
 

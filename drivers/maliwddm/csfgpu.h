@@ -57,6 +57,8 @@ typedef struct _MW_CSF_HOOKS {
      * 2 that, and preemption by CSG SUSPEND (failed on the board,
      * 2026-12-22: docs/G610-M4.md; not for use). */
     ULONG Csg;
+    /* The setting CsfWorkerPrio: the worker thread's priority. */
+    ULONG WorkerPrio;
     /* Every round of the worker, under the core's lock (never during a
      * reset, the MCU's boot, or a CSG suspend or resume: those are made
      * under the same lock and wait for their ack inside it), PASSIVE_LEVEL;

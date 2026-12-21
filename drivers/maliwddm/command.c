@@ -2019,6 +2019,11 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     /* G610Csg (default 0): docs/G610-M4.md, csfgpu.h. */
     MwCommandSettings(A);
     H->Csg = A->CsfCsg;
+    /* CsfWorkerPrio (default 16, the lowest real-time priority): a value
+     * that is not 1 to 31 means the default. */
+    H->WorkerPrio = MwSetting(A, L"CsfWorkerPrio", LOW_REALTIME_PRIORITY);
+    if (H->WorkerPrio < 1 || H->WorkerPrio > HIGH_PRIORITY)
+        H->WorkerPrio = LOW_REALTIME_PRIORITY;
     /* The RK3588's clock governor, idle until GpuDvfs turns it on. */
     if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
         H->Tick = MwR88DvfsTick;
