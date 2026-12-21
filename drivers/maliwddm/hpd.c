@@ -169,10 +169,12 @@ void MwHpdSettings(MW_ADAPTER *A)
     MwLog(A, L"Hpd_Scrambling", H->ScrambleSetting);
     /* 3840x2160 by default: a 33 MB framebuffer, which MwHpdReserve
      * lowers to 2560x1600 when that much contiguous memory is not there. */
-    /* RK3566: without the IOMMU (the default) every HDMI frame is a CPU
+    /* RK3566: without the IOMMU (Rk356xIommu 0, the default) every HDMI frame is a CPU
      * copy into the reserved framebuffer: 1920x1080 at most unless set. */
     H->R68Iommu = H->R68 && MwSetting(A, L"Rk356xIommu", 0) != 0;
     MwLog(A, L"R68_Iommu", H->R68Iommu);
+    /* Rk356xVopIrq: the VOP2's own interrupt for vsync (rk356x.c). */
+    H->R68IrqSetting = H->R68 && MwSetting(A, L"Rk356xVopIrq", 0) != 0;
     H->ResMaxPixels = MwSetting(A, L"HdmiMaxPixels",
                                 H->R68 ? (H->R68Iommu ? 2560 * 1440 : 1920 * 1080) : 3840 * 2160);
     if (H->ResMaxPixels > MW_VP0_MAX_W * MW_VP0_MAX_H)

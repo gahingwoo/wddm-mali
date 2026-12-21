@@ -1012,10 +1012,13 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
     if (!NT_SUCCESS(st))
         return st;
     PCM_RESOURCE_LIST list = info.TranslatedResourceList;
+    A->IrqLines = 0;
     for (ULONG l = 0; list && l < list->Count; l++) {
         PCM_PARTIAL_RESOURCE_LIST p = &list->List[l].PartialResourceList;
         for (ULONG i = 0; i < p->Count; i++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &p->PartialDescriptors[i];
+            if (d->Type == CmResourceTypeInterrupt)
+                A->IrqLines++;
             if (d->Type == CmResourceTypeMemory && A->Gpu.Regs == NULL) {
                 /* Only the SoC's GPU block (malisoc.c): a DSDT that says
                  * otherwise is refused rather than believed. */
@@ -1311,6 +1314,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     /* HDMI hot-plug (hpd.c): after the backlight, which says whether the
      * screen is the panel. Nothing at HdmiHpd 0. */
     MwHpdStart(a);
+    MwR68IrqStart(a);           /* Rk356xVopIrq (rk356x.c) */
 #endif
     PublishIdentity(a);
     GpuRailInit(a);
@@ -1496,13 +1500,17 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
     else if (Uid != DISPLAY_ADAPTER_HW_ID)
         MwBacklightPower(a, State == PowerDeviceD0);
     else if (a != NULL) {
-        if (State != PowerDeviceD0)
+        if (State != PowerDeviceD0) {
+            MwR68IrqStop(a);            /* RK3566: the VOP2's interrupt (rk356x.c) */
             MwVxStop(a);                /* cursor windows and LUTs off first */
+        }
         /* No clock switch while the adapter is out of D0 (r88dvfs.c). */
         MwR88DvfsPower(a, State == PowerDeviceD0);
         MwScanPower(a, State == PowerDeviceD0);
-        if (State == PowerDeviceD0)
+        if (State == PowerDeviceD0) {
+            MwR68IrqStart(a);
             MwVxCommitted(a);
+        }
         MwLog(a, L"AdapterPowerState", (ULONG)State);
     }
     return STATUS_SUCCESS;
@@ -1561,6 +1569,19 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
         (void)MwJobInterrupt(a);
         mine = TRUE;
     }
+#if !MW_RENDER_ONLY
+    /* RK3566: the VOP2's line, if the firmware lists it. All of GPU0's
+     * lines come here; one nobody claims 1000 times in a row is not left
+     * to this path. */
+    if (a->Hdmi.R68IrqOn) {
+        if (MwR68Isr(a))
+            mine = TRUE;
+        if (mine)
+            InterlockedExchange(&a->Hdmi.R68IrqIdle, 0);
+        else if (InterlockedIncrement(&a->Hdmi.R68IrqIdle) == 1000)
+            MwR68IrqVsync(a, FALSE);
+    }
+#endif
     MwRing(MW_RING_ISR, mine, 0);
     MwProfEnd(&a->Prof[MW_DDI_ISR], t0);
     (void)MwDdiExit(&S_Interrupt, STATUS_SUCCESS);

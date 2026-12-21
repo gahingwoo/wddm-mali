@@ -8,7 +8,8 @@
 #include <stdio.h>
 #include "../../drivers/maliwddm/rk3568_calc.h"
 
-static int fails, checks;
+int fails, checks;
+void ScanTests(void);         /* scan.c */
 
 #define CHECK(cond, ...)                                                       \
     do {                                                                       \
@@ -137,6 +138,8 @@ int main(void)
           "composer");
     CHECK(fc[21].Reg == DWH_FC_AVICONF0 && fc[22].Val == 0x28 && fc[24].Val == 16, "avi");
     CHECK(MwR68Composer(&m1080, 0, fc) == 21 && fc[0].Val == 0x70, "dvi");
+
+    ScanTests();
 
     printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");
     return fails != 0;
