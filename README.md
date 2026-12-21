@@ -129,9 +129,9 @@ Everything is built in GitHub CI; there is no local Windows toolchain.
 We test only on the TaishanPi 4M, but the driver is not tied to it. On the
 Orange Pi 5 Pro it runs on Windows 11 25H2, reported by the contributor who
 added that board to
-[our edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588). On any other board
-the firmware has to power the GPU and describe it in ACPI as `RKCP7410`, as it
-does for these two. [RK3588-OTHER-BOARDS.md](docs/RK3588-OTHER-BOARDS.md)
+[our edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588). Every other
+board there has a setup option, "GPU for Windows (experimental)", off by
+default and not tried yet. [RK3588-OTHER-BOARDS.md](docs/RK3588-OTHER-BOARDS.md)
 ([简体中文](docs/RK3588-OTHER-BOARDS.zh-CN.md)) has the steps: firmware,
 install, checks, and the way back from a black screen. If something breaks
 on your board, open an
