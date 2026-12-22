@@ -57,10 +57,15 @@ struct sim_cfg {
     int mmu_fault_stalls;       /* a translation fault stalls the stream, as the hardware does, until
                                  * its AS is disabled (UPDATE to UNMAPPED); the CSG does not
                                  * acknowledge TERMINATE meanwhile */
+    u32 as_stuck;               /* bit n: AS n stays busy (AS_STATUS) and takes no command, until a soft reset */
+    int gpu_flush_never;        /* GPU_CMD_FLUSH_CACHES cleans nothing and never completes, until a soft reset */
     int hold_cs_doorbells;      /* a CSG's per-stream doorbell requests (CSG_DOORBELL_REQ) are
                                  * not read: the firmware is busy; read at the first sim_poll
                                  * after this goes back to 0 */
 };
+
+#define SIM_TLB         32
+#define SIM_DIRTY       1024
 
 /* An MMU address space as the hardware latches it. */
 struct sim_as {
@@ -76,6 +81,12 @@ struct sim_as {
     u32 nul;
     u32 fault_status;
     u64 fault_addr;
+    /* The TLB: what the GPU translated through this AS since the last
+     * UPDATE, or UNLOCK of a region with the page. An entry that no longer
+     * is what the tables say is a missing invalidation (sim error). */
+    struct { u64 page, pte; } tlb[SIM_TLB];
+    u32 ntlb;
+    u32 parked;                 /* 1 + flushes when it was last UPDATEd to UNMAPPED; 0 never used */
 };
 
 #define SIM_GROUPS 8
@@ -196,6 +207,11 @@ struct sim {
     struct sim_as as[8];
     struct sim_csg csg[SIM_GROUPS];
     u32 flushes;                /* GPU_CMD cache flushes */
+    /* Pages a stream wrote through a cached mapping since the last flush:
+     * freed like that, the L2 writes over their next owner's data (sim
+     * error with cfg.check_frees). */
+    u64 dirty[SIM_DIRTY];
+    u32 ndirty;
     u32 flush_id;               /* LATEST_FLUSH_ID */
     volatile u32 *flush_page;   /* the user MMIO page as a process would map it */
     struct sim_held_store held[SIM_HELD_STORES];
@@ -239,7 +255,7 @@ void *sim_mem_alloc(struct sim *s, usize size, u64 *pa);
 void sim_mem_free(struct sim *s, void *va);
 /* Streams that wait (SYNC_WAIT) get another look. */
 void sim_poll(struct sim *s);
-/* The MMU line, as an ISR would take it. */
+/* The MMU line, as an ISR would take it; status and addr per AS (8). */
 u32 sim_take_mmu(struct sim *s, u32 *status, u64 *addr);
 
 /* Walker result. */
