@@ -498,7 +498,7 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         }
     if (lane == CSF_WDDM_LANE_CLIENT) {
         e->seqno = 0;
-        e->pin = w->pin;
+        e->pin = e->node == 0 ? w->pin : 0;
         if (client_run(w, e, n))
             w->client_dropped++;
         return;
@@ -540,7 +540,12 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         }
     }
     e->seqno = seq;
-    e->pin = w->pin;
+    /* The pin (the TDR test's or the probe's job, on the normal lane) holds
+     * node 0's later buffers only: with G610Csg 3 dwm's node has an order
+     * of its own, and pinned to a job that never ends its presents waited
+     * until dxgkrnl reset that node too (the board, 2026-12-22: two engine
+     * resets for every hang on node 0). */
+    e->pin = e->node == 0 ? w->pin : 0;
 }
 
 /* ---------------------------------------------------------------- */

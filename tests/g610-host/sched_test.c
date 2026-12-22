@@ -1102,6 +1102,35 @@ static void test_nodes(void)
     CHECK_EQ(fence[1], 310);
     CHECK_EQ(csf_wddm_busy(&t.w), 0);
 
+    /* The board (2026-12-22, f528a7f, hang.ps1 -Mode hangdev): every hang
+     * on node 0 brought a second engine reset, of dwm's node. The TDR
+     * test's job pinned every later DMA buffer, node 2's too (pin, the one
+     * node's "everything after it waits"): dwm's presents and renders
+     * waited for a job that never ends. A pin is node 0's only. */
+    puts("== csf_sched nodes: the TDR test's job on node 0 holds node 0 only; dwm's node goes on");
+    t.w.isolate = 1;
+    word[3] = 0;
+    sd.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+    sa.gen = csf_wddm_gen(&t.w, &dev_b) + 1;
+    CHECK_EQ(csf_wddm_hang(&t.w), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 230, 0, 0, &dev_b, NULL, &sa, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 231, 0, 0, &dev_b, NULL, NULL, 0), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 330, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 331, 1, 0, &dev_d, NULL, NULL, 0), 0);
+    fence[0] = fence[1] = 0;
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);         /* node 0 waits behind the hang */
+    CHECK_EQ(fence[1], 331);
+    CHECK_EQ(word[3], 3);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 2);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 0);
+    CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 0, &aborted), 0);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 0);
+    sd.gen = csf_wddm_gen(&t.w, &dev_d) + 1;            /* dwm was not blamed */
+    CHECK_EQ(sd.gen, csf_wddm_gen(&t.w, &dev_d) + 1);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 332, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+    CHECK_EQ(fence[1], 332);
+
     puts("== csf_sched nodes: stopping with both nodes' work outstanding");
     word[8] = word[10] = 0;
     gated.gen = gated2.gen = 0;

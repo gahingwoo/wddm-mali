@@ -2544,10 +2544,15 @@ static NTSTATUS CsfResetEngineNode(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg, ULON
     ULONG aborted = 0, done, sub;
     NTSTATUS st;
 
-    if (Node == MW_DESKTOP_NODE)
+    if (Node == MW_DESKTOP_NODE) {
         (void)Synchronize(A, SyncDeskReset, A);
-    else
+        /* Node 0's resets have their snapshot (Tdr*_); this one is counted. */
+        MwLog(A, L"TdrDesktopResets", A->DeskResets);
+        MwLog(A, L"TdrDesktopSubmitted", A->DeskSubmitted);
+        MwLog(A, L"TdrDesktopCompleted", A->DeskCompleted);
+    } else {
         (void)Synchronize(A, SyncNode0Reset, A);
+    }
     A->Gpu.Resets++;
     st = MwCsfResetEngineNode(A->Csf, Node, &aborted);
     if (!NT_SUCCESS(st)) {
