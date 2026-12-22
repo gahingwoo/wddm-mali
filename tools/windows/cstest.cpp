@@ -3,7 +3,7 @@
  * dispatches: the same shaders on the driver and on WARP, the memory they
  * leave compared (mesa-patches/0120 to 0124, docs/D3D11-FL11.md).
  *
- *   cstest <umd.dll | hw | warp> [nocheck] [off] [only=<text>]
+ *   cstest <umd.dll | hw | warp> [nocheck] [off] [all] [only=<text>]
  *
  *   umd.dll  D3D_DRIVER_TYPE_SOFTWARE with that DLL (CI: softpipe, or
  *            Panfrost on the emulated kernel driver with MALIKM_FAKE)
@@ -12,6 +12,8 @@
  *   nocheck  run everything, compare nothing (MALIKM_FAKE: nothing executes
  *            the jobs)
  *   off      UmdCompute is 0: exit 0 when no compute shader can be made
+ *   all      also what a driver may refuse without UmdD3D11Fixes 32: groups
+ *            of more than 256 threads, half floats, Gather, a switch
  *   only=    the cases whose name has this text
  *
  * maliumd gives feature level 11_0 with compute shaders to a process named
@@ -751,7 +753,87 @@ Groups256(Dev &v)
    return Read(v, o);
 }
 
-static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
+/* 1024 threads, the most of feature level 11_0, around barriers, one in a
+ * loop: every thread's ids, and what the others wrote before each barrier. */
+static Words
+Groups1024(Dev &v)
+{
+   ID3D11Buffer *o = Buf(v, 2 * 1024 * 16, RAW);
+   Run(v, Cs(v, "RWByteAddressBuffer o : register(u0); groupshared uint g[1024], sum;\n"
+                "[numthreads(32, 16, 2)] void main(uint f : SV_GroupIndex, uint3 l : SV_GroupThreadID,\n"
+                "   uint3 d : SV_DispatchThreadID, uint3 id : SV_GroupID) {\n"
+                "   g[f] = l.x + l.y * 100 + l.z * 10000; if (f == 0) sum = 0;\n"
+                "   GroupMemoryBarrierWithGroupSync();\n"
+                "   uint x = g[1023 - f];\n"
+                "   for (uint k = 0; k < 3; k++) {\n"
+                "      GroupMemoryBarrierWithGroupSync();\n"
+                "      if ((f & 3) == k) InterlockedAdd(sum, f + k);\n"
+                "      GroupMemoryBarrierWithGroupSync();\n"
+                "      x += sum;\n"
+                "   }\n"
+                "   o.Store4((id.y * 1024 + f) * 16, uint4(x, d)); }\n"),
+       { RawUav(v, o, 0, 2 * 1024 * 4) }, {}, 1, 2);
+   return Read(v, o);
+}
+
+/* 512 threads with no barrier, early returns, by DispatchIndirect. */
+static Words
+Groups512(Dev &v)
+{
+   const UINT args[3] = { 1, 1, 2 };
+   ID3D11Buffer *o = Buf(v, 2 * 512 * 4, RAW), *a = Buf(v, 12, RAW | ARGS, 0, args);
+   ID3D11ComputeShader *cs = Cs(v, "RWByteAddressBuffer o : register(u0);\n"
+      "[numthreads(8, 64, 1)] void main(uint3 d : SV_DispatchThreadID, uint f : SV_GroupIndex) {\n"
+      "   if (d.y % 5 == 1) return;\n"
+      "   uint n = 0; while (n < d.x + d.z) { n += 3; if (n == 9) break; }\n"
+      "   o.Store((d.z * 512 + f) * 4, n * 1000000 + d.x * 1000 + d.y); }\n");
+   if (!cs || !a || !g_err.empty())
+      return Words();
+   Bind(v, cs, { RawUav(v, o, 0, 1024) });
+   v.c->DispatchIndirect(a, 0);
+   v.c->ClearState();
+   return Read(v, o);
+}
+
+/* Half floats both ways, a gather with an offset of each thread's own, a
+ * switch FXC keeps, a texture with two samplers. */
+static Words
+ShaderModel5(Dev &v)
+{
+   std::vector<UINT> px(16 * 16);
+   for (UINT i = 0; i < 256; i++)
+      px[i] = i | (255 - i) << 8 | (i * 7 & 255) << 16 | 0xff000000;
+   Tex2 t = Tex(v, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 1, D3D11_BIND_SHADER_RESOURCE, px.data());
+   ID3D11ShaderResourceView *sv = NULL;
+   ID3D11SamplerState *s[2] = {};
+   D3D11_SAMPLER_DESC d = {};
+   d.AddressU = d.AddressV = d.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+   d.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+   d.MaxLOD = D3D11_FLOAT32_MAX;
+   ok(v.d->CreateSamplerState(&d, &s[0]), "CreateSamplerState");
+   d.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+   ok(v.d->CreateSamplerState(&d, &s[1]), "CreateSamplerState");
+   ID3D11Buffer *o = Buf(v, 64 * 32, RAW);
+   ID3D11ComputeShader *cs = Cs(v,
+      "Texture2D<float4> t : register(t0); SamplerState a : register(s0), b : register(s1); RWByteAddressBuffer o : register(u0);\n"
+      "[numthreads(8, 8, 1)] void main(uint2 d : SV_DispatchThreadID, uint f : SV_GroupIndex) {\n"
+      "   uint x = 0;\n"
+      "   [forcecase] switch (f % 7) { case 1: x = f; break; case 2: case 3: x = 5; if (d.y > 3) break; x += 7; break; default: x += 100; break; case 5: x = f * f; break; }\n"
+      "   uint4 g = (uint4)(t.Gather(a, (d * 2 + 1) / 16.0, int2(d) - 3) * 255 + 0.5);\n"
+      "   uint2 q = (uint2)(float2(t.SampleLevel(a, float2(1.2, 0.3), 0).x, t.SampleLevel(b, float2(1.2, 0.3), 0).x) * 255 + 0.5);\n"
+      "   float h = (int(f) - 20) * 0.375;\n"
+      "   o.Store4(f * 32, uint4(x, f32tof16(h), asuint(f16tof32(0x3c00 + f * 37)), q.x | q.y << 8));\n"
+      "   o.Store4(f * 32 + 16, g); }\n");
+   if (!cs || !t.t || !ok(v.d->CreateShaderResourceView(t.t, NULL, &sv), "CreateShaderResourceView"))
+      return Words();
+   Bind(v, cs, { RawUav(v, o, 0, 64 * 8) }, { sv });
+   v.c->CSSetSamplers(0, 2, s);
+   v.c->Dispatch(1, 1, 1);
+   v.c->ClearState();
+   return Read(v, o);
+}
+
+static const struct { const char *name; Words (*run)(Dev &); bool all; } kCases[] = {
    { "thread and group ids", Ids },
    { "raw buffers", RawViews },
    { "structured buffers", StructuredViews },
@@ -769,6 +851,9 @@ static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
    { "render, compute, render", RenderAndCompute },
    { "pixel position", PixelPosition },
    { "256 threads a group", Groups256 },
+   { "1024 threads a group, barriers", Groups1024, true },
+   { "512 threads a group, DispatchIndirect", Groups512, true },
+   { "half floats, Gather, switch, two samplers", ShaderModel5, true },
 };
 
 /* What feature level 11_0 has and the driver may refuse: for the record. */
@@ -826,7 +911,7 @@ int
 main(int argc, char **argv)
 {
    const char *what = argc > 1 ? argv[1] : "hw", *only = NULL;
-   bool nocheck = false, off = false;
+   bool nocheck = false, off = false, all = false;
    int fails = 0;
    Dev dut = {}, ref = {};
 
@@ -834,6 +919,7 @@ main(int argc, char **argv)
    for (int i = 2; i < argc; i++) {
       nocheck |= !strcmp(argv[i], "nocheck");
       off |= !strcmp(argv[i], "off");
+      all |= !strcmp(argv[i], "all");
       if (!strncmp(argv[i], "only=", 5))
          only = argv[i] + 5;
    }
@@ -864,7 +950,7 @@ main(int argc, char **argv)
    }
 
    for (auto &c : kCases) {
-      if (only && !strstr(c.name, only))
+      if ((only && !strstr(c.name, only)) || (c.all && !all))
          continue;
       g_err.clear();
       Words want = c.run(ref);

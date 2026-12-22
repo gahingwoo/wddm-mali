@@ -34,8 +34,8 @@ The options the 2026-11-21 study weighed, and where each ended:
 - **(c) WDDM 1.3 plus a D3D11.1 UMD with the video DDI:** the UMD work,
   [D3D11-UMD.md](D3D11-UMD.md). Estimated 12 to 24 person-weeks, decode
   excluded. It does not need WDDM 2.x.
-- **D3D12:** 50 to 100 person-weeks; no open D3D12 UMD exists to start
-  from. Not planned.
+- **D3D12:** not now. It needs GpuMmu, geometry and tessellation shaders
+  first ([D3D12.md](D3D12.md)).
 - **WDDM 3.x:** no gain on this board. 23H2 knows at most 3.1, every 3.0
   and 3.1 feature is optional, and none has hardware here.
 

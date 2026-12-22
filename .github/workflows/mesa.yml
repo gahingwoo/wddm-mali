@@ -165,6 +165,24 @@ jobs:
         run: |
           make -C repo/tests/sm5-host header
           make -C repo/tests/sm5-host run MESA="$PWD/mesa"
+      - name: The same through dxbc-spirv and NIR (0150)
+        run: |
+          sudo apt-get install -y --no-install-recommends bison flex ninja-build pkg-config \
+            python3-packaging zlib1g-dev libexpat1-dev libdrm-dev
+          python3 -m pip install --break-system-packages meson
+          python3 repo/ci/dxbc-spirv.py mesa
+          cp -r repo/tests/sm5-host mesa/src/gallium/sm5-host
+          printf "%s\n" "subdir('frontends/d3d10umd/dxbc_nir')" "subdir('sm5-host/spirv')" >> mesa/src/gallium/meson.build
+          # Mesa's assertions and its NIR validation are on. OpenGL, which is
+          # not built, makes Mesa compile NIR and gallium and not stubs.
+          meson setup build mesa -Dbuildtype=debugoptimized -Db_ndebug=false -Db_sanitize=address -Db_lundef=false \
+            -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dplatforms= -Dllvm=disabled \
+            -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dvideo-codecs= -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false \
+            || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
+          ninja -C build src/gallium/sm5-host/spirv/sm5-host-spirv > build.log 2>&1 \
+            || { grep -E 'error|FAILED|undefined' build.log | head -80; tail -20 build.log; exit 1; }
+          ASAN_OPTIONS=detect_leaks=0 ./build/src/gallium/sm5-host/spirv/sm5-host-spirv
 
   libpan-spirv:
     # Panfrost precompiles a few OpenCL C kernels (libpan). mesa_clc needs
@@ -260,6 +278,9 @@ jobs:
             git -C mesa apply --whitespace=nowarn $_.FullName
             if ($LASTEXITCODE) { throw "patch failed: $($_.Name)" }
           }
+          # Compute shaders by way of SPIR-V (0150, UmdD3D11Fixes 32).
+          python ci\dxbc-spirv.py mesa
+          if ($LASTEXITCODE) { throw 'dxbc-spirv was not fetched' }
       - name: Configure
         shell: pwsh
         run: |
@@ -922,7 +943,7 @@ jobs:
             ind-*.err
 
       - name: Compute shaders through the D3D11.1 interface (cstest, UmdCompute)
-        timeout-minutes: 20
+        timeout-minutes: 40
         shell: pwsh
         run: |
           # 0124: UmdCompute (D3D10UMD_UMDCOMPUTE stands in for it without a
@@ -954,7 +975,7 @@ jobs:
           $env:GALLIUM_DRIVER = 'softpipe'
           $env:D3D10UMD_UMDDDI = '101'
           $env:D3D10UMD_KMT_WDDM = '1300'
-          $r['warp'] = Run-Cs 'warp' 'cstest.exe' 'warp'
+          $r['warp'] = Run-Cs 'warp' 'cstest.exe' 'warp all'
           # Off: 10_1 and nothing else, for this program too.
           $r['off'] = Run-Cs 'off' 'cstest.exe' "`"$dll`""
           # Chromium's GPU process at 11_0 without UmdCompute: no compute.
@@ -970,6 +991,22 @@ jobs:
           $r['g52'] = Run-Cs 'g52' 'cstest.exe' "`"$dll`" nocheck"
           $env:MALIKM_FAKE_GPU = 'g610'
           $r['g610'] = Run-Cs 'g610' 'cstest.exe' "`"$dll`" nocheck"
+          # 0150: UmdD3D11Fixes 32, the shaders by way of SPIR-V, with the
+          # cases the TGSI path refuses. Cut: thread groups in passes of 64
+          # on softpipe, whose own limit is 1024, as a GPU's are at its limit.
+          $env:D3D10UMD_UMDFIXES = '32'
+          $r['g610spirv'] = Run-Cs 'g610spirv' 'cstest.exe' "`"$dll`" nocheck all"
+          $env:MALIKM_FAKE_GPU = 'g52'
+          $r['g52spirv'] = Run-Cs 'g52spirv' 'cstest.exe' "`"$dll`" nocheck all"
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU
+          $env:GALLIUM_DRIVER = 'softpipe'
+          $r['spirv'] = Run-Cs 'spirv' 'cstest.exe' "`"$dll`" all"
+          $env:D3D10UMD_SM5_THREADS = '64'
+          $r['cut'] = Run-Cs 'cut' 'cstest.exe' "`"$dll`" all"
+          Remove-Item Env:D3D10UMD_UMDFIXES, Env:D3D10UMD_SM5_THREADS
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g610'
           # 0125: nothing runs the shaders here, so read what the compiler
           # was given: the pixel's integer position and the 0.5 to its centre.
           $env:BIFROST_MESA_DEBUG = 'shaders'
@@ -987,11 +1024,20 @@ jobs:
             if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "cstest ${k}: expected 10_1 and no compute shaders, exit 3 ($($r[$k]))" }
           }
           if ($r['fl11off'] -ne 0 -or $t['fl11off'] -notmatch 'feature level 11_0') { throw "cstest fl11off: expected 11_0 without compute shaders ($($r['fl11off']))" }
-          foreach ($k in 'softpipe', 'g52', 'g610') {
+          foreach ($k in 'softpipe', 'g52', 'g610', 'spirv', 'cut', 'g52spirv', 'g610spirv') {
             if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done, 0 failed') { throw "cstest ${k} failed ($($r[$k]))" }
             if ($t[$k] -notmatch 'feature level 11_0') { throw "cstest ${k}: not at 11_0" }
           }
-          foreach ($k in 'g52', 'g610') {
+          foreach ($k in 'spirv', 'cut', 'g52spirv', 'g610spirv') {
+            $u = @(Get-Content "cs-$k-umd.txt" -ErrorAction SilentlyContinue)
+            $taken = @($u -match 'compute: shader through SPIR-V').Count
+            $not = @($u -match 'compute: shader not through SPIR-V')
+            Write-Host "cstest ${k}: $taken shaders through SPIR-V, $($not.Count) not"
+            if (-not $taken -or $not.Count) { throw "cstest ${k}: shaders not through SPIR-V: $($not | Select-Object -First 3)" }
+            if ($t[$k] -match '(?m)^REFUSED') { throw "cstest ${k}: a shader was refused" }
+          }
+          if (-not (Select-String -Path cs-cut-umd.txt -Pattern 'groupshared bytes, cut' -Quiet)) { throw 'cstest cut: no thread group was cut' }
+          foreach ($k in 'g52', 'g610', 'g52spirv', 'g610spirv') {
             $e = (Get-Content "cs-$k.err", "cs-$k.txt" -ErrorAction SilentlyContinue) -join "`n"
             if ($e -notmatch 'malikm-fake: submit') { throw "cstest ${k}: nothing was submitted" }
           }
@@ -1121,6 +1167,9 @@ jobs:
           $env:D3D10UMD_UMDFIXES = '15'
           $r['other'] = Run-Gap 'other' 'someapp.exe' "`"$dll`""
           $r['softpipe'] = Run-Gap 'softpipe' 'd3d11gaps.exe' "`"$dll`" formats"
+          # With 32 (0150), the compute shader of these by way of SPIR-V.
+          $env:D3D10UMD_UMDFIXES = '47'
+          $r['spirv'] = Run-Gap 'spirv' 'd3d11gaps.exe' "`"$dll`" only=compute"
           $env:D3D10UMD_UMDFIXES = '31'
           $r['app'] = Run-Gap 'app' 'someapp.exe' "`"$dll`" only=event"
           $env:GALLIUM_DRIVER = 'panfrost'
@@ -1137,7 +1186,8 @@ jobs:
           foreach ($k in 'off', 'other', 'nocompute') {
             if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "d3d11gaps ${k}: expected 10_1, exit 3 ($($r[$k]))" }
           }
-          foreach ($k in 'app', 'softpipe', 'g52', 'g610') {
+          if (-not (Select-String -Path gap-spirv-umd.txt -Pattern 'compute: shader through SPIR-V' -Quiet)) { throw 'd3d11gaps spirv: no shader through SPIR-V' }
+          foreach ($k in 'app', 'softpipe', 'spirv', 'g52', 'g610') {
             if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done, 0 failed') { throw "d3d11gaps ${k} failed ($($r[$k]))" }
             if ($t[$k] -notmatch 'feature level 11_0') { throw "d3d11gaps ${k}: not at 11_0" }
           }
@@ -1347,6 +1397,9 @@ jobs:
             git -C mesa apply --whitespace=nowarn $_.FullName
             if ($LASTEXITCODE) { throw "patch failed: $($_.Name)" }
           }
+          # Compute shaders by way of SPIR-V (0150, UmdD3D11Fixes 32).
+          python ci\dxbc-spirv.py mesa
+          if ($LASTEXITCODE) { throw 'dxbc-spirv was not fetched' }
       - name: Configure
         shell: pwsh
         run: |

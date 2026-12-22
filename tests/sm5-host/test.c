@@ -8,6 +8,9 @@
  * end-to-end counterpart, HLSL through the D3D11 runtime against WARP, is
  * tools/windows/cstest.cpp.
  *
+ * With SM5_SPIRV the shaders go through dxbc-spirv and NIR instead
+ * (DxbcNir.cpp, mesa-patches/0150), and nir_to_tgsi for the interpreter.
+ *
  * SPDX-License-Identifier: GPL-2.0
  */
 #include <stdarg.h>
@@ -22,6 +25,13 @@
 #include "tgsi/tgsi_dump.h"
 #include "util/format/u_format.h"
 #include "util/u_cpu_detect.h"
+#ifdef SM5_SPIRV
+#include "dxbc_nir/DxbcNir.h"
+#include "nir/nir_to_tgsi.h"
+#include "pipe/p_screen.h"
+#include "softpipe/sp_public.h"
+#include "null/null_sw_winsys.h"
+#endif
 
 /* ------------------------------------------- what the files expect */
 
@@ -40,6 +50,7 @@ DebugPrintf(const char *format, ...)
 void DebugTraceEntry(const char *f) { }
 void AssertFail(const char *e, const char *f, unsigned l, const char *fn) { printf("%s:%u %s\n", f, l, e); abort(); }
 void dx10_shader_dump_tokens(const unsigned *code) { }
+#ifndef SM5_SPIRV
 void _debug_vprintf(const char *format, va_list ap) { vprintf(format, ap); }
 
 /* Asked for by the half float conversions on x86: no special instructions. */
@@ -53,6 +64,7 @@ util_format_description(enum pipe_format format)
    static const struct util_format_description d = { .name = "format", .short_name = "format" };
    return &d;
 }
+#endif
 
 /* --------------------------------------------------- the assembler */
 
@@ -284,6 +296,39 @@ static struct tgsi_sampler sampler = { sample };
 static struct tgsi_buffer buffer = { lookup };
 static struct tgsi_image image = { image_load, image_store, image_op, image_dims };
 
+#ifdef SM5_SPIRV
+static unsigned max_threads;     /* cut larger groups, 0: do not */
+
+static const struct tgsi_token *
+finish(void)
+{
+   static struct pipe_screen *screen;
+   struct dxbc_nir_options options = { .max_threads = max_threads, .pair_units = true };
+   struct dxbc_nir_resources r;
+   char why[256];
+
+   if (!screen)
+      screen = softpipe_create_screen(null_sw_create());
+   op0(D3D10_SB_OPCODE_RET);
+   code[1] = n;
+   struct nir_shader *nir = dxbc_to_nir_compute(code, screen, &options, &r, why, sizeof why);
+   if (!nir) {
+      printf("     not taken: %s\n", why);
+      return NULL;
+   }
+   memset(&info, 0, sizeof info);
+   for (int i = 0; i < 3; i++)
+      info.block[i] = r.block[i];
+   info.shared_size = r.shared_size;
+   info.images = r.images;
+   info.num_buffers = r.num_buffers;
+   for (unsigned i = 0; i < r.num_buffers; i++) {
+      info.buffers[i].kind = r.buffers[i].kind;
+      info.buffers[i].index = r.buffers[i].index;
+   }
+   return nir_to_tgsi(nir, screen);
+}
+#else
 static const struct tgsi_token *
 finish(void)
 {
@@ -292,6 +337,7 @@ finish(void)
    return flags ? Shader_tgsi_translate_flags(code, NULL, flags, &info)
                 : Shader_tgsi_translate_compute(code, &info);
 }
+#endif
 
 /* As softpipe_launch_grid. */
 static bool
@@ -534,6 +580,9 @@ test_shared(void)
    for (unsigned i = 0; i < 16; i++)
       want[i] = (7 - i % 8) * 3;
    check("groupshared: written, synced, read reversed", mem_u[0], want, 16);
+#ifndef SM5_SPIRV
+   /* Of the TGSI path only: SPIR-V drops g1, which nothing reads, and holds
+    * a write past a variable inside the group's memory, not the variable. */
    check_that("groupshared: 48 bytes", info.shared_size == 48);
 
    reset();
@@ -546,6 +595,7 @@ test_shared(void)
    op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); imm1(0); src(T_TEMP, 0, NOSWZ); end();
    dispatch(1, 1, 1);
    check_that("groupshared: a write past one variable leaves the next", mem_u[0][0] == 77);
+#endif
 }
 
 static void
@@ -604,7 +654,11 @@ test_images(void)
    op(D3D11_SB_OPCODE_IMM_ATOMIC_IADD, 0); dst(T_TEMP, 0, 1); dst(T_UAV, 0, 0); imm1(2); imm1(10); end();
    op(D3D11_SB_OPCODE_SYNC, D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GROUP); end();
    op(D3D11_SB_OPCODE_LD_UAV_TYPED, 0); dst(T_TEMP, 0, 1); imm4(2, 2, 2, 2); src(T_UAV, 0, NOSWZ); end();
+#ifdef SM5_SPIRV      /* dxbc-spirv takes resinfo of textures only, as FXC makes it */
+   op(D3D11_SB_OPCODE_BUFINFO, 0); dst(T_TEMP, 0, 2); src(T_UAV, 0, SWZ(X, X, X, X)); end();
+#else
    op(D3D10_SB_OPCODE_RESINFO, ENCODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(D3D10_SB_RESINFO_INSTRUCTION_RETURN_UINT)); dst(T_TEMP, 0, 2); imm1(0); src(T_UAV, 0, SWZ(X, X, X, X)); end();
+#endif
    op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 1, 3); imm1(0); src(T_TEMP, 0, NOSWZ); end();
    dispatch(1, 1, 1);
    const unsigned want[2] = { 40, 8 };
@@ -751,11 +805,13 @@ test_half(void)
    dispatch(1, 1, 1);
    check("f32tof16, f16tof32", mem_u[0], want, 8);
 
+#ifndef SM5_SPIRV
    reset();
    temps(1); group(1, 1, 1);
    op(D3D10_SB_OPCODE_CALL, 0);
    dword(operand(D3D10_SB_OPERAND_TYPE_LABEL, D3D10_SB_OPERAND_INDEX_1D)); dword(0); end();
    check_that("refused: a subroutine", !dispatch(1, 1, 1));
+#endif
    flags = 0;
 }
 
@@ -796,6 +852,65 @@ test_gather(void)
    flags = 0;
 }
 
+#ifdef SM5_SPIRV
+static void
+test_refused(void)
+{
+   reset();
+   uav_raw(0); temps(1);
+   check_that("refused: no thread group", !dispatch(1, 1, 1));
+
+   reset();
+   uav_raw(0); temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_LD_RAW, 0); dst(T_TEMP, 0, 15); imm1(16); src(T_UAV, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_DADD, 0); dst(T_TEMP, 0, 3); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 0, SWZ(Z, W, Z, W)); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 3); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   check_that("refused: doubles", !dispatch(1, 1, 1));
+
+   reset();
+   temps(1); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_DCL_INTERFACE, 0); dword(0); dword(0); dword(0); end();
+   check_that("refused: interfaces", !dispatch(1, 1, 1));
+}
+
+/* A thread group larger than the driver runs: every thread's own number,
+ * and a barrier that all of them reach before one goes on. */
+static void
+test_cut(void)
+{
+   static const unsigned sizes[][3] = { { 8, 4, 1 }, { 7, 3, 2 }, { 33, 1, 1 } };
+   static const unsigned limits[] = { 16, 5, 1 };
+   for (unsigned s = 0; s < 3; s++)
+      for (unsigned l = 0; l < 3; l++) {
+         const unsigned x = sizes[s][0], y = sizes[s][1], total = x * y * sizes[s][2];
+         unsigned want[64];
+         char what[80];
+         reset();
+         max_threads = limits[l];
+         uav_raw(0); input(T_FLAT, 0); input(T_LOCAL, 7); temps(1); group(x, y, sizes[s][2]);
+         op(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED, 0); dst(T_TGSM, 0, 0); dword(4); dword(total); end();
+         /* g0[flat] = local.x + local.y * 100 + local.z * 10000 */
+         op(D3D10_SB_OPCODE_IMAD, 0); dst(T_TEMP, 0, 1); src(T_LOCAL, -1, SWZ(Y, Y, Y, Y)); imm1(100); src(T_LOCAL, -1, SWZ(X, X, X, X)); end();
+         op(D3D10_SB_OPCODE_IMAD, 0); dst(T_TEMP, 0, 1); src(T_LOCAL, -1, SWZ(Z, Z, Z, Z)); imm1(10000); src(T_TEMP, 0, SWZ(X, X, X, X)); end();
+         op(D3D11_SB_OPCODE_STORE_STRUCTURED, 0); dst(T_TGSM, 0, 1); src(T_FLAT, -1, SWZ(X, X, X, X)); imm1(0); src(T_TEMP, 0, SWZ(X, X, X, X)); end();
+         op(D3D11_SB_OPCODE_SYNC, D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY); end();
+         /* u0[flat] = g0[total - 1 - flat] */
+         op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, 1); src(T_FLAT | NEG, -1, SWZ(X, X, X, X)); imm1(total - 1); end();
+         op(D3D11_SB_OPCODE_LD_STRUCTURED, 0); dst(T_TEMP, 0, 1); src(T_TEMP, 0, SWZ(X, X, X, X)); imm1(0); src(T_TGSM, 0, SWZ(X, X, X, X)); end();
+         op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 2); src(T_FLAT, -1, SWZ(X, X, X, X)); imm1(2); end();
+         op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); src(T_TEMP, 0, SWZ(X, X, X, X)); end();
+         const bool ran = dispatch(1, 1, 1);
+         for (unsigned i = 0; i < 64; i++) {
+            const unsigned f = total - 1 - i;
+            want[i] = i < total ? f % x + f / x % y * 100 + f / x / y * 10000 : GUARD;
+         }
+         snprintf(what, sizeof what, "%ux%ux%u threads, %u at a time", x, y, sizes[s][2], limits[l]);
+         check_that(what, ran && info.block[0] * info.block[1] * info.block[2] == limits[l]);
+         check(what, mem_u[0], want, 64);
+      }
+   max_threads = 0;
+}
+#else
 static void
 test_refused(void)
 {
@@ -824,11 +939,13 @@ test_refused(void)
    op0(D3D10_SB_OPCODE_DEFAULT); op0(D3D10_SB_OPCODE_BREAK); op0(D3D10_SB_OPCODE_ENDSWITCH);
    check_that("switch: only for a driver that takes TGSI", dispatch(1, 1, 1) && info.needs_tgsi_driver);
 }
+#endif
 
 int
 main(int argc, char **argv)
 {
    verbose = argc > 1 && !strcmp(argv[1], "-v");
+   setvbuf(stdout, NULL, _IONBF, 0);
    test_ids();
    test_structured();
    test_bounds();
@@ -841,7 +958,11 @@ main(int argc, char **argv)
    test_branches();
    test_switch();
    test_half();
+#ifdef SM5_SPIRV
+   test_cut();
+#else
    test_gather();
+#endif
    test_refused();
    printf("%s\n", failed ? "FAILED" : "PASS");
    return failed != 0;
