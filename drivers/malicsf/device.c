@@ -49,8 +49,8 @@ typedef struct _DEVICE_CONTEXT {
     PHYSICAL_ADDRESS GpuPa;
     WDFINTERRUPT Irq[3];                /* job, mmu, gpu */
     volatile LONG JobBits, GpuBits, MmuBits;
-    volatile LONG MmuFaultStatus;
-    volatile LONG64 MmuFaultAddr;
+    volatile LONG MmuFaultStatus[CSF_AS_COUNT];
+    volatile LONG64 MmuFaultAddr[CSF_AS_COUNT];
     KEVENT JobEvent, GpuEvent;          /* synchronization: the bring-up's waits */
     KEVENT WorkEvent;                   /* synchronization: an interrupt for the worker */
     KEVENT ProgressEvent;               /* notification: something may have completed */
@@ -483,8 +483,10 @@ static u32 OsTakeMmuIrq(void *Ctx, u32 *Status, u64 *Addr)
     PDEVICE_CONTEXT c = C(Ctx);
     u32 bits = (u32)InterlockedExchange(&c->MmuBits, 0);
 
-    *Status = (u32)c->MmuFaultStatus;
-    *Addr = (u64)c->MmuFaultAddr;
+    for (u32 as = 0; as < CSF_AS_COUNT; as++) {
+        Status[as] = (u32)c->MmuFaultStatus[as];
+        Addr[as] = (u64)c->MmuFaultAddr[as];
+    }
     return bits;
 }
 
@@ -527,8 +529,8 @@ BOOLEAN CsfGpuIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     return TRUE;
 }
 
-/* The fault registers of the lowest faulting AS are read here, before
- * the clear lets the next fault in. */
+/* The fault registers of each faulting AS are read here, before the clear
+ * lets the next fault in. */
 BOOLEAN CsfMmuIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
 {
     PDEVICE_CONTEXT c = IrqContext(Interrupt);
@@ -539,12 +541,11 @@ BOOLEAN CsfMmuIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     if (!st)
         return FALSE;
     /* Only bits 0 to 15 are faults; 16 to 31 are REQ_COMPLETE. */
-    for (as = 0; as < 8; as++)
+    for (as = 0; as < CSF_AS_COUNT; as++)
         if (st & MMU_IRQ_AS(as)) {
-            c->MmuFaultStatus = (LONG)PlatRd(c, AS_BASE(as) + AS_FAULTSTATUS);
-            c->MmuFaultAddr = (LONG64)(PlatRd(c, AS_BASE(as) + AS_FAULTADDRESS) |
-                                       ((u64)PlatRd(c, AS_BASE(as) + AS_FAULTADDRESS + 4) << 32));
-            break;
+            c->MmuFaultStatus[as] = (LONG)PlatRd(c, AS_BASE(as) + AS_FAULTSTATUS);
+            c->MmuFaultAddr[as] = (LONG64)(PlatRd(c, AS_BASE(as) + AS_FAULTADDRESS) |
+                                           ((u64)PlatRd(c, AS_BASE(as) + AS_FAULTADDRESS + 4) << 32));
         }
     PlatWr(c, MMU_INT_CLEAR, st);
     InterlockedOr(&c->MmuBits, (LONG)st);

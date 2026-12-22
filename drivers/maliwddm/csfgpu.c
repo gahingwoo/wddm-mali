@@ -62,8 +62,8 @@ struct _MW_CSF {
 
     /* What the ISR (or a poll of the raw status) saw, for the waits. */
     volatile LONG JobBits, GpuBits, MmuBits;
-    volatile LONG MmuFaultStatus;
-    volatile LONG64 MmuFaultAddr;
+    volatile LONG MmuFaultStatus[CSF_AS_COUNT];
+    volatile LONG64 MmuFaultAddr[CSF_AS_COUNT];
     volatile LONG Irqs;
     KEVENT JobEvent, GpuEvent;          /* synchronization: the core's waits */
     KEVENT WorkEvent;                   /* synchronization: the worker */
@@ -545,18 +545,17 @@ static void OsWake(void *Ctx)
     KeSetEvent(&C(Ctx)->ProgressEvent, IO_NO_INCREMENT, FALSE);
 }
 
-/* The fault registers of the lowest faulting AS, as the ISR or this poll
- * read them before clearing. */
+/* The fault registers of each faulting AS, as the ISR or this poll read
+ * them before clearing. */
 static void TakeMmuFault(MW_CSF *c, u32 St)
 {
     u32 as;
 
-    for (as = 0; as < 8; as++)
+    for (as = 0; as < CSF_AS_COUNT; as++)
         if (St & MMU_IRQ_AS(as)) {
-            c->MmuFaultStatus = (LONG)Rd(c, AS_BASE(as) + AS_FAULTSTATUS);
-            c->MmuFaultAddr = (LONG64)(Rd(c, AS_BASE(as) + AS_FAULTADDRESS) |
-                                       ((u64)Rd(c, AS_BASE(as) + AS_FAULTADDRESS + 4) << 32));
-            break;
+            c->MmuFaultStatus[as] = (LONG)Rd(c, AS_BASE(as) + AS_FAULTSTATUS);
+            c->MmuFaultAddr[as] = (LONG64)(Rd(c, AS_BASE(as) + AS_FAULTADDRESS) |
+                                           ((u64)Rd(c, AS_BASE(as) + AS_FAULTADDRESS + 4) << 32));
         }
 }
 
@@ -572,8 +571,10 @@ static u32 OsTakeMmuIrq(void *Ctx, u32 *Status, u64 *Addr)
         InterlockedOr(&c->MmuBits, (LONG)raw);
     }
     bits = (u32)InterlockedExchange(&c->MmuBits, 0);
-    *Status = (u32)c->MmuFaultStatus;
-    *Addr = (u64)c->MmuFaultAddr;
+    for (u32 as = 0; as < CSF_AS_COUNT; as++) {
+        Status[as] = (u32)c->MmuFaultStatus[as];
+        Addr[as] = (u64)c->MmuFaultAddr[as];
+    }
     return bits;
 }
 
@@ -1663,9 +1664,24 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
 
 void MwCsfOwnerGone(MW_CSF *c, const void *Owner)
 {
+    KIRQL irql;
+
     if (c == NULL)
         return;
     OsLock(c);
+    /* Its buffers the worker has not taken run nothing: the memory they
+     * name goes, and the next device may get this one's address and be
+     * another process's. Their fences still complete. */
+    KeAcquireSpinLock(&c->InLock, &irql);
+    for (ULONG i = 0; i < c->InCount; i++) {
+        MW_CSF_IN *e = &c->In[(c->InHead + i) % IN_DEPTH];
+
+        if (e->Owner == Owner) {
+            e->Owner = NULL;
+            e->Count = 0;
+        }
+    }
+    KeReleaseSpinLock(&c->InLock, irql);
     csf_wddm_owner_gone(&c->W, Owner);
     OsUnlock(c);
 }
@@ -1704,6 +1720,7 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfCsFaults", d->cs_faults);
     Log(c, L"CsfCsFatals", d->cs_fatals);
     Log(c, L"CsfMmuFaults", d->mmu_faults);
+    Log(c, L"CsfMmuCmdFailures", d->mmu_failures);
     Log(c, L"CsfOomEvents", d->oom_events);
     Log(c, L"CsfIrqs", (ULONG)c->Irqs);
     Log(c, L"CsfBadCommands", c->BadCommands);
@@ -1729,6 +1746,7 @@ static void PublishNow(MW_CSF *c)
         Log(c, L"CsfSpaceEvicts", w->space_evicts);
         Log(c, L"CsfSpaceNoOwner", w->space_no_owner);
         Log(c, L"CsfSpaceRefused", w->space_refused);
+        Log(c, L"CsfSpaceReboots", w->space_reboots);
     }
     Log(c, L"CsfOomGrown", d->oom_grown);
     Log(c, L"CsfOomRefused", d->oom_refused);
@@ -1773,12 +1791,14 @@ void MwCsfDescribe(MW_CSF *c, PCHAR Buf, SIZE_T Size)
                              "maliwddm csf: state 0x%x submitted %u completed %u busy %ld jobs %u done %u "
                              "failed %u timedout %u csfault %u mmufault %u resets %u/%u irqs %ld "
                              "hung %u fault 0x%x@0x%llx fatal %u 0x%x@0x%llx "
-                             "nodes %u desktop %u/%u busy %ld/%ld",
+                             "nodes %u desktop %u/%u busy %ld/%ld "
+                             "mmu pid %u 0x%x@0x%llx",
                              c->W.state, c->W.last_submitted, c->W.last_completed, c->Busy, c->W.jobs,
                              c->Dev.jobs_done, c->Dev.jobs_failed, c->Dev.jobs_timed_out, c->Dev.cs_faults,
                              c->Dev.mmu_faults, c->W.resets_group, c->W.resets_full, c->Irqs, c->W.hung_seen,
                              c->Dev.last_cs_fault, (ULONG64)c->Dev.last_cs_fault_info, c->Dev.cs_fatals,
                              c->Dev.last_cs_fatal, (ULONG64)c->Dev.last_cs_fatal_info,
                              c->W.nodes, c->W.node_submitted[1], c->W.node_completed[1], c->BusyNode[0],
-                             c->BusyNode[1]);
+                             c->BusyNode[1], (ULONG)c->Dev.last_mmu_tag, c->Dev.last_mmu_status,
+                             (ULONG64)c->Dev.last_mmu_addr);
 }

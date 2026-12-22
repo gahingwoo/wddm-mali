@@ -26,6 +26,7 @@ static int space_start(struct csf_wddm *w, struct csf_wddm_space *sp);
 static int spaces_end(struct csf_wddm *w);
 static void spaces_reset(struct csf_wddm *w);
 static void pump(struct csf_wddm *w);
+static void mmu_check(struct csf_wddm *w);
 
 static u32 popcount64(u64 x)
 {
@@ -536,8 +537,16 @@ static int find_running(struct csf_wddm *w, u32 lane, u64 *done, int *first, int
     *first = *running = -1;
     *owner = NULL;
     *done = 0;
-    if (!g || !q)
+    if (!g || !q) {
+        /* process_as: no group yet, what is queued waits for one. */
+        for (i = 0; i < w->count && *first < 0; i++) {
+            const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+            if (e->lane == lane && e->waiting)
+                *first = (int)i;
+        }
         return 0;
+    }
     *done = ((volatile const u64 *)g->syncobjs.kva)[(usize)q->index * 2];
     if (*done < q->completed)
         *done = q->completed;
@@ -1083,6 +1092,25 @@ static int pop_done(struct csf_wddm *w)
     return any;
 }
 
+/* An address space did not answer, or a flush under it did not finish. With
+ * a process's pages taken out of one and the AS perhaps another's next,
+ * the GPU starts over, as panthor's does. */
+static void space_reboot(struct csf_wddm *w)
+{
+    if (w->full_next)
+        return;
+    w->full_next = 1;
+    w->state |= CSF_WDDM_HUNG;
+    w->space_reboots++;
+    csf_log(w->d, "CsfSpaceReboots", w->space_reboots);
+}
+
+static void mmu_check(struct csf_wddm *w)
+{
+    if (w->process_as && w->d->mmu_failed)
+        space_reboot(w);
+}
+
 int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
 {
     struct csf_group *g;
@@ -1092,6 +1120,7 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     if (!(w->state & CSF_WDDM_UP))
         return 0;
     csf_service(w->d);
+    mmu_check(w);
     /* First: a give-up may end a lane, and this round should see it. */
     lanes_resume(w);
     for (l = 0; l < w->lanes; l++) {
@@ -1351,6 +1380,7 @@ static int full_reset(struct csf_wddm *w)
     memset(w->clients, 0, sizeof(w->clients));  /* with the kernel file, below */
     w->full_next = 0;
     csf_fini(d);
+    d->mmu_failed = 0;
     if (w->file_open) {
         csf_file_close(d, &w->f);
         w->file_open = 0;
@@ -1395,7 +1425,7 @@ int csf_wddm_reset(struct csf_wddm *w)
     if (!d || (w->state & CSF_WDDM_DEAD) || !(w->state & CSF_WDDM_UP))
         return d ? full_reset(w) : -MK_ENODEV;
     full = clients_end(w) || w->full_next;
-    if (spaces_end(w))
+    if (spaces_end(w) || (w->process_as && d->mmu_failed))
         full = 1;
     /* Every lane's jobs fail and its CSG is terminated (if the core has not
      * done that already, at its own timeout or a fatal error). */
@@ -1480,6 +1510,8 @@ static int group_renew(struct csf_wddm *w, u32 lane)
     if (!vm)
         return -1;
     vm->unusable = 0;
+    if (w->process_as)
+        return 0;               /* at its next use (lane_bind), for whoever that is */
     return group_make(w, lane) ? -1 : 0;
 }
 
@@ -1584,6 +1616,7 @@ static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted)
     *aborted = 0;
     if (!w->d || (w->state & CSF_WDDM_DEAD) || !(w->state & CSF_WDDM_UP))
         return -MK_EIO;
+    mmu_check(w);
     if (w->full_next)
         return -MK_EIO;         /* a client group the firmware did not let go */
     /* Both nodes on the one group (the high lane's could not be made): it
@@ -1608,7 +1641,7 @@ static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted)
     for (i = 0; (nodes & 1u) && i < w->count && (first < 0 || (int)i < first); i++) {
         const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
 
-        if (e->lane == CSF_WDDM_LANE_CLIENT && !e->reported && !client_done(w, e)) {
+        if (e->lane == CSF_WDDM_LANE_CLIENT && !e->reported && (e->waiting || !client_done(w, e))) {
             first = (int)i;
             client = 1;
             cowner = e->owner;
@@ -2183,6 +2216,7 @@ static int space_start(struct csf_wddm *w, struct csf_wddm_space *sp)
             return r;
         }
     }
+    vm->tag = (u64)(usize)sp->key;
     sp->vm_id = a.id;
     return 0;
 }
@@ -2377,6 +2411,11 @@ static void pump(struct csf_wddm *w)
             blame(w, e->owner, 0);
             continue;
         } else if (r) {
+            /* Not now; or its group does not start on a GPU that is up,
+             * which only the MCU's reboot can mend: dxgkrnl's TDR would
+             * find nothing to end, again and again. */
+            if (r != -MK_EBUSY)
+                space_reboot(w);
             stop |= 1u << e->lane;
             continue;
         }

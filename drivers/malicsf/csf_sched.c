@@ -1709,19 +1709,26 @@ void csf_service(struct csf_dev *d)
 {
     u64 progress = d->progress, now;
     struct csf_file *f;
-    u32 i, q, bits, status = 0;
-    u64 addr = 0;
+    u32 i, q, bits;
 
     if (!d->up)
         return;
     (void)d->os->p.wait_job_irq(CTX(d), 0, 0);  /* what the ISR saw; the interfaces say more */
-    bits = (d->os->take_mmu_irq(CTX(d), &status, &addr) | d->mmu_bits) & MMU_IRQ_FAULTS;
+    csf_take_faults(d);
+    bits = d->mmu_bits;
     d->mmu_bits = 0;
-    for (i = 1; bits && i < 8; i++)
+    for (i = 1; bits && i < CSF_AS_COUNT; i++)
         if ((bits & MMU_AS_FAULT(i)) && d->as_owner[i]) {
+            u64 addr = d->mmu_addr[i];
+
             d->mmu_faults++;
+            d->last_mmu_status = d->mmu_status[i];
+            d->last_mmu_addr = addr;
+            d->last_mmu_tag = d->as_owner[i]->tag;
             csf_log(d, "CsfMmuFaultAs", i);
-            csf_log(d, "CsfMmuFaultStatus", status);
+            if (d->last_mmu_tag)        /* the process, with G610ProcessAs */
+                csf_log(d, "CsfMmuFaultPid", d->last_mmu_tag);
+            csf_log(d, "CsfMmuFaultStatus", d->last_mmu_status);
             /* A log value saturates at 32 bits (0xffffffff on the board
              * was a kernel-range VA): both halves. */
             csf_log(d, "CsfMmuFaultAddress", (u32)addr);

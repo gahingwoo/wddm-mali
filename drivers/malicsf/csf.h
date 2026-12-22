@@ -83,14 +83,17 @@ struct csf_os {
     void (*wait)(void *ctx, u32 us);
     /* Something completed: wake the waiters. */
     void (*wake)(void *ctx);
-    /* MMU_INT bits the ISR saw since the last call, with the fault status
-     * and address of the lowest AS in them, as the ISR read them. */
+    /* MMU_INT bits the ISR saw since the last call. status and addr have
+     * CSF_AS_COUNT entries: the fault registers of each AS in the bits, as
+     * the ISR read them. */
     u32 (*take_mmu_irq)(void *ctx, u32 *status, u64 *addr);
 };
 
 /* ---------------------------------------------------------------- */
 /* Objects                                                           */
 /* ---------------------------------------------------------------- */
+
+#define CSF_AS_COUNT            8
 
 struct csf_dev;
 struct csf_vm;
@@ -167,6 +170,7 @@ struct csf_vm {
     u32 refs;                   /* handle, groups, exclusive BOs */
     u8 destroyed;
     u8 unusable;                /* an MMU fault: VM_GET_STATE says UNUSABLE */
+    u64 tag;                    /* whose it is, for the fault log (a process id); 0 nobody's */
     struct csf_ptn root;
     u32 va_bits, start_level;
     u64 user_start, user_end;   /* KMD_VA maps go here */
@@ -308,6 +312,12 @@ struct csf_dev {
     struct csf_slot slots[MAX_CSGS];
     struct csf_vm *as_owner[8];
     u32 mmu_bits;               /* faults taken from the ISR and not looked at yet (csf_service) */
+    u32 mmu_status[CSF_AS_COUNT];       /* and the fault registers of each AS in them */
+    u64 mmu_addr[CSF_AS_COUNT];
+    /* An AS command or a cache flush under one that did not finish: a page
+     * may still be reachable that was taken out. Panthor resets the GPU
+     * then; csf_wddm.c does with process_as. Cleared by csf_wddm.c. */
+    u32 mmu_failed, mmu_failures;
     u32 mcu_va_start, mcu_va_end;
     struct csf_vma *mcu_maps;   /* kernel objects in the MCU VM, sorted */
     u32 nmcu, mcu_cap;
@@ -326,6 +336,8 @@ struct csf_dev {
      * dump (maliwddm csfgpu.c MwCsfDescribe); 0 none yet. */
     u32 last_cs_fault, last_cs_fatal;
     u64 last_cs_fault_info, last_cs_fatal_info;
+    u32 last_mmu_status;        /* the same for the last MMU fault, and its VM's tag */
+    u64 last_mmu_addr, last_mmu_tag;
     u32 slow_jobs;              /* jobs still running after CSF_SLOW_JOB_US */
     u32 doorbell_retries;       /* jobs the CS had not fetched after CSF_UNFETCHED_US: rung again */
 };
@@ -364,6 +376,7 @@ void csf_wr(struct csf_dev *d, u32 off, u32 v);
 u64 csf_now_us(struct csf_dev *d);
 
 int csf_gpu_flush(struct csf_dev *d);
+void csf_take_faults(struct csf_dev *d);
 u64 csf_vm_lookup(struct csf_dev *d, struct csf_vm *vm, u64 va);
 int csf_mcu_map(struct csf_dev *d, struct csf_mem *m, u32 prot, u32 *mcu_va);
 void csf_mcu_unmap(struct csf_dev *d, u32 mcu_va, u64 size);

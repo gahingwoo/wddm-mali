@@ -162,7 +162,7 @@ struct csf_wddm_view {
 };
 struct csf_wddm_space {
     struct csf_wddm_space *next;
-    const void *key;            /* the process */
+    const void *key;            /* the process (its id: the fault log says it) */
     u32 users;                  /* its devices; 0: only waits for a full reset */
     u32 vm_id;                  /* 0: nothing of it has needed the GPU yet */
     u32 group[CSF_WDDM_LANES];
@@ -276,6 +276,7 @@ struct csf_wddm {
     u32 space_evicts;           /* idle groups suspended for another's slot or AS */
     u32 space_no_owner;         /* DMA buffers of a device nobody announced: not run */
     u32 space_refused;          /* DMA buffers not run: no memory or page tables for the process */
+    u32 space_reboots;          /* full resets asked for by a failed AS command or group start */
     u32 nspaces;
     u64 resume_busy_since[CSF_WDDM_LANES];  /* a resume found no free slot since then */
 };
