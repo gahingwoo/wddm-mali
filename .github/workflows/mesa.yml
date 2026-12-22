@@ -569,6 +569,19 @@ jobs:
             Write-Host "===== ${tag}: $($f[0]) $($f[3..9] -join ' '): register log md5 $md5, vdpu383test's $($f[2])"
             $codecRuns += [pscustomobject]@{ Tag = $tag; Stream = $f[0]; Frames = $f[1]; Want = $f[2]; Got = $md5; Exit = $c }
           }
+          # 0147: the 10-bit HEVC and VP9 pictures unpacked by a draw. No
+          # surface can be exported here, so "upload" copies the decoder's
+          # into one; there is no way back to the CPU's unpacking in it, and
+          # the draw's self test (random samples against the CPU's) must pass.
+          $env:D3D10UMD_NV15 = 'upload'
+          $env:D3D10UMD_UMDVIDEO = '4194306'
+          $env:D3D10UMD_VDEC_FAKE_IP = '381'
+          $gpu10 = @()
+          foreach ($s in 'testsrc-176x144-main10.hevc', 'testsrc-176x144-p2.ivf') {
+            $tag = "nv15gpu$($gpu10.Count)"
+            $gpu10 += [pscustomobject]@{ Tag = $tag; Stream = $s; Exit = (Run-Exe $tag 'vdectest.exe' "`"$dll`" `"$((Resolve-Path tests\data\$s).Path)`" --fake") }
+          }
+          Remove-Item Env:D3D10UMD_NV15, Env:D3D10UMD_VDEC_FAKE_IP
           # 0108: UmdVideo10Bit lists HEVC Main 10 and VP9 profile 2 with P010
           # on the VDPU381 only; on the VDPU383 (the RK3576) nothing changes.
           $env:D3D10UMD_UMDVIDEO = '4194306'
@@ -605,6 +618,15 @@ jobs:
           if (-not ($nv12 -match 'plane views aliasing [1-9]')) { throw 'no decoder log line with plane views aliasing a 0x208 texture (0085)' }
           if (-not ($nv12 -match 'plane textures for [1-9]')) { throw 'no decoder log line with plane textures made for a 0x208 texture (D3D10UMD_NV12_ALIAS=0)' }
           if (-not ($nv12 -match '[1-9][0-9]* zero copy off')) { throw 'no decoder log line counting a texture with zero copy off' }
+          # 0147: the self test and the pictures the draw unpacked
+          $nv15 = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | ForEach-Object { Get-Content $_.FullName } |
+                    Select-String 'video: NV15 to P010|video: 10-bit pictures unpacked' | ForEach-Object { $_.Line })
+          Write-Host "===== NV15 to P010"
+          $nv15 | ForEach-Object { Write-Host $_ }
+          if ($nv15 -match 'self test FAILED') { throw 'the draw that unpacks NV15 differs from the CPU' }
+          if (@($nv15 -match 'self test passed').Count -lt 2) { throw 'the self test of the draw that unpacks NV15 did not run' }
+          if (@($nv15 -match 'P010: 1[0-9] on the GPU.* 0 on the CPU').Count -ne 2) { throw 'expected two decoders with every picture unpacked by a draw' }
+          if (@($nv15 -match 'P010: 0 on the GPU.* 1[0-9] on the CPU').Count -lt 2) { throw 'expected the plain 10-bit runs to unpack on the CPU here' }
           Remove-Item -Recurse -Force C:\mali\log
 
           $t = @{}
@@ -641,6 +663,10 @@ jobs:
           $o = $t['probe10bit981']
           if ($p10_981 -ne 0 -or $o -notmatch 'decoder profiles: 6' -or $o -notmatch 'AV1 Main NV12 yes P010 yes' -or
               $o -notmatch 'HEVC Main 10 NV12 no P010 yes') { throw "UmdVideo10Bit with the RK3588 AV1 decoder: expected AV1 Main once, NV12 and P010 ($p10_981)" }
+          foreach ($r in $gpu10) {
+            $out = (Get-Content "vdec-$($r.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($r.Exit -ne 0 -or $out -notmatch 'fake pattern: MATCH' -or $out -notmatch 'frames out 12\b') { throw "$($r.Stream) unpacked by a draw failed ($($r.Exit))" }
+          }
           if ($codecRuns.Count -lt 4) { throw "expected 4 HEVC/VP9/AV1 runs from reglog.md5, got $($codecRuns.Count)" }
           foreach ($r in $codecRuns) {
             $out = (Get-Content "vdec-$($r.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
@@ -654,6 +680,7 @@ jobs:
           name: vdectest-arm64
           path: |
             vt/vdectest.exe
+            tools/windows/vdectest/tenbit-bench.ps1
             tests/data/testsrc-176x144-high.264
             tests/data/testsrc-176x144-main.hevc
             tests/data/testsrc-176x144-p0.ivf

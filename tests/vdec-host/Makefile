@@ -23,22 +23,23 @@ run: vdec-host
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o"; ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --log reglog-$$s.txt; \
 	done
-	@# zero copy (V3b): the same streams into a texture of the test's (not
-	@# the RK3588 AV1 decoder's lines, --ip 981: no zero copy there yet)
+	@# zero copy (V3b): the same streams into a texture of the test's (10
+	@# bit: HEVC and VP9 into surfaces of NV15 of the test's), then the same
+	@# with memory of another format, which is not decoded into
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
-	  case "$$o" in *981*) continue;; esac; \
 	  echo "== $$s $$o --zero-copy"; ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy --log zc-$$s.txt; \
+	  echo "== $$s $$o --zero-copy --wrong-format"; \
+	  ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy --wrong-format --log zw-$$s.txt; \
 	done
 	@# a refused import asked again later, with a new export (video/vdec.c import_get)
-	@# (10 bit is never decoded into a texture: no import to refuse)
-	@set -e; grep -v '^#' reglog.md5 | grep -v -- '--ten-bit' | while read s f m o; do \
-	  case "$$o" in *981*) continue;; esac; \
+	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
+	  case "$$o" in *981) continue;; esac; \
 	  echo "== $$s $$o --zero-copy --import-fail 1"; \
 	  ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy --import-fail 1 --log zf-$$s.txt; \
 	done
 	@# textures with exactly the picture's rows rounded to 8 (Chromium's 1080)
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
-	  case "$$o" in *981*) continue;; esac; \
+	  case "$$o" in *981) continue;; esac; \
 	  echo "== $$s $$o --zero-copy --tex-rows-align 8"; \
 	  ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy --tex-rows-align 8 --log zr-$$s.txt; \
 	done
@@ -47,9 +48,7 @@ run: vdec-host
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o --kmd"; \
 	  ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --kmd --log kmd-$$s.txt; \
-	  case "$$o" in *981*) continue;; esac; \
-	  case "$$o" in *--ten-bit*) echo "== $$s $$o --kmd --zero-copy"; \
-	    ./vdec-host $(D)/$$s --frames $$f $$o --kmd --zero-copy --log kzc-$$s.txt; continue;; esac; \
+	  case "$$o" in *981) continue;; esac; \
 	  echo "== $$s $$o --kmd --zero-copy --revoke-at 3"; \
 	  ./vdec-host $(D)/$$s --frames $$f $$o --kmd --zero-copy --revoke-at 3 --log kzc-$$s.txt; \
 	done
@@ -69,4 +68,4 @@ run: vdec-host
 	done
 
 clean:
-	rm -f vdec-host reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt
+	rm -f vdec-host reglog-*.txt zc-*.txt zw-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt

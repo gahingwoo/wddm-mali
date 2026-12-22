@@ -28,8 +28,11 @@
  * own reference picture (v981_av1_ref_size: rows of the picture's bits
  * rounded up to 128, as MPP), as vdpu383test --ip 981 lays them out; the
  * tile data goes in
- * as DXVA hands it over. No zero copy yet: the textures are imported into
- * the VDPU381's session, not the AV1 decoder's.
+ * as DXVA hands it over. Zero copy for 10 bit only: the post-processor
+ * writes P010, which is what the application's texture is, and nothing
+ * reads that output again (references are the decoder's own picture), so
+ * each frame goes where its texture is or into the surface, whatever the
+ * others did. The texture is imported into the AV1 decoder's session.
  *
  * VP9 and AV1: the decoder's memory between
  * frames (V383_Vp9State, V383_Av1State, the auxiliary buffer, the
@@ -37,10 +40,15 @@
  * object, so two decoders in one process never share it.
  *
  * 10 bit (vdec_options.ten_bit, the VDPU381 only): HEVC Main 10 and VP9
- * profile 2 decode into NV15 surfaces of the decoder's own at MPP's row
+ * profile 2 decode into NV15 surfaces at MPP's row
  * pitch (v381_nv15_hor_stride: a 64-aligned pitch decodes 352-wide VP9
  * wrong on the board), never into the application's texture, which is
- * P010; the caller unpacks each picture into it (vdec_picture_to_p010).
+ * P010: the VDPU381 has no such output (mainline rkvdec offers NV15 alone,
+ * and its register file has no format field), and reads its references
+ * back as NV15. The surfaces are the decoder's own, and the caller
+ * unpacks each picture on the CPU (vdec_picture_to_p010), or the caller's
+ * (a target of format VDEC_FMT_NV15), which the GPU can read. Neither is
+ * queued (async_codec): the caller reads the picture at once.
  * vdpu383test lays its 10-bit surfaces out the same way. AV1 10 bit (the
  * RK3588's AV1 decoder) needs no unpacking: that decoder writes P010.
  *
@@ -99,6 +107,7 @@ typedef struct vdec_buf {
  * asks for the export again (refresh) and imports it. */
 typedef struct vdec_import {
     struct vdec_import *next;
+    unsigned dev;               /* the decoder it was imported into, as vdec_buf's */
     uint64_t token;
     unsigned handle, tries;
     uint32_t dma, size;
@@ -738,6 +747,28 @@ int vdec_picture_to_p010(const vdec_picture *pic, uint8_t *dst, unsigned dst_str
     return 0;
 }
 
+int vdec_nv15_layout(const vdec *d, const V383_DXVA_PicParams_HEVC *pp, unsigned *stride,
+                     unsigned *luma_rows)
+{
+    if (!d || !d->opt.ten_bit || g_ip != 381)
+        return -1;
+    if (d->codec == VDEC_CODEC_HEVC && pp) {
+        unsigned w = v383_hevc_width(pp), h = v383_hevc_height(pp);
+
+        if (!w || !h || w > d->max_w || h > d->max_h)
+            return -1;
+        *stride = v381_nv15_hor_stride(w, V381_NV15_HEVC);
+        *luma_rows = align_up(h, 16);
+        return 0;
+    }
+    if (d->codec == VDEC_CODEC_VP9) {
+        *stride = v381_nv15_hor_stride(d->max_w, V381_NV15_VP9);
+        *luma_rows = align_up(d->max_h, 64);
+        return 0;
+    }
+    return -1;
+}
+
 int vdec_codec_available(vdec_codec codec)
 {
     int ok;
@@ -990,8 +1021,11 @@ static int target_fits(const vdec *d, unsigned hor, unsigned ver, unsigned rows_
 {
     const vdec_target *t = &d->tgt;
 
-    /* 10 bit: the texture is P010, the decoder writes NV15 */
-    if (!d->have_tgt || !t->token || !g_can_import || d->opt.no_zero_copy || d->opt.ten_bit || g_zc_env == 0)
+    if (!d->have_tgt || !t->token || !g_can_import || d->opt.no_zero_copy || g_zc_env == 0)
+        return 0;
+    /* 10 bit: a P010 texture cannot be written, a surface of NV15 only at
+     * MPP's pitch */
+    if (t->format != (d->opt.ten_bit ? VDEC_FMT_NV15 : VDEC_FMT_NV12) || (d->opt.ten_bit && t->stride != hor))
         return 0;
     return t->stride % 64 == 0 && t->stride >= hor && t->stride <= 16384 && t->luma_rows >= ver &&
            t->luma_rows % rows_align == 0 && t->luma_rows <= 16384 && t->offset % 256 == 0 &&
@@ -1024,7 +1058,7 @@ static int import_try(vdec_import *im, uint64_t token, unsigned pages)
         memset(&out, 0, sizeof(out));
         in.token = token;
         in.pages = pages;
-        if (dev_call(IOCTL_VDPU383_IMPORT, &in, sizeof(in), &out, sizeof(out), &got)) {
+        if (dev_call_on(im->dev, IOCTL_VDPU383_IMPORT, &in, sizeof(in), &out, sizeof(out), &got)) {
             if (got >= sizeof(out) && out.handle) {
                 im->handle = out.handle;
                 im->dma = out.dma;
@@ -1043,7 +1077,7 @@ static int import_try(vdec_import *im, uint64_t token, unsigned pages)
  * driver refuses it; then asked again every g_import_retry-th use, with
  * the export asked for again first (maliwddm makes a new one if the old
  * one ended: the pages went away between the export and the import). */
-static vdec_import *import_get(const vdec_target *t)
+static vdec_import *import_get(unsigned dev, const vdec_target *t)
 {
     vdec_import *im;
 
@@ -1051,12 +1085,13 @@ static vdec_import *import_get(const vdec_target *t)
     AcquireSRWLockExclusive(&g_lock);
 #endif
     for (im = g_imports; im; im = im->next)
-        if (im->token == t->token)
+        if (im->token == t->token && im->dev == dev)
             break;
     if (!im) {
         im = (vdec_import *)calloc(1, sizeof(*im));
         if (im) {
             im->token = t->token;
+            im->dev = dev;
             if (import_try(im, t->token, t->pages))
                 g_stats.imports++;
             else
@@ -1121,7 +1156,7 @@ static void imports_refresh(void)
         in.token = token;
         in.pages = pages;
         in.handle = im->handle;
-        if (dev_call(IOCTL_VDPU383_IMPORT, &in, sizeof(in), &out, sizeof(out), &got)) {
+        if (dev_call_on(im->dev, IOCTL_VDPU383_IMPORT, &in, sizeof(in), &out, sizeof(out), &got)) {
             if (token != im->token)
                 g_stats.refreshes++;
             im->token = token;
@@ -1135,12 +1170,10 @@ static void imports_refresh(void)
 #endif
 }
 
-void vdec_forget(uint64_t token)
+static int forget_one(uint64_t token)
 {
     vdec_import **pp, *im = NULL;
 
-    if (!token)
-        return;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&g_lock);
 #endif
@@ -1156,9 +1189,19 @@ void vdec_forget(uint64_t token)
     if (im && im->handle && g_path != VDEC_PATH_MEM) {
         VDPU383_FREE_IN in;
         in.handle = im->handle;
-        (void)dev_call(IOCTL_VDPU383_FREE, &in, sizeof(in), NULL, 0, NULL);
+        (void)dev_call_on(im->dev, IOCTL_VDPU383_FREE, &in, sizeof(in), NULL, 0, NULL);
     }
+    if (!im)
+        return 0;
     free(im);
+    return 1;
+}
+
+void vdec_forget(uint64_t token)
+{
+    /* both decoders may have tried it */
+    while (token && forget_one(token))
+        ;
 }
 
 int vdec_zero_copy_possible(void)
@@ -1217,7 +1260,7 @@ static int place_current(vdec *d, unsigned idx, char *err, size_t errlen)
     if (d->zc != 1)
         return 0;
     if (d->have_tgt && t->stride == d->hor && t->luma_rows == d->ver && target_fits(d, d->hor, d->ver, 1)) {
-        vdec_import *im = import_get(t);
+        vdec_import *im = import_get(0, t);
         if (im && t->offset + (uint64_t)d->hor * d->ver * 3 / 2 <= im->size && (!g_fake || im->fake)) {
             set_picture(d, idx, im->dma + (uint32_t)t->offset);
             d->in_tgt = 1;
@@ -1573,10 +1616,11 @@ static int async_start_worker(void)
 
 /* Whether this decoder's pictures may be queued at all: H.264 and HEVC,
  * whose builders rewrite the whole auxiliary buffer for every picture
- * (VP9 and AV1 keep probabilities in it from one frame to the next). */
+ * (VP9 and AV1 keep probabilities in it from one frame to the next).
+ * Not 10 bit: the caller unpacks each picture as soon as it has it. */
 static int async_codec(const vdec *d)
 {
-    return async_on() && (d->codec == VDEC_CODEC_H264 || d->codec == VDEC_CODEC_HEVC);
+    return async_on() && !d->opt.ten_bit && (d->codec == VDEC_CODEC_H264 || d->codec == VDEC_CODEC_HEVC);
 }
 
 /* The next slot for the picture about to be built: its buffers become the
@@ -1943,11 +1987,26 @@ static void nv15_fill_row(uint8_t *row, unsigned n, unsigned a, unsigned b)
     }
 }
 
+/* The layout of the picture just decoded: every surface's, but on the AV1
+ * decoder (dev 981) its target's when it went into one. */
+static unsigned pic_hor(const vdec *d)
+{
+    return d->dev == 981 && d->in_tgt ? d->tgt.stride : d->hor;
+}
+
+static unsigned pic_rows(const vdec *d)
+{
+    return d->dev == 981 && d->in_tgt ? d->tgt.luma_rows : d->ver;
+}
+
 /* The fake decoder's pattern, where the picture went. */
 static void fake_pattern(vdec *d, const uint8_t *pic, unsigned idx, unsigned status_report)
 {
     uint8_t *s = d->in_tgt ? d->cur_imp->fake + d->tgt.offset : (uint8_t *)pic;
-    size_t luma = (size_t)d->hor * d->ver;
+    /* (the AV1 decoder's frames each have their target's layout; the
+     * rows it writes are always the decoder's) */
+    unsigned hor = pic_hor(d), rows = pic_rows(d);
+    size_t luma = (size_t)hor * rows;
     uint8_t *c = s + luma;
     size_t i;
 
@@ -1959,10 +2018,10 @@ static void fake_pattern(vdec *d, const uint8_t *pic, unsigned idx, unsigned sta
         uint16_t cr = (uint16_t)(vdec_fake_10(vdec_fake_chroma_v(idx)) << 6);
         uint16_t *w = (uint16_t *)(void *)s;
 
-        for (i = 0; i < luma / 2; i++)
+        for (i = 0; i < (size_t)hor * d->ver / 2; i++)
             w[i] = l;
         w = (uint16_t *)(void *)c;
-        for (i = 0; i + 1 < luma / 4; i += 2) {
+        for (i = 0; i + 1 < (size_t)hor * d->ver / 4; i += 2) {
             w[i] = cb;
             w[i + 1] = cr;
         }
@@ -2068,8 +2127,8 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
         g_stats.zero_copy++;
     out->in_target = (unsigned)d->in_tgt;
     out->data = d->in_tgt ? NULL : pic;
-    out->stride = d->hor;
-    out->luma_rows = d->ver;
+    out->stride = pic_hor(d);
+    out->luma_rows = pic_rows(d);
     out->width = w;
     out->height = h;
     out->format = !d->opt.ten_bit ? VDEC_FMT_NV12 : d->dev == 981 ? VDEC_FMT_P010 : VDEC_FMT_NV15;
@@ -2389,6 +2448,40 @@ static int ensure_surface_981(vdec *d, unsigned i, char *err, size_t errlen)
     return 0;
 }
 
+/*
+ * Where the AV1 decoder's post-processor writes picture idx: the target,
+ * or the surface's own output (*stride the row pitch). 10 bit only: 8-bit
+ * pictures are copied as they always were. The target must hold the rows
+ * the post-processor writes, d->ver of luma and half as many of chroma
+ * (rounded up to 16: a texture of 1080 rows is copied into), both planes
+ * at addresses that are multiples of 64, as the surface's own are.
+ */
+static void place_981(vdec *d, unsigned idx, unsigned *stride)
+{
+    const vdec_target *t = &d->tgt;
+    V981_Av1Surface *s = &d->s981[idx];
+
+    d->in_tgt = 0;
+    d->cur_imp = NULL;
+    *stride = d->hor;
+    s->out_luma_dma = d->surf[idx].dma;
+    s->out_chroma_dma = d->surf[idx].dma + d->hor * d->ver;
+    if (d->opt.ten_bit && d->have_tgt && t->token && t->format == VDEC_FMT_P010 && g_can_import &&
+        !d->opt.no_zero_copy && g_zc_env != 0 && t->stride % 64 == 0 && t->stride >= d->hor &&
+        t->stride <= 16384 && t->luma_rows >= d->ver && t->luma_rows <= 16384 && t->offset % 256 == 0) {
+        uint64_t end = t->offset + (uint64_t)t->stride * t->luma_rows + (uint64_t)t->stride * (d->ver / 2);
+        vdec_import *im = end <= (uint64_t)t->pages * 4096 ? import_get(981, t) : NULL;
+
+        if (im && end <= im->size && (!g_fake || im->fake)) {
+            s->out_luma_dma = im->dma + (uint32_t)t->offset;
+            s->out_chroma_dma = s->out_luma_dma + t->stride * t->luma_rows;
+            *stride = t->stride;
+            d->in_tgt = 1;
+            d->cur_imp = im;
+        }
+    }
+}
+
 /* AV1 on the RK3588's AV1 decoder: vdpu383test decode --ip 981
  * --dxva-only's sequence (decode_cb_981). */
 static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_Tile_AV1 *tiles,
@@ -2397,7 +2490,7 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
 {
     V981_Av1Input bi;
     V383_RegFile rf;
-    unsigned idx = pp->CurrPicTextureIndex, i, len = 0;
+    unsigned idx = pp->CurrPicTextureIndex, i, len = 0, stride;
     int rc;
 
     for (i = 0; i < num_tiles; i++)
@@ -2413,6 +2506,7 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
         if (pp->RefFrameMapTextureIndex[i] < V383_AV1_MAX_SURFACES &&
             ensure_surface_981(d, pp->RefFrameMapTextureIndex[i], err, errlen))
             return -1;
+    place_981(d, idx, &stride);
     if (stream_room(d, len + 4096, len, err, errlen))
         return -1;
     memcpy(d->strm.cpu, data, len);
@@ -2434,7 +2528,7 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
     bi.num_surfaces = V383_AV1_MAX_SURFACES;
     bi.pic_width = align_up(d->max_w, 16);
     bi.pic_height = d->ver;
-    bi.out_stride = d->hor;
+    bi.out_stride = stride;
     rc = v981_av1_build(&bi, &rf);
     if (rc) {
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);

@@ -23,7 +23,7 @@
 | [HDR10.md](HDR10.md) | 10-bit HDMI output (`Hdmi10Bit`, default off) and what HDR10 still needs |
 | [EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md) | Edge and Chrome creating a D3D11 device on the Mali |
 | [EDGE-PRESENT.md](EDGE-PRESENT.md) | Edge and Chrome presenting; the UMD log |
-| [VIDEO-DECODE.md](VIDEO-DECODE.md) | D3D11 video decode on the VDPU383 |
+| [VIDEO-DECODE.md](VIDEO-DECODE.md) | D3D11 video decode on the VDPU383 and the RK3588's decoders; 10-bit board test in [Chinese](VIDEO-10BIT-TEST.zh.md) |
 | [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) | What Chrome and Edge need for hardware decode |
 | [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results on the G52, the Mali-G610 |
 | [OPENCL.md](OPENCL.md) | OpenCL through rusticl on Panfrost: the ICD, board results |

@@ -1,0 +1,750 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: 10-bit pictures unpacked on the GPU, AV1 written
+ into P010
+
+The VDPU381 writes 10-bit HEVC and VP9 as NV15 and nothing else, and the
+CPU unpacked every picture into the application's P010 texture out of the
+decoder's uncached memory. Now the decoder writes into surfaces of the
+GPU's memory, one for each surface index, and a draw writes the P010 words
+in integers. The draw is tried against the CPU's unpacking once in each
+process and not used when a word differs. Without an exported surface, or
+with D3D10UMD_NV15=cpu, the CPU does it as before.
+
+The RK3588's AV1 decoder writes P010 itself: into the texture now.
+---
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 0e85475..d22f7da 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -207,6 +207,13 @@ Nv12ZeroCopySetup(Device *pDevice, struct pipe_context *pipe, Resource *pResourc
+ }
+ 
+ 
++void
++VideoZeroCopySetup(Device *pDevice, Resource *pResource)
++{
++   Nv12ZeroCopySetup(pDevice, pDevice->pipe, pResource);
++}
++
++
+ bool
+ PrimaryRenderedInto(void)
+ {
+@@ -589,9 +596,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+          return;
+       }
+       templat.format = p010 ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R8_UNORM;
+-      if (!p010)
+-         nv12_zc = VideoNv12ZeroCopyWanted(pDevice, pCreateResource->BindFlags, pCreateResource->Usage,
+-                                           pCreateResource->MiscFlags, pCreateResource->MapFlags);
++      /* P010 too: the RK3588's AV1 decoder writes it itself (and HEVC's
++       * and VP9's pictures are drawn into it, VideoNv15Draw) */
++      nv12_zc = VideoNv12ZeroCopyWanted(pDevice, pCreateResource->BindFlags, pCreateResource->Usage,
++                                        pCreateResource->MiscFlags, pCreateResource->MapFlags);
+    } else if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
+       assert(pCreateResource->ResourceDimension == D3D10DDIRESOURCE_BUFFER);
+       templat.format = PIPE_FORMAT_R8_UINT;
+@@ -615,6 +623,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+        * (a decoder output usually has BIND_DECODER only); shader resource
+        * views see the plane textures instead (VideoNv12CreatePlanes). */
+       templat.bind = PIPE_BIND_SAMPLER_VIEW;
++      if (p010 && screen->is_format_supported(screen, templat.format, templat.target, templat.nr_samples,
++                                              templat.nr_storage_samples,
++                                              PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET))
++         templat.bind |= PIPE_BIND_RENDER_TARGET;
+       pResource->nv12 = true;
+       pResource->p010 = p010;
+       pResource->nv12_luma_height = pCreateResource->pMipInfoList[0].TexelHeight;
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index 634d9e1..18c136a 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -32,6 +32,17 @@
+  * index, references read from there) and copied into the application's
+  * texture at the end of the frame.
+  *
++ * 10 bit, into P010: AV1 as above, its decoder writes P010. HEVC and VP9
++ * come out as NV15, which no texture of the application's is: with zero
++ * copy on, each surface index has an NV15 surface of the GPU's memory that
++ * the decoder writes (Nv15Surface, exported and imported the same way) and
++ * later pictures refer to, and a draw unpacks the picture into the P010
++ * texture (VideoProcessor.cpp VideoNv15Draw, tried against the CPU's
++ * unpacking first). Else the CPU unpacks it out of the decoder's own
++ * surface, as V3a. D3D10UMD_NV15=cpu asks for that; D3D10UMD_NV15=upload
++ * (tests, where nothing can be exported) copies the decoder's surface into
++ * a GPU one and draws from that, with no way back to the CPU.
++ *
+  * Off unless maliwddm's UmdVideo is set, and then only in the processes
+  * VideoEffective names: the D3D11.1 interface this needs is offered
+  * nowhere else.
+@@ -47,6 +58,7 @@
+ #include "Debug.h"
+ 
+ #include "util/box.h"
++#include "util/os_time.h"
+ #include "util/u_inlines.h"
+ 
+ #include <stdio.h>
+@@ -178,15 +190,13 @@ static const GUID NoEncrypt =
+  * The profiles, in the order they are listed. 8 bit 4:2:0 with NV12 out;
+  * HEVC Main 10 and VP9 profile 2 with P010 out on the RK3588's VDPU381
+  * only, with UmdVideo10Bit (TenBitOffered). The decoders write 10-bit
+- * pictures as NV15 (4 samples in 5 bytes): video/vdec.c decodes them into
+- * surfaces of its own and each picture is unpacked into the application's
+- * P010 texture on the CPU (CopyToTarget; no zero copy). The RK3576's
++ * pictures as NV15 (4 samples in 5 bytes), and each picture is unpacked
++ * into the application's P010 texture (Nv15Finish). The RK3576's
+  * VDPU383 writes another 10-bit layout, so nothing 10-bit is listed there,
+  * and its AV1 takes NV12 only (a player asks for P010 for a 10-bit stream,
+  * is told no, and decodes it in software). The RK3588's AV1 decoder
+  * (vdec_codec_available) writes P010 itself: AV1 Main takes P010 there
+- * too, with UmdVideo10Bit, each picture copied into the texture as an
+- * NV12 one is. One GUID, two entries: the profile is listed once, the
++ * too, with UmdVideo10Bit, written into the texture by the decoder. One GUID, two entries: the profile is listed once, the
+  * output format picks the entry (FindProfile).
+  *
+  * ConfigBitstreamRaw: 2 (short slices) for H.264, 1 for the others, which
+@@ -309,6 +319,13 @@ struct VideoDecoder {
+    uint8_t *slice_tmp;                  /* SLICE_CONTROL_MAX, the slice control as read */
+    uint8_t *p010;                       /* 10 bit: a picture unpacked from NV15 (CopyToTarget) */
+    size_t p010_size;
++   /* 10-bit HEVC and VP9: the decoder's pictures in GPU memory, by surface
++    * index (Nv15Surface) */
++   Resource *nv15[128];
++   uint64_t nv15_bytes;
++   bool nv15_off;
++   unsigned nv15_gpu, nv15_cpu;         /* pictures unpacked on each, and the time */
++   uint64_t nv15_gpu_us, nv15_cpu_us;
+    unsigned slices;
+    unsigned frames, errors, logged, zero_copy;
+ };
+@@ -319,6 +336,22 @@ CastDecoder(D3D11_1DDI_HDECODE h)
+    return (VideoDecoder *)h.pDrvPrivate;
+ }
+ 
++/* The decoder is done with it (its picture is no reference any more, or
++ * the decoder is gone). */
++static void
++Nv15SurfaceFree(VideoDecoder *d, unsigned index)
++{
++   Resource *r = d->nv15[index];
++
++   if (!r)
++      return;
++   d->nv15_bytes -= (uint64_t)r->resource->width0 * r->nv12_luma_height * 3 / 2;
++   VideoNv12ZeroCopyForget(r);
++   pipe_resource_reference(&r->resource, NULL);
++   free(r);
++   d->nv15[index] = NULL;
++}
++
+ static inline VideoOutputView *
+ CastOutputView(D3D11_1DDI_HVIDEODECODEROUTPUTVIEW h)
+ {
+@@ -509,8 +542,6 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+    }
+    DebugPrintf("video: %s decoder %ux%u created (AV1 stream form %u, VP9 options 0x%x, zero copy %s)\n",
+                p->name, d->width, d->height, opt.av1_synth, opt.vp9_options,
+-               p->ten_bit ? (p->codec == VDEC_CODEC_AV1 ? "never (10 bit: P010 copied)"
+-                                                        : "never (10 bit: NV15 unpacked into P010)") :
+                !g_video_zero_copy ? "off (UmdVideoZeroCopy 0)" :
+                vdec_zero_copy_possible() ? "possible" : "not with this vdpu383.sys");
+    return S_OK;
+@@ -542,7 +573,14 @@ VideoDestroyVideoDecoder(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE hDecode)
+                "plane views aliasing %u, plane textures for %u, %u layers read back for them\n",
+                g_zc_made, g_zc_made_srv, g_zc_failed, g_zc_failed_shared, g_zc_cpu, g_zc_shared, g_zc_off,
+                plane_aliases, planes, plane_reads);
++   if (d->nv15_gpu || d->nv15_cpu)
++      DebugPrintf("video: 10-bit pictures unpacked into P010: %u on the GPU, %u us each; %u on the CPU, %u us each; "
++                  "%u MB of NV15 surfaces\n",
++                  d->nv15_gpu, (unsigned)(d->nv15_gpu_us / MAX2(d->nv15_gpu, 1u)), d->nv15_cpu,
++                  (unsigned)(d->nv15_cpu_us / MAX2(d->nv15_cpu, 1u)), (unsigned)(d->nv15_bytes >> 20));
+    vdec_destroy(d->dec);
++   for (unsigned i = 0; i < ARRAYSIZE(d->nv15); i++)
++      Nv15SurfaceFree(d, i);
+    free(d->bitstream);
+    free(d->tiles);
+    free(d->slice_tmp);
+@@ -890,6 +928,7 @@ ZeroCopyTarget(VideoOutputView *v, vdec_target *t)
+    t->offset = r->nv12_offset + (uint64_t)v->slice * r->nv12_layer_stride;
+    t->stride = r->nv12_stride;
+    t->luma_rows = r->nv12_luma_height;
++   t->format = r->p010 ? VDEC_FMT_P010 : VDEC_FMT_NV12;
+    t->refresh = ZeroCopyRefresh;
+    t->refresh_ctx = r;
+    return true;
+@@ -931,6 +970,175 @@ SurfaceIndex(const VideoDecoder *d)
+    }
+ }
+ 
++/* ------------------------------------------------ 10 bit: NV15 to P010 */
++
++#define NV15_CPU 0
++#define NV15_GPU 1
++#define NV15_UPLOAD 2
++
++static int
++Nv15Mode(void)
++{
++   static int mode = -1;
++
++   if (mode < 0) {
++      const char *e = getenv("D3D10UMD_NV15");
++      mode = e && !strcmp(e, "cpu") ? NV15_CPU : e && !strcmp(e, "upload") ? NV15_UPLOAD : NV15_GPU;
++   }
++   return mode;
++}
++
++/* The most NV15 surfaces take: what vdpu383.sys allows a decoder for the
++ * surfaces they replace. Past it the decoder's own are used. */
++#define NV15_MAX_BYTES (384ull << 20)
++
++/* The surface the picture of this index is decoded into, made at the first
++ * one (or when the stream's size changes); NULL without one. */
++static Resource *
++Nv15Surface(Device *pDevice, VideoDecoder *d, unsigned index)
++{
++   struct pipe_screen *screen = pDevice->screen;
++   struct pipe_resource t;
++   unsigned stride, rows;
++   Resource *r;
++
++   if (d->nv15_off || index >= ARRAYSIZE(d->nv15) ||
++       vdec_nv15_layout(d->dec, d->profile->codec == VDEC_CODEC_HEVC ? &d->pp.hevc : NULL, &stride, &rows))
++      return NULL;
++   r = d->nv15[index];
++   if (r && r->resource->width0 == stride && r->nv12_luma_height == rows)
++      return r;
++   Nv15SurfaceFree(d, index);
++   if (d->nv15_bytes + (uint64_t)stride * rows * 3 / 2 > NV15_MAX_BYTES)
++      return NULL;
++   r = (Resource *)calloc(1, sizeof *r);
++   if (!r)
++      return NULL;
++   memset(&t, 0, sizeof t);
++   t.target = PIPE_TEXTURE_2D;
++   t.format = PIPE_FORMAT_R8_UINT;
++   t.width0 = stride;
++   t.height0 = rows * 3 / 2;
++   t.depth0 = t.array_size = 1;
++   t.usage = PIPE_USAGE_DEFAULT;
++   t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR;
++   r->nv12_luma_height = rows;
++   r->resource = screen->resource_create(screen, &t);
++   d->nv15[index] = r;
++   if (!r->resource) {
++      free(r);
++      d->nv15[index] = NULL;
++      return NULL;
++   }
++   d->nv15_bytes += (uint64_t)stride * rows * 3 / 2;
++   if (Nv15Mode() == NV15_GPU) {
++      VideoZeroCopySetup(pDevice, r);
++      if (!r->nv12_zc || r->nv12_stride != stride) {
++         DebugPrintf("video: NV15 surface %ux%u not for the decoder to write (pitch %u): pictures are "
++                     "unpacked on the CPU\n", stride, rows, r->nv12_stride);
++         d->nv15_off = true;
++         Nv15SurfaceFree(d, index);
++         return NULL;
++      }
++   }
++   return r;
++}
++
++/* The next picture's target when it is to be unpacked on the GPU. */
++static bool
++Nv15Target(Device *pDevice, VideoDecoder *d, unsigned index, vdec_target *t)
++{
++   VideoOutputView v;
++
++   if (Nv15Mode() != NV15_GPU || !g_video_zero_copy || !vdec_zero_copy_possible() || !VideoNv15Usable(pDevice))
++      return false;
++   memset(&v, 0, sizeof v);
++   v.resource = Nv15Surface(pDevice, d, index);
++   if (!v.resource)
++      return false;
++   /* A surface just made may not be resident yet, and the first picture
++    * decides for the stream: a few milliseconds for it. */
++   for (unsigned i = 0; !ZeroCopyTarget(&v, t); i++) {
++      if (i == 5)
++         return false;
++      v.resource->vdec_export_tries = 0;
++      Sleep(2);
++   }
++   t->format = VDEC_FMT_NV15;
++   return true;
++}
++
++/* An NV15 picture in GPU memory into the application's P010 texture. */
++static bool
++Nv15Unpack(Device *pDevice, VideoOutputView *v, Resource *s, const vdec_picture *pic)
++{
++   Resource *r = v->resource;
++
++   if (!s || !r || !r->resource || !r->p010 || !VideoNv15Usable(pDevice))
++      return false;
++   ZeroCopyWaitGpu(pDevice->pipe, v);
++   if (!VideoNv15Draw(pDevice, s->resource, pic->luma_rows, r, v->slice,
++                      MIN2(r->resource->width0, (pic->width + 1) & ~1u) & ~1u,
++                      MIN2(MIN2(r->nv12_luma_height, (pic->height + 1) & ~1u), pic->luma_rows) & ~1u))
++      return false;
++   /* its plane views, where they are copies, are read back when used */
++   VideoNv12MarkStale(r, v->slice);
++   return true;
++}
++
++/* A decoded NV15 picture into the P010 texture, wherever it is. */
++static bool
++Nv15Finish(Device *pDevice, VideoDecoder *d, vdec_picture *pic)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   Resource *s = NULL;
++   const int64_t t0 = os_time_get();
++   bool ok = false;
++
++   if (pic->in_target) {
++      s = d->nv15[SurfaceIndex(d)];
++      ok = Nv15Unpack(pDevice, d->target, s, pic);
++   } else if (Nv15Mode() == NV15_UPLOAD) {
++      struct pipe_box box;
++
++      s = Nv15Surface(pDevice, d, SurfaceIndex(d));
++      if (!s || s->resource->width0 != pic->stride || s->nv12_luma_height != pic->luma_rows)
++         return false;
++      u_box_3d(0, 0, 0, pic->stride, pic->luma_rows * 3 / 2, 1, &box);
++      pipe->texture_subdata(pipe, s->resource, 0, PIPE_MAP_WRITE, &box, pic->data, pic->stride, 0);
++      pipe->flush(pipe, NULL, 0);
++      if (!Nv15Unpack(pDevice, d->target, s, pic))
++         return false;
++      ok = true;
++   }
++   if (ok) {
++      d->nv15_gpu++;
++      d->nv15_gpu_us += os_time_get() - t0;
++      return true;
++   }
++   /* On the CPU: from the decoder's own surface, or out of the GPU's. */
++   if (pic->in_target) {
++      struct pipe_transfer *xfer = NULL;
++      vdec_picture p = *pic;
++
++      if (!s)
++         return false;
++      p.data = (const uint8_t *)pipe_texture_map(pipe, s->resource, 0, 0, PIPE_MAP_READ, 0, 0,
++                                                 s->resource->width0, s->resource->height0, &xfer);
++      if (!p.data)
++         return false;
++      p.in_target = 0;
++      p.stride = xfer->stride;
++      ok = CopyToTarget(pDevice, d, d->target, &p);
++      pipe_texture_unmap(pipe, xfer);
++   } else {
++      ok = CopyToTarget(pDevice, d, d->target, pic);
++   }
++   d->nv15_cpu++;
++   d->nv15_cpu_us += os_time_get() - t0;
++   return ok;
++}
++
+ static VOID APIENTRY
+ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+ {
+@@ -947,7 +1155,10 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+    } else {
+       vdec_target tgt;
+ 
+-      if (ZeroCopyTarget(d->target, &tgt)) {
++      if (d->profile->ten_bit && d->profile->codec != VDEC_CODEC_AV1) {
++         if (Nv15Target(pDevice, d, SurfaceIndex(d), &tgt))
++            vdec_set_target(d->dec, &tgt);
++      } else if (ZeroCopyTarget(d->target, &tgt)) {
+          ZeroCopyWaitGpu(pDevice->pipe, d->target);
+          vdec_set_target(d->dec, &tgt);
+       }
+@@ -968,7 +1179,11 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+                                d->bitstream_len, &pic, err, sizeof err);
+          break;
+       }
+-      if (rc == 0 && pic.in_target) {
++      if (rc == 0 && pic.format == VDEC_FMT_NV15) {
++         ok = Nv15Finish(pDevice, d, &pic);
++         if (!ok)
++            snprintf(err, sizeof err, "the 10-bit picture was not unpacked into the texture");
++      } else if (rc == 0 && pic.in_target) {
+          ok = true;                     /* the decoder wrote the texture */
+          d->zero_copy++;
+          /* Its plane views, if it has any, read it back when used. */
+@@ -992,7 +1207,10 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+    } else if (d->frames <= 3 || (d->frames % 300) == 0) {
+       DebugPrintf("video: %s frame %u decoded into slice %u (surface %u, %ux%u, %u slices, %u bytes), %s\n",
+                   d->profile->name, d->frames, d->target->slice, SurfaceIndex(d), pic.width, pic.height,
+-                  d->slices, d->bitstream_len, pic.in_target ? "by the decoder itself" : "copied");
++                  d->slices, d->bitstream_len,
++                  pic.format == VDEC_FMT_NV15 ? (d->nv15_cpu ? "unpacked, on the CPU at least once"
++                                                             : "unpacked on the GPU") :
++                  pic.in_target ? "by the decoder itself" : "copied");
+    }
+    d->target = NULL;
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Video.h b/src/gallium/frontends/d3d10umd/Video.h
+index 7de1a8a..a572b8b 100644
+--- a/src/gallium/frontends/d3d10umd/Video.h
++++ b/src/gallium/frontends/d3d10umd/Video.h
+@@ -30,6 +30,9 @@ UINT VideoP010FormatSupport(struct Device *pDevice);
+ bool VideoNv12ZeroCopyWanted(struct Device *pDevice, UINT BindFlags, UINT Usage, UINT MiscFlags,
+                              UINT MapFlags);
+ void VideoNv12ZeroCopyForget(struct Resource *pResource);
++/* A linear texture's buffer kept for the decoder to write (Resource.cpp):
++ * nv12_zc and what goes with it, left false when it cannot be. */
++void VideoZeroCopySetup(struct Device *pDevice, struct Resource *pResource);
+ /* Resource.cpp could not set such a texture up (it is copied into). */
+ void VideoNv12ZeroCopySetupFailed(UINT BindFlags, UINT MiscFlags);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+index 8ac7eb6..70b8515 100644
+--- a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
++++ b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+@@ -88,7 +88,8 @@ struct VideoProcessorContext {
+    struct cso_context *cso;
+    void *vs;
+    void *fs[4];                 /* [nv12 * 2 + array] */
+-   struct pipe_resource *vbuf;  /* 4 vertices: position, source texel */
++   void *fs_nv15;               /* VideoNv15Draw */
++   struct pipe_resource *vbuf;  /* 4 vertices: position, source texel (VideoNv15Draw: 8) */
+    struct pipe_resource *cbuf;  /* CONST[0..5], VideoShaders.c */
+ };
+ 
+@@ -578,7 +579,7 @@ GetContext(Device *pDevice)
+    static const enum tgsi_semantic names[] = { TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_GENERIC };
+    static const unsigned indexes[] = { 0, 0 };
+    c->vs = util_make_vertex_passthrough_shader(c->pipe, 2, names, indexes, false);
+-   c->vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, 4 * 8 * sizeof(float));
++   c->vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, 8 * 8 * sizeof(float));
+    c->cbuf = pipe_buffer_create(screen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT, 8 * 4 * sizeof(float));
+    if (!c->cso || !c->vs || !c->vbuf || !c->cbuf) {
+       DebugPrintf("video: video processor context incomplete (cso %d, vs %d, buffers %d %d)\n",
+@@ -608,6 +609,8 @@ VideoDeviceDestroy(Device *pDevice)
+       for (unsigned i = 0; i < ARRAYSIZE(c->fs); i++)
+          if (c->fs[i])
+             c->pipe->delete_fs_state(c->pipe, c->fs[i]);
++      if (c->fs_nv15)
++         c->pipe->delete_fs_state(c->pipe, c->fs_nv15);
+       pipe_resource_reference(&c->vbuf, NULL);
+       pipe_resource_reference(&c->cbuf, NULL);
+       c->pipe->destroy(c->pipe);
+@@ -883,6 +886,215 @@ VideoVideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hVp,
+    return S_OK;
+ }
+ 
++/* ------------------------------------------------------- NV15 to P010 */
++
++bool
++VideoNv15Draw(Device *pDevice, struct pipe_resource *src, unsigned src_rows, Resource *dst, unsigned slice,
++              unsigned w, unsigned h)
++{
++   VideoProcessorContext *c = GetContext(pDevice);
++   struct pipe_resource *out = dst->resource;
++   const unsigned out_w = out->width0, out_h = out->height0;
++
++   if (!c || !src || (w & 1) || (h & 1) || !w || !h || w > out_w || h > dst->nv12_luma_height ||
++       dst->nv12_luma_height + h / 2 > out_h || (w + 3) / 4 * 5 > src->width0 || src_rows + h / 2 > src->height0)
++      return false;
++
++   struct pipe_context *pipe = c->pipe;
++   if (!c->fs_nv15)
++      c->fs_nv15 = vp_create_nv15_fs(pipe);
++   if (!c->fs_nv15)
++      return false;
++
++   struct pipe_sampler_view templ;
++   u_sampler_view_default_template(&templ, src, PIPE_FORMAT_R8_UINT);
++   struct pipe_sampler_view *view = pipe->create_sampler_view(pipe, src, &templ);
++   if (!view)
++      return false;
++
++   /* The texture is R16_UNORM, luma rows then chroma rows (Resource.cpp);
++    * drawn to as R16_UINT, the words as they are. */
++   struct pipe_framebuffer_state fb;
++   memset(&fb, 0, sizeof fb);
++   fb.width = out_w;
++   fb.height = out_h;
++   fb.nr_cbufs = 1;
++   fb.cbufs[0].format = PIPE_FORMAT_R16_UINT;
++   fb.cbufs[0].texture = out;
++   fb.cbufs[0].first_layer = fb.cbufs[0].last_layer = slice;
++   cso_set_framebuffer(c->cso, &fb);
++
++   /* Two strips, the luma and the chroma rows: position, then the sample's
++    * column and its row in the source. */
++   float verts[2][4][8];
++   memset(verts, 0, sizeof verts);
++   for (unsigned p = 0; p < 2; p++) {
++      const unsigned y = p ? dst->nv12_luma_height : 0, rows = p ? h / 2 : h, from = p ? src_rows : 0;
++      for (unsigned i = 0; i < 4; i++) {
++         float *v = verts[p][i];
++         const unsigned r = i & 1, b = i >> 1;
++         v[0] = r ? 2.0f * w / out_w - 1.0f : -1.0f;
++         v[1] = 2.0f * (y + (b ? rows : 0)) / out_h - 1.0f;
++         v[3] = 1.0f;
++         v[4] = r ? (float)w : 0.0f;
++         v[5] = (float)(from + (b ? rows : 0));
++      }
++   }
++   pipe_buffer_write(pipe, c->vbuf, 0, sizeof verts, verts);
++
++   struct pipe_sampler_state ss;
++   memset(&ss, 0, sizeof ss);
++   ss.wrap_s = ss.wrap_t = ss.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
++   ss.min_img_filter = ss.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
++   ss.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
++   const struct pipe_sampler_state *pss = &ss;
++   cso_set_samplers(c->cso, MESA_SHADER_FRAGMENT, 1, &pss);
++   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
++
++   struct pipe_blend_state blend;
++   memset(&blend, 0, sizeof blend);
++   blend.rt[0].colormask = PIPE_MASK_RGBA;
++   cso_set_blend(c->cso, &blend);
++
++   struct pipe_depth_stencil_alpha_state dsa;
++   memset(&dsa, 0, sizeof dsa);
++   cso_set_depth_stencil_alpha(c->cso, &dsa);
++
++   struct pipe_rasterizer_state rs;
++   memset(&rs, 0, sizeof rs);
++   rs.half_pixel_center = 1;
++   rs.bottom_edge_rule = 1;
++   rs.depth_clip_near = 1;
++   rs.depth_clip_far = 1;
++   cso_set_rasterizer(c->cso, &rs);
++   cso_set_viewport_dims(c->cso, (float)out_w, (float)out_h, false);
++
++   cso_set_vertex_shader_handle(c->cso, c->vs);
++   cso_set_fragment_shader_handle(c->cso, c->fs_nv15);
++
++   struct cso_velems_state ve;
++   memset(&ve, 0, sizeof ve);
++   ve.count = 2;
++   for (unsigned i = 0; i < 2; i++) {
++      ve.velems[i].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
++      ve.velems[i].src_offset = i * 4 * sizeof(float);
++      ve.velems[i].src_stride = 8 * sizeof(float);
++   }
++   cso_set_vertex_elements(c->cso, &ve);
++   for (unsigned p = 0; p < 2; p++)
++      util_draw_vertex_buffer(pipe, c->cso, c->vbuf, p * (unsigned)sizeof verts[0], MESA_PRIM_TRIANGLE_STRIP,
++                              4, 2);
++
++   /* Finished: whoever samples or maps the texture next is another context,
++    * and the decoder may write the surface again. */
++   Wait(pDevice->screen, pipe);
++
++   struct pipe_sampler_view *none = NULL;
++   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 1, &none);
++   pipe->sampler_view_release(pipe, view);
++   memset(&fb, 0, sizeof fb);
++   cso_set_framebuffer(c->cso, &fb);
++   return true;
++}
++
++/* Random samples through VideoNv15Draw and through the CPU
++ * (vdec_picture_to_p010), every word of the texture compared, those the
++ * draw must leave alone too. 0 the same, else words that differ, ~0 when it
++ * could not be tried. */
++static unsigned
++Nv15SelfTest(Device *pDevice)
++{
++   const unsigned w = 1030, h = 34, rows = 40, dst_rows = 36, dst_w = 1040, pitch = 1792;
++   struct pipe_screen *screen = pDevice->screen;
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_resource t, *src = NULL;
++   struct pipe_transfer *xfer = NULL;
++   struct pipe_box box;
++   Resource dst;
++   vdec_picture pic;
++   uint32_t seed = 0x2545F491u;
++   unsigned bad = ~0u;
++   uint8_t *in = (uint8_t *)malloc(pitch * rows * 3 / 2);
++   uint16_t *want = (uint16_t *)malloc(dst_w * 2 * dst_rows * 3 / 2);
++
++   memset(&dst, 0, sizeof dst);
++   memset(&t, 0, sizeof t);
++   t.target = PIPE_TEXTURE_2D;
++   t.format = PIPE_FORMAT_R8_UINT;
++   t.width0 = pitch;
++   t.height0 = rows * 3 / 2;
++   t.depth0 = t.array_size = 1;
++   t.usage = PIPE_USAGE_DEFAULT;
++   t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR;
++   src = screen->resource_create(screen, &t);
++   t.format = PIPE_FORMAT_R16_UNORM;
++   t.width0 = dst_w;
++   t.height0 = dst_rows * 3 / 2;
++   t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
++   dst.resource = screen->resource_create(screen, &t);
++   dst.nv12_luma_height = dst_rows;
++   if (!in || !want || !src || !dst.resource)
++      goto out;
++
++   for (unsigned i = 0; i < pitch * rows * 3 / 2; i++) {
++      seed ^= seed << 13;
++      seed ^= seed >> 17;
++      seed ^= seed << 5;
++      in[i] = (uint8_t)seed;
++   }
++   for (unsigned i = 0; i < dst_w * dst_rows * 3 / 2; i++)
++      want[i] = 0xA5C3;
++   u_box_3d(0, 0, 0, pitch, rows * 3 / 2, 1, &box);
++   pipe->texture_subdata(pipe, src, 0, PIPE_MAP_WRITE, &box, in, pitch, 0);
++   u_box_3d(0, 0, 0, dst_w, dst_rows * 3 / 2, 1, &box);
++   pipe->texture_subdata(pipe, dst.resource, 0, PIPE_MAP_WRITE, &box, want, dst_w * 2, 0);
++   Wait(screen, pipe);
++
++   memset(&pic, 0, sizeof pic);
++   pic.data = in;
++   pic.stride = pitch;
++   pic.luma_rows = rows;
++   pic.width = w;
++   pic.height = h;
++   pic.format = VDEC_FMT_NV15;
++   if (vdec_picture_to_p010(&pic, (uint8_t *)want, dst_w * 2, dst_rows, w, h) ||
++       !VideoNv15Draw(pDevice, src, rows, &dst, 0, w, h))
++      goto out;
++   {
++      const uint8_t *map = (const uint8_t *)pipe_texture_map(pipe, dst.resource, 0, 0, PIPE_MAP_READ, 0, 0,
++                                                             dst_w, dst_rows * 3 / 2, &xfer);
++      if (!map)
++         goto out;
++      bad = 0;
++      for (unsigned y = 0; y < dst_rows * 3 / 2; y++) {
++         const uint16_t *row = (const uint16_t *)(map + (size_t)y * xfer->stride);
++         for (unsigned x = 0; x < dst_w; x++)
++            bad += row[x] != want[y * dst_w + x];
++      }
++      pipe_texture_unmap(pipe, xfer);
++   }
++out:
++   pipe_resource_reference(&src, NULL);
++   pipe_resource_reference(&dst.resource, NULL);
++   free(in);
++   free(want);
++   return bad;
++}
++
++bool
++VideoNv15Usable(Device *pDevice)
++{
++   static int usable = -1;
++
++   if (usable < 0) {
++      const unsigned bad = Nv15SelfTest(pDevice);
++      usable = bad == 0;
++      DebugPrintf("video: NV15 to P010 on the GPU: self test %s (%u words differ)\n",
++                  usable ? "passed" : "FAILED, pictures are unpacked on the CPU", bad);
++   }
++   return usable == 1;
++}
++
+ /* ---------------------------------------------------- NV12 plane views */
+ 
+ /*
+diff --git a/src/gallium/frontends/d3d10umd/VideoProcessor.h b/src/gallium/frontends/d3d10umd/VideoProcessor.h
+index 9de3664..d85ae87 100644
+--- a/src/gallium/frontends/d3d10umd/VideoProcessor.h
++++ b/src/gallium/frontends/d3d10umd/VideoProcessor.h
+@@ -44,6 +44,16 @@ void VideoNv12AfterCopy(struct pipe_context *pipe, struct Resource *dst, unsigne
+                         unsigned dx, unsigned dy, struct Resource *src,
+                         const struct pipe_box *src_box);
+ 
++/* 10-bit decode: w x h (even) samples of an NV15 surface (src, R8_UINT, its
++ * rows' bytes across; the chroma from row src_rows) into a P010 texture's
++ * slice, on the GPU, finished on return. The caller has waited for the
++ * GPU's use of dst. False: nothing usable was drawn. */
++bool VideoNv15Draw(struct Device *pDevice, struct pipe_resource *src, unsigned src_rows,
++                   struct Resource *dst, unsigned slice, unsigned w, unsigned h);
++/* Does that give what the CPU's unpacking does, on this GPU? Tried once in
++ * a process, on random samples. */
++bool VideoNv15Usable(struct Device *pDevice);
++
+ /* The video DDI's processor entry points (VideoFillFuncs, VideoStubs.h). */
+ SIZE_T APIENTRY VideoCalcPrivateVideoProcessorEnumSize(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEOPROCESSORENUM *);
+ HRESULT APIENTRY VideoCreateVideoProcessorEnum(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEOPROCESSORENUM *p, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum, D3D11_1DDI_HRTVIDEOPROCESSORENUM);
+diff --git a/src/gallium/frontends/d3d10umd/VideoShaders.c b/src/gallium/frontends/d3d10umd/VideoShaders.c
+index d05734b..bec9092 100644
+--- a/src/gallium/frontends/d3d10umd/VideoShaders.c
++++ b/src/gallium/frontends/d3d10umd/VideoShaders.c
+@@ -164,3 +164,58 @@ vp_create_fs(struct pipe_context *pipe, bool nv12, bool array)
+    ureg_END(ureg);
+    return ureg_create_shader_and_destroy(ureg, pipe);
+ }
++
++/*
++ * One sample of a row: bits 10x .. 10x + 9, least significant first, in
++ * bytes 5x / 4 and the next. All in integers, the word written as it is
++ * (the target is R16_UINT), so nothing is rounded. Chroma rows hold Cb and
++ * Cr in turn, packed the same way: the same shader.
++ */
++void *
++vp_create_nv15_fs(struct pipe_context *pipe)
++{
++   struct ureg_program *ureg = ureg_create(MESA_SHADER_FRAGMENT);
++
++   if (!ureg)
++      return NULL;
++
++   struct ureg_src in = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 0, TGSI_INTERPOLATE_LINEAR);
++   struct ureg_dst out = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0);
++   struct ureg_src sampler = ureg_DECL_sampler(ureg, 0);
++   struct ureg_src k = ureg_imm4u(ureg, 0, 1, 2, 5);
++   struct ureg_src k2 = ureg_imm4u(ureg, 7, 8, 0x3FF, 6);
++   struct ureg_dst pos = ureg_DECL_temporary(ureg);       /* x, y of the sample */
++   struct ureg_dst at = ureg_DECL_temporary(ureg);        /* the texel: byte, row, 0, level 0 */
++   struct ureg_dst t = ureg_DECL_temporary(ureg);
++   struct ureg_dst v = ureg_DECL_temporary(ureg);         /* x the value, y the shift */
++   struct ureg_dst vx = ureg_writemask(v, TGSI_WRITEMASK_X), vy = ureg_writemask(v, TGSI_WRITEMASK_Y);
++   struct ureg_src px = ureg_scalar(ureg_src(pos), TGSI_SWIZZLE_X);
++
++   ureg_DECL_sampler_view(ureg, 0, TGSI_TEXTURE_2D, TGSI_RETURN_TYPE_UINT, TGSI_RETURN_TYPE_UINT,
++                          TGSI_RETURN_TYPE_UINT, TGSI_RETURN_TYPE_UINT);
++
++   /* pixel centres: the fraction is a half */
++   ureg_F2I(ureg, ureg_writemask(pos, TGSI_WRITEMASK_XY), in);
++   ureg_MOV(ureg, at, ureg_scalar(k, TGSI_SWIZZLE_X));
++   ureg_MOV(ureg, ureg_writemask(at, TGSI_WRITEMASK_Y), ureg_scalar(ureg_src(pos), TGSI_SWIZZLE_Y));
++   ureg_UMUL(ureg, ureg_writemask(at, TGSI_WRITEMASK_X), px, ureg_scalar(k, TGSI_SWIZZLE_W));
++   ureg_USHR(ureg, ureg_writemask(at, TGSI_WRITEMASK_X), ureg_scalar(ureg_src(at), TGSI_SWIZZLE_X),
++             ureg_scalar(k, TGSI_SWIZZLE_Z));
++   ureg_UMUL(ureg, vy, px, ureg_scalar(k, TGSI_SWIZZLE_Z));
++   ureg_AND(ureg, vy, ureg_scalar(ureg_src(v), TGSI_SWIZZLE_Y), ureg_scalar(k2, TGSI_SWIZZLE_X));
++
++   ureg_TXF(ureg, t, TGSI_TEXTURE_2D, ureg_src(at), sampler);
++   ureg_MOV(ureg, vx, ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X));
++   ureg_UADD(ureg, ureg_writemask(at, TGSI_WRITEMASK_X), ureg_scalar(ureg_src(at), TGSI_SWIZZLE_X),
++             ureg_scalar(k, TGSI_SWIZZLE_Y));
++   ureg_TXF(ureg, t, TGSI_TEXTURE_2D, ureg_src(at), sampler);
++   ureg_SHL(ureg, ureg_writemask(t, TGSI_WRITEMASK_X), ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X),
++            ureg_scalar(k2, TGSI_SWIZZLE_Y));
++   ureg_OR(ureg, vx, ureg_scalar(ureg_src(v), TGSI_SWIZZLE_X), ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X));
++   ureg_USHR(ureg, vx, ureg_scalar(ureg_src(v), TGSI_SWIZZLE_X), ureg_scalar(ureg_src(v), TGSI_SWIZZLE_Y));
++   ureg_AND(ureg, vx, ureg_scalar(ureg_src(v), TGSI_SWIZZLE_X), ureg_scalar(k2, TGSI_SWIZZLE_Z));
++   ureg_SHL(ureg, vx, ureg_scalar(ureg_src(v), TGSI_SWIZZLE_X), ureg_scalar(k2, TGSI_SWIZZLE_W));
++   ureg_MOV(ureg, out, ureg_scalar(ureg_src(v), TGSI_SWIZZLE_X));
++   ureg_END(ureg);
++   return ureg_create_shader_and_destroy(ureg, pipe);
++}
+diff --git a/src/gallium/frontends/d3d10umd/VideoShaders.h b/src/gallium/frontends/d3d10umd/VideoShaders.h
+index 554abb8..4fcf95b 100644
+--- a/src/gallium/frontends/d3d10umd/VideoShaders.h
++++ b/src/gallium/frontends/d3d10umd/VideoShaders.h
+@@ -21,6 +21,11 @@ struct pipe_context;
+  * view is a 2D array (layer 0 of it), else 2D. */
+ void *vp_create_fs(struct pipe_context *pipe, bool nv12, bool array);
+ 
++/* NV15 (10-bit samples, four in five bytes) in an R8_UINT texture to the
++ * 16-bit words of P010 in an R16_UINT target. IN[0].xy: the sample's
++ * column and its row in the texture. */
++void *vp_create_nv15_fs(struct pipe_context *pipe);
++
+ #ifdef __cplusplus
+ }
+ #endif

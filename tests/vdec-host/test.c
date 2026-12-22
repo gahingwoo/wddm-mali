@@ -10,18 +10,19 @@
  * (vdpu383test-reglog.patch, README.md). `make run`.
  *
  *   vdec-host STREAM [--frames N] [--reglog-md5 MD5] [--av1-synth 0|1] [--log FILE] [--zero-copy]
- *             [--import-fail N] [--tex-rows-align N] [--kmd [--revoke-at N]] [--ip 381|981 [--ten-bit]]
+ *             [--import-fail N] [--tex-rows-align N] [--wrong-format] [--kmd [--revoke-at N]] [--ip 381|981 [--ten-bit]]
  *
  * --ten-bit (with --ip 381): a 10-bit decoder (vdec_options.ten_bit) for an
  * HEVC Main 10 or VP9 profile 2 stream. Every picture must come out as NV15
- * at MPP's pitch (v381_nv15_hor_stride), never in a texture (--zero-copy
- * gives targets that must all be refused), and is checked through
+ * at MPP's pitch (v381_nv15_hor_stride), with --zero-copy in the NV15
+ * surface given for its index (vdec_nv15_layout), and is checked through
  * vdec_picture_to_p010: the fake's pattern as P010 words. The RK3576's
  * VDPU383 (every run without --ip 381) must refuse 10-bit decoders.
  * With --ip 981, an AV1 Main 10-bit stream: the AV1 decoder writes P010
  * itself, so every picture must come out as VDEC_FMT_P010 at its rows
  * (the picture's width 16-aligned, two bytes a sample, 64-aligned), the
- * fake's pattern in its words.
+ * fake's pattern in its words; with --zero-copy in the P010 texture, whose
+ * rows are longer. (Without --ten-bit it takes no texture.)
  *
  * --zero-copy: every picture but every fourth is given a target, a slice of
  * one "texture array" of this test's (zero copy, vdec_set_target), laid out
@@ -38,6 +39,9 @@
  * picture's rows rounded up to N (Chromium's 1080-row textures with 8):
  * H.264, HEVC and AV1 must still decode into it, VP9 (64-row superblocks)
  * only when that is a multiple of 64.
+ *
+ * --wrong-format (with --zero-copy): targets for another format than the
+ * decoder's; none may be decoded into.
  *
  * --kmd: every call goes through maliwddm's escape (video/vdec_kmd.h) to a
  * session of vdpu383.sys, both faked (fakekmd.c) with the drivers' own
@@ -98,6 +102,7 @@ static size_t tex_layer;
 static uint64_t tex_token = 0x5a5a0001ull;
 static unsigned import_fail, refresh_calls;
 static unsigned tex_rows_align, revoke_at, revoked;
+static int wrong_format;
 /* --async: pictures queued to the backend's worker (D3D10UMD_VDEC_ASYNC) */
 static int async_mode;
 /* --kmd: the decoding process, and another one */
@@ -131,12 +136,25 @@ static unsigned align_to(unsigned v, unsigned a)
 static void give_target(unsigned slot, unsigned decode_index, unsigned w, unsigned h)
 {
     vdec_target t;
+    /* 10 bit: HEVC and VP9 take a surface of NV15 for each index, laid out
+     * as the backend says; AV1 the application's P010 texture */
+    const int nv15 = ten_bit && g_codec != VDEC_CODEC_AV1;
 
     if (!zero_copy)
         return;
     if (!tex) {
         tex_stride = align_to(w, 64);
         tex_rows = tex_rows_align ? align_to(h, tex_rows_align) : align_to(h, 64) + 64;
+        if (nv15) {
+            CHECK(vdec_nv15_layout(dec, g_codec == VDEC_CODEC_HEVC ? &last_hevc_pp : NULL, &tex_stride,
+                                   &tex_rows) == 0);
+            CHECK(tex_rows >= h);
+        } else {
+            unsigned a, b;
+            CHECK(vdec_nv15_layout(dec, &last_hevc_pp, &a, &b) == -1);
+            if (ten_bit)                /* not the pitch the decoder would take itself */
+                tex_stride = align_to(w * 2, 64) + 128;
+        }
         tex_layer = align_to(tex_stride * tex_rows * 3 / 2, 4096);
         tex_pages = (unsigned)(tex_layer * TEX_SLICES / 4096);
         tex = calloc(TEX_SLICES, tex_layer);
@@ -159,6 +177,9 @@ static void give_target(unsigned slot, unsigned decode_index, unsigned w, unsign
     t.stride = tex_stride;
     t.luma_rows = tex_rows;
     t.fake_map = tex;
+    t.format = !ten_bit ? VDEC_FMT_NV12 : nv15 ? VDEC_FMT_NV15 : VDEC_FMT_P010;
+    if (wrong_format)
+        t.format = nv15 ? VDEC_FMT_P010 : VDEC_FMT_NV15;
     vdec_set_target(dec, &t);
     zc_given++;
 }
@@ -190,13 +211,15 @@ static int decoded(unsigned slot, unsigned status, int rc, const vdec_picture *o
     CHECK(out->stride >= out->width && out->stride % 64 == 0);
     CHECK(out->luma_rows >= out->height);
     if (ten_bit && g_codec == VDEC_CODEC_AV1) {
-        /* P010 in the AV1 decoder's own surface */
-        CHECK(out->format == VDEC_FMT_P010 && !out->in_target && out->data != NULL);
-        CHECK(out->stride == align_to(align_to(max_w, 16) * 2, 64));
+        /* P010 in the AV1 decoder's own surface, or in the texture */
+        CHECK(out->format == VDEC_FMT_P010 && !out->in_target == (out->data != NULL));
+        if (!out->in_target)
+            CHECK(out->stride == align_to(align_to(max_w, 16) * 2, 64));
     } else if (ten_bit) {
-        /* NV15 in the decoder's own surface, MPP's pitch: HEVC from the
-         * picture's width aligned to 64, VP9 from the decoder's */
-        CHECK(out->format == VDEC_FMT_NV15 && !out->in_target && out->data != NULL);
+        /* NV15 in the decoder's own surface or the one given, MPP's pitch:
+         * HEVC from the picture's width aligned to 64, VP9 from the
+         * decoder's */
+        CHECK(out->format == VDEC_FMT_NV15 && !out->in_target == (out->data != NULL));
         CHECK(out->stride == (g_codec == VDEC_CODEC_HEVC ? v381_nv15_hor_stride(out->width, V381_NV15_HEVC)
                                                          : v381_nv15_hor_stride(max_w, V381_NV15_VP9)));
         CHECK(out->stride % 256 == 0 && (out->stride / 256) % 2 == 1);
@@ -208,6 +231,8 @@ static int decoded(unsigned slot, unsigned status, int rc, const vdec_picture *o
     if (out->in_target) {
         CHECK(zero_copy && out->data == NULL && out->stride == tex_stride && out->luma_rows == tex_rows);
         last_pic[slot].data = tex + slot * tex_layer;
+        if (ten_bit)                    /* read here like a picture of the backend's */
+            last_pic[slot].in_target = 0;
         zc_in++;
     }
     pictures++;
@@ -719,6 +744,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ip") && i + 1 < argc) ip = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--async")) async_mode = 1;
         else if (!strcmp(argv[i], "--ten-bit")) ten_bit = 1;
+        else if (!strcmp(argv[i], "--wrong-format")) wrong_format = 1;
         else if (!path) path = argv[i];
         else {
             printf("unknown argument %s\n", argv[i]);
@@ -833,7 +859,7 @@ int main(int argc, char **argv)
     /* --async: every zero copy H.264 and HEVC picture was queued */
     if (async_mode)
         printf("async: %u pictures queued\n", st.async);
-    CHECK(st.async == (async_mode && (codec == VDEC_CODEC_H264 || codec == VDEC_CODEC_HEVC) ? zc_in : 0u));
+    CHECK(st.async == (async_mode && !ten_bit && (codec == VDEC_CODEC_H264 || codec == VDEC_CODEC_HEVC) ? zc_in : 0u));
     /* the decoder the backend found, and on the VDPU381 no codec but H.264 */
     CHECK(st.ip == (ip == 981 ? 381u : ip));
     if (ip == 981) {
@@ -869,9 +895,10 @@ int main(int argc, char **argv)
     }
     /* VP9 writes 64-row superblocks: a texture with rows not a multiple of
      * 64 is not decoded into */
-    zc_none = zero_copy && ((tex_rows_align && codec == VDEC_CODEC_VP9 && tex_rows % 64) || ten_bit);
+    zc_none = zero_copy && ((tex_rows_align && codec == VDEC_CODEC_VP9 && !ten_bit && tex_rows % 64) ||
+                            (codec == VDEC_CODEC_AV1 && ip == 981 && !ten_bit) || wrong_format);
     if (zc_none) {
-        printf("zero copy: %u of %u pictures given a %u-row texture, %u decoded into it (VP9 rows or 10 bit: none expected)\n",
+        printf("zero copy: %u of %u pictures given a %u-row texture, %u decoded into it (VP9 rows, 8 bit on the AV1 decoder, another format: none expected)\n",
                zc_given, pictures, tex_rows, zc_in);
         CHECK(zc_in == 0 && st.imports == 0);
     } else if (zero_copy) {
@@ -955,7 +982,7 @@ int main(int argc, char **argv)
             if (!nl)
                 break;
             *nl = 0;
-            if (sscanf(line, "r%u 0x%x", &r, &v) == 2 && v &&
+            if (ip != 981 && sscanf(line, "r%u 0x%x", &r, &v) == 2 && v &&
                 ((r >= 128 && r <= 134) || (r >= 140 && r <= 160 && !(r & 1)) || (r >= 168 && r <= 185) ||
                  r == 192 || (r >= 194 && r <= 210) || (r >= 216 && r <= 232))) {
                 printf("address register outside the buffers: %s\n", line);

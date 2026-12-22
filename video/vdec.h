@@ -82,11 +82,14 @@ typedef struct vdec_options {
     /* 1: a 10-bit decoder, HEVC Main 10 or VP9 profile 2, on the VDPU381
      * only (vdec_ten_bit_possible). The decoder writes NV15 (four samples
      * in five bytes, vdpu383/lib/v38x_nv15.h) into surfaces of its own at
-     * MPP's row pitch (v381_nv15_hor_stride); never zero copy. Pictures
-     * come out as VDEC_FMT_NV15, for vdec_picture_to_p010. AV1 10 bit on
+     * MPP's row pitch (v381_nv15_hor_stride), or into the caller's
+     * (vdec_target.format VDEC_FMT_NV15, vdec_nv15_layout), never into a
+     * P010 texture. Pictures come out as VDEC_FMT_NV15, for
+     * vdec_picture_to_p010 or the caller's own unpacking. AV1 10 bit on
      * the RK3588's AV1 decoder (vdec_codec_available): that decoder writes
-     * P010 itself, pictures come out as VDEC_FMT_P010 (in surfaces of the
-     * decoder's own, as its 8-bit ones are). */
+     * P010 itself, pictures come out as VDEC_FMT_P010, in surfaces of the
+     * decoder's own or in the target when that is P010 (its 8-bit ones are
+     * always in its own). */
     unsigned ten_bit;
 } vdec_options;
 
@@ -104,7 +107,7 @@ typedef struct vdec_picture {
     unsigned stride;            /* bytes per row, both planes */
     unsigned luma_rows;         /* rows of luma before the chroma starts */
     unsigned width, height;     /* the picture (H.264: macroblocks * 16; HEVC, VP9, AV1: as coded) */
-    unsigned format;            /* VDEC_FMT_*; NV15 and P010 are never in_target */
+    unsigned format;            /* VDEC_FMT_* */
 } vdec_picture;
 
 /* How the decoder is reached (vdec_stats.path; vdec.c, "transport") */
@@ -120,7 +123,7 @@ typedef struct vdec_stats {
     unsigned driver_runs;       /* vdpu383.sys's own counter (all processes), 0 if unknown */
     unsigned fake;              /* 1: D3D10UMD_VDEC_FAKE */
     unsigned iommu;             /* 1: the driver maps buffers through the decoder's IOMMU */
-    unsigned zero_copy;         /* pictures decoded into the application's texture */
+    unsigned zero_copy;         /* pictures decoded into a target (the application's texture; NV15: the caller's surface) */
     unsigned imports;           /* textures imported into the decoder (IOCTL_VDPU383_IMPORT) */
     unsigned import_failures;
     unsigned refreshes;         /* imports refreshed after the display driver took the pages back */
@@ -149,6 +152,7 @@ typedef struct vdec_target {
     uint64_t offset;            /* the picture's first luma byte in the allocation */
     unsigned stride;            /* bytes per row, both planes */
     unsigned luma_rows;         /* rows of luma before the chroma rows */
+    unsigned format;            /* VDEC_FMT_*: what the memory is for; a decoder takes only its own */
     vdec_refresh_fn refresh;
     void *refresh_ctx;
     uint8_t *fake_map;
@@ -174,6 +178,16 @@ int vdec_ten_bit_possible(void);
  */
 int vdec_picture_to_p010(const vdec_picture *pic, uint8_t *dst, unsigned dst_stride, unsigned dst_rows,
                          unsigned width, unsigned height);
+
+/*
+ * The surface a 10-bit HEVC or VP9 decoder (ten_bit) writes its next
+ * picture into, when the caller has one for it (a vdec_target of format
+ * VDEC_FMT_NV15, one for each surface index: later pictures refer to it
+ * there): bytes per row, both planes, and rows of luma. HEVC: pp the
+ * picture's parameters; VP9: NULL. 0, or -1 for another decoder.
+ */
+int vdec_nv15_layout(const vdec *d, const V383_DXVA_PicParams_HEVC *pp, unsigned *stride,
+                     unsigned *luma_rows);
 
 /* 1 when a decoder of this codec can be made: vdec_available(), and on the
  * RK3588 for AV1 its separate AV1 decoder answering (\\.\VPU981, ip 981;

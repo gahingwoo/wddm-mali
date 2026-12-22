@@ -194,8 +194,6 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         VDPU383_IMPORT_OUT *o = (VDPU383_IMPORT_OUT *)d;
         fk_export_rec *x = find_export(in.token);
         fk_buf *b;
-        if (dev == 981)
-            return ST_NOT_SUPPORTED;    /* the UMD imports into the VDPU381's session only */
         /* maliwddm VdecCallback: no such export, another process's token,
          * imported already by another import, too few pages */
         if (!x || x->pid != pid)
@@ -213,6 +211,7 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
             if (!(b = slot()))
                 return ST_NO_MEMORY;
             b->pid = pid;
+            b->dev = dev;
             b->import = 1;
             b->handle = ++next_handle;
             b->dma = next_dma;

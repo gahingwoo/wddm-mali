@@ -71,8 +71,8 @@ and VP9 profile 0 (VP9 from 32x32, smaller decoders are refused so the
 player decodes in software). AV1: the RK3588's separate AV1 decoder,
 `ACPI\RKCP0981` under the same firmware option, vdpu383.sys ip 981
 (woa-rockchip 2744c52 or newer); vdec.c sends AV1 there through a second
-KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`), no zero copy
-yet. The profile is offered only when that decoder answers; `UmdVideoAv1`
+KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`), zero copy
+for 10 bit only. The profile is offered only when that decoder answers; `UmdVideoAv1`
 0 takes it out of `UmdVideoCodecs`. Defaults on the RK3588:
 `UmdVideo` 2, `UmdReportFL11` 1, `UmdVideoZeroCopy` 1, `UmdVideoAsync` 1. With
 `UmdReportFL11` 1, `UmdVideo` 2 reaches the Chromium GPU process (Mesa
@@ -115,6 +115,7 @@ UMD environment variables, for tests:
 | `D3D10UMD_UMDVIDEO=<n>` | `UmdVideo` when no KMD answers (CI) |
 | `D3D10UMD_VDEC_FAKE_IP=381` | with the fake: build the RK3588 VDPU381's register file (CI) |
 | `D3D10UMD_VDEC_ASYNC=1` | queue H.264 and HEVC zero copy pictures to a worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_NV15=cpu` | 10-bit HEVC and VP9: unpack on the CPU (`upload`: tests without a KMD, always the GPU) |
 | `D3D10UMD_VDEC_PROFILE=<file>` | per decoder, append the mean time per picture: application, backend, call, and the driver's split (decoder, interrupt to thread) from vdpu383.sys interface 6 |
 
 ## 3. Codec status
@@ -127,7 +128,7 @@ UMD environment variables, for tests:
 | AV1 Main, 8 bit | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | reference slot bug fixed (section 9), not rerun on the board; 21 streams checked off the board |
 | HEVC Main 10 (RK3588, `UmdVideo10Bit` 1) | `107af0e0-ef1a-4d19-aba8-67a163073d13` | 1 | P010 out; board 2026-12-21: FFmpeg d3d11va 1080p bit exact vs software, about 100 fps; Edge lists it, playback not checked |
 | VP9 profile 2 (RK3588, `UmdVideo10Bit` 1) | `a4c749ef-6ecf-48aa-8448-50a7a1165ff7` | 1 | P010 out; Edge lists it as hardware decode, playback not checked |
-| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, no zero copy; board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
+| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out; copied, board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
 | 10 bit on the RK3576 | | | not offered |
 | V4 video processor and plane views | | | CI on softpipe only; Edge 2026-11-26 showed wrong chroma through the plane views (CHROMIUM-VIDEO.md, C3) |
 
@@ -141,15 +142,10 @@ Slice and tile offsets are relative to the bitstream buffer of the same
 (Chromium does this) works. AV1 texture indices must be below 32; a
 higher index fails that frame.
 
-10 bit (RK3588, `UmdVideo10Bit` 1): the VDPU381 writes NV15 (4 samples
-in 5 bytes). video/vdec.c decodes into NV15 surfaces of its own at MPP's
-row pitch (`v381_nv15_hor_stride`), and each picture is unpacked into the
-application's P010 texture on the CPU (`vdec_picture_to_p010`, Mesa patch
-0108). No zero copy. P010 textures have R16/R16G16 plane views and are
-video processor input. Elsewhere `CheckVideoDecoderFormat` refuses P010,
-so players decode 10-bit streams in software. Default stays 0. AV1 on the
-RK3588's AV1 decoder needs no unpack: that decoder writes P010 into the
-decoder's own surfaces and each picture is copied (Mesa patch 0109).
+10 bit (RK3588, `UmdVideo10Bit` 1): section 11. P010 textures have
+R16/R16G16 plane views and are video processor input. Elsewhere
+`CheckVideoDecoderFormat` refuses P010, so players decode 10-bit streams in
+software. Default stays 0 until section 11's board test.
 
 ## 4. Tests and CI
 
@@ -406,3 +402,61 @@ count); `vdpu383test info`;
 `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP0383\0\Device Parameters"`.
 On a bugcheck: the stop code and the Device Parameters values after the
 next boot.
+
+## 11. 10 bit on the RK3588
+
+Setting `UmdVideo10Bit` 1. The application's texture is P010 (16-bit
+words). What each decoder writes:
+
+| Decoder | Writes | How it gets into the texture |
+|---|---|---|
+| VDPU381 (HEVC, VP9) | NV15 only, 4 samples in 5 bytes | a GPU draw unpacks it (Mesa patch 0147); the CPU where that cannot be done |
+| AV1 decoder | P010 | it writes the texture itself; else copied |
+
+**Why not P010 from the VDPU381.** It has no such output that anything
+documents. Mainline Linux offers NV15 as the only 10-bit 4:2:0 format for
+HEVC and H.264 (`rkvdec.c`, `rkvdec_hevc_decoded_fmts`,
+`rkvdec_h264_decoded_fmts`), its register file has no output format field
+(`rkvdec-vdpu381-regs.h`, `reg012_secondary_en`: compression and scaling),
+and MPP uses the same. The decoder also reads its reference pictures back
+as NV15. The AV1 decoder has a post-processor with P010
+(`rockchip_vpu_hw.c`). The RK3576 TRM at hand has no chapter on the video
+decoder's registers, and there was no RK3588 TRM.
+
+**Why the GPU and not the RGA.** Windows has no RGA driver.
+
+How it works:
+
+- Each surface index has an NV15 surface in GPU memory, at the pitch and
+  rows the decoder always had. It is exported to the decoder like an 8-bit
+  texture (section 8). Later pictures refer to it there.
+- After each decode a draw writes the P010 words, in integers only.
+- Once in each process the draw is tried on random samples against the
+  CPU's unpacking. If one word differs, the CPU does it.
+- The CPU path is also used with `UmdVideoZeroCopy` 0, without an export,
+  and past 384 MB of NV15 surfaces.
+- AV1: the texture needs a pitch of whole 64 bytes and the picture's rows
+  rounded up to 16. Chromium's 1080-row textures are copied into.
+- 8-bit streams take the paths they always took.
+
+**Estimate, not measured**, for 4K60, on top of the decoder's own work:
+
+| | Memory traffic | CPU a picture (16.7 ms is the limit) |
+|---|---|---|
+| HEVC, VP9 before | 5.4 GB/s: read NV15 0.9; write, read and write P010 1.5 each | up to 32 ms: at most 8 ms at 1080p, times 4 |
+| HEVC, VP9 now | 2.4 GB/s: the GPU reads 0.9 and writes 1.5 | under 1 ms (guess); the GPU 1 to 3 ms (guess) |
+| AV1 before | 3.0 GB/s: read and write P010 | not known; the same order |
+| AV1 now | none | none |
+
+The 8 ms is what is left of 10 ms a frame (FFmpeg, 1080p, about 100 fps on
+2026-12-21) after the decoder's 2 ms.
+
+Memory: a 4K stream with 20 surfaces has about 315 MB of NV15 surfaces, now
+in the GPU's 1 GB instead of the decoder's, next to about 500 MB of P010
+textures. Check `m5test mem` on the board.
+
+The decoder's last UMD log lines say what happened: `video: NV15 to P010 on
+the GPU: self test passed`, and `video: 10-bit pictures unpacked into P010:
+N on the GPU, T us each; M on the CPU, U us each`.
+
+Board test, in Chinese: [VIDEO-10BIT-TEST.zh.md](VIDEO-10BIT-TEST.zh.md).
