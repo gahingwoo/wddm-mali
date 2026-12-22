@@ -5,7 +5,7 @@
 //
 //   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--as-is]
 //               [--window <seconds> [--present fifo|mailbox|immediate] [--resize]]
-//               [--again]
+//               [--again] [--presentation]
 //   vkprobe.exe [<path to the ICD DLL> | loader] --pipeline <file.vkpl or wildcard>
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
@@ -51,7 +51,10 @@
 //     the window another size twice a second, and each time a new swap chain
 //     from the old one;
 //   - with --again: the VkDevice is destroyed, another made on the same
-//     VkInstance, and the fill and copy repeated on it, three times.
+//     VkInstance, and the fill and copy repeated on it, three times;
+//   - with --presentation: no Vulkan. Whether Windows would let a program
+//     present buffers of its own (IPresentationManager) on the default
+//     adapter's Direct3D 11 driver, for docs/VULKAN.md.
 //
 // --emulated: the GPU executes nothing (MALIKM_FAKE): the buffer and image
 // contents are printed but not judged. Everything else still is.
@@ -71,6 +74,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include <d3d11.h>
+#include <presentation.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -1303,7 +1308,7 @@ wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 
 // A swap chain and what draws to each of its images. old: replaced by it.
-struct chain {
+struct window_chain {
    VkSwapchainKHR sc;
    VkExtent2D ext;
    uint32_t ni;
@@ -1313,7 +1318,7 @@ struct chain {
 };
 
 static void
-chain_free(chain *c)
+window_chain_free(window_chain *c)
 {
    for (uint32_t i = 0; i < c->ni; i++) {
       pvkDestroyFramebuffer(dev, c->fbs[i], NULL);
@@ -1324,8 +1329,8 @@ chain_free(chain *c)
 }
 
 static VkResult
-chain_make(VkPhysicalDevice pd, VkSurfaceKHR surf, VkSurfaceFormatKHR fmt, VkPresentModeKHR mode,
-           VkRenderPass rp, VkSwapchainKHR old, chain *c)
+window_chain_make(VkPhysicalDevice pd, VkSurfaceKHR surf, VkSurfaceFormatKHR fmt, VkPresentModeKHR mode,
+           VkRenderPass rp, VkSwapchainKHR old, window_chain *c)
 {
    VkSurfaceCapabilitiesKHR caps;
    memset(c, 0, sizeof *c);
@@ -1442,8 +1447,8 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds, VkPresentModeKHR 
    }
 
    VkRenderPass rp = clear_pass(fmt.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false);
-   chain ch, next;
-   CHECK(chain_make(pd, surf, fmt, mode, rp, VK_NULL_HANDLE, &ch));
+   window_chain ch, next;
+   CHECK(window_chain_make(pd, surf, fmt, mode, rp, VK_NULL_HANDLE, &ch));
    printf("window: swap chain %ux%u, %u images, format %d\n", ch.ext.width, ch.ext.height, ch.ni,
           fmt.format);
    VkSemaphoreCreateInfo semi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -1482,9 +1487,9 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds, VkPresentModeKHR 
          SetWindowPos(hwnd, NULL, 0, 0, w[chains % 4], h[chains % 4], SWP_NOMOVE | SWP_NOZORDER);
          // As most programs do it: the new one from the old one, then idle,
          // then the old one goes.
-         CHECK(chain_make(pd, surf, fmt, mode, rp, ch.sc, &next));
+         CHECK(window_chain_make(pd, surf, fmt, mode, rp, ch.sc, &next));
          CHECK(pvkDeviceWaitIdle(dev));
-         chain_free(&ch);
+         window_chain_free(&ch);
          ch = next;
          chains++;
       }
@@ -1541,7 +1546,7 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds, VkPresentModeKHR 
       frames++;
    }
    CHECK(pvkDeviceWaitIdle(dev));
-   chain_free(&ch);
+   window_chain_free(&ch);
    pvkDestroySurfaceKHR(inst, surf, NULL);
    DestroyWindow(hwnd);
    return frames ? 0 : 5;
@@ -1587,6 +1592,35 @@ fill_copy(VkFence fence)
              d[n / 8], emulated && bad ? ", not judged: emulated" : "");
       return bad && !emulated;
    }
+}
+
+static int
+presentation_probe(void)
+{
+   typedef HRESULT(WINAPI *PFN_factory)(IUnknown *, REFIID, void **);
+   HMODULE d3d11 = LoadLibraryA("d3d11.dll"), dcomp = LoadLibraryA("dcomp.dll");
+   PFN_D3D11_CREATE_DEVICE create =
+      d3d11 ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d3d11, "D3D11CreateDevice") : NULL;
+   PFN_factory make = dcomp ? (PFN_factory)(void *)GetProcAddress(dcomp, "CreatePresentationFactory") : NULL;
+   if (!create || !make) {
+      printf("presentation: this Windows has no CreatePresentationFactory\n");
+      return 0;
+   }
+   ID3D11Device *d = NULL;
+   HRESULT hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &d, NULL, NULL);
+   if (FAILED(hr)) {
+      printf("presentation: no Direct3D 11 device (0x%08lx)\n", (unsigned long)hr);
+      return 0;
+   }
+   IPresentationFactory *f = NULL;
+   hr = make(d, __uuidof(IPresentationFactory), (void **)&f);
+   printf("presentation: factory 0x%08lx, supported %d, with independent flip %d\n", (unsigned long)hr,
+          f ? (int)f->IsPresentationSupported() : -1,
+          f ? (int)f->IsPresentationSupportedWithIndependentFlip() : -1);
+   if (f)
+      f->Release();
+   d->Release();
+   return 0;
 }
 
 // A crash says where: the module and offset of the faulting address.
@@ -1637,6 +1671,8 @@ main(int argc, char **argv)
          as_is = true;
       else if (!strcmp(argv[i], "--again"))
          again = true;
+      else if (!strcmp(argv[i], "--presentation"))
+         return presentation_probe();
       else
          icd = argv[i];
    }

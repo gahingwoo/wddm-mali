@@ -1,0 +1,787 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] wsi/win32, panvk: present through Direct3D 11 behind MALI_VK_PRESENT
+
+The GDI path copies every frame twice on the CPU, first out of
+write-combined memory. With MALI_VK_PRESENT=flip a frame is copied twice, on
+the GPU: into a shared Direct3D 11 texture of maliwddm's own Direct3D driver,
+and from there into the back buffer of a flip-model swap chain. Without it,
+or where Direct3D cannot, GDI as before.
+
+FIFO on the GDI path now waits for the compositor. It presented as fast as
+frames came, which is what the new IMMEDIATE mode there does.
+
+The idea of a Direct3D 11 presenter with its own thread is from BigfootACA's
+mesa-expej-windows (MIT), commit 5e9a210315d2; the code is not.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 8db47cb..9e30452 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -219,7 +219,7 @@ if host_machine.system() == 'windows'
+     gnu_symbol_visibility : 'hidden',
+   )
+   panvk_link_whole += libpanvk_win32_sync
+-  libpanvk_files += files('panvk_win32.c')
++  libpanvk_files += files('panvk_win32.c', 'panvk_win32_wsi.c')
+ endif
+ 
+ libvulkan_panfrost = shared_library(
+diff --git a/src/panfrost/vulkan/panvk_win32_wsi.c b/src/panfrost/vulkan/panvk_win32_wsi.c
+new file mode 100644
+index 0000000..a78ddf0
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_win32_wsi.c
+@@ -0,0 +1,67 @@
++/*
++ * Copyright 2026 wddm-mali-g52
++ * SPDX-License-Identifier: MIT
++ *
++ * A shared Direct3D 11 texture as Vulkan memory, for the swap chain that
++ * presents through Direct3D 11 (src/vulkan/wsi/wsi_common_win32.cpp). The
++ * texture is one of maliwddm's own Direct3D driver, on the same adapter: its
++ * allocation is opened on this device's kernel device, and maliwddm gives an
++ * allocation one GPU address for all of them (win32-compat/malikm_drm.c in
++ * wddm-mali-g52, malikm_shared_open).
++ */
++
++#define COBJMACROS
++#include <windows.h>
++#include <dxgi.h>
++#include <xf86drm.h>
++
++#include "panvk_device.h"
++#include "panvk_device_memory.h"
++#include "panvk_entrypoints.h"
++#include "panvk_wsi.h"
++
++#include "vk_log.h"
++
++VkResult
++panvk_win32_import_d3d11_texture(VkDevice _device, void *texture,
++                                 uint32_t width, uint32_t height,
++                                 const VkAllocationCallbacks *alloc,
++                                 uint32_t *row_pitch, VkDeviceMemory *out)
++{
++   /* IID_IDXGIResource, without a library for it. */
++   static const GUID iid = {
++      0x035f3ab4, 0x482e, 0x4e50, {0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b}};
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   const int fd = device->kmod.dev->fd;
++   IDXGIResource *resource = NULL;
++   HANDLE share = NULL;
++   unsigned pitch = 0;
++   uint64_t size = 0;
++
++   *out = VK_NULL_HANDLE;
++   if (FAILED(IUnknown_QueryInterface((IUnknown *)texture, &iid, (void **)&resource)))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   const HRESULT hr = IDXGIResource_GetSharedHandle(resource, &share);
++   IDXGIResource_Release(resource);
++   if (FAILED(hr) || malikm_shared_open(fd, share, width, height, &pitch, &size))
++      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* The one buffer this makes is the texture's allocation. */
++   const VkMemoryAllocateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = size,
++      .memoryTypeIndex = 0,
++   };
++   VkDeviceMemory memory = VK_NULL_HANDLE;
++   VkResult result = panvk_AllocateMemory(_device, &info, alloc, &memory);
++   if (!malikm_shared_taken(fd) && result == VK_SUCCESS) {
++      panvk_FreeMemory(_device, memory, alloc);
++      result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++   if (result != VK_SUCCESS)
++      return result;
++
++   *row_pitch = pitch;
++   *out = memory;
++   return VK_SUCCESS;
++}
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 43ea034..fcaf1a5 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -13,6 +13,7 @@
+ #include "panvk_instance.h"
+ #include "panvk_physical_device.h"
+ 
++#include "util/os_misc.h"
+ #include "vk_util.h"
+ #include "wsi_common.h"
+ 
+@@ -73,6 +74,15 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+    physical_device->wsi_device.can_present_on_device =
+       panvk_can_present_on_device;
+ 
++#ifdef _WIN32
++   /* MALI_VK_PRESENT=flip: frames go to the window through Direct3D 11's flip
++    * model, copied on the GPU alone. Off by default, not proven on a board. */
++   const char *present = os_get_option("MALI_VK_PRESENT");
++   if (present && !strcmp(present, "flip"))
++      physical_device->wsi_device.win32.import_d3d11_texture =
++         panvk_win32_import_d3d11_texture;
++#endif
++
+    physical_device->vk.wsi_device = &physical_device->wsi_device;
+ 
+    return VK_SUCCESS;
+diff --git a/src/panfrost/vulkan/panvk_wsi.h b/src/panfrost/vulkan/panvk_wsi.h
+index 260ba60..7bd54d5 100644
+--- a/src/panfrost/vulkan/panvk_wsi.h
++++ b/src/panfrost/vulkan/panvk_wsi.h
+@@ -13,4 +13,13 @@ struct panvk_physical_device;
+ VkResult panvk_wsi_init(struct panvk_physical_device *physical_device);
+ void panvk_wsi_finish(struct panvk_physical_device *physical_device);
+ 
++#ifdef _WIN32
++/* wsi_device::win32.import_d3d11_texture (panvk_win32_wsi.c). */
++VkResult panvk_win32_import_d3d11_texture(VkDevice device, void *texture,
++                                          uint32_t width, uint32_t height,
++                                          const VkAllocationCallbacks *alloc,
++                                          uint32_t *row_pitch,
++                                          VkDeviceMemory *out);
++#endif
++
+ #endif
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index a51c985..653f7b8 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2879,7 +2879,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw && !swapchain->present_waits_for_fence) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 803d140..ead590a 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -145,6 +145,15 @@ struct wsi_device {
+       VkResult (*create_image_memory)(VkDevice device, void *resource,
+                                       const VkAllocationCallbacks *alloc,
+                                       VkDeviceMemory *out);
++      /* A Direct3D 11 texture made with D3D11_RESOURCE_MISC_SHARED on the
++       * adapter this device is on, as memory for a buffer: linear, 4 bytes a
++       * pixel, with rows of *row_pitch bytes. Set: the CPU swap chain
++       * presents through Direct3D 11 where it can (wsi_common_win32.cpp). */
++      VkResult (*import_d3d11_texture)(VkDevice device, void *texture,
++                                       uint32_t width, uint32_t height,
++                                       const VkAllocationCallbacks *alloc,
++                                       uint32_t *row_pitch,
++                                       VkDeviceMemory *out);
+    } win32;
+ 
+    struct {
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 3d2cd7d..b1615f1 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -231,6 +231,8 @@ struct wsi_swapchain {
+    VkAllocationCallbacks alloc;
+    VkFence* fences;
+    VkPresentModeKHR present_mode;
++   /** queue_present waits for fences[image_index] itself. */
++   bool present_waits_for_fence;
+    /**
+     * Timeline for presents completing according to VK_KHR_present_wait.  The
+     * present should complete as close as possible (before or after!) to the
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index a0ce4ef..6437cd9 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -38,6 +38,7 @@
+ 
+ #define D3D12_IGNORE_SDK_LAYERS
+ #include <dxgi1_4.h>
++#include <d3d11.h>
+ #include <directx/d3d12.h>
+ #include <dxguids/dxguids.h>
+ 
+@@ -81,6 +82,12 @@ struct wsi_win32_image {
+       int bmp_row_pitch;
+       void *ppvBits;
+    } sw;
++   /* Presenting through Direct3D 11: the texture blit.buffer lies on, and
++    * the query for the copy out of it. */
++   struct {
++      ID3D11Texture2D *tex;
++      ID3D11Query *copied;
++   } flip;
+ };
+ 
+ struct wsi_win32_surface {
+@@ -96,6 +103,11 @@ struct wsi_win32_surface {
+    IDCompositionTarget *target;
+    IDCompositionVisual *visual;
+    struct wsi_win32_swapchain *current_swapchain;
++
++   /* The swapchain whose Direct3D 11 flip-model swap chain the window has. A
++    * window has one at most: the next one can only be made once this one's is
++    * gone (wsi_win32_flip_end). */
++   struct wsi_win32_swapchain *flip_swapchain;
+ };
+ 
+ struct wsi_win32_swapchain {
+@@ -110,9 +122,49 @@ struct wsi_win32_swapchain {
+    VkExtent2D                 extent;
+    HWND wnd;
+    HDC chain_dc;
++
++   /* Presenting through Direct3D 11 (wsi_win32_flip_create). swap is NULL
++    * again once another swapchain has taken the window over. */
++   struct {
++      bool on;
++      ID3D11Device *dev;
++      ID3D11DeviceContext *ctx;
++      IDXGISwapChain1 *swap;
++      /* Images to present, oldest first, for the thread that does it. dev,
++       * ctx and swap are that thread's while it runs. */
++      thrd_t thread;
++      bool started, stop;
++      mtx_t lock;
++      cnd_t cond;
++      uint32_t queue[8];
++      uint32_t count;
++   } flip;
++
+    struct wsi_win32_image     images[0];
+ };
+ 
++#define WSI_WIN32_FLIP_MAX_IMAGES 8
++
++static void wsi_win32_flip_end(struct wsi_win32_swapchain *chain);
++static VkResult wsi_win32_flip_queue(struct wsi_win32_swapchain *chain,
++                                     uint32_t image_index);
++
++/* Wait for the desktop's next composition. Without a compositor (a service's
++ * session) this returns at once. */
++static void
++wsi_win32_wait_for_composition(void)
++{
++   typedef HRESULT (WINAPI *PFN_DWM_FLUSH)(void);
++   static PFN_DWM_FLUSH flush;
++
++   if (!flush) {
++      HMODULE dwmapi = LoadLibraryA("dwmapi.dll");
++      flush = dwmapi ? (PFN_DWM_FLUSH)(void *)GetProcAddress(dwmapi, "DwmFlush") : NULL;
++   }
++   if (flush)
++      flush();
++}
++
+ VKAPI_ATTR VkBool32 VKAPI_CALL
+ wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice,
+                                                  uint32_t queueFamilyIndex)
+@@ -192,6 +244,10 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+        * expose more than two image per swapchain.
+        */
+       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
++   } else if (wsi_device->win32.import_d3d11_texture) {
++      /* One can be with the presenting thread while the next is drawn. */
++      caps->surfaceCapabilities.minImageCount = 2;
++      caps->surfaceCapabilities.maxImageCount = WSI_WIN32_FLIP_MAX_IMAGES;
+    } else {
+       caps->surfaceCapabilities.minImageCount = 1;
+       /* Software callbacke, there is no real maximum */
+@@ -385,6 +441,7 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+ 
+ static const VkPresentModeKHR present_modes_gdi[] = {
+    VK_PRESENT_MODE_FIFO_KHR,
++   VK_PRESENT_MODE_IMMEDIATE_KHR,
+ };
+ static const VkPresentModeKHR present_modes_dxgi[] = {
+    VK_PRESENT_MODE_IMMEDIATE_KHR,
+@@ -400,7 +457,8 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+ {
+    const VkPresentModeKHR *array;
+    size_t array_size;
+-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
++   if ((wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) &&
++       !wsi_device->win32.import_d3d11_texture) {
+       array = present_modes_gdi;
+       array_size = ARRAY_SIZE(present_modes_gdi);
+    } else {
+@@ -557,7 +615,7 @@ wsi_win32_image_init(VkDevice device_h,
+    chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+-   if (chain->dxgi)
++   if (chain->dxgi || chain->flip.on)
+       return VK_SUCCESS;
+ 
+    chain->chain_dc = GetDC(chain->wnd);
+@@ -599,6 +657,11 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
+    if(image->sw.bmp)
+       DeleteObject(image->sw.bmp);
+    wsi_destroy_image(&chain->base, &image->base);
++
++   if (image->flip.copied)
++      image->flip.copied->Release();
++   if (image->flip.tex)
++      image->flip.tex->Release();
+ }
+ 
+ static VkResult
+@@ -608,9 +671,16 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *) drv_chain;
+ 
++   wsi_win32_flip_end(chain);
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
++   if (chain->flip.ctx)
++      chain->flip.ctx->Release();
++   if (chain->flip.dev)
++      chain->flip.dev->Release();
++
+    DeleteDC(chain->chain_dc);
+ 
+    if (chain->surface->current_swapchain == chain)
+@@ -821,6 +891,9 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
++   if (chain->flip.on)
++      return wsi_win32_flip_queue(chain, image_index);
++
+    char *ptr = (char *)image->base.cpu_map;
+    char *dptr = (char *)image->sw.ppvBits;
+ 
+@@ -832,11 +905,363 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+ 
++   /* FIFO: one frame for each the desktop shows. GDI itself waits for
++    * nothing. */
++   if (chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR)
++      wsi_win32_wait_for_composition();
++
+    wsi_win32_set_image_idle(chain, image);
+ 
+    return chain->status;
+ }
+ 
++/*
++ * Presenting through Direct3D 11, for a driver with no Direct3D 12 queue whose
++ * adapter has a Direct3D 11 driver (win32.import_d3d11_texture).
++ *
++ * A swapchain image is drawn tiled as ever. The common code's blit copies it
++ * on the GPU into a buffer, and that buffer lies on a shared Direct3D 11
++ * texture. A thread waits for the blit, has Direct3D copy the texture into
++ * the back buffer of a flip-model swap chain, also on the GPU, and presents:
++ * the compositor samples the back buffer as it is. Two copies on the GPU and
++ * none on the CPU, where the GDI path has one on the GPU and two on the CPU,
++ * the first of them out of write-combined memory, before the compositor sees
++ * the window's bitmap.
++ *
++ * The two APIs' work on the texture is ordered by waiting on the CPU: for the
++ * blit's fence before Direct3D's copy, for that copy's query before the image
++ * goes back to the application. The application's thread waits for neither.
++ *
++ * The idea, a presenter on Direct3D 11 with a thread of its own, is from
++ * BigfootACA's mesa-expej-windows (MIT), commit 5e9a210315d2, "pvr/vulkan,
++ * wsi/win32: add D3D11 flip presenter, skip-blit, WSI images". This is not
++ * that code. Unlike it, a frame that a newer one replaces still waits for its
++ * fence before its image is given out again, a new swapchain takes the window
++ * over from the old one, and whatever fails leaves GDI.
++ */
++static DXGI_FORMAT
++wsi_win32_flip_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      return DXGI_FORMAT_B8G8R8A8_UNORM;
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return DXGI_FORMAT_R8G8B8A8_UNORM;
++   default:
++      return DXGI_FORMAT_UNKNOWN;
++   }
++}
++
++/* Until the GPU is past the query, or the device is gone. */
++static void
++wsi_win32_flip_wait(struct wsi_win32_swapchain *chain, ID3D11Query *query)
++{
++   for (unsigned n = 0; chain->flip.ctx->GetData(query, NULL, 0, 0) == S_FALSE; n++) {
++      if (n < 16)
++         SwitchToThread();
++      else
++         Sleep(1);
++   }
++}
++
++static VkResult
++wsi_win32_flip_create_image_mem(const struct wsi_swapchain *drv_chain,
++                                const struct wsi_image_info *info,
++                                struct wsi_image *image)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
++   struct wsi_win32_image *win32_image =
++      container_of(image, struct wsi_win32_image, base);
++   const struct wsi_device *wsi = chain->base.wsi;
++   ID3D11RenderTargetView *rtv = NULL;
++   VkMemoryRequirements reqs;
++   uint32_t pitch = 0;
++   VkResult result;
++
++   D3D11_TEXTURE2D_DESC desc = {};
++   desc.Width = info->create.extent.width;
++   desc.Height = info->create.extent.height;
++   desc.MipLevels = 1;
++   desc.ArraySize = 1;
++   desc.Format = wsi_win32_flip_format(info->create.format);
++   desc.SampleDesc.Count = 1;
++   desc.Usage = D3D11_USAGE_DEFAULT;
++   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++   desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++   D3D11_QUERY_DESC query = { D3D11_QUERY_EVENT, 0 };
++   if (FAILED(chain->flip.dev->CreateTexture2D(&desc, NULL, &win32_image->flip.tex)) ||
++       FAILED(chain->flip.dev->CreateQuery(&query, &win32_image->flip.copied)) ||
++       FAILED(chain->flip.dev->CreateRenderTargetView(win32_image->flip.tex, NULL, &rtv)))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   /* Direct3D has to know the texture as one with something in it: a driver
++    * need not copy from one that nothing was ever drawn to. Done before the
++    * first blit into it. */
++   const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
++   chain->flip.ctx->ClearRenderTargetView(rtv, black);
++   rtv->Release();
++   chain->flip.ctx->End(win32_image->flip.copied);
++   chain->flip.ctx->Flush();
++   wsi_win32_flip_wait(chain, win32_image->flip.copied);
++
++   result = wsi->win32.import_d3d11_texture(chain->base.device, win32_image->flip.tex,
++                                            desc.Width, desc.Height,
++                                            &chain->base.alloc, &pitch,
++                                            &image->blit.memory);
++   if (result != VK_SUCCESS)
++      return result;
++   if (pitch != info->linear_stride)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   VkBufferCreateInfo buffer_info = {};
++   buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++   buffer_info.size = info->linear_size;
++   buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++   result = wsi->CreateBuffer(chain->base.device, &buffer_info,
++                              &chain->base.alloc, &image->blit.buffer);
++   if (result != VK_SUCCESS)
++      return result;
++   result = wsi->BindBufferMemory(chain->base.device, image->blit.buffer,
++                                  image->blit.memory, 0);
++   if (result != VK_SUCCESS)
++      return result;
++
++   wsi->GetImageMemoryRequirements(chain->base.device, image->image, &reqs);
++   VkMemoryDedicatedAllocateInfo dedicated = {};
++   dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
++   dedicated.image = image->image;
++   VkMemoryAllocateInfo memory_info = {};
++   memory_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++   memory_info.pNext = &dedicated;
++   memory_info.allocationSize = reqs.size;
++   memory_info.memoryTypeIndex =
++      info->select_image_memory_type(wsi, reqs.memoryTypeBits);
++   result = wsi->AllocateMemory(chain->base.device, &memory_info,
++                                &chain->base.alloc, &image->memory);
++   if (result != VK_SUCCESS)
++      return result;
++
++   image->num_planes = 1;
++   image->sizes[0] = info->linear_size;
++   image->row_pitches[0] = info->linear_stride;
++   image->offsets[0] = 0;
++   return VK_SUCCESS;
++}
++
++/* One image to the window, or (show false) only back to the application. */
++static void
++wsi_win32_flip_present(struct wsi_win32_swapchain *chain, uint32_t index, bool show)
++{
++   struct wsi_win32_image *image = &chain->images[index];
++   const struct wsi_device *wsi = chain->base.wsi;
++   ID3D11Texture2D *back = NULL;
++   VkResult result = chain->status;
++
++   if (result == VK_SUCCESS)
++      result = wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[index],
++                                  true, UINT64_MAX);
++   if (result == VK_SUCCESS && show) {
++      HRESULT hr = chain->flip.swap->GetBuffer(0, IID_PPV_ARGS(&back));
++      if (SUCCEEDED(hr)) {
++         chain->flip.ctx->CopyResource(back, image->flip.tex);
++         back->Release();
++         chain->flip.ctx->End(image->flip.copied);
++         const bool fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
++         hr = chain->flip.swap->Present(fifo ? 1 : 0, 0);
++         wsi_win32_flip_wait(chain, image->flip.copied);
++         /* Nobody sees the window, and nothing waits for a refresh. */
++         if (hr == DXGI_STATUS_OCCLUDED && fifo)
++            Sleep(16);
++      }
++      /* The Direct3D device may be gone on its own: with a new swapchain
++       * comes another. If the Vulkan device is too, its fence says so. */
++      if (FAILED(hr))
++         result = VK_ERROR_OUT_OF_DATE_KHR;
++   }
++   if (result != VK_SUCCESS)
++      chain->status = result;
++   wsi_win32_set_image_idle(chain, image);
++}
++
++static int
++wsi_win32_flip_thread(void *data)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)data;
++
++   mtx_lock(&chain->flip.lock);
++   for (;;) {
++      while (!chain->flip.count && !chain->flip.stop)
++         cnd_wait(&chain->flip.cond, &chain->flip.lock);
++      if (!chain->flip.count)
++         break;
++      const uint32_t index = chain->flip.queue[0];
++      chain->flip.count--;
++      memmove(&chain->flip.queue[0], &chain->flip.queue[1],
++              chain->flip.count * sizeof(chain->flip.queue[0]));
++      /* Mailbox and immediate: only the newest is worth showing. */
++      const bool show = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ||
++                        !chain->flip.count;
++      mtx_unlock(&chain->flip.lock);
++      wsi_win32_flip_present(chain, index, show);
++      mtx_lock(&chain->flip.lock);
++   }
++   mtx_unlock(&chain->flip.lock);
++   return 0;
++}
++
++static VkResult
++wsi_win32_flip_queue(struct wsi_win32_swapchain *chain, uint32_t image_index)
++{
++   struct wsi_win32_image *image = &chain->images[image_index];
++
++   /* Another swapchain has the window. */
++   if (!chain->flip.swap)
++      chain->status = VK_ERROR_OUT_OF_DATE_KHR;
++   if (chain->status != VK_SUCCESS) {
++      wsi_win32_set_image_idle(chain, image);
++      return chain->status;
++   }
++
++   image->state = WSI_IMAGE_QUEUED;
++   mtx_lock(&chain->flip.lock);
++   /* Each image is in the queue once at most. */
++   assert(chain->flip.count < ARRAY_SIZE(chain->flip.queue));
++   chain->flip.queue[chain->flip.count++] = image_index;
++   cnd_signal(&chain->flip.cond);
++   mtx_unlock(&chain->flip.lock);
++   return VK_SUCCESS;
++}
++
++/* Present what is queued, then give the window up. The images stay. */
++static void
++wsi_win32_flip_end(struct wsi_win32_swapchain *chain)
++{
++   if (chain->flip.started) {
++      mtx_lock(&chain->flip.lock);
++      chain->flip.stop = true;
++      cnd_signal(&chain->flip.cond);
++      mtx_unlock(&chain->flip.lock);
++      thrd_join(chain->flip.thread, NULL);
++      mtx_destroy(&chain->flip.lock);
++      cnd_destroy(&chain->flip.cond);
++      chain->flip.started = false;
++   }
++   if (chain->flip.swap) {
++      chain->flip.swap->Release();
++      chain->flip.swap = NULL;
++      /* Direct3D destroys it at the next flush, and until then the window
++       * takes no other ("Deferred Destruction Issues with Flip Presentation
++       * Swap Chains", ID3D11DeviceContext::Flush). */
++      chain->flip.ctx->ClearState();
++      chain->flip.ctx->Flush();
++   }
++   if (chain->surface && chain->surface->flip_swapchain == chain)
++      chain->surface->flip_swapchain = NULL;
++}
++
++static IDXGIFactory4 *dxgi_get_factory(bool debug);
++
++static VkResult
++wsi_win32_flip_create(struct wsi_win32_swapchain *chain,
++                      const VkSwapchainCreateInfoKHR *create_info)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, chain->base.wsi->pdevice);
++   const DXGI_FORMAT format = wsi_win32_flip_format(create_info->imageFormat);
++   struct wsi_image_info *info = &chain->base.image_info;
++   IDXGIAdapter *adapter = NULL;
++   const char *step = NULL;
++   HRESULT hr = S_OK;
++
++   if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT ||
++       format == DXGI_FORMAT_UNKNOWN || create_info->imageArrayLayers != 1 ||
++       create_info->minImageCount > ARRAY_SIZE(chain->flip.queue))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   HMODULE d3d11 = LoadLibraryA("d3d11.dll");
++   PFN_D3D11_CREATE_DEVICE create_device =
++      d3d11 ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d3d11, "D3D11CreateDevice") : NULL;
++   IDXGIFactory4 *factory = dxgi_get_factory(false);
++   if (!create_device || !factory) {
++      if (factory)
++         factory->Release();
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
++
++   /* The adapter the Vulkan device is on. One without a LUID is not a real
++    * one (a test's), and any Direct3D will do. */
++   if (pdevice->properties.deviceLUIDValid) {
++      LUID luid;
++      memcpy(&luid, pdevice->properties.deviceLUID, sizeof(luid));
++      hr = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
++      if (FAILED(hr))
++         step = "EnumAdapterByLuid";
++   }
++   if (!step) {
++      static const D3D_FEATURE_LEVEL levels[] = {
++         D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
++      };
++      hr = create_device(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP,
++                         NULL, 0, levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION,
++                         &chain->flip.dev, NULL, &chain->flip.ctx);
++      if (FAILED(hr))
++         step = "D3D11CreateDevice";
++   }
++   if (!step) {
++      const bool fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
++      DXGI_SWAP_CHAIN_DESC1 desc = {};
++      desc.Width = create_info->imageExtent.width;
++      desc.Height = create_info->imageExtent.height;
++      desc.Format = format;
++      desc.SampleDesc.Count = 1;
++      desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++      desc.BufferCount = fifo ? 2 : 3;
++      desc.Scaling = DXGI_SCALING_STRETCH;
++      desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++      desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
++      hr = factory->CreateSwapChainForHwnd(chain->flip.dev, chain->surface->base.hwnd,
++                                           &desc, NULL, NULL, &chain->flip.swap);
++      if (FAILED(hr))
++         step = "CreateSwapChainForHwnd";
++      else   /* the window is the application's */
++         factory->MakeWindowAssociation(chain->surface->base.hwnd,
++                                        DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
++   }
++   if (adapter)
++      adapter->Release();
++   factory->Release();
++   if (step) {
++      fprintf(stderr, "wsi/win32: %s: 0x%08lx\n", step, (unsigned long)hr);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   chain->surface->flip_swapchain = chain;
++
++   if (mtx_init(&chain->flip.lock, mtx_plain) != thrd_success)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (cnd_init(&chain->flip.cond) != thrd_success) {
++      mtx_destroy(&chain->flip.lock);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   if (thrd_create(&chain->flip.thread, wsi_win32_flip_thread, chain) != thrd_success) {
++      cnd_destroy(&chain->flip.cond);
++      mtx_destroy(&chain->flip.lock);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   chain->flip.started = true;
++   chain->flip.on = true;
++   chain->base.present_waits_for_fence = true;
++
++   /* The blit's buffer is the texture: 4 bytes a pixel, rows of 64 bytes'
++    * multiple (import_d3d11_texture says if not). */
++   info->linear_stride = align(create_info->imageExtent.width * 4, 64);
++   info->linear_size = (uint64_t)info->linear_stride * create_info->imageExtent.height;
++   info->create_mem = wsi_win32_flip_create_image_mem;
++   fprintf(stderr, "wsi/win32: presenting through Direct3D 11, flip model\n");
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ wsi_win32_surface_create_swapchain_dxgi(
+    wsi_win32_surface *surface,
+@@ -912,12 +1337,13 @@ wsi_win32_surface_create_swapchain_dxgi(
+ }
+ 
+ static VkResult
+-wsi_win32_surface_create_swapchain(
++wsi_win32_surface_create_swapchain_on(
+    VkIcdSurfaceBase *icd_surface,
+    VkDevice device,
+    struct wsi_device *wsi_device,
+    const VkSwapchainCreateInfoKHR *create_info,
+    const VkAllocationCallbacks *allocator,
++   bool flip,
+    struct wsi_swapchain **swapchain_out)
+ {
+    wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
+@@ -993,6 +1419,10 @@ wsi_win32_surface_create_swapchain(
+       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
+       if (result != VK_SUCCESS)
+          goto fail;
++   } else if (flip) {
++      result = wsi_win32_flip_create(chain, create_info);
++      if (result != VK_SUCCESS)
++         goto fail;
+    }
+ 
+    for (uint32_t image = 0; image < num_images; image++) {
+@@ -1019,6 +1449,37 @@ fail:
+    return result;
+ }
+ 
++static VkResult
++wsi_win32_surface_create_swapchain(
++   VkIcdSurfaceBase *icd_surface,
++   VkDevice device,
++   struct wsi_device *wsi_device,
++   const VkSwapchainCreateInfoKHR *create_info,
++   const VkAllocationCallbacks *allocator,
++   struct wsi_swapchain **swapchain_out)
++{
++   wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
++
++   /* The window's flip-model swap chain, if it has one: the old swapchain is
++    * retired from here on, whatever becomes of the new one. */
++   if (surface->flip_swapchain)
++      wsi_win32_flip_end(surface->flip_swapchain);
++
++   if (wsi_device->win32.import_d3d11_texture) {
++      VkResult result =
++         wsi_win32_surface_create_swapchain_on(icd_surface, device, wsi_device,
++                                               create_info, allocator, true,
++                                               swapchain_out);
++      if (result == VK_SUCCESS)
++         return result;
++      fprintf(stderr, "wsi/win32: no presenting through Direct3D 11 (%d): GDI\n",
++              (int)result);
++   }
++   return wsi_win32_surface_create_swapchain_on(icd_surface, device, wsi_device,
++                                                create_info, allocator, false,
++                                                swapchain_out);
++}
++
+ static IDXGIFactory4 *
+ dxgi_get_factory(bool debug)
+ {

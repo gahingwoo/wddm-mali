@@ -1784,8 +1784,8 @@ jobs:
 
   vulkan:
     # Vulkan: Mesa's panvk for the G52 (Bifrost v7, Vulkan 1.0) and the
-    # RK3588's G610 (v10, CSF), behind PAN_I_WANT_A_BROKEN_VULKAN_DRIVER,
-    # on the same libdrm shim as the
+    # RK3588's G610 (v10, CSF; maliwddm's G610Vulkan turns it on), on the
+    # same libdrm shim as the
     # Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). The configuration is
     # the OpenGL ICD's ARM64 one plus -Dvulkan-drivers=panfrost, and the
     # patches in mesa-patches/vulkan/ go on after the shared series; only
@@ -1935,9 +1935,26 @@ jobs:
           $k = Run-Vk 'fake' '--emulated --window 3'
           # 3. The same on an emulated G610: panvk's CSF backend on the
           # Panthor uAPI, three queues in a group, addresses from the kernel.
+          # As any program starts it (--as-is), and three more VkDevices on
+          # the same VkInstance after the first.
           $env:MALIKM_FAKE_GPU = 'g610'
-          $g = Run-Vk 'fakeg610' '--emulated --window 3'
-          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:PANVK_DEBUG
+          $g = Run-Vk 'fakeg610' '--emulated --as-is --window 3 --again'
+          Remove-Item Env:PANVK_DEBUG
+          # 4. Swap chains: a new size twice a second, without a wait for
+          # the compositor, by GDI and through Direct3D 11 (WARP here, and
+          # its texture is not the buffer drawn into). Whether the runner's
+          # session lets Direct3D have a window is not ours: the log says.
+          $sw = @{}
+          foreach ($t in 'gdi', 'flip') {
+            if ($t -eq 'flip') { $env:MALI_VK_PRESENT = 'flip' }
+            foreach ($m in 'fifo', 'immediate', 'mailbox') {
+              $sw["$t-$m"] = Run-Vk "win-$t-$m" "--emulated --as-is --window 3 --resize --present $m"
+            }
+          }
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:MALI_VK_PRESENT
+          $flip = @(Select-String -Path win-flip-*.err -Pattern 'presenting through Direct3D 11, flip model').Count
+          Write-Host "swap chains presented through Direct3D 11: $flip"
+          if (-not $flip) { Write-Host '::warning::no swap chain was presented through Direct3D 11 on this runner' }
           $gout = (Get-Content fakeg610.out -ErrorAction SilentlyContinue) -join "`n"
           $gerr = (Get-Content fakeg610.err -ErrorAction SilentlyContinue) -join "`n"
           $kout = (Get-Content fake.out -ErrorAction SilentlyContinue) -join "`n"
@@ -1958,6 +1975,14 @@ jobs:
           }
           if ($gerr -match 'malikm-fake: g610: (map|stream|waits on)') { throw 'the emulated G610 complained (stderr above)' }
           if ($gout -notmatch 'window: \d+ frames') { throw 'no frames were presented on the emulated G610' }
+          if ([regex]::Matches($gout, 'another VkDevice: ').Count -ne 3) { throw 'the G610 did not make three more devices' }
+          foreach ($e in 'VK_KHR_external_memory_fd', 'VK_EXT_external_memory_dma_buf', 'VK_EXT_physical_device_drm') {
+            if ($gout -match "$e\b") { throw "$e is offered on Windows" }
+          }
+          foreach ($t in $sw.Keys) {
+            if ($sw[$t] -ne 0) { throw "swap chain $t failed: $($sw[$t])" }
+            if (-not (Select-String -Path "win-$t.out" -Pattern '[4-9] swap chain\(s\)' -Quiet)) { throw "swap chain ${t}: not resized" }
+          }
 
       - name: Vulkan with the device lost at each request (MALIKM_FAKE_LOST)
         timeout-minutes: 15
@@ -1979,6 +2004,7 @@ jobs:
             nodev.*
             fake.*
             fakeg610.*
+            win-*
             lost-*
             *-hang.txt
             *-crash.txt
