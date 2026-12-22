@@ -309,6 +309,11 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return STATUS_INVALID_USER_BUFFER;
         }
+        if (group != 0) {
+            MW_CSF *csf = MwCsfGet(ctx->Device->Adapter);
+            MwCsfGroupRendered(csf, ctx->Device, group, count / 2);
+            MwCsfPut(ctx->Device->Adapter, csf);
+        }
     } else {
         __try {
             for (ULONG i = 0; i < count; i++) {

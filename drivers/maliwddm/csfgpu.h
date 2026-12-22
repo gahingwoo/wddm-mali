@@ -149,6 +149,8 @@ NTSTATUS MwCsfFlushCaches(MW_CSF *C);
 /* The queues of the group Handle if the WDDM device Owner made it, else 0:
  * what a render may name. Any IRQL. */
 ULONG MwCsfGroupQueues(const MW_CSF *C, const void *Owner, ULONG Handle);
+/* Render took this many streams for that group (MW_CSF_OP_GROUP). */
+void MwCsfGroupRendered(MW_CSF *C, const void *Owner, ULONG Handle, ULONG Streams);
 
 /* An allocation's pages at its VA, and away again. Uncached: for the GPU
  * (MW_ALLOC_GPU_UNCACHED). */

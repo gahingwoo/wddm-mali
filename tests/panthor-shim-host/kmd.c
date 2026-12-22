@@ -28,7 +28,7 @@ static struct {
 } packets[PACKETS];
 static u32 phead, pcount, next_fence, done_fence, submitted_fence;
 
-uint32_t kmd_depth = 2;
+uint32_t kmd_depth = 2, kmd_lose;
 struct kmd_seen kmd_seen;
 
 int kmd_start(const char *path, int client_groups)
@@ -129,9 +129,25 @@ int kmd_escape(void *data, uint32_t size)
     d->ResetGen = csf_wddm_gen(&w, &device);
     d->State = ((w.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
                ((w.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
-               (w.client_max != 0 ? MW_CSF_STATE_GROUPS : 0);
+               (w.client_max != 0 ? MW_CSF_STATE_GROUPS : 0) |
+               (csf_wddm_client_lost(&w, &device) ? MW_CSF_STATE_LOST : 0);
     if (d->Op == MW_CSF_OP_INFO) {
         d->Result = 0;
+        return 0;
+    }
+    if (d->Op == MW_CSF_OP_GROUP) {
+        MW_CSF_GROUP_DATA *g = (MW_CSF_GROUP_DATA *)(d + 1);
+        struct csf_wddm_client cl;
+
+        if (d->Size < sizeof(*g) || d->Size > size - sizeof(*d))
+            return -1;
+        d->Result = csf_wddm_client_count(&w, &device, d->Nr, &cl);
+        if (d->Result == 0) {
+            g->Ran = cl.ran;
+            g->Dropped = cl.dropped;
+            g->Ended = cl.ended;
+            g->Rendered = cl.rendered;
+        }
         return 0;
     }
     if (d->Op != MW_CSF_OP_DRM || d->Size > size - sizeof(*d))
@@ -148,6 +164,18 @@ static void work(void)
     for (;;) {
         while (pcount && csf_wddm_busy(&w) < kmd_depth) {
             struct csf_wddm_cmd c[MW_MAX_CSF_COMMANDS];
+
+            if (kmd_lose) {
+                /* A device in an error state: dxgkrnl throws the buffer
+                 * away and its events are set all the same. */
+                if (csf_wddm_busy(&w))
+                    break;
+                done_fence = submitted_fence = packets[phead].fence;
+                phead = (phead + 1) % PACKETS;
+                pcount--;
+                kmd_lose--;
+                continue;
+            }
 
             for (u32 i = 0; i < packets[phead].n; i++) {
                 const MW_CSF_COMMAND *m = &packets[phead].c[i];
@@ -197,6 +225,7 @@ int kmd_render(const void *cmds, uint32_t size)
         kmd_seen.after_all += (c[i].Queue & MW_CSF_QUEUE_AFTER_ALL) != 0;
         kmd_seen.own += group != 0;
     }
+    csf_wddm_client_rendered(&w, &device, group, n);
     kmd_seen.renders++;
     kmd_seen.cmds += n;
     if (n > kmd_seen.most)
@@ -205,6 +234,11 @@ int kmd_render(const void *cmds, uint32_t size)
     packets[at].fence = ++next_fence;
     pcount++;
     return 0;
+}
+
+uint32_t kmd_waiting(void)
+{
+    return pcount;
 }
 
 uint64_t kmd_done(void)

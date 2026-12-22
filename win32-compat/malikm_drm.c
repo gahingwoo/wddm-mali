@@ -1940,6 +1940,22 @@ log_device_states(void)
       DebugPrintf("removed:   no kernel device answered GetDeviceState\n");
 }
 
+/* The execution state of the current device (above), or -1 where its kernel
+ * handle is not ours to know (the runtime's devices). */
+static int
+w_device_state(void)
+{
+   static KMT_FN get;
+   D3DKMT_GETDEVICESTATE st;
+
+   if (ddi.on || (!get && !(get = kmt_resolve("GetDeviceState"))))
+      return -1;
+   memset(&st, 0, sizeof(st));
+   st.hDevice = wdevice;
+   st.StateType = D3DKMT_DEVICESTATE_EXECUTION;
+   return get(&st) < 0 ? -1 : (int)st.ExecutionState;
+}
+
 static void *
 w_lock(D3DKMT_HANDLE h)
 {

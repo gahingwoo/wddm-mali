@@ -1386,6 +1386,12 @@ ULONG MwCsfBusyNode(MW_CSF *c, ULONG Node)
     return b > 0 ? (ULONG)b : 0;
 }
 
+void MwCsfGroupRendered(MW_CSF *c, const void *Owner, ULONG Handle, ULONG Streams)
+{
+    if (c != NULL)
+        csf_wddm_client_rendered(&c->W, Owner, Handle, Streams);
+}
+
 ULONG MwCsfGroupQueues(const MW_CSF *c, const void *Owner, ULONG Handle)
 {
     return c != NULL ? csf_wddm_client_queues(&c->W, Owner, Handle) : 0;
@@ -1541,7 +1547,8 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
     d->ResetGen = csf_wddm_gen(&c->W, Owner);
     d->State = ((c->W.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
                ((c->W.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
-               (c->W.client_max != 0 ? MW_CSF_STATE_GROUPS : 0);
+               (c->W.client_max != 0 ? MW_CSF_STATE_GROUPS : 0) |
+               (csf_wddm_client_lost(&c->W, Owner) ? MW_CSF_STATE_LOST : 0);
     switch (d->Op) {
     case MW_CSF_OP_INFO:
         d->Result = 0;
@@ -1553,6 +1560,24 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
         d->Result = csf_wddm_drm(&c->W, Owner, d->Nr, (u8 *)(d + 1), d->Size);
         OsUnlock(c);
         return STATUS_SUCCESS;
+    case MW_CSF_OP_GROUP: {
+        MW_CSF_GROUP_DATA *g = (MW_CSF_GROUP_DATA *)(d + 1);
+        struct csf_wddm_client cl;
+
+        if (d->Size < sizeof(*g) || d->Size > Size - sizeof(*d))
+            return STATUS_INVALID_PARAMETER;
+        RtlZeroMemory(g, sizeof(*g));
+        OsLock(c);
+        d->Result = csf_wddm_client_count(&c->W, Owner, d->Nr, &cl);
+        OsUnlock(c);
+        if (d->Result == 0) {
+            g->Ran = cl.ran;
+            g->Dropped = cl.dropped;
+            g->Ended = cl.ended;
+            g->Rendered = cl.rendered;
+        }
+        return STATUS_SUCCESS;
+    }
     case MW_CSF_OP_HANG:
         /* maliwddm checked CsfHangTest. */
         OsLock(c);

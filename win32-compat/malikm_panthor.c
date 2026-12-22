@@ -1224,6 +1224,9 @@ static struct {
    unsigned kmd_dev;           /* the device it belongs to */
    uint32_t nqueues;
    uint32_t after;             /* queues whose next stream waits for all before it */
+   uint32_t sent;              /* streams rendered for it (ptw_group_lost) */
+   uint64_t sent_seq;          /* the last of those renders */
+   uint8_t lost;
 } ptw_groups[PTW_GROUPS];
 static void *ptw_flush_page;
 
@@ -1780,6 +1783,93 @@ ptw_group_free(uint32_t g)
 /* csf_wddm.h CSF_WDDM_CLIENT_QUEUES */
 #define PTW_KMD_QUEUES 4
 
+/* MALIKM_INFLIGHT=n (1 to 32, off by default): a render waits until fewer
+ * than n of its device are not done. A test of whether the number of
+ * renders dxgkrnl holds decides if they are lost. */
+static void
+ptw_inflight(void)
+{
+   static int max = -1;
+
+   if (max < 0) {
+      const char *e = getenv("MALIKM_INFLIGHT");
+      max = e ? atoi(e) : 0;
+      max = max < 0 ? 0 : max > 32 ? 32 : max;
+   }
+   if (!max || wseq < (uint64_t)max)
+      return;
+   const uint64_t seq = wseq - (uint64_t)max + 1;
+   const ULONGLONG end = GetTickCount64() + 10000;
+   while (!s_done(1, seq) && GetTickCount64() < end)
+      s_pause(1);
+}
+
+static int
+ptw_render_own(uint32_t g, const MW_CSF_COMMAND *cmds, uint32_t n)
+{
+   ptw_inflight();
+   int r = ptw_render(cmds, n);
+
+   if (!r) {
+      ptw_groups[g].sent += n;
+      ptw_groups[g].sent_seq = wseq;
+   }
+   return r;
+}
+
+/*
+ * Did a render of this group's (one of its own) go missing? The completion
+ * event of a render says that the device's queue got past it, not that its
+ * streams ran: dxgkrnl throws away what a device in an error state still has
+ * queued, and the KMD completes the fences of a group that has ended. Linux
+ * has no such case (a job's fence carries its error, and GROUP_SUBMIT is
+ * refused once a group is dead), and Vulkan programs took buffers nothing
+ * had written for results. So the streams are counted on both sides: those
+ * the KMD says it dropped, and, once the last render is done, any that
+ * never got to it. Under wddm_lock, so nothing is rendered in between.
+ */
+static int
+ptw_group_lost(uint32_t g)
+{
+   struct {
+      MW_ESCAPE_CSF_DATA h;
+      MW_CSF_GROUP_DATA g;
+   } m;
+   int settled = ptw_seq_done(ptw_groups[g].kmd_dev, ptw_groups[g].sent_seq);
+
+   if (ptw_groups[g].lost)
+      return 1;
+   for (int again = 0;; again = 1) {
+      memset(&m, 0, sizeof(m));
+      m.h.Code = MW_ESCAPE_CSF;
+      m.h.Op = MW_CSF_OP_GROUP;
+      m.h.Nr = ptw_groups[g].kmd;
+      m.h.Size = sizeof(m.g);
+      if (w_escape(&m, sizeof(m)) < 0)
+         return 0;             /* a KMD from before MW_CSF_OP_GROUP */
+      if (m.h.Result || m.g.Dropped || m.g.Ended)
+         break;
+      if (!settled || m.g.Ran == ptw_groups[g].sent)
+         return 0;
+      /* Without completion events "done" is a guess (s_done): be sure. */
+      if (again)
+         break;
+      if (s_idle(1, ptw_groups[g].kmd_dev) < 0)
+         return 0;
+   }
+   ptw_groups[g].lost = 1;
+   {
+      /* Also where a console program shows it: the counts say who lost it. */
+      char line[200];
+      snprintf(line, sizeof(line), "group %u is lost: %u streams rendered, %u taken by DxgkDdiRender, %u ran,"
+               " %u dropped by the KMD, ended %u (%d), device state %d\n", g + 1, ptw_groups[g].sent,
+               m.g.Rendered, m.g.Ran, m.g.Dropped, m.g.Ended, m.h.Result, w_device_state());
+      DebugPrintf("panthor-wddm: %s", line);
+      fprintf(stderr, "malikm-wddm: %s", line);
+   }
+   return 1;
+}
+
 /*
  * GROUP_SUBMIT of a group of its own (panvk's three queues). The array is in
  * submission order. An entry's waits hold back what comes after it on its
@@ -1827,7 +1917,7 @@ ptw_submit_own(uint32_t g, uint8_t *b, uint32_t len, const struct drm_panthor_ob
          /* What is whole goes; the run that is not stays. A run is at most
           * one stream per queue, so there is always something whole. */
          uint32_t keep = n - run;
-         r = ptw_render(cmds, run);
+         r = ptw_render_own(g, cmds, run);
          if (r)
             return r;
          memmove(cmds, cmds + run, keep * sizeof(cmds[0]));
@@ -1849,7 +1939,7 @@ ptw_submit_own(uint32_t g, uint8_t *b, uint32_t len, const struct drm_panthor_ob
       n++;
    }
    if (n) {
-      r = ptw_render(cmds, n);
+      r = ptw_render_own(g, cmds, n);
       if (r)
          return r;
    }
@@ -2135,6 +2225,8 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          } else {
             a->state = gs.state;
             a->fatal_queues = gs.fatal_queues;
+            if (!a->state && ptw_group_lost(a->group_handle - 1))
+               a->state = DRM_PANTHOR_GROUP_STATE_TIMEDOUT;
          }
       }
       return 0;
@@ -2165,6 +2257,12 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
                            a->group_handle, info.ResetGen);
             return -MK_EINVAL;
          }
+         /* One of the KMD's that ended, or lost work: as Linux refuses it
+          * (panthor_job_create(): group_can_run()). */
+         if (ptw_groups[a->group_handle - 1].kmd &&
+             (ptw_groups[a->group_handle - 1].lost ||
+              ((info.State & MW_CSF_STATE_LOST) && ptw_group_lost(a->group_handle - 1))))
+            return -MK_EINVAL;
       }
       if (ptw_groups[a->group_handle - 1].kmd)
          return ptw_submit_own(a->group_handle - 1, b, len, &a->queue_submits);

@@ -143,6 +143,8 @@ typedef char mw_csf_command_size[(sizeof(MW_CSF_COMMAND) == 2 * sizeof(MW_COMMAN
 #define MW_CSF_OP_DRM           1
 #define MW_CSF_OP_HANG          2       /* test: a job that never finishes, so the next fences need a TDR;
                                          * refused unless the setting CsfHangTest is 1 (m5test csf hang) */
+#define MW_CSF_OP_GROUP         4       /* what became of the renders of the device's own group Nr: an
+                                         * MW_CSF_GROUP_DATA follows the header, Size = its size */
 #define MW_CSF_OP_PROBE         3       /* test: where the GPU writes the shown primary (m5test csf probe);
                                          * an MW_CSF_PROBE_DATA follows the header, Size = its size */
 
@@ -170,6 +172,20 @@ typedef struct _MW_CSF_PROBE_DATA {
 #define MW_CSF_STATE_UP         0x1u    /* the MCU runs and the KMD's group exists */
 #define MW_CSF_STATE_HUNG       0x2u    /* the group was ended (fault or timeout); a TDR will reset it */
 #define MW_CSF_STATE_GROUPS     0x4u    /* groups with several queues may be made (the setting G610Vulkan) */
+#define MW_CSF_STATE_LOST       0x8u    /* a group of this device ended, or a render for it was dropped */
+
+/* MW_CSF_OP_GROUP. A render's fence completes whether or not its streams
+ * ran, so the UMD counts what it rendered and compares: once the last render
+ * is done, Ran is that number, or something between Render and the GPU's
+ * queue lost work. Dropped streams are the ones the KMD itself gave up. A
+ * KMD that does not know the Op refuses the escape. */
+typedef struct _MW_CSF_GROUP_DATA {
+    mw_u32 Ran;                         /* out: streams put on the group's queues */
+    mw_u32 Dropped;                     /* out: streams not put there (the group had ended) */
+    mw_u32 Ended;                       /* out: the group ended by itself */
+    mw_u32 Rendered;                    /* out: streams DxgkDdiRender took for it; more than Ran + Dropped
+                                         * once all is done: dxgkrnl did not submit them */
+} MW_CSF_GROUP_DATA;
 
 typedef struct _MW_ESCAPE_CSF_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_CSF */

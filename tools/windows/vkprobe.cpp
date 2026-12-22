@@ -4,6 +4,7 @@
 // GPU work through it, with no Vulkan loader in between.
 //
 //   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>]
+//   vkprobe.exe [<path to the ICD DLL> | loader] --pipeline <file.vkpl or wildcard>
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
 // vulkan_panfrost.dll in CI). The tool asks it for vk_icdGetInstanceProcAddr
@@ -37,12 +38,20 @@
 //     copy needs is printed and not judged;
 //   - 32 compute dispatches in 32 submits, each reading what the one before
 //     wrote and held back only by a semaphore, checked at the end;
+//   - 64 dispatches in one command buffer that use workgroup shared memory
+//     and may all overlap (one barrier, in the middle): each workgroup
+//     fills its shared memory, reads it back 24 times and says if anybody
+//     else wrote into it. Three sizes of shared memory take turns;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
 //     the rate.
 //
 // --emulated: the GPU executes nothing (MALIKM_FAKE): the buffer and image
 // contents are printed but not judged. Everything else still is.
+//
+// --pipeline: no GPU work. Compiles the compute pipelines our build of
+// llama.cpp wrote with GGML_VK_DUMP_DIR set (vulkan-apps.yml) and prints the
+// time and the driver's statistics for each.
 //
 // Exit code: 0 all good; 1 a GPU result was wrong; 2 no Vulkan device;
 // 3 a fence or event answered wrongly; 4 a Vulkan call failed; 5 the
@@ -76,6 +85,7 @@ IFN(vkEnumeratePhysicalDevices);
 IFN(vkGetPhysicalDeviceProperties);
 IFN(vkGetPhysicalDeviceProperties2KHR);
 IFN(vkGetPhysicalDeviceFeatures);
+IFN(vkGetPhysicalDeviceFeatures2KHR);
 IFN(vkGetPhysicalDeviceMemoryProperties);
 IFN(vkGetPhysicalDeviceQueueFamilyProperties);
 IFN(vkGetPhysicalDeviceFormatProperties);
@@ -143,6 +153,7 @@ DFN(vkDestroyPipeline);
 DFN(vkDestroyShaderModule);
 DFN(vkDestroySwapchainKHR);
 DFN(vkDestroyDevice);
+DFN(vkGetPipelineExecutableStatisticsKHR);
 
 static void
 load_instance_fns(VkInstance i)
@@ -152,6 +163,7 @@ load_instance_fns(VkInstance i)
    L(vkGetPhysicalDeviceProperties);
    L(vkGetPhysicalDeviceProperties2KHR);
    L(vkGetPhysicalDeviceFeatures);
+   L(vkGetPhysicalDeviceFeatures2KHR);
    L(vkGetPhysicalDeviceMemoryProperties);
    L(vkGetPhysicalDeviceQueueFamilyProperties);
    L(vkGetPhysicalDeviceFormatProperties);
@@ -570,19 +582,30 @@ static const uint32_t compute_spv[] = {
    0x00000028, 0x00000027, 0x000100fd, 0x00010038,
 };
 
-// x = x * k + i, 32 times over a buffer pair. Every step is a submit of its
-// own that waits for the step before by a binary semaphore alone, so a wait
-// the driver loses shows in the result. 1 if the result is wrong.
-static int
-compute_test(VkFence fence)
-{
-   const uint32_t words = 64 * 1024, steps = 32;
+// compute_spv over a pair of buffers, forth (set[0]) and back (set[1]).
+struct chain {
    hbuf b[2];
-   for (int i = 0; i < 2; i++) {
-      b[i] = host_buffer(words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   VkShaderModule sm;
+   VkPipelineLayout pl;
+   VkPipeline pipe;
+   VkDescriptorSet set[2];
+};
+
+static void
+chain_fill(chain *c, uint32_t words)
+{
+   for (int i = 0; i < 2; i++)
       for (uint32_t w = 0; w < words; w++)
-         ((uint32_t *)b[i].map)[w] = i ? 0 : w ^ 0x5a5a;
-   }
+         ((uint32_t *)c->b[i].map)[w] = i ? 0 : w ^ 0x5a5a;
+}
+
+static chain
+chain_make(uint32_t words)
+{
+   chain c = {};
+   for (int i = 0; i < 2; i++)
+      c.b[i] = host_buffer(words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   chain_fill(&c, words);
    VkDescriptorSetLayoutBinding lb[2] = {};
    for (uint32_t i = 0; i < 2; i++) {
       lb[i].binding = i;
@@ -601,21 +624,18 @@ compute_test(VkFence fence)
    pli.pSetLayouts = &dsl;
    pli.pushConstantRangeCount = 1;
    pli.pPushConstantRanges = &pr;
-   VkPipelineLayout pl;
-   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &pl));
+   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &c.pl));
    VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
    smi.codeSize = sizeof(compute_spv);
    smi.pCode = compute_spv;
-   VkShaderModule sm;
-   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &sm));
+   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &c.sm));
    VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-   cpi.stage.module = sm;
+   cpi.stage.module = c.sm;
    cpi.stage.pName = "main";
-   cpi.layout = pl;
-   VkPipeline pipe;
-   CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
+   cpi.layout = c.pl;
+   CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &c.pipe));
    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
    dpi.maxSets = 2;
@@ -623,21 +643,50 @@ compute_test(VkFence fence)
    dpi.pPoolSizes = &ps;
    VkDescriptorPool dp;
    CHECK(pvkCreateDescriptorPool(dev, &dpi, NULL, &dp));
-   VkDescriptorSet set[2];
    for (int i = 0; i < 2; i++) {
       VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
       dai.descriptorPool = dp;
       dai.descriptorSetCount = 1;
       dai.pSetLayouts = &dsl;
-      CHECK(pvkAllocateDescriptorSets(dev, &dai, &set[i]));
-      VkDescriptorBufferInfo bi[2] = {{b[i].buf, 0, VK_WHOLE_SIZE}, {b[!i].buf, 0, VK_WHOLE_SIZE}};
+      CHECK(pvkAllocateDescriptorSets(dev, &dai, &c.set[i]));
+      VkDescriptorBufferInfo bi[2] = {{c.b[i].buf, 0, VK_WHOLE_SIZE}, {c.b[!i].buf, 0, VK_WHOLE_SIZE}};
       VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-      wr.dstSet = set[i];
+      wr.dstSet = c.set[i];
       wr.descriptorCount = 2;
       wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       wr.pBufferInfo = bi;
       pvkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
    }
+   return c;
+}
+
+static void
+chain_step(const chain *c, VkCommandBuffer cb, uint32_t s, uint32_t words)
+{
+   const uint32_t k = 3 + 2 * s;
+   pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe);
+   pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 0, 1, &c->set[s & 1], 0, NULL);
+   pvkCmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &k);
+   pvkCmdDispatch(cb, words / 64, 1, 1);
+}
+
+static void
+chain_barrier(VkCommandBuffer cb, VkPipelineStageFlags to, VkAccessFlags access)
+{
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+   mb.dstAccessMask = access;
+   pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, to, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+// x = x * k + i, 32 times over a buffer pair. Every step is a submit of its
+// own that waits for the step before by a binary semaphore alone, so a wait
+// the driver loses shows in the result. 1 if the result is wrong.
+static int
+compute_test(VkFence fence)
+{
+   const uint32_t words = 64 * 1024, steps = 32;
+   chain c = chain_make(words);
    VkSemaphore sem[32];
    VkSemaphoreCreateInfo semi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
    for (uint32_t s = 0; s < steps; s++)
@@ -647,19 +696,10 @@ compute_test(VkFence fence)
    QueryPerformanceFrequency(&freq);
    QueryPerformanceCounter(&t0);
    for (uint32_t s = 0; s < steps; s++) {
-      const uint32_t k = 3 + 2 * s;
       VkCommandBuffer cb = begin_cmd();
-      pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-      pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set[s & 1], 0, NULL);
-      pvkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &k);
-      pvkCmdDispatch(cb, words / 64, 1, 1);
-      if (s == steps - 1) {
-         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                               &mb, 0, NULL, 0, NULL);
-      }
+      chain_step(&c, cb, s, words);
+      if (s == steps - 1)
+         chain_barrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
       CHECK(pvkEndCommandBuffer(cb));
       const VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
       VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -675,10 +715,10 @@ compute_test(VkFence fence)
    CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
    CHECK(pvkResetFences(dev, 1, &fence));
    QueryPerformanceCounter(&t);
-   pvkDestroyPipeline(dev, pipe, NULL);
-   pvkDestroyShaderModule(dev, sm, NULL);
+   pvkDestroyPipeline(dev, c.pipe, NULL);
+   pvkDestroyShaderModule(dev, c.sm, NULL);
 
-   const uint32_t *got = (const uint32_t *)b[steps & 1].map;
+   const uint32_t *got = (const uint32_t *)c.b[steps & 1].map;
    uint32_t bad = 0, first = UINT32_MAX;
    for (uint32_t w = 0; w < words; w++) {
       uint32_t x = w ^ 0x5a5a;
@@ -692,6 +732,416 @@ compute_test(VkFence fence)
           (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart,
           emulated && bad ? ", not judged: emulated" : "");
    return bad && !emulated;
+}
+
+// The same steps as llama.cpp runs a graph with few nodes per submit: one
+// recorded command buffer a step, kept and submitted again for the next
+// graph, each with a vkQueueSubmit of its own, then an empty submit whose
+// fence is polled. Only barriers order the steps. The command buffers stay
+// alive, so their number (and that of their buffers) grows from line to
+// line. A submit the driver drops leaves its step out of the result. 1 if a
+// result is wrong; the lines after the first wrong one are not run.
+static int
+many_test(VkFence fence)
+{
+   const uint32_t words = 1024, rounds = 3;
+   static const uint32_t counts[] = {8, 32, 64, 100, 150, 200, 300, 400};
+   static VkCommandBuffer cbs[400];
+   chain c = chain_make(words);
+   uint32_t made = 0;
+
+   for (uint32_t n : counts) {
+      for (; made < n; made++) {
+         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+         ai.commandPool = pool;
+         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         ai.commandBufferCount = 1;
+         CHECK(pvkAllocateCommandBuffers(dev, &ai, &cbs[made]));
+         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+         CHECK(pvkBeginCommandBuffer(cbs[made], &bi));
+         chain_step(&c, cbs[made], made, words);
+         chain_barrier(cbs[made], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+         CHECK(pvkEndCommandBuffer(cbs[made]));
+      }
+      for (uint32_t r = 0; r < rounds; r++) {
+         chain_fill(&c, words);
+         for (uint32_t s = 0; s < n; s++) {
+            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cbs[s];
+            CHECK(pvkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+         }
+         CHECK(pvkQueueSubmit(queue, 0, NULL, fence));
+         LARGE_INTEGER freq, t0, t;
+         QueryPerformanceFrequency(&freq);
+         QueryPerformanceCounter(&t0);
+         VkResult st;
+         do {
+            st = pvkGetFenceStatus(dev, fence);
+            QueryPerformanceCounter(&t);
+         } while (st == VK_NOT_READY && t.QuadPart - t0.QuadPart < 10 * freq.QuadPart);
+         CHECK(st);
+         const uint32_t *got = (const uint32_t *)c.b[0].map;     // n is even
+         uint32_t bad = 0;
+         for (uint32_t w = 0; w < words; w++) {
+            uint32_t x = w ^ 0x5a5a;
+            for (uint32_t s = 0; s < n; s++)
+               x = x * (3 + 2 * s) + w;
+            bad += got[w] != x;
+         }
+         // The status of the device, which polling the fence does not ask for.
+         CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 0));
+         CHECK(pvkResetFences(dev, 1, &fence));
+         if (bad) {
+            printf("many submits: WRONG (%u small submits, round %u: %u of %u words wrong)%s\n", n,
+                   r + 1, bad, words, emulated ? ", not judged: emulated" : "");
+            if (!emulated)
+               return 1;
+         }
+      }
+      if (!emulated)
+         printf("many submits: ok (%u small submits, %u times)\n", n, rounds);
+   }
+   return 0;
+}
+
+// #version 450
+// layout(local_size_x = 64) in;
+// layout(constant_id = 0) const uint N = 1024;
+// layout(set = 0, binding = 0) writeonly buffer Out { uint b[]; };
+// layout(push_constant) uniform Pc { uint tag; uint base; };
+// shared uint s[N];
+// void main() {
+//    uint me = gl_LocalInvocationIndex, mine = tag + (gl_WorkGroupID.x << 16), bad = 0;
+//    for (uint r = 0; r < 24; r++) {
+//       for (uint i = me; i < N; i += 64)
+//          s[i] = mine + r + i;
+//       barrier();
+//       for (uint i = (me + 1 + r) % 64; i < N; i += 64)
+//          bad += uint(s[i] != mine + r + i);
+//       barrier();
+//    }
+//    b[base + gl_GlobalInvocationID.x] = bad == 0 ? mine + me : 0xbad00000 + bad;
+// }
+static const uint32_t shared_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x0000007c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+   0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+   0x0008000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a, 0x00000017, 0x00000068,
+   0x00060010, 0x00000004, 0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00030003, 0x00000002,
+   0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x0000656d,
+   0x00080005, 0x0000000a, 0x4c5f6c67, 0x6c61636f, 0x6f766e49, 0x69746163, 0x6e496e6f, 0x00786564,
+   0x00040005, 0x0000000c, 0x656e696d, 0x00000000, 0x00030005, 0x0000000d, 0x00006350, 0x00040006,
+   0x0000000d, 0x00000000, 0x00676174, 0x00050006, 0x0000000d, 0x00000001, 0x65736162, 0x00000000,
+   0x00030005, 0x0000000f, 0x00000000, 0x00060005, 0x00000017, 0x575f6c67, 0x476b726f, 0x70756f72,
+   0x00004449, 0x00030005, 0x0000001e, 0x00646162, 0x00030005, 0x0000001f, 0x00000072, 0x00030005,
+   0x00000029, 0x00000069, 0x00030005, 0x00000031, 0x0000004e, 0x00030005, 0x00000035, 0x00000073,
+   0x00030005, 0x00000043, 0x00000069, 0x00030005, 0x00000063, 0x0074754f, 0x00040006, 0x00000063,
+   0x00000000, 0x00000062, 0x00030005, 0x00000065, 0x00000000, 0x00080005, 0x00000068, 0x475f6c67,
+   0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00040047, 0x0000000a, 0x0000000b,
+   0x0000001d, 0x00030047, 0x0000000d, 0x00000002, 0x00050048, 0x0000000d, 0x00000000, 0x00000023,
+   0x00000000, 0x00050048, 0x0000000d, 0x00000001, 0x00000023, 0x00000004, 0x00040047, 0x00000017,
+   0x0000000b, 0x0000001a, 0x00040047, 0x00000031, 0x00000001, 0x00000000, 0x00040047, 0x00000062,
+   0x00000006, 0x00000004, 0x00030047, 0x00000063, 0x00000003, 0x00040048, 0x00000063, 0x00000000,
+   0x00000019, 0x00050048, 0x00000063, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000065,
+   0x00000019, 0x00040047, 0x00000065, 0x00000021, 0x00000000, 0x00040047, 0x00000065, 0x00000022,
+   0x00000000, 0x00040047, 0x00000068, 0x0000000b, 0x0000001c, 0x00040047, 0x0000007b, 0x0000000b,
+   0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
+   0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00040020, 0x00000009,
+   0x00000001, 0x00000006, 0x0004003b, 0x00000009, 0x0000000a, 0x00000001, 0x0004001e, 0x0000000d,
+   0x00000006, 0x00000006, 0x00040020, 0x0000000e, 0x00000009, 0x0000000d, 0x0004003b, 0x0000000e,
+   0x0000000f, 0x00000009, 0x00040015, 0x00000010, 0x00000020, 0x00000001, 0x0004002b, 0x00000010,
+   0x00000011, 0x00000000, 0x00040020, 0x00000012, 0x00000009, 0x00000006, 0x00040017, 0x00000015,
+   0x00000006, 0x00000003, 0x00040020, 0x00000016, 0x00000001, 0x00000015, 0x0004003b, 0x00000016,
+   0x00000017, 0x00000001, 0x0004002b, 0x00000006, 0x00000018, 0x00000000, 0x0004002b, 0x00000010,
+   0x0000001b, 0x00000010, 0x0004002b, 0x00000006, 0x00000026, 0x00000018, 0x00020014, 0x00000027,
+   0x00040032, 0x00000006, 0x00000031, 0x00000400, 0x0004001c, 0x00000033, 0x00000006, 0x00000031,
+   0x00040020, 0x00000034, 0x00000004, 0x00000033, 0x0004003b, 0x00000034, 0x00000035, 0x00000004,
+   0x00040020, 0x0000003c, 0x00000004, 0x00000006, 0x0004002b, 0x00000006, 0x0000003e, 0x00000040,
+   0x0004002b, 0x00000006, 0x00000041, 0x00000002, 0x0004002b, 0x00000006, 0x00000042, 0x00000108,
+   0x0004002b, 0x00000006, 0x00000045, 0x00000001, 0x0004002b, 0x00000010, 0x00000060, 0x00000001,
+   0x0003001d, 0x00000062, 0x00000006, 0x0003001e, 0x00000063, 0x00000062, 0x00040020, 0x00000064,
+   0x00000002, 0x00000063, 0x0004003b, 0x00000064, 0x00000065, 0x00000002, 0x0004003b, 0x00000016,
+   0x00000068, 0x00000001, 0x0004002b, 0x00000006, 0x00000075, 0xbad00000, 0x00040020, 0x00000079,
+   0x00000002, 0x00000006, 0x0006002c, 0x00000015, 0x0000007b, 0x0000003e, 0x00000045, 0x00000045,
+   0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b,
+   0x00000007, 0x00000008, 0x00000007, 0x0004003b, 0x00000007, 0x0000000c, 0x00000007, 0x0004003b,
+   0x00000007, 0x0000001e, 0x00000007, 0x0004003b, 0x00000007, 0x0000001f, 0x00000007, 0x0004003b,
+   0x00000007, 0x00000029, 0x00000007, 0x0004003b, 0x00000007, 0x00000043, 0x00000007, 0x0004003b,
+   0x00000007, 0x0000006e, 0x00000007, 0x0004003d, 0x00000006, 0x0000000b, 0x0000000a, 0x0003003e,
+   0x00000008, 0x0000000b, 0x00050041, 0x00000012, 0x00000013, 0x0000000f, 0x00000011, 0x0004003d,
+   0x00000006, 0x00000014, 0x00000013, 0x00050041, 0x00000009, 0x00000019, 0x00000017, 0x00000018,
+   0x0004003d, 0x00000006, 0x0000001a, 0x00000019, 0x000500c4, 0x00000006, 0x0000001c, 0x0000001a,
+   0x0000001b, 0x00050080, 0x00000006, 0x0000001d, 0x00000014, 0x0000001c, 0x0003003e, 0x0000000c,
+   0x0000001d, 0x0003003e, 0x0000001e, 0x00000018, 0x0003003e, 0x0000001f, 0x00000018, 0x000200f9,
+   0x00000020, 0x000200f8, 0x00000020, 0x000400f6, 0x00000022, 0x00000023, 0x00000000, 0x000200f9,
+   0x00000024, 0x000200f8, 0x00000024, 0x0004003d, 0x00000006, 0x00000025, 0x0000001f, 0x000500b0,
+   0x00000027, 0x00000028, 0x00000025, 0x00000026, 0x000400fa, 0x00000028, 0x00000021, 0x00000022,
+   0x000200f8, 0x00000021, 0x0004003d, 0x00000006, 0x0000002a, 0x00000008, 0x0003003e, 0x00000029,
+   0x0000002a, 0x000200f9, 0x0000002b, 0x000200f8, 0x0000002b, 0x000400f6, 0x0000002d, 0x0000002e,
+   0x00000000, 0x000200f9, 0x0000002f, 0x000200f8, 0x0000002f, 0x0004003d, 0x00000006, 0x00000030,
+   0x00000029, 0x000500b0, 0x00000027, 0x00000032, 0x00000030, 0x00000031, 0x000400fa, 0x00000032,
+   0x0000002c, 0x0000002d, 0x000200f8, 0x0000002c, 0x0004003d, 0x00000006, 0x00000036, 0x00000029,
+   0x0004003d, 0x00000006, 0x00000037, 0x0000000c, 0x0004003d, 0x00000006, 0x00000038, 0x0000001f,
+   0x00050080, 0x00000006, 0x00000039, 0x00000037, 0x00000038, 0x0004003d, 0x00000006, 0x0000003a,
+   0x00000029, 0x00050080, 0x00000006, 0x0000003b, 0x00000039, 0x0000003a, 0x00050041, 0x0000003c,
+   0x0000003d, 0x00000035, 0x00000036, 0x0003003e, 0x0000003d, 0x0000003b, 0x000200f9, 0x0000002e,
+   0x000200f8, 0x0000002e, 0x0004003d, 0x00000006, 0x0000003f, 0x00000029, 0x00050080, 0x00000006,
+   0x00000040, 0x0000003f, 0x0000003e, 0x0003003e, 0x00000029, 0x00000040, 0x000200f9, 0x0000002b,
+   0x000200f8, 0x0000002d, 0x000400e0, 0x00000041, 0x00000041, 0x00000042, 0x0004003d, 0x00000006,
+   0x00000044, 0x00000008, 0x00050080, 0x00000006, 0x00000046, 0x00000044, 0x00000045, 0x0004003d,
+   0x00000006, 0x00000047, 0x0000001f, 0x00050080, 0x00000006, 0x00000048, 0x00000046, 0x00000047,
+   0x00050089, 0x00000006, 0x00000049, 0x00000048, 0x0000003e, 0x0003003e, 0x00000043, 0x00000049,
+   0x000200f9, 0x0000004a, 0x000200f8, 0x0000004a, 0x000400f6, 0x0000004c, 0x0000004d, 0x00000000,
+   0x000200f9, 0x0000004e, 0x000200f8, 0x0000004e, 0x0004003d, 0x00000006, 0x0000004f, 0x00000043,
+   0x000500b0, 0x00000027, 0x00000050, 0x0000004f, 0x00000031, 0x000400fa, 0x00000050, 0x0000004b,
+   0x0000004c, 0x000200f8, 0x0000004b, 0x0004003d, 0x00000006, 0x00000051, 0x00000043, 0x00050041,
+   0x0000003c, 0x00000052, 0x00000035, 0x00000051, 0x0004003d, 0x00000006, 0x00000053, 0x00000052,
+   0x0004003d, 0x00000006, 0x00000054, 0x0000000c, 0x0004003d, 0x00000006, 0x00000055, 0x0000001f,
+   0x00050080, 0x00000006, 0x00000056, 0x00000054, 0x00000055, 0x0004003d, 0x00000006, 0x00000057,
+   0x00000043, 0x00050080, 0x00000006, 0x00000058, 0x00000056, 0x00000057, 0x000500ab, 0x00000027,
+   0x00000059, 0x00000053, 0x00000058, 0x000600a9, 0x00000006, 0x0000005a, 0x00000059, 0x00000045,
+   0x00000018, 0x0004003d, 0x00000006, 0x0000005b, 0x0000001e, 0x00050080, 0x00000006, 0x0000005c,
+   0x0000005b, 0x0000005a, 0x0003003e, 0x0000001e, 0x0000005c, 0x000200f9, 0x0000004d, 0x000200f8,
+   0x0000004d, 0x0004003d, 0x00000006, 0x0000005d, 0x00000043, 0x00050080, 0x00000006, 0x0000005e,
+   0x0000005d, 0x0000003e, 0x0003003e, 0x00000043, 0x0000005e, 0x000200f9, 0x0000004a, 0x000200f8,
+   0x0000004c, 0x000400e0, 0x00000041, 0x00000041, 0x00000042, 0x000200f9, 0x00000023, 0x000200f8,
+   0x00000023, 0x0004003d, 0x00000006, 0x0000005f, 0x0000001f, 0x00050080, 0x00000006, 0x00000061,
+   0x0000005f, 0x00000060, 0x0003003e, 0x0000001f, 0x00000061, 0x000200f9, 0x00000020, 0x000200f8,
+   0x00000022, 0x00050041, 0x00000012, 0x00000066, 0x0000000f, 0x00000060, 0x0004003d, 0x00000006,
+   0x00000067, 0x00000066, 0x00050041, 0x00000009, 0x00000069, 0x00000068, 0x00000018, 0x0004003d,
+   0x00000006, 0x0000006a, 0x00000069, 0x00050080, 0x00000006, 0x0000006b, 0x00000067, 0x0000006a,
+   0x0004003d, 0x00000006, 0x0000006c, 0x0000001e, 0x000500aa, 0x00000027, 0x0000006d, 0x0000006c,
+   0x00000018, 0x000300f7, 0x00000070, 0x00000000, 0x000400fa, 0x0000006d, 0x0000006f, 0x00000074,
+   0x000200f8, 0x0000006f, 0x0004003d, 0x00000006, 0x00000071, 0x0000000c, 0x0004003d, 0x00000006,
+   0x00000072, 0x00000008, 0x00050080, 0x00000006, 0x00000073, 0x00000071, 0x00000072, 0x0003003e,
+   0x0000006e, 0x00000073, 0x000200f9, 0x00000070, 0x000200f8, 0x00000074, 0x0004003d, 0x00000006,
+   0x00000076, 0x0000001e, 0x00050080, 0x00000006, 0x00000077, 0x00000075, 0x00000076, 0x0003003e,
+   0x0000006e, 0x00000077, 0x000200f9, 0x00000070, 0x000200f8, 0x00000070, 0x0004003d, 0x00000006,
+   0x00000078, 0x0000006e, 0x00060041, 0x00000079, 0x0000007a, 0x00000065, 0x00000011, 0x0000006b,
+   0x0003003e, 0x0000007a, 0x00000078, 0x000100fd, 0x00010038,
+};
+
+// 64 dispatches with shared memory and nothing between them but one barrier
+// after the first 27. 1 if one of them found foreign data in its memory.
+static int
+shared_test(VkFence fence)
+{
+   const uint32_t dispatches = 64, groups = 64, per = groups * 64;
+   const uint32_t sizes[3] = {1024, 4096, 256};
+   hbuf out = host_buffer(dispatches * per * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(out.map, 0, dispatches * per * 4);
+   VkDescriptorSetLayoutBinding lb = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                      VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+   VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+   li.bindingCount = 1;
+   li.pBindings = &lb;
+   VkDescriptorSetLayout dsl;
+   CHECK(pvkCreateDescriptorSetLayout(dev, &li, NULL, &dsl));
+   VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+   VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &dsl;
+   pli.pushConstantRangeCount = 1;
+   pli.pPushConstantRanges = &pr;
+   VkPipelineLayout pl;
+   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &pl));
+   VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+   smi.codeSize = sizeof(shared_spv);
+   smi.pCode = shared_spv;
+   VkShaderModule sm;
+   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &sm));
+   VkPipeline pipe[3];
+   for (int i = 0; i < 3; i++) {
+      VkSpecializationMapEntry me = {0, 0, 4};
+      VkSpecializationInfo spec = {1, &me, 4, &sizes[i]};
+      VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+      cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+      cpi.stage.module = sm;
+      cpi.stage.pName = "main";
+      cpi.stage.pSpecializationInfo = &spec;
+      cpi.layout = pl;
+      CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe[i]));
+   }
+   VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+   VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+   dpi.maxSets = 1;
+   dpi.poolSizeCount = 1;
+   dpi.pPoolSizes = &ps;
+   VkDescriptorPool dp;
+   CHECK(pvkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+   VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+   dai.descriptorPool = dp;
+   dai.descriptorSetCount = 1;
+   dai.pSetLayouts = &dsl;
+   VkDescriptorSet set;
+   CHECK(pvkAllocateDescriptorSets(dev, &dai, &set));
+   VkDescriptorBufferInfo bi = {out.buf, 0, VK_WHOLE_SIZE};
+   VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+   wr.dstSet = set;
+   wr.descriptorCount = 1;
+   wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   wr.pBufferInfo = &bi;
+   pvkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+
+   VkCommandBuffer cb = begin_cmd();
+   pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+   for (uint32_t d = 0; d < dispatches; d++) {
+      const uint32_t pc[2] = {d << 24, d * per};
+      pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe[d % 3]);
+      pvkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+      pvkCmdDispatch(cb, groups, 1, 1);
+      if (d == 26) {
+         mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+      }
+   }
+   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, NULL, 0, NULL);
+   submit_wait(cb, fence);
+   CHECK(pvkResetFences(dev, 1, &fence));
+
+   const uint32_t *got = (const uint32_t *)out.map;
+   uint32_t bad = 0, first = 0;
+   for (uint32_t i = 0; i < dispatches * per; i++) {
+      const uint32_t want = ((i / per) << 24) + ((i % per / 64) << 16) + i % 64;
+      if (got[i] != want && bad++ == 0)
+         first = i;
+   }
+   printf("shared memory, %u overlapping dispatches: %s (%u of %u invocations wrong", dispatches,
+          bad ? "WRONG" : "ok", bad, dispatches * per);
+   if (bad)
+      printf(", first: dispatch %u, workgroup %u, 0x%08x", first / per, first % per / 64, got[first]);
+   printf(")%s\n", emulated && bad ? ", not judged: emulated" : "");
+   for (int i = 0; i < 3; i++)
+      pvkDestroyPipeline(dev, pipe[i], NULL);
+   pvkDestroyShaderModule(dev, sm, NULL);
+   return bad && !emulated;
+}
+
+// A pipeline as llama-dump-pipelines.patch writes it: this header, the
+// specialization constants, the SPIR-V.
+struct vkpl_head {
+   uint32_t magic, version, specs, subgroup_size, stage_flags, bindings, push_size, spirv_size;
+   char entry[32];
+};
+
+static int
+compile_file(const char *file, const char *name)
+{
+   FILE *f = fopen(file, "rb");
+   vkpl_head h;
+   if (!f || fread(&h, sizeof(h), 1, f) != 1 || h.magic != 0x4c504b56u || h.version != 1 ||
+       h.specs > 256 || h.bindings > 64 || h.push_size > 4096 || h.spirv_size > 64u << 20) {
+      printf("pipeline %s: not a pipeline file\n", name);
+      if (f)
+         fclose(f);
+      return 1;
+   }
+   h.entry[sizeof(h.entry) - 1] = 0;
+   uint32_t *data = (uint32_t *)calloc(1, h.specs * 4 + h.spirv_size + 4);
+   if (!data || fread(data, 1, h.specs * 4 + h.spirv_size, f) != h.specs * 4 + h.spirv_size) {
+      printf("pipeline %s: too short\n", name);
+      fclose(f);
+      return 1;
+   }
+   fclose(f);
+
+   VkDescriptorSetLayoutBinding lb[64] = {};
+   for (uint32_t i = 0; i < h.bindings; i++)
+      lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+   VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+   li.bindingCount = h.bindings;
+   li.pBindings = lb;
+   VkDescriptorSetLayout dsl;
+   CHECK(pvkCreateDescriptorSetLayout(dev, &li, NULL, &dsl));
+   VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, h.push_size};
+   VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &dsl;
+   pli.pushConstantRangeCount = h.push_size ? 1 : 0;
+   pli.pPushConstantRanges = &pr;
+   VkPipelineLayout pl;
+   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &pl));
+   VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+   smi.codeSize = h.spirv_size;
+   smi.pCode = data + h.specs;
+   VkShaderModule sm;
+   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &sm));
+   VkSpecializationMapEntry me[256];
+   for (uint32_t i = 0; i < h.specs; i++)
+      me[i] = {i, i * 4, 4};
+   VkSpecializationInfo spec = {h.specs, me, h.specs * 4, data};
+   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {
+      VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, h.subgroup_size};
+   VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+   cpi.flags = pvkGetPipelineExecutableStatisticsKHR ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0;
+   cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   cpi.stage.pNext = h.subgroup_size ? &rs : NULL;
+   cpi.stage.flags = h.stage_flags;
+   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   cpi.stage.module = sm;
+   cpi.stage.pName = h.entry;
+   cpi.stage.pSpecializationInfo = &spec;
+   cpi.layout = pl;
+
+   printf("pipeline %s:", name);
+   LARGE_INTEGER freq, t0, t;
+   QueryPerformanceFrequency(&freq);
+   QueryPerformanceCounter(&t0);
+   VkPipeline pipe;
+   VkResult r = pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe);
+   QueryPerformanceCounter(&t);
+   printf(" %s, %.0f ms", vkr(r), (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart);
+   if (r == VK_SUCCESS && pvkGetPipelineExecutableStatisticsKHR) {
+      VkPipelineExecutableInfoKHR ei = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+      ei.pipeline = pipe;
+      uint32_t n = 32;
+      VkPipelineExecutableStatisticKHR st[32];
+      for (uint32_t i = 0; i < n; i++)
+         st[i] = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR};
+      pvkGetPipelineExecutableStatisticsKHR(dev, &ei, &n, st);
+      for (uint32_t i = 0; i < n; i++) {
+         if (st[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR)
+            printf(", %s %.2f", st[i].name, st[i].value.f64);
+         else
+            printf(", %s %llu", st[i].name, (unsigned long long)st[i].value.u64);
+      }
+   }
+   printf("\n");
+   if (r == VK_SUCCESS)
+      pvkDestroyPipeline(dev, pipe, NULL);
+   pvkDestroyShaderModule(dev, sm, NULL);
+   free(data);
+   return r != VK_SUCCESS;
+}
+
+static int
+compile_files(const char *pattern)
+{
+   char file[MAX_PATH];
+   size_t dir = 0;
+   for (size_t i = 0; pattern[i]; i++)
+      if (pattern[i] == '\\' || pattern[i] == '/')
+         dir = i + 1;
+   WIN32_FIND_DATAA fd;
+   HANDLE h = FindFirstFileA(pattern, &fd);
+   if (h == INVALID_HANDLE_VALUE) {
+      printf("pipeline: no file %s\n", pattern);
+      return 1;
+   }
+   int bad = 0;
+   do {
+      snprintf(file, sizeof(file), "%.*s%s", (int)dir, pattern, fd.cFileName);
+      bad |= compile_file(file, fd.cFileName);
+   } while (FindNextFileA(h, &fd));
+   FindClose(h);
+   return bad;
 }
 
 static void
@@ -1035,12 +1485,15 @@ main(int argc, char **argv)
 {
    SetUnhandledExceptionFilter(crash_filter);
    const char *icd = NULL;
+   const char *pipelines = NULL;
    double window_s = 0;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--emulated"))
          emulated = 1;
       else if (!strcmp(argv[i], "--window") && i + 1 < argc)
          window_s = atof(argv[++i]);
+      else if (!strcmp(argv[i], "--pipeline") && i + 1 < argc)
+         pipelines = argv[++i];
       else
          icd = argv[i];
    }
@@ -1113,7 +1566,7 @@ main(int argc, char **argv)
    }
    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
    app.pApplicationName = "vkprobe";
-   app.apiVersion = VK_API_VERSION_1_0;
+   app.apiVersion = pipelines ? VK_API_VERSION_1_3 : VK_API_VERSION_1_0;
    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
    ici.pApplicationInfo = &app;
    ici.enabledExtensionCount = niext;
@@ -1151,13 +1604,28 @@ main(int argc, char **argv)
    qci.queueFamilyIndex = qfi;
    qci.queueCount = 1;
    qci.pQueuePriorities = &prio;
-   const char *dext[1] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+   const char *dext[2] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
    int swapchain = have_win32 && has_device_ext(pd, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
    dci.queueCreateInfoCount = 1;
    dci.pQueueCreateInfos = &qci;
    dci.enabledExtensionCount = swapchain ? 1 : 0;
    dci.ppEnabledExtensionNames = dext;
+   // A shader may use whatever the device has: every feature on.
+   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR fe = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &fe};
+   VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+   VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
+   VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+   const bool stats = pipelines && has_device_ext(pd, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+   if (pipelines && pvkGetPhysicalDeviceFeatures2KHR) {
+      pvkGetPhysicalDeviceFeatures2KHR(pd, &f2);
+      f2.features.robustBufferAccess = VK_FALSE;
+      dci.pNext = &f2;
+      if (stats)
+         dext[dci.enabledExtensionCount++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+   }
    CHECK(pvkCreateDevice(pd, &dci, NULL, &dev));
    if (load_device_fns(dev))
       return 4;
@@ -1176,6 +1644,12 @@ main(int argc, char **argv)
    pci.queueFamilyIndex = qfi;
    CHECK(pvkCreateCommandPool(dev, &pci, NULL, &pool));
    printf("device created, queue family %u\n", qfi);
+   if (pipelines) {
+      if (stats)
+         pvkGetPipelineExecutableStatisticsKHR = (PFN_vkGetPipelineExecutableStatisticsKHR)
+            pvkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
+      return compile_files(pipelines);
+   }
 
    // Fences and events: what the shim's syncobj state has to get right.
    printf("synchronisation:\n");
@@ -1249,6 +1723,8 @@ main(int argc, char **argv)
    gpu_bad |= clear_test("clear + square", VK_IMAGE_TILING_OPTIMAL, true, true, fence);
 
    gpu_bad |= compute_test(fence);
+   gpu_bad |= many_test(fence);
+   gpu_bad |= shared_test(fence);
 
    int win = 0;
    if (window_s > 0) {

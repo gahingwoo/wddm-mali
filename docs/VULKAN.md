@@ -1,7 +1,7 @@
 # Vulkan under Windows: panvk on maliwddm
 
 Sections 1 to 10 are about the Mali-G52. The Mali-G610 of the RK3588 is
-section 11: work in progress, off by default, not board-tested.
+section 11: work in progress, off by default.
 
 Study and plan, 2026-11-25; merged to `main` 2026-11-26 after a board run
 (section 10). Sources are Mesa 26.2.0 (the tag the rest of the UMD is built
@@ -377,7 +377,7 @@ The loader finds the ICD through `VulkanDriverName` with no
 
 ## 11. The Mali-G610 (RK3588)
 
-Work in progress. Off by default and not board-tested.
+Work in progress and off by default. The first board results are below.
 
 To try it:
 
@@ -445,10 +445,28 @@ With the other settings of the G610:
 - Four groups at once for the whole machine. Each `VkQueue` is one, so a
   program that asks for both queues takes two.
 - 1 GB for all programs, and no protection between them, as on the G52.
+  Every process shares one 4 GB GPU address range, so this cannot grow past
+  2 to 3 GB, and what a program uses stays pinned in RAM.
+- No pipeline cache on disk: Mesa's does not work on Windows, so a program
+  compiles its shaders again at each start.
 - One DMA buffer that runs longer than 2 s is a TDR, which every program
   sees. Compute programs must split their work.
 - dxgkrnl reports fences in order, so the desktop waits for a long Vulkan
   job, also with `G610Csg` 1.
+
+### Board results, 2026-12-22
+
+TaishanPi 4M, Windows 11, `G610Vulkan` 1:
+
+| Check | Result |
+|---|---|
+| `vkprobe.exe`, directly and through the system's Vulkan loader | every judged line ok: fences, fill+copy, clear tiled and linear, square, 32 chained compute submits |
+| `vkprobe.exe --window` | about 365 frames a second, no faults |
+| `vulkaninfo`, `vkcube --c 600` | exit 0 |
+| llama.cpp b13595, Qwen2.5-0.5B Q4_0, `-b 2 -ub 2` | the text is the CPU's; 8.0 tokens a second, prompt 11.1 (`llama-bench`), about 9 s before the first token |
+
+An older `vkprobe` said "clear 256x256: WRONG" here. That was the tool: it
+copied the image without waiting for the render pass.
 
 ### Tests without a board
 
@@ -472,7 +490,8 @@ Display events 4101.
    desktop is as before.
 2. `vkprobe.exe`: "Mali-G610", apiVersion 1.4, one queue family of two
    queues. "fill+copy", "compute, 32 chained submits" and the lines
-   "clear 256x256", "clear, linear" and "clear + square" say ok, and the
+   "clear 256x256", "clear, linear", "clear + square" and "shared memory" say
+   ok, and the
    last line is `result: sync ok, gpu ok`. "clear, no dependency" may say
    WRONG: its copy does not wait for the pass, and on the G610 it runs on
    another queue. Of the others, wrong only in the "same command buffer" is
@@ -484,8 +503,7 @@ Display events 4101.
 4. `vulkaninfo --summary` through the loader: GPU0 is the Mali-G610 with
    driver panvk. A full `vulkaninfo` ends without an error.
 5. `vkcube --c 600`: the cube turns, no torn or missing faces, exit 0.
-6. A compute program in an ARM64 build: `vkpeak`, or llama.cpp's Vulkan build with a small
-   model (`llama-bench -ngl 99`). It ends, and the text makes sense.
+6. llama.cpp's Vulkan backend, as in "Programs that are not ours" below.
 7. `vkcube` next to FurMark and Edge for five minutes: no TDR, no black
    window.
 8. Isolation: with `CsfHangTest` 1 and `vkcube` running, `m5test csf
@@ -497,3 +515,66 @@ Display events 4101.
    `GpuDvfsMHz` goes up under `vkcube` and down after it.
 
 Back out: `G610Vulkan` 0 and a reboot.
+
+### Programs that are not ours
+
+`vulkan-apps.yml` builds vkcube, vulkaninfo and llama.cpp for ARM64 (artifact
+`vulkan-apps-arm64`). It is started by hand:
+`gh workflow run vulkan-apps.yml --ref <branch>`.
+
+Use this build of llama.cpp, not its own Windows ARM64 release: that one is
+compiled for ARMv8.7, and the RK3588 is ARMv8.2.
+
+llama.cpp on this driver needs two options:
+
+- `-b 2 -ub 2`: the batch size that has run on a board. See "Batch size"
+  below for others.
+- `-fit off` (not in `llama-bench`). Otherwise llama.cpp keeps 1 GB free and
+  puts nothing on the GPU.
+
+```
+llama-completion -m model.gguf -ngl 99 -fit off -c 512 -b 2 -ub 2 -n 48 --temp 0 --seed 1 -no-cnv -p "The capital of France is Paris. The capital of Germany is"
+```
+
+The same line with `-dev none` in place of `-ngl 99 -fit off` runs on the CPU.
+The GPU's text must begin like the CPU's. `test-backend-ops` compares single
+operations with the CPU, but it also says OK when only zeros come back, so it
+does not replace the text.
+
+#### Batch size
+
+Measured without a board (Qwen2.5-0.5B Q4_0, one prompt batch, the shaders
+compiled on the CI machine; memory is the whole process):
+
+| `-b` and `-ub` | Compile time, all shaders | Memory, peak |
+|---|---|---|
+| 1 | 0.7 s | 671 MB |
+| 2 | 2 s | 713 MB |
+| 4 | 11 s | 910 MB |
+| 8 | 167 s | 1265 MB |
+| 16, 32, 64 | 3 s | 1115 to 1177 MB |
+| 128 | 11 s | 1616 MB |
+
+Do not use 8: Mesa's compiler takes 33 s for each of five shaders. The last
+batch of a prompt can be smaller than `-ub`, so 5 to 7 left over tokens may be
+slow too (not measured). 16 to 64 may not fit in the 1 GB; if the program runs out of device
+memory, go back to 2.
+
+#### Where the time goes
+
+TaishanPi 4M, driver 4.28.34.635, GPU at 750 MHz and 100 % busy,
+`llama-bench -m model.gguf -ngl 99 -b 2 -ub 2 -p 32 -n 32`:
+
+| Setting | Prompt, tokens/s | Text, tokens/s |
+|---|---|---|
+| none | 11.1 | 8.0 |
+| `GGML_VK_DISABLE_GRAPH_REPLAY=1` | 10.9 | 7.9 |
+| `GGML_VK_DISABLE_F16=1` | 10.9 | 8.0 |
+| `GGML_VK_FORCE_MMVQ=1` (integer dot product) | 9.9 | 6.8 |
+
+Nearly all of it is `MUL_MAT_VEC` on the GPU (`GGML_VK_PERF_LOGGER=1` shows
+the operations). Submits and the CPU are not the limit.
+
+Leave `GGML_VK_MAX_NODES_PER_SUBMIT` alone: with 25 or less the program's
+work got lost on that driver and the text was empty lines, with no error.
+Newer drivers report a lost device instead ("group N is lost" on stderr).

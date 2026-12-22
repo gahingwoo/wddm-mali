@@ -1,0 +1,69 @@
+From 81db71cfba059a0080021b6bedd9711d890c34ca Mon Sep 17 00:00:00 2001
+From: Mikhail Mlhcnn <mikhail@advnirr.org>
+Date: Sun, 27 Sep 2026 13:58:30 +0300
+Subject: [PATCH] panvk/csf: give compute jobs the TLS size of the shared
+ allocation
+
+Command buffers use a shared TLS allocation sized for the largest stack
+requirement. Compute and precomp dispatches copy the base pointer into
+their private TSD, but previously left the TLS size field set to the
+job's own shader stack size.
+
+With packed TLS addressing, thread stack stride depends on this size field.
+When jobs with different stack sizes execute concurrently without barriers,
+the job with smaller stride overwrites the stack of the other job, causing
+memory corruption or out-of-bounds GPU page faults.
+
+Fix this by copying word 0 (TLS size) of the shared descriptor along with
+the base pointer.
+
+Fixes GPU page faults in 3DMark Wild Life Extreme on Mali-G615.
+
+Fixes: 5544d39f442 ("panvk: Add a CSF backend for panvk_queue/cmd_buffer")
+Fixes: cc02c5deb42 ("panvk: Implement precomp dispatch")
+Assisted-by: Claude Code (Claude Opus 5.5)
+Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
+Reviewed-by: Boris Brezillon <boris.brezillon@collabora.com>
+Reviewed-by: Erik Faye-Lund <erik.faye-lund@collabora.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44753>
+---
+(from upstream Mesa main, 81db71cf)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index 5e6007e..240db85 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -441,11 +441,13 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+ 
+-   /* Copy the global TLS pointer to the per-job TSD. */
++   /* Copy the global TLS pointer and size to the per-job TSD. */
+    if (cs->info.tls_size) {
+       cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
++      cs_load32_to(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_load64_to(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_move64_to(b, cs_scratch_reg64(b, 0), tsd);
++      cs_store32(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_store64(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_flush_stores(b);
+    }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+index b697f82..aaad039 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+@@ -64,11 +64,13 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+    const struct cs_tracing_ctx *tracing_ctx =
+       &cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].tracing;
+ 
+-   /* Copy the global TLS pointer to the per-job TSD. */
++   /* Copy the global TLS pointer and size to the per-job TSD. */
+    if (shader->info.tls_size) {
+       cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
++      cs_load32_to(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_load64_to(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_move64_to(b, cs_scratch_reg64(b, 0), tsd);
++      cs_store32(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_store64(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_flush_stores(b);
+    }

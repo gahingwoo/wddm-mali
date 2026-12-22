@@ -92,6 +92,7 @@ static int w_render(uint32_t bytes, uint32_t allocs) { return kmd_render(wcmd, b
 
 static int w_have_buffers(void) { return 1; }
 static uint64_t wdummy_va(uint64_t size) { return 0x2000000; }
+static int w_device_state(void) { return -1; }
 
 static int s_done(int w, uint64_t seq) { return kmd_done() >= seq; }
 
@@ -105,7 +106,7 @@ static void s_pause(int w)
 static int hung;
 static int s_idle(int w, unsigned dev)
 {
-   for (int i = 0; i < 200 && kmd_done() < wseq; i++)
+   for (int i = 0; i < 20000 && kmd_done() < wseq; i++)
       kmd_run();
    if (kmd_done() < wseq) {
       hung = 1;
@@ -606,6 +607,105 @@ static void test_panvk(void)
    CHECK_EQ(kmd_seen.drops, 0);
 }
 
+/* llama.cpp with few graph nodes per submit: many submits of one command
+ * buffer each, each going on from the one before, then one with a fence. */
+static void test_small(void)
+{
+   static const uint32_t depths[] = {1, 2, 3, 8, 60};
+   struct drm_panthor_queue_submit q[3];
+   uint32_t fence = so_new(0), tl = so_new(0);
+   uint64_t pt = 0;
+
+   puts("== up to 364 small submits in a row, one to sixty at once with the KMD: all of them ran");
+   cs = bo_new(16 << 20, 0);
+   for (uint32_t k = 0; k < 5; k++)
+      for (uint32_t per = 1; per <= 400; per = per * 3 + 1) {
+         struct sem s = {fence, 0};
+
+         kmd_depth = depths[k];
+         cs_next = 0;
+         memset(data.cpu, 0, 4096);
+         for (uint32_t i = 0; i < per; i++) {
+            struct strm v = strm_new(), f = strm_new(), c = strm_new();
+            struct sem w = {tl, pt}, done = {tl, pt + 1};
+            uint32_t a = 128 + i * 2;
+
+            /* word i % 100 + 1 gets i + 1, from the word before it */
+            e_store(&c, 1 + i % 100, i + 1);
+            e_add(&c, a);
+            e_wait(&v, a, 0);
+            e_store(&v, 101 + i % 10, i + 1);
+            e_wait(&f, a, 0);
+            e_store(&f, 113 + i % 10, i + 1);
+            q[0] = qs_stream(0, &v);
+            q[1] = qs_stream(1, &f);
+            q[2] = qs_stream(2, &c);
+            CHECK_EQ(vk_submit(pt && (i & 1) ? 1 : 0, &w, 3, q, 1, &done), 0);
+            pt++;
+            if (kmd_waiting() > 200)
+               kmd_run();
+         }
+         so_reset(fence);
+         CHECK_EQ(vk_submit(0, NULL, 0, q, 1, &s), 0);
+         CHECK_EQ(so_wait(fence, FOREVER, 0), 0);
+         for (uint32_t i = per > 100 ? per - 100 : 0; i < per; i++)
+            CHECK_EQ(data.cpu[1 + i % 100], i + 1);
+         CHECK_EQ(group_state(grp), 0);
+         CHECK_EQ(kmd_seen.drops, 0);
+         CHECK_EQ(hung, 0);
+      }
+}
+
+/* Work that did not run, whose fence is signalled all the same: the group is
+ * lost (panvk: VK_ERROR_DEVICE_LOST) and takes no more. */
+static void test_lost(void)
+{
+   struct drm_panthor_queue_submit q[1];
+   uint32_t fence = so_new(0);
+   struct sem s = {fence, 0};
+   struct strm c;
+
+   kmd_depth = 2;
+   cs_next = 0;
+   for (int kind = 0; kind < 2; kind++) {
+      puts(kind ? "== the group ends by a fatal error, with submits behind it: lost, the next is refused"
+                : "== dxgkrnl throws one of three renders away: lost, the next is refused");
+      memset(data.cpu, 0, 4096);
+      CHECK_EQ(group_state(grp), 0);
+      for (uint32_t i = 0; i < 3; i++) {
+         c = strm_new();
+         if (kind && !i)
+            c.p[c.n++] = 0xffull << 56;       /* no such instruction */
+         e_store(&c, i, i + 1);
+         q[0] = qs_stream(2, &c);
+         kmd_lose = !kind && i == 1;
+         CHECK_EQ(vk_submit(0, NULL, 1, q, 0, NULL), 0);
+         for (int j = 0; j < 20; j++)
+            kmd_run();
+         if (kind)
+            break;
+      }
+      if (!kind) {
+         CHECK_EQ(data.cpu[0], 1);
+         CHECK_EQ(data.cpu[1], 0);
+         CHECK_EQ(data.cpu[2], 3);
+         so_reset(fence);
+         CHECK_EQ(vk_submit(0, NULL, 0, q, 1, &s), 0);
+         CHECK_EQ(so_wait(fence, FOREVER, 0), 0);       /* Mesa then asks for the state */
+      }
+      CHECK_EQ(group_state(grp) != 0, 1);
+      c = strm_new();
+      e_store(&c, 9, 1);
+      q[0] = qs_stream(2, &c);
+      CHECK_EQ(vk_submit(0, NULL, 1, q, 0, NULL), EINVAL);
+      {
+         struct drm_panthor_group_destroy gd = {.group_handle = grp};
+         CHECK_EQ(pt_ioctl(FD, DRM_IOCTL_PANTHOR_GROUP_DESTROY, &gd), 0);
+         CHECK_EQ(group_new(3, &grp), 0);
+      }
+   }
+}
+
 int main(int argc, char **argv)
 {
    if (argc < 2) {
@@ -616,6 +716,8 @@ int main(int argc, char **argv)
    CHECK_EQ(kmd_start(argv[1], 1), 0);
    test_syncobj();
    test_panvk();
+   test_small();
+   test_lost();
    kmd_stop();
    for (uint32_t i = 0; i < ptw_so_cap; i++)
       free(ptw_sos[i].pend);

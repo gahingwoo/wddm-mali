@@ -1,0 +1,138 @@
+panvk/csf: dispatches of a command buffer share workgroup memory
+
+Every dispatch of a shader with shared variables allocated its workgroup
+memory anew (the TODO in cmd_dispatch_prepare_tls()): instance size, times
+instances per core, times the core id range (19 on the RK3588's Mali-G610),
+often megabytes each. llama.cpp records hundreds of dispatches per command
+buffer and needed up to 2.3 GB.
+
+On v10 at most PANVK_SB_ITER_COUNT dispatches of a queue run at once, and
+they take their scoreboard slots in turn, so that many allocations do. The
+comment at alloc_wls() says why that is safe without a barrier.
+
+---
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index eeed849..fb8fbf6 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -482,6 +482,13 @@ panvk_cs_reg_whitelist(cmdbuf_regs, {PANVK_CS_REG_RUN_IDVS_SR_START,
+ struct panvk_tls_state {
+    struct pan_ptr desc;
+    struct pan_tls_info info;
++
++   /* Workgroup memory, see alloc_wls(). */
++   struct {
++      uint64_t addr;
++      uint64_t size;
++   } wls[PANVK_SB_ITER_COUNT];
++   unsigned next_wls;
+    unsigned max_wg_count;
+ };
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 2d3973d..b637542 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -603,9 +603,18 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
+       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
+       struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
+ 
+-      if (deps.src[i].wait_sb_mask)
++      if (deps.src[i].wait_sb_mask) {
++         struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++
+          cs_wait_slots(b, deps.src[i].wait_sb_mask);
+ 
++         /* No dispatch recorded so far runs past this point, so its workgroup
++          * memory is free again (see alloc_wls()). */
++         if (i == PANVK_SUBQUEUE_COMPUTE &&
++             !(dev->csf.sb.all_iters_mask & ~deps.src[i].wait_sb_mask))
++            cmdbuf->state.tls.next_wls = 0;
++      }
++
+       struct panvk_cache_flush_info cache_flush = deps.src[i].cache_flush;
+       if (!panvk_cache_flush_is_nop(&cache_flush)) {
+          struct cs_index flush_id = cs_scratch_reg32(b, 0);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index ef489ff..5e6007e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -135,6 +135,62 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
+    return VK_SUCCESS;
+ }
+ 
++/* Workgroup memory (WLS) for one dispatch.
++ *
++ * The descriptor of a dispatch gives the hardware a base address, an instance
++ * size and a number of instances per core. The hardware hands the instances to
++ * the workgroups of that job and holds a workgroup back while none is free.
++ * It does so per job only: two jobs that run at once and share a base address
++ * may give the same bytes to two workgroups. So memory may be used again only
++ * by a dispatch that cannot start before the earlier one has ended.
++ *
++ * On v10 that needs no barrier to be true. Every dispatch moves on to the next
++ * of PANVK_SB_ITER_COUNT scoreboard slots, in a ring, and first waits for the
++ * job that used that slot before (cs_next_iter_sb()). By the time dispatch N
++ * starts, dispatch N - PANVK_SB_ITER_COUNT has ended. Other jobs on the compute
++ * subqueue only move the ring further. So the dispatches take turns on
++ * PANVK_SB_ITER_COUNT allocations.
++ *
++ * emit_barrier() starts again at the first one when the compute subqueue has
++ * waited for every slot. finish_cs() waits for every slot as well, so what
++ * this queue runs next, this command buffer again or another, never overlaps
++ * with it.
++ * Two queues can run the same command buffer at once if it was recorded for
++ * simultaneous use; there, and on v11+ where the hardware picks any free slot
++ * and not the next one, every dispatch keeps memory of its own.
++ *
++ * What a job left in the load/store caches does no harm: they are coherent
++ * with each other (see add_memory_dependency()), so it does not matter that
++ * another core used the same bytes under another instance size.
++ *
++ * Each allocation grows to the largest dispatch that used it. The old memory
++ * stays with the command buffer, for the jobs recorded with it. Sizes are the
++ * core count times a power of two, so all the outgrown ones together are
++ * smaller than the current one.
++ */
++static uint64_t
++alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint64_t size)
++{
++   if (PAN_ARCH > 10 ||
++       (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
++      return panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
++
++   struct panvk_tls_state *tls = &cmdbuf->state.tls;
++   const unsigned i = tls->next_wls;
++
++   if (size > tls->wls[i].size) {
++      uint64_t addr = panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
++      if (!addr)
++         return 0;
++
++      tls->wls[i].addr = addr;
++      tls->wls[i].size = size;
++   }
++
++   tls->next_wls = (i + 1) % PANVK_SB_ITER_COUNT;
++   return tls->wls[i].addr;
++}
++
+ uint64_t
+ panvk_per_arch(cmd_dispatch_prepare_tls)(
+    struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *cs,
+@@ -162,13 +218,7 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
+       unsigned wls_total_size = pan_calc_total_wls_size(
+          tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
+ 
+-      /* TODO: Reuse WLS allocation for all dispatch commands in the command
+-       * buffer, similar to what we do for TLS in draw. As WLS size (and
+-       * instance count) might differ significantly between dispatch commands,
+-       * rather than track a single maximum size, we might want to consider
+-       * multiple allocations for different size buckets. */
+-      tlsinfo.wls.ptr =
+-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
++      tlsinfo.wls.ptr = alloc_wls(cmdbuf, wls_total_size);
+       if (!tlsinfo.wls.ptr)
+          return 0;
+    }

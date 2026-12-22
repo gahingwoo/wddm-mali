@@ -25,6 +25,10 @@ void kmd_reset(void);
 /* How many DMA buffers dxgkrnl gives the KMD at once: 1 is the least it
  * may do, and what one submission split over two renders must survive. */
 extern uint32_t kmd_depth;
+/* The next this many renders never get to the KMD; they count as done. */
+extern uint32_t kmd_lose;
+/* Renders dxgkrnl still holds. */
+uint32_t kmd_waiting(void);
 /* What was seen: renders, commands, commands marked AFTER_ALL, commands
  * for a group of its own, the most commands in one render; the PTE
  * attributes of the last uncached allocation. */
