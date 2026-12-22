@@ -2358,7 +2358,7 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
     /* CsfIsolate (default 0): csfgpu.h, docs/SETTINGS.md. */
     H->Isolate = MwSetting(A, L"CsfIsolate", 0) != 0;
-    /* G610Csg (default 0): docs/G610-M4.md, csfgpu.h. */
+    /* G610Csg: MwCommandSettings above, docs/G610-M4.md, csfgpu.h. */
     MwCommandSettings(A);
     H->Csg = A->CsfCsg;
     H->DesktopNode = A->DeskNode && MwNodeCount() > MW_DESKTOP_NODE;
