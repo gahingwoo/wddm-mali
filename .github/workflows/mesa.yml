@@ -112,6 +112,17 @@ jobs:
           if ($LASTEXITCODE) { throw 'present build failed' }
           .\present.exe $dll
           if ($LASTEXITCODE) { throw "softpipe present test failed ($LASTEXITCODE)" }
+          # The "frame" lines of the slow-operation log (0140), with
+          # thresholds every frame is over.
+          New-Item -ItemType Directory -Force C:\mali\slow | Out-Null
+          Set-Content -Encoding ascii C:\mali\slow-ms 1
+          Set-Content -Encoding ascii C:\mali\slow-frame-ms 1
+          .\present.exe $dll
+          if ($LASTEXITCODE) { throw "present test with the slow-operation log failed ($LASTEXITCODE)" }
+          $slow = @(Get-ChildItem C:\mali\slow -Filter 'present.exe-*' | ForEach-Object { Get-Content $_.FullName })
+          $slow | Select-Object -First 40
+          Remove-Item -Recurse -Force C:\mali\slow, C:\mali\slow-ms, C:\mali\slow-frame-ms
+          if (-not ($slow -match ' frame .*driver .* calls, thread cpu .* longest outside .* most: \w')) { throw 'no frame line in the slow-operation log' }
           # Geometry shaders and stream output: softpipe has them; with
           # D3D10UMD_NO_GS=1 the frontend takes the path it takes on Panfrost
           # (every create fails, nothing after that crashes).
