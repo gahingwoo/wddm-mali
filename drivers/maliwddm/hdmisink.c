@@ -18,13 +18,18 @@
 
 #include "maliwddm.h"
 
-static VOID SinkCallback(PVOID Context, PVOID Code, PVOID Arg)
+static CALLBACK_FUNCTION SinkCallback;
+
+static VOID SinkCallback(_In_opt_ PVOID Context, _In_opt_ PVOID Code, _In_opt_ PVOID Arg)
 {
     MW_ADAPTER *A = (MW_ADAPTER *)Context;
-    MW_HDMI *H = &A->Hdmi;
     RK_HDMI_SINK_STATE *q = (RK_HDMI_SINK_STATE *)Arg;
+    MW_HDMI *H;
     KIRQL irql;
 
+    if (A == NULL)
+        return;
+    H = &A->Hdmi;
     /* CHANGED is our own. */
     if (Code != RK_HDMI_SINK_QUERY || q == NULL || q->Size < sizeof(*q) || q->Port >= ARRAYSIZE(H->SinkPub))
         return;
@@ -162,7 +167,7 @@ void MwSinkPoll(MW_ADAPTER *A)
         return;
     /* RK3588: the driver moved to the other HDMI port, the old one has
      * nothing now. */
-    if (port != H->SinkPort && H->SinkPub[H->SinkPort].Connected) {
+    if (port != H->SinkPort && H->SinkPort < ARRAYSIZE(H->SinkPub) && H->SinkPub[H->SinkPort].Connected) {
         Build(A, H->SinkPort, FALSE, &s);
         Publish(A, &s);
     }

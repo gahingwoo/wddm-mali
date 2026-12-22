@@ -77,6 +77,8 @@ prefast	C28112	1	drivers/maliwddm/hitch.c	accepted	a plain read of an aligned po
 prefast	C28112	1	drivers/maliwddm/memory.c	accepted	a plain read of an aligned pointer or flag; the change itself is interlocked	MwPlan.AcquireHandleData ? "AcquireHandleData" : "GetHandleData", unresolved, opens);
 prefast	C28112	1	drivers/maliwddm/version.c	accepted	a plain read of an aligned pointer or flag; the change itself is interlocked	if (MwWddmProbe == 0 || ProbeConfirmed || KeGetCurrentIrql() != PASSIVE_LEVEL)
 prefast	C28120	1	drivers/maliwddm/wddm2x.c	noise	MwSubmitCommand works at any IRQL up to DISPATCH_LEVEL	return MwSubmitCommand(hAdapter, &s);
+prefast	C28121	1	drivers/maliwddm/rk356x.c	noise	made for DISPATCH_LEVEL and above; raised to HIGH_LEVEL on purpose, flips come at the interrupt level	held = KeTryToAcquireSpinLockAtDpcLevel(&H->R68CfgLock);
+prefast	C28121	1	drivers/maliwddm/rk356x.c	noise	made for DISPATCH_LEVEL and above; raised to HIGH_LEVEL on purpose, flips come at the interrupt level	KeReleaseSpinLockFromDpcLevel(&H->R68CfgLock);
 prefast	C28145	1	drivers/maliwddm/command.c	accepted	a partial MDL over pages VidMm keeps locked; Mm maps it only with the flag	mine->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
 prefast	C28156	1	drivers/maliwddm/wddm2x.c	noise	MwSubmitCommand works at any IRQL up to DISPATCH_LEVEL	return MwSubmitCommand(hAdapter, &s);
 prefast	C28182	1	drivers/maliwddm/memory.c	noise	Mw2SegmentPass answers only when the pointer is there	d->BaseAddress.QuadPart = MK_VA_START;
