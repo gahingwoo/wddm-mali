@@ -118,10 +118,14 @@ ULONG MwWddm2AcquireHandle = 1;
 
 static volatile LONG ProbeRenders;
 static volatile LONG ProbeConfirmed;
+static ULONG ProbeStage = MW2_STAGE_ARMED;      /* the last WddmProbeStage written */
+static BOOLEAN ProbeStuck;                      /* the watchdog's last word */
 
 /* "<service key>\Parameters", kept from DriverEntry for the confirm. */
 static WCHAR ParamsBuf[512];
 static UNICODE_STRING ParamsPath;
+
+volatile unsigned char MwStage[MW_ST_COUNT];
 
 static NTSTATUS OpenParams(ACCESS_MASK Access, HANDLE *Key)
 {
@@ -177,6 +181,63 @@ static void ParamDelete(PCWSTR Name)
     ZwClose(key);
 }
 
+/* The step about to run, on disk before it does, with what our threads are
+ * at (stage.h). One flush: StopDevice's own trace does some twenty. */
+ULONG MwStepNow;
+
+void MwStepNote(ULONG Step)
+{
+    static const PCWSTR names[4] = { L"LastStep", L"LastStepThreads0", L"LastStepThreads1", L"LastStepWddm" };
+    ULONG v[4];
+    HANDLE key;
+
+    MwStepNow = Step;
+    v[0] = Step;
+    v[1] = MwStagePack(0);
+    v[2] = MwStagePack(4);
+    v[3] = MwWddmVersion;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !NT_SUCCESS(OpenParams(KEY_WRITE, &key)))
+        return;
+    for (ULONG i = 0; i < 4; i++) {
+        UNICODE_STRING name;
+
+        RtlInitUnicodeString(&name, names[i]);
+        (void)ZwSetValueKey(key, &name, 0, REG_DWORD, &v[i], sizeof(v[i]));
+    }
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+}
+
+/* DriverEntry: a load that ended while it started, stopped or unloaded is
+ * kept (CrashStep) until the next one that does. */
+static void StepInit(void)
+{
+    ULONG last = ParamRead(L"LastStep", 0);
+
+    if (MwStepDied(last)) {
+        ParamWrite(L"CrashStep", last);
+        ParamWrite(L"CrashStepThreads0", ParamRead(L"LastStepThreads0", 0));
+        ParamWrite(L"CrashStepThreads1", ParamRead(L"LastStepThreads1", 0));
+        ParamWrite(L"CrashStepWddm", ParamRead(L"LastStepWddm", 0));
+        ParamWrite(L"CrashSteps", ParamRead(L"CrashSteps", 0) + 1);
+    }
+}
+
+/* StopDevice of a 2.x load that has not confirmed (wddm2plan.h). */
+void MwVersionStopped(void)
+{
+    ULONG next;
+
+    if (MwWddmProbe == 0 || ProbeConfirmed || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    next = Mw2StageStopped(ProbeStage, (unsigned)ProbeRenders, ProbeStuck ? 1u : 0u);
+    if (next == 0)
+        return;
+    ProbeStage = next;
+    ParamWrite(L"WddmProbeStage", next);
+    MwBc("stopped before the confirm, %u renders: not a failed boot", (ULONG)ProbeRenders);
+}
+
 /* DriverEntry runs before there is a device: an RK3588's GPU0 is known by
  * its ACPI enumeration, which exists before the driver of the device that
  * made it is loaded. Read only. */
@@ -217,6 +278,9 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
         MwWddmProbeResult = MW_PROBE_NO_KEY;
         return;
     }
+
+    StepInit();
+    MwStepNote(MW_STEP_ENTRY);
 
     /* The probe's instruments (probe.c); read whatever the version. */
     MwProbeWatchdog = ParamRead(L"ProbeWatchdog", 0);
@@ -373,17 +437,17 @@ void MwVersionRendered(void)
  * WddmProbeArmed stays set. */
 void MwVersionConfirmCheck(ULONG Renders, ULONG Presents, ULONG Seconds, BOOLEAN Stuck, ULONG Tdrs)
 {
-    static ULONG stage = MW2_STAGE_ARMED;
     ULONG next;
 
     UNREFERENCED_PARAMETER(Renders);
     if (MwWddmProbe == 0 || ProbeConfirmed || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    next = Mw2StageNow(stage, Presents, Tdrs);
+    ProbeStuck = Stuck;
+    next = Mw2StageNow(ProbeStage, Presents, Tdrs);
     if (next != 0) {
-        stage = next;
-        ParamWrite(L"WddmProbeStage", stage);
-        MwBc("stage %u at %u s: %u renders, %u presents, %u TDRs", stage, Seconds, (ULONG)ProbeRenders,
+        ProbeStage = next;
+        ParamWrite(L"WddmProbeStage", next);
+        MwBc("stage %u at %u s: %u renders, %u presents, %u TDRs", next, Seconds, (ULONG)ProbeRenders,
              Presents, Tdrs);
     }
     if (!Mw2Confirm((unsigned)ProbeRenders, Presents, (unsigned)Seconds, Stuck ? 1u : 0u, Tdrs))

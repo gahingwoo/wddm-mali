@@ -151,12 +151,24 @@ Read once per boot. Details in [WDDM2.md](WDDM2.md).
 | `GpuMmuPtSegment` | 1 | Segment id for the page tables with `Wddm2Shape` 1. |
 | `PagingMarker` | 1 | An 8-byte marker in paging DMA buffers at 2.x. 0: off. |
 | `ProbeWatchdog` | 0 | 1: run the watchdog at 1.3 too (it always runs at 2.x). |
-| `ProbeUart` | 0 | 1: one watchdog line a second on the UART. |
+| `ProbeUart` | 0 | 1: one watchdog line a second on the UART, and on a bugcheck its code, parameters, registers, return addresses, and what the driver was doing. |
 | `ProbeUartBase` | 0x2AD40000 | The UART's physical base. |
 | `ProbeJournalMax` | not set | Lowers the journal limit (400 events, 1500 on a probe; never above 1500). |
 
 The `Wddm2*`, `GpuMmuPtSegment` and `PagingMarker` switches exist to bisect
 a failing start; leave them at their defaults.
+
+After a crash with no dump, read these values under
+`HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters`. The driver
+writes them; the numbers are in `drivers/maliwddm/stage.h`.
+
+| Value | Meaning |
+| --- | --- |
+| `LastStep` | The step this load is at (4: running, 0x10 to 0x17: stopping, 0x31: unloaded). |
+| `CrashStep` | The last step of the last load that ended while starting, stopping or unloading. Not set for a crash while running: use `ProbeUart` for that. |
+| `CrashStepThreads0`, `CrashStepThreads1` | One byte per driver thread when that step began. |
+| `CrashStepWddm` | The WDDM version of that load. |
+| `CrashSteps` | How many loads ended that way. |
 
 The driver writes these itself; do not set them: `WddmProbeArmed`,
 `WddmProbeConfirmed`, `WddmProbeFellBack`, `WddmProbeFellBackBuild`,

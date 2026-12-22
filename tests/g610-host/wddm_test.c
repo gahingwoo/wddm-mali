@@ -1315,6 +1315,53 @@ static u8 *slurp(const char *path, usize *size)
     return b;
 }
 
+/* StopDevice ends the core while other threads may be waiting for its lock:
+ * dxgkrnl's TDR (reset), VidMm (map, unmap), an escape. What they do once
+ * they have it must find nothing to do: a reset there booted the MCU again,
+ * with nobody left to stop it before the driver's memory went. */
+static void test_after_fini(void)
+{
+    struct wctx t;
+    struct alloc a;
+    struct csf_wddm_cmd c = {0};
+    struct csf_wddm_probe p;
+    u32 fence = 0, aborted = 0;
+    int owner;
+    u8 b[64] = {0};
+
+    puts("== csf_wddm: after the end nothing starts again");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    CHECK_EQ(alloc_map(&t, &a, 0x2000000, 4096), 0);
+    c.stream_addr = a.va;
+    c.stream_size = 8;
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 1, &owner, &c, 1), 0);
+    csf_wddm_fini(&t.w);
+    CHECK_EQ(sim_live_allocs(&t.h.sim), 1);         /* the test's own */
+    CHECK_EQ(t.h.sim.mcu_status, 0);
+
+    CHECK_EQ(csf_wddm_reset(&t.w), -MK_ENODEV);
+    CHECK_EQ(t.h.sim.mcu_status, 0);
+    CHECK_EQ(t.w.state, 0);
+    CHECK(csf_wddm_reset_engine(&t.w, &aborted) != 0);
+    CHECK_EQ(csf_wddm_map(&t.w, 0x3000000, a.mem.pa, 1, 0), -MK_ENODEV);
+    CHECK_EQ(t.w.nmaps, 0);
+    csf_wddm_unmap(&t.w, a.va);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 2, &owner, &c, 1), -MK_ENODEV);
+    CHECK_EQ(csf_wddm_poll(&t.w, &fence), 0);
+    CHECK_EQ(csf_wddm_recover(&t.w, &fence), 0);
+    CHECK_EQ(csf_wddm_preempt(&t.w), 0);
+    CHECK_EQ(csf_wddm_hang(&t.w), -MK_ENODEV);
+    CHECK_EQ(csf_wddm_probe(&t.w, a.va, 1, &p), -MK_ENODEV);
+    CHECK(csf_wddm_drm(&t.w, &owner, MALIKM_NR_PANTHOR_DEV_QUERY, b, sizeof(b)) != 0);
+    csf_wddm_context_gone(&t.w, &owner);
+    csf_wddm_owner_gone(&t.w, &owner);
+    csf_wddm_fini(&t.w);
+    CHECK_EQ(t.h.sim.mcu_status, 0);
+    alloc_free(&t, &a);
+    CHECK_EQ(sim_live_allocs(&t.h.sim), 0);
+    sim_free_all(&t.h.sim);
+}
+
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : getenv("G610_FW");
@@ -1333,6 +1380,7 @@ int main(int argc, char **argv)
     test_escape();
     test_client_groups();
     test_client_isolate();
+    test_after_fini();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

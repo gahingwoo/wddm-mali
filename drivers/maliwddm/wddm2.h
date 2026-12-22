@@ -37,6 +37,7 @@ extern ULONG MwWddm2LocalBudget; /* Wddm2LocalBudget: the local budget group, no
 
 void MwVersionInit(PUNICODE_STRING RegistryPath);
 void MwVersionRendered(void);
+void MwVersionStopped(void);
 void MwVersionConfirmCheck(ULONG Renders, ULONG Presents, ULONG Seconds, BOOLEAN Stuck, ULONG Tdrs);
 extern ULONG MwWddmFallbackReason;
 DXGKDDI_COLLECTDIAGNOSTICINFO MwCollectDiagnosticInfo;
@@ -72,6 +73,14 @@ void MwBcInit(PUNICODE_STRING RegistryPath, ULONG BootNumber, ULONG Max);
 void MwBc(PCSTR Fmt, ...);
 BOOLEAN MwBcOn(void);
 void MwBcClose(void);
+
+/* The step the driver is at (stage.h): version.c, and on the debug UART at
+ * a bugcheck (ProbeUart 1): probe.c. */
+extern ULONG MwStepNow;
+void MwStepNote(ULONG Step);
+void MwBugInit(MW_ADAPTER *A);
+void MwBugDxgkrnl(PVOID Callback);
+void MwBugExit(void);
 void MwBcEnd(void);
 
 /* probe.c: what happens above PASSIVE_LEVEL (the ISR, DPCs, the callbacks

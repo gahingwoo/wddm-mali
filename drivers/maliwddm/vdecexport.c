@@ -272,7 +272,7 @@ static MW_VDEC_EXPORT *FindExport(MW_ADAPTER *A, ULONG64 Token)
 /* vdpu383.sys, through ExNotifyCallback (vdpu383_import.h). It may hold its
  * decode gate: nothing here waits for anything but VdecLock (IMPORT), or
  * VdecRevoke (RELEASE, which vdpu383.sys makes holding nothing). */
-static VOID VdecCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+static void VdecRequest(PVOID Context, PVOID Argument1, PVOID Argument2)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     PVDPU383_IMPORT_REQUEST r = (PVDPU383_IMPORT_REQUEST)Argument1;
@@ -345,6 +345,13 @@ static VOID VdecCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
         RevokeUnlock(a);
         r->Status = STATUS_SUCCESS;
     }
+}
+
+static VOID VdecCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    MwAt(MW_ST_VDEC, MW_AT_RUN);
+    VdecRequest(Context, Argument1, Argument2);
+    MwAt(MW_ST_VDEC, MW_AT_OUT);
 }
 
 /* MW_ESCAPE_VDEC_EXPORT, in the calling process's context. */

@@ -289,6 +289,9 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
     }
     ExInitializeFastMutex(&a->MmuLock);
     ExInitializeFastMutex(&a->UmdLock);
+    ExInitializeRundownProtection(&a->CsfRun);
+    MwStepNote(MW_STEP_ADD);
+    MwBugInit(a);
     MwVdecInit(a);
     a->Gpu.Log = MwLogHook;
     a->Gpu.LogOwner = a;
@@ -520,6 +523,7 @@ static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
     UNREFERENCED_PARAMETER(IoObject);
     UNREFERENCED_PARAMETER(Item);
 
+    MwAt(MW_ST_WORKITEM, MW_AT_RUN);
     do {
         LONG why = MwDeferTake(&a->DeferWhy);
 
@@ -536,6 +540,7 @@ static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
         /* Again if asked for while this ran. Else that was the last touch:
          * StopGpu may free the item and RemoveDevice the adapter now. */
     } while (!MwDeferEnd(&a->DeferWhy));
+    MwAt(MW_ST_WORKITEM, MW_AT_OUT);    /* the image's, not the adapter's */
 }
 
 static void DeferQueue(MW_ADAPTER *A, LONG Why)
@@ -1182,14 +1187,25 @@ static void CsfDetach(MW_ADAPTER *A)
 
     if (c == NULL)
         return;
+    /* The GPU stops first, with Csf and GpuUp as they were: an unmap that
+     * comes meanwhile (VidMm's thread) still takes the pages out of the
+     * GPU's tables. Skipped, as with GpuUp FALSE, a job still running wrote
+     * into pages Windows had back. */
+    MwStepNote(MW_STEP_STOP_CSF);
     MwCsfQuiesce(c);
-    A->Csf = NULL;
+    MwCsfHalt(c);
+    MwStepNote(MW_STEP_STOP_CSF_FREE);
     A->GpuUp = FALSE;
+    A->Csf = NULL;
     KeMemoryBarrier();
     if (A->Dxgk.DxgkCbSynchronizeExecution != NULL)
         (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncNothing, A, 0, &ret);
     KeFlushQueuedDpcs();
-    MwCsfStop(c);
+    /* And no DDI or thread that had taken it. */
+    ExWaitForRundownProtectionRelease(&A->CsfRun);
+    ExRundownCompleted(&A->CsfRun);
+    A->CsfRanDown = TRUE;
+    MwCsfFree(c);
 }
 
 /* ---- the RK3588's GPU clock ----
@@ -1379,6 +1395,10 @@ static NTSTATUS StartCsf(MW_ADAPTER *A)
     st = MwCsfCreate(A->Gpu.Regs, A->Gpu.RegsLength, &h, &c);
     if (!NT_SUCCESS(st))
         return st;
+    if (A->CsfRanDown) {
+        ExReInitializeRundownProtection(&A->CsfRun);
+        A->CsfRanDown = FALSE;
+    }
     /* Published first: the ISR claims the GPU's lines while the MCU boots. */
     A->Csf = c;
     st = MwCsfBoot(c);
@@ -1395,8 +1415,11 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     NTSTATUS st;
     UNREFERENCED_PARAMETER(StartInfo);
 
+    MwStepNote(MW_STEP_START);
     a->Dxgk = *Dxgk;
     a->Stopped = FALSE;
+    a->Stopping = FALSE;
+    MwBugDxgkrnl((PVOID)(ULONG_PTR)Dxgk->DxgkCbNotifyInterrupt);
     /* PHYSICALADAPTERCAPS hands this handle back to dxgkrnl (wddm2x.c). */
     MwBc("StartDevice: dxgkrnl DeviceHandle %p, interface version 0x%x", Dxgk->DeviceHandle, Dxgk->Version);
     {
@@ -1489,6 +1512,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     if (a->GpuUp)
         MwVdecStart(a);
     MwLog(a, L"Started", 1);
+    MwStepNote(MW_STEP_RUNNING);
     return STATUS_SUCCESS;
 }
 
@@ -1496,6 +1520,7 @@ static void StopGpu(MW_ADAPTER *A)
 {
     /* Before the registers are unmapped: the worker and the MCU stop. */
     CsfDetach(A);
+    MwStepNote(MW_STEP_STOP_GPU);
     MwR88DvfsStop(A);
     MkGpuStop(&A->Gpu);
     MkMmuFree(&A->Gpu);
@@ -1568,10 +1593,13 @@ void MwAdapterStop(MW_ADAPTER *A)
     if (A->Stopped)
         return;
     A->Stopped = TRUE;
+    MwVersionStopped();
+    MwStepNote(MW_STEP_STOP_VDEC);
     /* The video decoder lets go of every exported page (vdecexport.c). */
     MwVdecStop(A);
     /* Before StopGpu unmaps the TSADC and the CRU page (pcw.c). */
     MwPcwDetach(A);
+    MwStepNote(MW_STEP_STOP_COMMAND);
     MwCommandStop(A);
     MwLog(A, L"Renders", A->Renders);
     MwLog(A, L"Submits", A->Submits);
@@ -1582,9 +1610,12 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwLog(A, L"FlipCopies", A->FlipCopies);
     MwLog(A, L"FlipCopySkips", A->FlipCopySkips);
     StopGpu(A);
+    MwStepNote(MW_STEP_STOP_HPD);
     MwHpdStop(A);
     MwBacklightStop(A);
+    MwStepNote(MW_STEP_STOP_DISPLAY);
     MwDisplayStop(A);
+    MwStepNote(MW_STEP_STOPPED);
 }
 
 static NTSTATUS APIENTRY MwStopDevice(IN_CONST_PVOID Context)
@@ -1604,20 +1635,24 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
+    MwStepNote(MW_STEP_REMOVE);
     MwPcwDetach(a);
     MwBc("RemoveDevice: %hs", a->Stopped ? "already stopped" : "not stopped, stopping the threads and timers first");
     if (!a->Stopped) {
         MwVdecStop(a);
+        MwCommandStop(a);       /* first: nothing more to dxgkrnl (Stopping) */
         CsfDetach(a);
         MwR88DvfsStop(a);
-        MwCommandStop(a);
         MwHpdStop(a);
+        /* rkusbcpd calls in with this adapter until this returns. */
+        MwUsbcPortClose(a);
         MwBacklightStop(a);
     }
     KeFlushQueuedDpcs();
     MwCommandFree(a);
     MwProbeStop(a);
     ExFreePoolWithTag(a, MW_TAG);
+    MwStepNote(MW_STEP_REMOVED);
     return STATUS_SUCCESS;
 }
 
@@ -1665,9 +1700,12 @@ static VOID APIENTRY MwResetDevice(IN_CONST_PVOID Context)
 
 static VOID APIENTRY MwUnload(VOID)
 {
+    MwStepNote(MW_STEP_UNLOAD);
     MwPcwExit();
     MwHitchFree();
     MwBcClose();
+    MwBugExit();
+    MwStepNote(MW_STEP_UNLOADED);
 }
 
 /* The brightness interface, for an internal panel only (backlight.c). */
@@ -1830,13 +1868,15 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D, HANDLE hDevice)
      * (MW_GPU_ARCH_CSF), revision and cores; the rest comes from the
      * firmware's interface through MW_ESCAPE_CSF (DEV_QUERY). */
     if (MwSocHas(A, MK_SOC_CAP_CSF)) {
-        ULONG id = MwCsfGpuId(A->Csf);
+        MW_CSF *c = MwCsfGet(A);
+        ULONG id = MwCsfGpuId(c);
         RtlZeroMemory(D->Value, sizeof(D->Value));
         D->Value[0] = id >> 16;
         D->Value[1] = id & 0xFFFF;
-        D->Value[2] = MwCsfShaderPresent(A->Csf);
+        D->Value[2] = MwCsfShaderPresent(c);
         D->Count = MW_GPU_PARAMS;
-        D->Valid = A->GpuUp && A->Csf != NULL ? 0x7 : 0;
+        D->Valid = A->GpuUp && c != NULL ? 0x7 : 0;
+        MwCsfPut(A, c);
         /* G610Csg 3: the node dwm's devices make their contexts on. */
         if (D->Valid && A->DeskNode && hDevice != NULL && ((MW_DEVICE *)hDevice)->HighPriority) {
             D->Value[MW_GPU_INFO_CSF_NODE] = MW_DESKTOP_NODE;
@@ -2334,7 +2374,11 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
     D->Submits = A->Submits;
     D->LastSubmittedFence = A->LastSubmittedFence;
     D->LastCompletedFence = A->LastCompletedFence;
-    D->Queued = A->Csf != NULL ? MwCsfBusy(A->Csf) : A->QCount;
+    {
+        MW_CSF *c = MwCsfGet(A);
+        D->Queued = c != NULL ? MwCsfBusy(c) : A->QCount;
+        MwCsfPut(A, c);
+    }
     D->Running = A->Running;
     D->JobsDone = A->JobsDone;
     D->JobsFailed = A->JobsFailed;
@@ -2551,7 +2595,9 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         return MwEscapeVdecExport(a, Esc, (MW_ESCAPE_VDEC_EXPORT_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_VDEC_CALL:
         return MwEscapeVdecCall(a, Esc);
-    case MW_ESCAPE_CSF:
+    case MW_ESCAPE_CSF: {
+        MW_CSF *c;
+        NTSTATUS cst;
         /* The Panthor uAPI's other calls (docs/G610-M4.md); a job-manager
          * GPU refuses the code, as a KMD that does not know it would. */
         if (a->Csf == NULL)
@@ -2567,13 +2613,23 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
 
             /* The header's state first, as for every op. */
             d->Op = MW_CSF_OP_INFO;
-            (void)MwCsfEscape(a->Csf, Esc->hDevice, d, sizeof(*d));
+            c = MwCsfGet(a);
+            if (c == NULL)
+                return STATUS_DEVICE_NOT_READY;
+            (void)MwCsfEscape(c, Esc->hDevice, d, sizeof(*d));
+            MwCsfPut(a, c);
             d->Op = MW_CSF_OP_PROBE;
             pst = MwCsfProbePrimary(a, (MW_CSF_PROBE_DATA *)(d + 1));
             d->Result = ((MW_CSF_PROBE_DATA *)(d + 1))->ProbeResult;
             return pst;
         }
-        return MwCsfEscape(a->Csf, Esc->hDevice, Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
+        c = MwCsfGet(a);
+        if (c == NULL)
+            return STATUS_DEVICE_NOT_READY;
+        cst = MwCsfEscape(c, Esc->hDevice, Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
+        MwCsfPut(a, c);
+        return cst;
+    }
     case MW_ESCAPE_GPU_INFO:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_GPU_INFO_DATA))
             return STATUS_INVALID_PARAMETER;

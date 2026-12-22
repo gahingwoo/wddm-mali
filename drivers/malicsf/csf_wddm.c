@@ -171,7 +171,10 @@ void csf_wddm_fini(struct csf_wddm *w)
     w->maps = NULL;
     w->nmaps = w->cap = 0;
     w->group = w->high_group = w->vm_id = 0;
+    w->count = w->head = w->nreported = 0;
+    w->npre = 0;
     w->state = 0;
+    w->ended = 1;
 }
 
 int csf_wddm_set_lanes(struct csf_wddm *w, u32 n)
@@ -245,6 +248,8 @@ int csf_wddm_map(struct csf_wddm *w, u64 va, const u64 *pa, u64 pages, u32 flags
     u32 i;
     int r;
 
+    if (w->ended)
+        return -MK_ENODEV;
     if (!pages || (va & 4095) || pages > (1ull << 36) / 4096 || va + pages * 4096 < va)
         return -MK_EINVAL;
     end = va + pages * 4096;
@@ -805,6 +810,8 @@ int csf_wddm_submit_node(struct csf_wddm *w, u32 fence, u32 node, u32 prio, cons
     struct csf_wddm_sub *e;
     u32 i, sig;
 
+    if (w->ended)
+        return -MK_ENODEV;
     if (node >= w->nodes)
         return -MK_EINVAL;
     if (w->count == CSF_WDDM_DEPTH)
@@ -1226,6 +1233,10 @@ int csf_wddm_reset(struct csf_wddm *w)
     int full;
     u32 l;
 
+    /* A TDR that waited for the lock while StopDevice ended the core: no
+     * full reset, which would boot the MCU with nobody left to stop it. */
+    if (w->ended)
+        return -MK_ENODEV;
     w->count = 0;
     w->head = 0;
     w->nreported = 0;

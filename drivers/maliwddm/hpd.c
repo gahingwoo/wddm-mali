@@ -387,6 +387,10 @@ static void IndicateOne(MW_ADAPTER *A, ULONG Child, BOOLEAN Connected, PCWSTR Na
     cs.Type = StatusConnection;
     cs.ChildUid = Child;
     cs.HotPlug.Connected = Connected;
+    /* StopDevice runs: MwHpdStop ends this thread later on. */
+    if (A->Stopping)
+        return;
+    MwAt(MW_ST_HPD, MW_AT_INDICATE);
     st = A->Dxgk.DxgkCbIndicateChildStatus(A->Dxgk.DeviceHandle, &cs);
     MwLog(A, Name, (ULONG)st);
     /* Every connection change Windows is told of, per child: Ind_Child<n>
@@ -780,20 +784,25 @@ static VOID HpdThread(PVOID Context)
         BOOLEAN hpd;
 
         t.QuadPart = -(LONGLONG)H->PollMs * 10000;
+        MwAt(MW_ST_HPD, MW_AT_WAIT);
         KeWaitForSingleObject(&H->Wake, Executive, KernelMode, FALSE, &t);
         if (H->Stop)
             break;
         {
             LONG batch = MwLogBegin();
+            MwAt(MW_ST_HPD, MW_AT_RUN);
             Periodic(a);
             MwLogEnd(a, batch, TRUE);
         }
         if (H->Scrambling && H->Connected)
             ScrambleCheck(a);
+        MwAt(MW_ST_HPD, MW_AT_DP);
         if (H->Dp.On)
             DpPoll(a);
+        MwAt(MW_ST_HPD, MW_AT_R88);
         if (H->R88)
             R88Select(a);
+        MwAt(MW_ST_HPD, MW_AT_VOP);
         MwVxRetry(a);               /* a pointer or gamma change HwLock kept out (vop2x.c) */
         hpd = MwHdmiReadHpd(a, &raw);
         H->Polls++;
@@ -818,12 +827,14 @@ static VOID HpdThread(PVOID Context)
         MwLog(a, L"Hpd_Changes", H->Changes);
         MwLog(a, L"Hpd_Edges", H->Edges);       /* raw edges seen so far: bounce shows as more than Changes */
         MwLog(a, L"Hpd_State", hpd);
+        MwAt(MW_ST_HPD, MW_AT_EDID);
         if (hpd)
             ReadEdid(a);
         H->Connected = hpd;
         Indicate(a, hpd);
     }
     MwLog(a, L"Hpd_Polls", H->Polls);
+    MwAt(MW_ST_HPD, MW_AT_ENDED);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

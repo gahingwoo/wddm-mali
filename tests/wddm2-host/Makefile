@@ -4,7 +4,7 @@ CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror
 SRC = ../../drivers/maliwddm
 
-wddm2-host: test.c $(SRC)/wddm2plan.h $(SRC)/deferwork.h ../../include/maliwddm_abi.h
+wddm2-host: test.c $(SRC)/wddm2plan.h $(SRC)/deferwork.h $(SRC)/stage.h ../../include/maliwddm_abi.h
 	$(CC) $(CFLAGS) -pthread -o $@ test.c
 
 # What the first 2.0 probe got wrong must not come back: our own context as
@@ -23,6 +23,8 @@ lint:
 	@grep -q 'init.DxgkDdiSetStablePowerState = T_SetStablePowerState' $(SRC)/adapter.c || { echo "FAIL: SetStablePowerState not registered"; exit 1; }
 	@grep -q 'MwAdapterStop(dev)' $(SRC)/display.c || { echo "FAIL: StopDeviceAndReleasePostDisplayOwnership does not stop the adapter"; exit 1; }
 	@grep -q 'MwCommandStop(a);' $(SRC)/adapter.c || { echo "FAIL: RemoveDevice does not stop the copy thread"; exit 1; }
+	@! grep -nE 'MwCsf[A-Za-z]+\((a|A|dev->Adapter|ctx->Device->Adapter)->Csf' $(SRC)/adapter.c $(SRC)/memory.c $(SRC)/command.c | grep -v 'MwCsfIsr\|MwCsfDpc\|MwCsfBusyNode' || { echo "FAIL: a CSF call without MwCsfGet (freed under it at stop)"; exit 1; }
+	@sed -n '/^static BOOLEAN SyncCsfCompleted(/,/^}/p;/^static BOOLEAN SyncDeskCompleted(/,/^}/p;/^static BOOLEAN SyncCsfIdle(/,/^}/p;/^static BOOLEAN SyncCsfPreempted(/,/^}/p' $(SRC)/command.c | grep -c 'if (a->Stopping)' | grep -qx 4 || { echo "FAIL: the CSF worker tells dxgkrnl after StopDevice began"; exit 1; }
 	@grep -q 'Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport)' $(SRC)/display.c || { echo "FAIL: display.c paths without Offset0 at 2.x"; exit 1; }
 	@grep -q 'Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport)' $(SRC)/hpd.c || { echo "FAIL: hpd.c paths without Offset0 at 2.x"; exit 1; }
 	@! grep -n 'DxgkCbGetHandleData(' $(SRC)/*.c | grep -v 'MwAllocFromHandle\|return (MW_ALLOCATION \*)A->Dxgk.DxgkCbGetHandleData' || { echo "FAIL: DxgkCbGetHandleData called outside MwAllocFromHandle"; exit 1; }

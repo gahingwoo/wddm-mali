@@ -13,6 +13,7 @@
 #include <string.h>
 #include <pthread.h>
 #include "../../drivers/maliwddm/wddm2plan.h"
+#include "../../drivers/maliwddm/stage.h"
 #include "../../include/maliwddm_abi.h"
 
 typedef int LONG;       /* the WDK's is 32 bits */
@@ -291,6 +292,62 @@ static void check_stage_confirm(void)
           "armed or started only: no frame");
     CHECK(Mw2ClassOf(MW2_STAGE_PRESENTED) == MW2_CLASS_UNCONFIRMED, "presented: unconfirmed");
     CHECK(Mw2ClassOf(MW2_STAGE_TDR_STORM) == MW2_CLASS_TDR_STORM, "storm");
+    CHECK(Mw2ClassOf(MW2_STAGE_STOPPED) == MW2_CLASS_NONE, "stopped in use: not a miss");
+    CHECK(Mw2StageNow(MW2_STAGE_STOPPED, 500, 3) == 0, "the watchdog leaves it");
+    CHECK(Mw2StageStopped(MW2_STAGE_PRESENTED, 100, 0) == MW2_STAGE_STOPPED, "stopped after presents");
+    CHECK(Mw2StageStopped(MW2_STAGE_STARTED, 1, 0) == MW2_STAGE_STOPPED, "stopped after a render");
+    CHECK(Mw2StageStopped(MW2_STAGE_ARMED, 0, 0) == 0, "a start dxgkrnl refused stays a miss");
+    CHECK(Mw2StageStopped(MW2_STAGE_TDR_STORM, 100, 0) == 0, "a storm stays");
+    CHECK(Mw2StageStopped(MW2_STAGE_PRESENTED, 100, 1) == 0, "stuck stays a miss");
+}
+
+/* The 4M's disable and enable loop (2026-12-22): rounds shorter than the
+ * 20 s the confirm takes, each a load of the driver. */
+static void check_stop_loop(void)
+{
+    MW2_BOOT_IN in;
+    MW2_BOOT_OUT out;
+    unsigned hard = 0, soft = 0, stage = 0, armed = 0;
+
+    for (int i = 0; i < 10; i++) {
+        memset(&in, 0, sizeof(in));
+        in.Known = 1;
+        in.Default = MW2_WDDM_2_0;
+        in.Armed = armed;
+        in.FellBackBuild = 0xFFFFFFFFu;
+        in.Build = 822;
+        in.Stage = stage;
+        in.HardMisses = hard;
+        in.SoftMisses = soft;
+        Mw2BootDecide(&in, &out);
+        CHECK(out.Wanted == MW2_WDDM_2_0 && out.Arm && !out.FallBack, "disable/enable round: still 2.0");
+        CHECK(out.HardMisses == 0 && out.SoftMisses == 0, "disable/enable round: no miss counted");
+        hard = out.HardMisses;
+        soft = out.SoftMisses;
+        armed = MW2_WDDM_2_0;
+        stage = Mw2StageStopped(i & 1 ? MW2_STAGE_PRESENTED : MW2_STAGE_STARTED, 30, 0);
+    }
+}
+
+/* The bugcheck printout's numbers and the crash rule of LastStep (stage.h). */
+volatile unsigned char MwStage[MW_ST_COUNT];
+
+static void check_stage_marker(void)
+{
+    char t[17];
+
+    MwHexText(t, 0);
+    CHECK(strcmp(t, "0") == 0, "hex 0");
+    MwHexText(t, 0x1000007EULL);
+    CHECK(strcmp(t, "1000007e") == 0, "hex 32 bit");
+    MwHexText(t, 0xFFFFFFFFC0000005ULL);
+    CHECK(strcmp(t, "ffffffffc0000005") == 0, "hex 64 bit, 16 digits and the end");
+    MwAt(MW_ST_WORKER, MW_AT_NOTIFY);
+    MwAt(MW_ST_COPY, MW_AT_ENDED);
+    MwAt(MW_ST_USBC, MW_AT_RUN);
+    CHECK(MwStagePack(0) == 0xFF000008u && MwStagePack(4) == 0x00020000u, "the thread bytes packed");
+    CHECK(!MwStepDied(0) && !MwStepDied(MW_STEP_RUNNING) && !MwStepDied(MW_STEP_UNLOADED), "no crash");
+    CHECK(MwStepDied(MW_STEP_START) && MwStepDied(MW_STEP_STOP_CSF) && MwStepDied(MW_STEP_UNLOAD), "a crash");
 }
 
 static void check_fallback(void)
@@ -568,6 +625,8 @@ static void check_defer(void)
 int main(void)
 {
     check_stage_confirm();
+    check_stop_loop();
+    check_stage_marker();
     check_desktop_node();
     for (unsigned shape = 0; shape <= 1; shape++)
         for (unsigned budget = MW2_BUDGET_NONE; budget <= MW2_BUDGET_LOCAL; budget++) {

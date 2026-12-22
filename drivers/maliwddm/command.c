@@ -199,7 +199,11 @@ NTSTATUS APIENTRY MwDestroyDevice(IN_CONST_HANDLE hDevice)
     MW_DEVICE *dev = (MW_DEVICE *)hDevice;
 
     /* its groups and tiler heaps go (CSF: made through its escapes) */
-    MwCsfOwnerGone(dev->Adapter->Csf, dev);
+    {
+        MW_CSF *c = MwCsfGet(dev->Adapter);
+        MwCsfOwnerGone(c, dev);
+        MwCsfPut(dev->Adapter, c);
+    }
     /* its video decoder session ends: buffers and imports (vdecproxy.c) */
     MwVdecKmdDeviceGone((MW_DEVICE *)hDevice);
     ExFreePoolWithTag(hDevice, MW_TAG);
@@ -228,7 +232,10 @@ NTSTATUS APIENTRY MwDestroyContext(IN_CONST_HANDLE hContext)
     MW_CONTEXT *ctx = (MW_CONTEXT *)hContext;
 
     /* G610Csg 2: what a preemption handed back of it will not come again. */
-    MwCsfContextGone(ctx->Device->Adapter->Csf, ctx);
+    MW_ADAPTER *a = ctx->Device->Adapter;
+    MW_CSF *c = MwCsfGet(a);
+    MwCsfContextGone(c, ctx);
+    MwCsfPut(a, c);
     ExFreePoolWithTag(hContext, MW_TAG);
     return STATUS_SUCCESS;
 }
@@ -287,7 +294,9 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
                  * this device made (MW_CSF_COMMAND.Group). */
                 if (i == 0 && c.Group != 0) {
                     group = c.Group;
-                    queues = MwCsfGroupQueues(ctx->Device->Adapter->Csf, ctx->Device, group);
+                    MW_CSF *csf = MwCsfGet(ctx->Device->Adapter);
+                    queues = MwCsfGroupQueues(csf, ctx->Device, group);
+                    MwCsfPut(ctx->Device->Adapter, csf);
                 }
                 if (c.Group != group || (c.Queue & MW_CSF_QUEUE_MASK) >= queues ||
                     (c.Queue & ~(group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL : 0u)) != 0)
@@ -834,7 +843,16 @@ NTSTATUS MwCsfProbePrimary(MW_ADAPTER *A, MW_CSF_PROBE_DATA *D)
                (off & (PAGE_SIZE - 1));
     D->Value = 0x5A000000u | ((ULONG)InterlockedIncrement(&serial) & 0xFFFFFFu);
     D->CpuBefore = *cpu;
-    MwCsfProbe(A->Csf, D->GpuVa, D->Value, &o);
+    {
+        MW_CSF *c = MwCsfGet(A);
+        if (c != NULL)
+            MwCsfProbe(c, D->GpuVa, D->Value, &o);
+        else {
+            RtlZeroMemory(&o, sizeof(o));
+            o.Result = -19;         /* ENODEV: the GPU has stopped */
+        }
+        MwCsfPut(A, c);
+    }
     KeMemoryBarrier();
     D->CpuAfter = *cpu;
     Unpin(p);
@@ -1515,6 +1533,16 @@ UINT MwFlipDegrees(MW_ADAPTER *A, MW_ALLOCATION *P)
 /* The primary just made current, to the framebuffer: there is no scanout
  * engine pointed at our allocations, so a flip is a CPU copy. Only when the
  * primary changes, not on every vsync. */
+/* The GPU's caches cleaned, if there is a CSF Mali running. */
+static NTSTATUS FlushGpuCaches(MW_ADAPTER *A)
+{
+    MW_CSF *c = MwCsfGet(A);
+    NTSTATUS st = c != NULL ? MwCsfFlushCaches(c) : STATUS_DEVICE_NOT_READY;
+
+    MwCsfPut(A, c);
+    return st;
+}
+
 static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     PUCHAR src;
@@ -1580,13 +1608,13 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
          * GPU's caches before every flip copy. Without it, a black source
          * is cleaned and sampled again (PtFlushTried, PtFlushLit), the
          * first 16 times: lit after it means the frame sat in the GPU's L2. */
-        if (A->Csf != NULL && A->PresentGpuFlush && !NT_SUCCESS(MwCsfFlushCaches(A->Csf)))
+        if (A->Csf != NULL && A->PresentGpuFlush && !NT_SUCCESS(FlushGpuCaches(A)))
             A->Pt.FlushFailed++;
         nz = PtBefore(A, 3, P, P->Mdl, src, (LONG)pitch, A->FbVa, (LONG)A->Fb.Pitch,
                       (ULONG64)A->Fb.PhysicAddress.QuadPart, &r, 0, 0);
         if (nz == 0 && A->Csf != NULL && A->Pt.FlushTried < 16) {
             A->Pt.FlushTried++;
-            if (!NT_SUCCESS(MwCsfFlushCaches(A->Csf)))
+            if (!NT_SUCCESS(FlushGpuCaches(A)))
                 A->Pt.FlushFailed++;
             else if (PtNonZero(src, (LONG)pitch, 0, (LONG)w, (LONG)h / 2) != 0)
                 A->Pt.FlushLit++;
@@ -1799,9 +1827,11 @@ static VOID CopyThread(PVOID Context)
         KeSetSystemAffinityThreadEx(big);
     KeSetPriorityThread(KeGetCurrentThread(), 15);
     for (;;) {
+        MwAt(MW_ST_COPY, MW_AT_WAIT);
         KeWaitForSingleObject(&a->CopyEvent, Executive, KernelMode, FALSE, NULL);
         if (a->CopyStop)
             break;
+        MwAt(MW_ST_COPY, MW_AT_RUN);
         ExAcquireFastMutex(&a->CopyLock);
         /* HdmiExtend wakes this thread for source 1 too: source 0's copy only
          * when the vsync DPC asked for it (CopyBusy). Without HdmiExtend
@@ -1839,6 +1869,7 @@ static VOID CopyThread(PVOID Context)
             InterlockedExchange(&a->Hdmi.S3.CopyBusy, 0);
         }
     }
+    MwAt(MW_ST_COPY, MW_AT_ENDED);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1898,10 +1929,22 @@ void MwCommandFree(MW_ADAPTER *A)
     }
 }
 
+static BOOLEAN SyncStopping(PVOID Context)
+{
+    ((MW_ADAPTER *)Context)->Stopping = TRUE;
+    return TRUE;
+}
+
 void MwCommandStop(MW_ADAPTER *A)
 {
     A->Stopping = TRUE;
     KeMemoryBarrier();
+    /* At the device's level too: a completion the CSF worker is in the
+     * middle of telling dxgkrnl is over, and it tells it no more. The
+     * worker itself ends later (CsfDetach). Only with one: RemoveDevice
+     * calls this too, for a start that failed. */
+    if (A->Csf != NULL && A->Dxgk.DxgkCbSynchronizeExecution != NULL)
+        (void)Synchronize(A, SyncStopping, A);
     KeCancelTimer(&A->PollTimer);
     InterlockedExchange(&A->VsyncOn, 0);
     KeCancelTimer(&A->VsyncTimer);
@@ -1955,12 +1998,12 @@ static BOOLEAN SyncDeskSubmitted(PVOID Context)
     return TRUE;
 }
 
-static NTSTATUS CsfSubmit(MW_ADAPTER *A, const MW_SUBMISSION *Sub, ULONG Node)
+static NTSTATUS CsfSubmit(MW_ADAPTER *A, MW_CSF *Csf, const MW_SUBMISSION *Sub, ULONG Node)
 {
     MW_SYNC sync;
     /* dwm's contexts on the high lane (G610Csg); paging buffers have none. */
     ULONG prio = Sub->Ctx != NULL && Sub->Ctx->Device->HighPriority ? 1 : 0;
-    NTSTATUS st = MwCsfSubmitNode(A->Csf, Node, Sub->FenceId,
+    NTSTATUS st = MwCsfSubmitNode(Csf, Node, Sub->FenceId,
                                   Sub->Ctx != NULL ? (const void *)Sub->Ctx->Device : NULL, prio, Sub->Ctx,
                                   Sub->Commands, Sub->Count / 2);
 
@@ -2022,6 +2065,9 @@ static BOOLEAN SyncDeskCompleted(PVOID Context)
     MW_DESK_ONE *d = (MW_DESK_ONE *)Context;
     MW_ADAPTER *a = d->A;
 
+    /* Stopping (MwCommandStop): dxgkrnl is taking its side apart. */
+    if (a->Stopping)
+        return TRUE;
     if ((LONG)(a->DeskCompleted - d->Fence) < 0 || a->DeskNotifies == 0)
         NotifyDeskCompleted(a, d->Fence);
     if (a->DeskPreemptPending && (a->Csf == NULL || MwCsfBusyNode(a->Csf, MW_DESKTOP_NODE) == 0))
@@ -2067,6 +2113,9 @@ static BOOLEAN SyncCsfCompleted(PVOID Context)
     MW_SYNC *s = (MW_SYNC *)Context;
     MW_ADAPTER *a = s->A;
 
+    /* Stopping (MwCommandStop): dxgkrnl is taking its side apart. */
+    if (a->Stopping)
+        return TRUE;
     if (FenceBefore(a->LastCompletedFence, s->New->FenceId) || a->Node0Notifies == 0) {
         a->JobsDone++;
         NotifyCompleted(a, s->New->FenceId);
@@ -2106,6 +2155,9 @@ static BOOLEAN SyncCsfIdle(PVOID Context)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
+    /* Stopping (MwCommandStop): dxgkrnl is taking its side apart. */
+    if (a->Stopping)
+        return TRUE;
     /* Nothing of ours on the GPU: the request waiting is answered with
      * nothing handed back (the G52's TimeSlice 0 answer). */
     if (a->PreemptPending && a->Csf != NULL && MwCsfBusyNode(a->Csf, 0) == 0)
@@ -2131,6 +2183,9 @@ static BOOLEAN SyncCsfPreempted(PVOID Context)
     MW_CSF_PREEMPTED *p = (MW_CSF_PREEMPTED *)Context;
     MW_ADAPTER *a = p->A;
 
+    /* Stopping (MwCommandStop): dxgkrnl is taking its side apart. */
+    if (a->Stopping)
+        return TRUE;
     a->CsfPreemptServed = p->Serial;
     /* A newer request (Asked) is answered when the worker has done that
      * one too: it may cut later. */
@@ -2242,8 +2297,14 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
      * (csfgpu.c); its fence comes back through CsfCompleted. With the
      * GPU off, the G52 queue below completes everything at once. */
     sub.Node = Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode ? MW_DESKTOP_NODE : 0;
-    if (a->Csf != NULL)
-        return CsfSubmit(a, &sub, sub.Node);
+    {
+        MW_CSF *c = MwCsfGet(a);
+        if (c != NULL) {
+            NTSTATUS st = CsfSubmit(a, c, &sub, sub.Node);
+            MwCsfPut(a, c);
+            return st;
+        }
+    }
     if (Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode)
         return DeskSubmitNow(a, sub.FenceId);
 
@@ -2357,15 +2418,17 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
     p.A = a;
     p.Fence = Arg->PreemptionFenceId;
     p.Serial = 0;
-    if (a->Csf != NULL) {
+    MW_CSF *csf = MwCsfGet(a);
+    if (csf != NULL) {
         /* Answered when the worker finds nothing left (CsfIdle), or now.
          * G610Csg 2: the worker suspends the busy groups and hands back
          * what is not done (MwCsfPreempt), then CsfPreempted answers. The
          * request goes to the worker first: everything SubmitCommand gave
          * it so far is before the cut. */
         if (a->CsfCsg == 2)
-            p.Serial = MwCsfPreempt(a->Csf);
+            p.Serial = MwCsfPreempt(csf);
         (void)Synchronize(a, SyncCsfPreempt, &p);
+        MwCsfPut(a, csf);
         return STATUS_SUCCESS;
     }
     (void)Synchronize(a, SyncPreempt, &p);
@@ -2507,7 +2570,8 @@ static BOOLEAN SyncReset(PVOID Context)
     a->StopAsked = FALSE;
     MwHitchForget();
     a->ResetGen++;
-    if (a->Gpu.Regs != NULL) {
+    /* A CSF Mali that did not start, or has stopped: no job manager there. */
+    if (a->Gpu.Regs != NULL && !MwSocHas(a, MK_SOC_CAP_CSF)) {
         a->Gpu.Resets++;
         a->GpuUp = MkGpuBringup(&a->Gpu);
     }
@@ -2555,11 +2619,11 @@ static BOOLEAN SyncNode0Reset(PVOID Context)
     return TRUE;
 }
 
-static void CsfReset(MW_ADAPTER *A)
+static void CsfReset(MW_ADAPTER *A, MW_CSF *Csf)
 {
     (void)Synchronize(A, SyncCsfReset, A);
     A->Gpu.Resets++;
-    (void)MwCsfReset(A->Csf);
+    (void)MwCsfReset(Csf);
 }
 
 /* CsfIsolate's engine reset (Microsoft Learn: DxgkDdiResetEngine, "TDR
@@ -2593,7 +2657,7 @@ static BOOLEAN SyncDeskEngineDone(PVOID Context)
  * other node's packets are dxgkrnl's in flight: dropped, they would never
  * complete). The aborted fence is that node's, between its last completed
  * and last submitted one. */
-static NTSTATUS CsfResetEngineNode(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg, ULONG Node)
+static NTSTATUS CsfResetEngineNode(MW_ADAPTER *A, MW_CSF *Csf, DXGKARG_RESETENGINE *Arg, ULONG Node)
 {
     ULONG aborted = 0, done, sub;
     NTSTATUS st;
@@ -2608,7 +2672,7 @@ static NTSTATUS CsfResetEngineNode(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg, ULON
         (void)Synchronize(A, SyncNode0Reset, A);
     }
     A->Gpu.Resets++;
-    st = MwCsfResetEngineNode(A->Csf, Node, &aborted);
+    st = MwCsfResetEngineNode(Csf, Node, &aborted);
     if (!NT_SUCCESS(st)) {
         MwTdrLogQueue(A);
         return st;
@@ -2638,7 +2702,7 @@ static NTSTATUS CsfResetEngineNode(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg, ULON
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS CsfResetEngine(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg)
+static NTSTATUS CsfResetEngine(MW_ADAPTER *A, MW_CSF *Csf, DXGKARG_RESETENGINE *Arg)
 {
     MW_SUBMISSION one;
     MW_SYNC sync;
@@ -2647,7 +2711,7 @@ static NTSTATUS CsfResetEngine(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg)
 
     (void)Synchronize(A, SyncCsfReset, A);
     A->Gpu.Resets++;
-    st = MwCsfResetEngine(A->Csf, &aborted);
+    st = MwCsfResetEngine(Csf, &aborted);
     if (!NT_SUCCESS(st)) {
         MwTdrLogQueue(A);
         return st;
@@ -2669,8 +2733,10 @@ NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     a->TdrNode = 0xFFFFFFFFu;
-    if (a->Csf != NULL) {
-        CsfReset(a);
+    MW_CSF *c = MwCsfGet(a);
+    if (c != NULL) {
+        CsfReset(a, c);
+        MwCsfPut(a, c);
         MwTdrLogQueue(a);
         return STATUS_SUCCESS;
     }
@@ -2716,11 +2782,15 @@ NTSTATUS APIENTRY MwCollectDbgInfo(IN_CONST_HANDLE hAdapter, const DXGKARG_COLLE
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
 
-    if (a->Csf != NULL && Arg->pBuffer != NULL && Arg->BufferSize > 0) {
-        MwCsfDescribe(a->Csf, (PCHAR)Arg->pBuffer, Arg->BufferSize);
+    MW_CSF *c = MwCsfGet(a);
+
+    if (c != NULL && Arg->pBuffer != NULL && Arg->BufferSize > 0) {
+        MwCsfDescribe(c, (PCHAR)Arg->pBuffer, Arg->BufferSize);
+        MwCsfPut(a, c);
         DescribeDisplay(a, Arg);
         return STATUS_SUCCESS;
     }
+    MwCsfPut(a, c);
     if (Arg->pBuffer != NULL && Arg->BufferSize > 0)
         (void)RtlStringCbPrintfA((NTSTRSAFE_PSTR)Arg->pBuffer, Arg->BufferSize,
                                  "maliwddm: submitted %u completed %u running %u queued %u "
@@ -2779,17 +2849,22 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
         return STATUS_SUCCESS;
     }
     a->TdrNode = Arg->NodeOrdinal;
-    if (a->DeskNode && Arg->NodeOrdinal == MW_DESKTOP_NODE && a->Csf == NULL) {
+    MW_CSF *c = MwCsfGet(a);
+    if (a->DeskNode && Arg->NodeOrdinal == MW_DESKTOP_NODE && c == NULL) {
         Arg->LastAbortedFenceId = a->DeskCompleted;     /* nothing runs there */
         return STATUS_SUCCESS;
     }
-    if (a->DeskNode && a->Csf != NULL)
-        return CsfResetEngineNode(a, Arg, Arg->NodeOrdinal == MW_DESKTOP_NODE ? MW_DESKTOP_NODE : 0);
-    if (a->Csf != NULL && MwCsfIsolate(a->Csf))
-        return CsfResetEngine(a, Arg);
-    if (a->Csf != NULL)
-        CsfReset(a);
-    else
+    if (c != NULL && (a->DeskNode || MwCsfIsolate(c))) {
+        NTSTATUS st = a->DeskNode ?
+                      CsfResetEngineNode(a, c, Arg, Arg->NodeOrdinal == MW_DESKTOP_NODE ? MW_DESKTOP_NODE : 0) :
+                      CsfResetEngine(a, c, Arg);
+        MwCsfPut(a, c);
+        return st;
+    }
+    if (c != NULL) {
+        CsfReset(a, c);
+        MwCsfPut(a, c);
+    } else
         (void)Synchronize(a, SyncReset, a);
     Arg->LastAbortedFenceId = a->LastCompletedFence;
     MwTdrLogQueue(a);

@@ -469,7 +469,7 @@ static void PutString(HANDLE Key, PCWSTR Name, PCWSTR Value)
 
 static volatile ULONG *Uart;
 
-static void UartPuts(const char *S)
+static void UartPutsTo(volatile ULONG *Uart, const char *S)
 {
     if (Uart == NULL)
         return;
@@ -480,6 +480,185 @@ static void UartPuts(const char *S)
         if (*S == '\n')
             WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Uart + UART_THR), '\r');
         WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Uart + UART_THR), (ULONG)(UCHAR)*S);
+    }
+}
+
+static void UartPuts(const char *S)
+{
+    UartPutsTo(Uart, S);
+}
+
+/* ---- a bugcheck, on the UART ----
+ * With ProbeUart 1, whatever the WDDM version: the code and its parameters
+ * as the kernel has them (the event log's may be zeroed), the exception's
+ * registers and return addresses for 0x7E and 0x3B, the image bases to
+ * read them by, the step and what our threads were at (stage.h), and the
+ * DDIs in progress. For a board that writes no dump. Read only, at
+ * HIGH_LEVEL, every address checked first. */
+static volatile ULONG *BugUart;
+static KBUGCHECK_CALLBACK_RECORD BugRecord;
+static BOOLEAN BugOn;
+static ULONG BugScratch[4];
+static ULONG_PTR *BugData;              /* KiBugCheckData: the code, then its 4 parameters */
+static PVOID BaseUs, BaseNt, BaseDxgkrnl;
+
+extern const UCHAR __ImageBase[];       /* the linker's */
+typedef PVOID (NTAPI *MW_PC_TO_HEADER)(PVOID Pc, PVOID *Base);
+
+static PVOID ImageOf(PVOID Pc)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"RtlPcToFileHeader");
+    MW_PC_TO_HEADER f = (MW_PC_TO_HEADER)(ULONG_PTR)MmGetSystemRoutineAddress(&name);
+    PVOID base = NULL;
+
+    return f != NULL && Pc != NULL && f(Pc, &base) != NULL ? base : NULL;
+}
+
+static void BugHex(const char *Name, ULONG64 V)
+{
+    char t[17];
+
+    MwHexText(t, V);
+    UartPutsTo(BugUart, Name);
+    UartPutsTo(BugUart, t);
+}
+
+static BOOLEAN BugRead(ULONG64 Va, ULONG64 *V)
+{
+    if (Va == 0 || (Va & 7) != 0 || !MmIsAddressValid((PVOID)(ULONG_PTR)Va))
+        return FALSE;
+    *V = *(volatile ULONG64 *)(ULONG_PTR)Va;
+    return TRUE;
+}
+
+/* ARM64_NT_CONTEXT: X0 at 8, Fp 0xF0, Lr 0xF8, Sp 0x100, Pc 0x108. */
+static void BugContext(ULONG64 Ctx)
+{
+    static const struct { const char *Name; ULONG Off; } regs[] = {
+        { "mw: pc ", 0x108 }, { " lr ", 0xF8 }, { " sp ", 0x100 }, { " fp ", 0xF0 },
+        { " x0 ", 8 }, { " x1 ", 0x10 }, { " x8 ", 0x48 }, { " x9 ", 0x50 }, { " x19 ", 0xA0 },
+    };
+    ULONG64 v, fp = 0;
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(regs); i++)
+        if (BugRead(Ctx + regs[i].Off, &v)) {
+            BugHex(regs[i].Name, v);
+            if (regs[i].Off == 0xF0)
+                fp = v;
+        }
+    UartPutsTo(BugUart, "\nmw: returns to");
+    for (ULONG i = 0; i < 16; i++) {
+        ULONG64 next, lr;
+
+        if (!BugRead(fp + 8, &lr) || !BugRead(fp, &next))
+            break;
+        BugHex(" ", lr);
+        if (next <= fp)
+            break;
+        fp = next;
+    }
+    UartPutsTo(BugUart, "\n");
+}
+
+static void BugName(PCWSTR Name)
+{
+    char t[2] = { 0, 0 };
+
+    for (ULONG i = 0; Name != NULL && Name[i] != 0 && i < 48; i++) {
+        t[0] = (char)Name[i];
+        UartPutsTo(BugUart, t);
+    }
+}
+
+static KBUGCHECK_CALLBACK_ROUTINE BugCheck;
+
+static VOID BugCheck(PVOID Buffer, ULONG Length)
+{
+    static const char *const who[MW_ST_COUNT] = {
+        " worker ", " tracer ", " hpd ", " copy ", " item ", " watchdog ", " usbc ", " vdec ",
+    };
+    LONG n = SlotCount < MW_DDI_MAX ? SlotCount : MW_DDI_MAX;
+    MW_DDI_SLOT *last = LastSlot;
+    UNREFERENCED_PARAMETER(Buffer);
+    UNREFERENCED_PARAMETER(Length);
+
+    BugHex("\nmw: maliwddm at step ", MwStepNow);
+    BugHex(", build ", MW_BUILD);
+    BugHex(", wddm ", MwWddmVersion);
+    UartPutsTo(BugUart, "\nmw:");
+    for (ULONG i = 0; i < MW_ST_COUNT; i++)
+        BugHex(who[i], MwStage[i]);
+    UartPutsTo(BugUart, "\nmw: last DDI ");
+    BugName(last != NULL ? last->Name : L"-");
+    for (LONG i = 0; i < n; i++)
+        if (Slots[i] != NULL && Slots[i]->Enters != Slots[i]->Exits) {
+            UartPutsTo(BugUart, ", in ");
+            BugName(Slots[i]->Name);
+        }
+    BugHex("\nmw: maliwddm ", (ULONG_PTR)BaseUs);
+    BugHex(" nt ", (ULONG_PTR)BaseNt);
+    BugHex(" dxgkrnl ", (ULONG_PTR)BaseDxgkrnl);
+    UartPutsTo(BugUart, "\n");
+    if (BugData == NULL)
+        return;
+    BugHex("mw: bugcheck ", BugData[0]);
+    for (ULONG i = 1; i <= 4; i++)
+        BugHex(" ", BugData[i]);
+    UartPutsTo(BugUart, "\n");
+    if ((BugData[0] & 0xFFFF) == 0x7E) {
+        ULONG64 v;
+
+        /* EXCEPTION_RECORD: what was accessed, and how. */
+        if (BugRead(BugData[3] + 0x20, &v))
+            BugHex("mw: access ", v);
+        if (BugRead(BugData[3] + 0x28, &v))
+            BugHex(" of ", v);
+        UartPutsTo(BugUart, "\n");
+        BugContext(BugData[4]);
+    } else if (BugData[0] == 0x3B) {
+        BugContext(BugData[3]);
+    }
+}
+
+/* AddDevice. Kept until the image goes: the unload itself is covered. */
+void MwBugInit(MW_ADAPTER *A)
+{
+    UNICODE_STRING data = RTL_CONSTANT_STRING(L"KiBugCheckData");
+    UNICODE_STRING nt = RTL_CONSTANT_STRING(L"KeBugCheckEx");
+    PHYSICAL_ADDRESS pa;
+
+    if (MwProbeUart == 0 || BugOn)
+        return;
+    pa.QuadPart = (LONGLONG)(MwProbeUartBase != 0 ? MwProbeUartBase : A->Gpu.Soc->DebugUartPa);
+    if (pa.QuadPart == 0)
+        return;
+    BugUart = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x100, PAGE_READWRITE | PAGE_NOCACHE);
+    if (BugUart == NULL)
+        return;
+    BaseUs = (PVOID)(ULONG_PTR)__ImageBase;
+    BaseNt = ImageOf(MmGetSystemRoutineAddress(&nt));
+    BugData = (ULONG_PTR *)MmGetSystemRoutineAddress(&data);
+    KeInitializeCallbackRecord(&BugRecord);
+    BugOn = KeRegisterBugCheckCallback(&BugRecord, BugCheck, BugScratch, sizeof(BugScratch), (PUCHAR)"maliwddm");
+    MwLog(A, L"BugUart", BugOn ? (BugData != NULL ? 2 : 1) : 0);
+}
+
+/* StartDevice: any of dxgkrnl's callbacks says where it is. */
+void MwBugDxgkrnl(PVOID Callback)
+{
+    if (BugOn)
+        BaseDxgkrnl = ImageOf(Callback);
+}
+
+/* DriverUnload. */
+void MwBugExit(void)
+{
+    if (BugOn)
+        (void)KeDeregisterBugCheckCallback(&BugRecord);
+    BugOn = FALSE;
+    if (BugUart != NULL) {
+        MmUnmapIoSpace((PVOID)BugUart, 0x100);
+        BugUart = NULL;
     }
 }
 
@@ -727,10 +906,15 @@ static VOID WatchdogThread(PVOID Context)
 
     period.QuadPart = -10000LL * MW_WD_PERIOD_MS;
     UartPuts("mw: watchdog up\n");
-    while (KeWaitForSingleObject(&w->Stop, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT)
+    MwAt(MW_ST_WATCHDOG, MW_AT_WAIT);
+    while (KeWaitForSingleObject(&w->Stop, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT) {
+        MwAt(MW_ST_WATCHDOG, MW_AT_RUN);
         WatchdogTick(w, ++seconds);
+        MwAt(MW_ST_WATCHDOG, MW_AT_WAIT);
+    }
     WatchdogTick(w, ++seconds);     /* a last snapshot at StopDevice/RemoveDevice */
     UartPuts("mw: watchdog stopped\n");
+    MwAt(MW_ST_WATCHDOG, MW_AT_ENDED);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

@@ -86,12 +86,17 @@ typedef struct _MW_CSF_HOOKS {
  * would never stop. */
 NTSTATUS MwCsfCreate(volatile ULONG *Regs, SIZE_T RegsLength, const MW_CSF_HOOKS *Hooks, MW_CSF **Out);
 /* The firmware file, the bring-up (MCU boot, the group) and the worker. On
- * failure the GPU's interrupts are masked and nothing runs; MwCsfStop still
- * frees the object. */
+ * failure the GPU's interrupts are masked and nothing runs; MwCsfHalt and
+ * MwCsfFree still end the object. */
 NTSTATUS MwCsfBoot(MW_CSF *C);
 /* Mask and clear the GPU's interrupts: before the ISR stops claiming them. */
 void MwCsfQuiesce(MW_CSF *C);
-void MwCsfStop(MW_CSF *C);
+/* The worker and the trace writer end and the MCU stops. The object stays:
+ * whoever is in one of the calls below, or waits for its lock, finds
+ * nothing to do. */
+void MwCsfHalt(MW_CSF *C);
+/* The memory: once nobody can be in here any more (adapter.c CsfDetach). */
+void MwCsfFree(MW_CSF *C);
 
 ULONG MwCsfGpuId(const MW_CSF *C);
 ULONG64 MwCsfShaderPresent(const MW_CSF *C);

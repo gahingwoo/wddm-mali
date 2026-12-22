@@ -339,9 +339,12 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     ExAcquireFastMutex(&A->MmuLock);
     MwScanUnmap(A, Alloc);
     if (Alloc->Mapped && A->GpuUp) {
-        if (A->Csf != NULL)
-            MwCsfUnmap(A->Csf, Alloc->GpuVa);
-        else
+        if (MwSocHas(A, MK_SOC_CAP_CSF)) {
+            MW_CSF *c = MwCsfGet(A);    /* NULL: the GPU has stopped */
+            if (c != NULL)
+                MwCsfUnmap(c, Alloc->GpuVa);
+            MwCsfPut(A, c);
+        } else
             MkMmuUnmapPages(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
     }
     if (Alloc->GpuVa != 0 && A->GpuUp)
@@ -631,9 +634,12 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         /* A CSF Mali: into the one VM of csf_wddm.c, executable (whether
          * a buffer holds shaders is known only to Mesa's VM_BIND, which
          * does not reach the KMD here; docs/G610-M4.md). */
-        if (a->Csf != NULL)
-            st = MwCsfMap(a->Csf, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_GPU_UNCACHED) != 0);
-        else
+        if (MwSocHas(a, MK_SOC_CAP_CSF)) {
+            MW_CSF *c = MwCsfGet(a);    /* NULL: the GPU has stopped, nothing to map for */
+            if (c != NULL)
+                st = MwCsfMap(c, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_GPU_UNCACHED) != 0);
+            MwCsfPut(a, c);
+        } else
             st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
         alloc->Mapped = NT_SUCCESS(st);
         MemResident(a, alloc, alloc->Mapped);
@@ -670,9 +676,12 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         ExAcquireFastMutex(&a->MmuLock);
         MwScanUnmap(a, alloc);
         if (alloc->Mapped) {
-            if (a->Csf != NULL)
-                MwCsfUnmap(a->Csf, alloc->GpuVa);
-            else
+            if (MwSocHas(a, MK_SOC_CAP_CSF)) {
+                MW_CSF *c = MwCsfGet(a);
+                if (c != NULL)
+                    MwCsfUnmap(c, alloc->GpuVa);
+                MwCsfPut(a, c);
+            } else
                 MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
         }
         alloc->Mapped = FALSE;

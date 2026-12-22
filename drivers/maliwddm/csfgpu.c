@@ -27,6 +27,7 @@
 #include "maliwddm_abi.h"
 #include "csfgpu.h"
 #include "hitch.h"
+#include "stage.h"
 
 #define CSF_TAG         'fcwM'
 #define FW_MAX          (4u * 1024 * 1024)
@@ -150,7 +151,7 @@ static MW_CSF *C(void *Ctx)
  *
  * Values queue here (the newest value of a name replaces the one waiting)
  * and the writer writes them; before it runs (MwCsfBoot) and after it
- * stops (MwCsfStop) they are written at once.
+ * stops (MwCsfHalt) they are written at once.
  */
 static BOOLEAN SameName(PCWSTR A, PCWSTR B)
 {
@@ -727,6 +728,7 @@ static void Work(MW_CSF *c)
         limit = c->PreemptAt;
     KeReleaseSpinLock(&c->InLock, irql);
 
+    MwAt(MW_ST_WORKER, MW_AT_SUBMIT);
     OsLock(c);
     c->RoundWaitUs = c->LockWaitUs;
     while (TakeIn(c, in, limit)) {
@@ -760,6 +762,7 @@ static void Work(MW_CSF *c)
         }
         MwHx(MW_HX_START, 0, in->Node ? in->Fence | MW_HX_DESKTOP_FENCE : in->Fence, n);
     }
+    MwAt(MW_ST_WORKER, MW_AT_POLL);
     before = csf_wddm_busy(&c->W);
     for (k = 0; k < CSF_WDDM_NODES; k++)
         before_node[k] = csf_wddm_busy_node(&c->W, k);
@@ -773,6 +776,7 @@ static void Work(MW_CSF *c)
     if (c->Hooks.Recover && (c->W.state & CSF_WDDM_HUNG)) {
         u32 f = 0;
 
+        MwAt(MW_ST_WORKER, MW_AT_RECOVER);
         if (csf_wddm_recover(&c->W, &f)) {
             fence = f;
             done = 1;
@@ -781,6 +785,7 @@ static void Work(MW_CSF *c)
         recovered = TRUE;
     }
     if (preempt) {
+        MwAt(MW_ST_WORKER, MW_AT_PREEMPT);
         int r = csf_wddm_preempt(&c->W);   /* counts what it handed back */
 
         if (r == -MK_EBUSY && ++c->PreemptRetries < PREEMPT_RETRIES) {
@@ -823,6 +828,7 @@ static void Work(MW_CSF *c)
      * and done before it is let go). Busy, and so the busy time, counts
      * the DMA buffers of every lane; buffers a preemption handed back
      * count again once they are submitted again. */
+    MwAt(MW_ST_WORKER, MW_AT_CLOCK);
     if (c->Hooks.Tick != NULL)
         c->Hooks.Tick(c->Hooks.Owner, MwCsfBusyTime(c));
     /* Said under the lock too: a reset takes it before it reads the last
@@ -832,6 +838,7 @@ static void Work(MW_CSF *c)
     (void)done;
     (void)fence;
     /* Each node's newest done fence (a node's own order). */
+    MwAt(MW_ST_WORKER, MW_AT_NOTIFY);
     for (k = 0; k < CSF_WDDM_NODES; k++)
         if (mask & (1u << k)) {
             c->Completions++;
@@ -938,6 +945,7 @@ static VOID Worker(PVOID Ctx)
         /* 1 ms while work is in flight (a lost interrupt costs that much),
          * 20 ms when idle: the core's timeouts and the MMU's faults. */
         to.QuadPart = -10LL * 1000 * (c->Busy != 0 ? 1 : 20);
+        MwAt(MW_ST_WORKER, MW_AT_WAIT);
         (void)KeWaitForSingleObject(&c->WorkEvent, Executive, KernelMode, FALSE, &to);
         if (c->StopWorker)
             break;
@@ -969,6 +977,7 @@ static VOID Worker(PVOID Ctx)
             }
         }
     }
+    MwAt(MW_ST_WORKER, MW_AT_ENDED);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -981,6 +990,7 @@ static VOID Tracer(PVOID Ctx)
     for (;;) {
         LARGE_INTEGER to;
         BOOLEAN stop = c->StopTracer != 0;
+        MwAt(MW_ST_TRACER, MW_AT_RUN);
         LONG batch = c->Hooks.LogBegin != NULL ? c->Hooks.LogBegin() : -1;
 
         for (;;) {
@@ -1010,9 +1020,11 @@ static VOID Tracer(PVOID Ctx)
             c->Hooks.LogEnd(c->Hooks.Owner, batch);
         if (stop)
             break;
+        MwAt(MW_ST_TRACER, MW_AT_WAIT);
         to.QuadPart = -10LL * 1000 * 1000;      /* 1 s */
         (void)KeWaitForSingleObject(&c->TraceEvent, Executive, KernelMode, FALSE, &to);
     }
+    MwAt(MW_ST_TRACER, MW_AT_ENDED);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1256,7 +1268,7 @@ void MwCsfQuiesce(MW_CSF *c)
     Wr(c, MMU_INT_CLEAR, 0xffffffffu);
 }
 
-void MwCsfStop(MW_CSF *c)
+void MwCsfHalt(MW_CSF *c)
 {
     if (c == NULL)
         return;
@@ -1276,7 +1288,12 @@ void MwCsfStop(MW_CSF *c)
     }
     MwCsfQuiesce(c);
     Log(c, L"CsfUp", 0);
-    Free(c);
+}
+
+void MwCsfFree(MW_CSF *c)
+{
+    if (c != NULL)
+        Free(c);
 }
 
 ULONG MwCsfGpuId(const MW_CSF *c)

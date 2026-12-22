@@ -117,6 +117,8 @@ typedef struct {
 #define MW2_STAGE_ARMED         1u  /* DriverEntry armed it */
 #define MW2_STAGE_STARTED       2u  /* the adapter started (the watchdog's first second) */
 #define MW2_STAGE_PRESENTED     3u  /* DWM presented: MW2_STAGE_PRESENTS flips or presents */
+#define MW2_STAGE_STOPPED       14u /* StopDevice before the confirm, the adapter in use: disabled, or
+                                     * a new driver; not a failed boot */
 #define MW2_STAGE_TDR_STORM     15u /* MW2_TDR_STORM TDRs before the confirm */
 #define MW2_STAGE_PRESENTS      10u
 #define MW2_TDR_STORM           3u
@@ -147,9 +149,23 @@ static __inline unsigned Mw2ClassOf(unsigned Stage)
 {
     if (Stage == MW2_STAGE_TDR_STORM)
         return MW2_CLASS_TDR_STORM;
+    if (Stage == MW2_STAGE_STOPPED)
+        return MW2_CLASS_NONE;
     if (Stage >= MW2_STAGE_PRESENTED)
         return MW2_CLASS_UNCONFIRMED;
     return MW2_CLASS_NO_PRESENT;
+}
+
+/* StopDevice, of a 2.x load that has not confirmed: MW2_STAGE_STOPPED to
+ * record, or 0. A start dxgkrnl refuses is stopped the same way, before
+ * anything has rendered: that stays a failure, as do a TDR storm and a stop
+ * with a DDI stuck. Without this, three disable and enable rounds of less
+ * than MW2_CONFIRM_SECONDS each sent the driver to 1.3 (4M, 2026-12-22). */
+static __inline unsigned Mw2StageStopped(unsigned Recorded, unsigned Renders, unsigned Stuck)
+{
+    if (Recorded == MW2_STAGE_TDR_STORM || Renders == 0 || Stuck)
+        return 0;
+    return MW2_STAGE_STOPPED;
 }
 
 static __inline unsigned Mw2Wanted(unsigned Want, unsigned Default)
@@ -206,7 +222,7 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
         }
         if (Out->Class == MW2_CLASS_UNCONFIRMED) {
             Out->SoftMisses = In->SoftMisses + 1;
-        } else {
+        } else if (Out->Class != MW2_CLASS_NONE) {
             Out->HardMisses = In->HardMisses + 1;
         }
         if (Out->HardMisses >= MW2_HARD_LIMIT || Out->HardMisses + Out->SoftMisses >= MW2_MISS_LIMIT) {
@@ -268,7 +284,7 @@ static __inline unsigned Mw2Confirm(unsigned Renders, unsigned Presents, unsigne
 /* The stage to record now for an armed boot (0: nothing new). */
 static __inline unsigned Mw2StageNow(unsigned Recorded, unsigned Presents, unsigned Tdrs)
 {
-    if (Recorded == MW2_STAGE_TDR_STORM)
+    if (Recorded == MW2_STAGE_TDR_STORM || Recorded == MW2_STAGE_STOPPED)
         return 0;
     if (Tdrs >= MW2_TDR_STORM)
         return MW2_STAGE_TDR_STORM;

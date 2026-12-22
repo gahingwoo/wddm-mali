@@ -36,6 +36,7 @@ static VOID PortCallback(PVOID Context, PVOID Code, PVOID Arg)
     LARGE_INTEGER t;
     ULONG_PTR c = (ULONG_PTR)Code;
 
+    MwAt(MW_ST_USBC, MW_AT_RUN);
     /* Counted here, written by the poll thread (Usbc_Cb1..4). */
     InterlockedIncrement(&D->PortCb[c >= 1 && c <= 4 ? c : 0]);
     if (Code == RK_USBC_PORT_STATE_CHANGED) {
@@ -61,6 +62,7 @@ static VOID PortCallback(PVOID Context, PVOID Code, PVOID Arg)
         InterlockedExchange(&D->PhyHeld, 0);
         TakeState(D, (const RK_USBC_PORT_STATE *)Arg);
     }
+    MwAt(MW_ST_USBC, MW_AT_OUT);
 }
 
 void MwUsbcPortOpen(MW_ADAPTER *A)

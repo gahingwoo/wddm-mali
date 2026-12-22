@@ -17,6 +17,7 @@
 #include "maliwddm_abi.h"
 #include "csfgpu.h"
 #include "hitch.h"
+#include "stage.h"
 #include "rotate.h"
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
@@ -720,6 +721,8 @@ struct _MW_ADAPTER {
      * behind csfgpu.h runs the GPU, not Gpu above (whose VA allocator alone
      * is used). NULL on a job-manager Mali, and while the GPU is off. */
     MW_CSF *Csf;
+    EX_RUNDOWN_REF CsfRun;      /* who is using Csf (MwCsfGet) */
+    BOOLEAN CsfRanDown;
     /* G610Csg (docs/G610-M4.md, StartDevice): 0 one CSG for everyone, 1 a
      * second at a higher priority for dwm's contexts, 2 that and
      * preemption by CSG suspend. */
@@ -1098,6 +1101,28 @@ struct _MW_ADAPTER {
 static __inline BOOLEAN MwSocHas(const MW_ADAPTER *A, ULONG Cap)
 {
     return MkSocHas(A->Gpu.Soc, Cap);
+}
+
+/* The CSF backend, for a call below DISPATCH_LEVEL or at it: it is not
+ * freed before MwCsfPut. NULL: none, or it is going (nothing to put). At
+ * the device's interrupt level A->Csf itself, which CsfDetach clears before
+ * it synchronizes with that level. */
+static __inline MW_CSF *MwCsfGet(MW_ADAPTER *A)
+{
+    MW_CSF *c;
+
+    if (!ExAcquireRundownProtection(&A->CsfRun))
+        return NULL;
+    c = A->Csf;
+    if (c == NULL)
+        ExReleaseRundownProtection(&A->CsfRun);
+    return c;
+}
+
+static __inline void MwCsfPut(MW_ADAPTER *A, MW_CSF *C)
+{
+    if (C != NULL)
+        ExReleaseRundownProtection(&A->CsfRun);
 }
 
 /* The picture's size in the framebuffer: the firmware's, unless the window

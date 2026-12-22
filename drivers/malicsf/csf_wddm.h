@@ -154,6 +154,7 @@ struct csf_wddm {
     usize fw_size;
     struct csf_file f;
     int file_open;
+    int ended;                  /* csf_wddm_fini ran: nothing starts again until csf_wddm_init */
     u32 vm_id, group;           /* group: the normal lane's */
     u32 high_group;             /* the high lane's, 0 with one lane */
     u32 lanes;                  /* 1 or 2: csf_wddm_set_lanes */
