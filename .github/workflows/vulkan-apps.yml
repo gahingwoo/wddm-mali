@@ -149,7 +149,7 @@ jobs:
             $peak = 0; $end = (Get-Date).AddSeconds($sec); $code = 'timeout'
             while ((Get-Date) -lt $end) {
               if ($p.WaitForExit(20)) { $code = $p.ExitCode; break }
-              $p.Refresh(); $peak = [Math]::Max($peak, $p.PrivateMemorySize64)
+              try { $p.Refresh(); $peak = [Math]::Max($peak, $p.PrivateMemorySize64) } catch { }   # just gone
             }
             if ($code -eq 'timeout') { $p.Kill() }
             $line = "== ${tag}: exit $code, peak $([int]($peak / 1MB)) MiB private"
