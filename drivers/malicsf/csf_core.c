@@ -518,7 +518,7 @@ s32 csf_vm_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         return -MK_EINVAL;
     for (i = 0; i < CSF_FILE_VMS && f->vms[i]; i++)
         ;
-    if (i == (f->kernel ? CSF_FILE_VMS : CSF_FILE_VMS_USER))
+    if (i >= (u32)(f->kernel ? CSF_FILE_VMS : CSF_FILE_VMS_USER))
         return -MK_ENOSPC;
     user = a->user_va_range ? a->user_va_range : (full > (1ull << 32) ? full / 2 : full - (256ull << 20));
     if (user > full - (256ull << 20)) {
