@@ -471,8 +471,15 @@ Display events 4101.
 1. Without `G610Vulkan`: `vkprobe.exe` prints 0 physical devices, and the
    desktop is as before.
 2. `vkprobe.exe`: "Mali-G610", apiVersion 1.4, one queue family of two
-   queues. "fill+copy", "clear 256x256" and "compute, 32 chained submits"
-   say ok, and the last line is `result: sync ok, gpu ok`.
+   queues. "fill+copy", "compute, 32 chained submits" and the lines
+   "clear 256x256", "clear, linear" and "clear + square" say ok, and the
+   last line is `result: sync ok, gpu ok`. "clear, no dependency" may say
+   WRONG: its copy does not wait for the pass, and on the G610 it runs on
+   another queue. Of the others, wrong only in the "same command buffer" is
+   a lost wait between queues; wrong "after the fence" too means the
+   fragment job wrote nothing (only the square wrong: the vertex/tiler
+   queue or the heap). Then look for `CsfCsFault`, `CsfCsFatal` and
+   `CsfMmuFaultStatus` in the trace key.
 3. `vkprobe.exe --window 10`: colours cycle for ten seconds.
 4. `vulkaninfo --summary` through the loader: GPU0 is the Mali-G610 with
    driver panvk. A full `vulkaninfo` ends without an error.
