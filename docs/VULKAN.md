@@ -1,7 +1,7 @@
 # Vulkan under Windows: panvk on maliwddm
 
 Sections 1 to 10 are about the Mali-G52. The Mali-G610 of the RK3588 is
-section 11: work in progress, off by default, not board-tested.
+section 11: work in progress, off by default.
 
 Study and plan, 2026-11-25; merged to `main` 2026-11-26 after a board run
 (section 10). Sources are Mesa 26.2.0 (the tag the rest of the UMD is built
@@ -377,7 +377,7 @@ The loader finds the ICD through `VulkanDriverName` with no
 
 ## 11. The Mali-G610 (RK3588)
 
-Work in progress. Off by default and not board-tested.
+Work in progress and off by default. The first board results are below.
 
 To try it:
 
@@ -449,6 +449,18 @@ With the other settings of the G610:
   sees. Compute programs must split their work.
 - dxgkrnl reports fences in order, so the desktop waits for a long Vulkan
   job, also with `G610Csg` 1.
+
+### Board results, 2026-12-22
+
+TaishanPi 4M, Windows 11, `G610Vulkan` 1:
+
+| Check | Result |
+|---|---|
+| `vkprobe.exe`, directly and through the system's Vulkan loader | every judged line ok: fences, fill+copy, clear tiled and linear, square, 32 chained compute submits |
+| `vkprobe.exe --window` | about 365 frames a second, no faults |
+
+An older `vkprobe` said "clear 256x256: WRONG" here. That was the tool: it
+copied the image without waiting for the render pass.
 
 ### Tests without a board
 

@@ -17,6 +17,9 @@ on:
       panvk_run:
         description: 'Mesa run whose panvk the programs start on (emulated G610)'
         default: '50957256628'
+      panvk_before:
+        description: 'Mesa run of an older panvk to compare compile times with (may be empty)'
+        default: ''
   # GitHub knows a workflow that is not on the default branch only after a
   # push has started it once. The job itself is skipped for a push.
   push:
@@ -225,6 +228,28 @@ jobs:
           Run 'fake-ops' 'test-backend-ops.exe' 600 test -b Vulkan0 -o 'ADD,MUL' -p 'type=f32,ne=\[10,5,4,3\]'
           Run 'fake-ops-mm' 'test-backend-ops.exe' 600 test -b Vulkan0 -o MUL_MAT -p 'type_a=(q4_0|q8_0),type_b=f32,m=16,n=1,k=256'
           exit 0
+
+      - name: The same pipelines one by one
+        # vkprobe compiles what llama.cpp gave the driver for a batch of 8, the
+        # slowest set there was: upstream's 45582c89 is what keeps it short.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g610'
+          if ('${{ inputs.panvk_before }}') {
+            gh run download '${{ inputs.panvk_before }}' -R $env:GITHUB_REPOSITORY -n mesa-vulkan-panvk-arm64 -D before
+            if ($LASTEXITCODE) { throw 'no artifact of the older panvk' }
+            Write-Host "== before (${{ inputs.panvk_before }})"
+            & panvk\vkprobe.exe before\malivk_arm64.dll --pipeline logs\pipelines-ub8\*.vkpl 2>$null | Select-String '^pipeline' | Tee-Object logs\pipelines-before.txt | Out-Host
+          }
+          Write-Host "== now (${{ inputs.panvk_run }})"
+          & panvk\vkprobe.exe panvk\malivk_arm64.dll --pipeline logs\pipelines-ub8\*.vkpl 2>$null | Select-String '^pipeline' | Tee-Object logs\pipelines-now.txt | Out-Host
+          if ($LASTEXITCODE) { throw 'a pipeline did not compile' }
+          $slow = @(Get-Content logs\pipelines-now.txt | Where-Object { $_ -match ', (\d+) ms' -and [int]$Matches[1] -gt 15000 })
+          if ($slow.Count) { throw "over 15 s: $($slow -join '; ')" }
 
       - uses: actions/upload-artifact@v4
         if: always()

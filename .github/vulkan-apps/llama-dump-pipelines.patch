@@ -1,6 +1,6 @@
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -862,12 +862,36 @@
+@@ -862,12 +862,41 @@
      }
  #endif
  
@@ -9,7 +9,12 @@
 +    const char * dump_dir = getenv("GGML_VK_DUMP_DIR");
 +    const auto dump_start = std::chrono::steady_clock::now();
 +    if (dump_dir) {
-+        std::string file = std::string(dump_dir) + "/" + pipeline->name + ".vkpl";
++        // One name can stand for several sets of constants.
++        std::string file = std::string(dump_dir) + "/" + pipeline->name;
++        for (uint32_t c : specialization_constants) {
++            file += "-" + std::to_string(c);
++        }
++        file += ".vkpl";
 +        if (FILE * f = fopen(file.c_str(), "wb")) {
 +            const uint32_t head[8] = { 0x4c504b56u, 1, (uint32_t)specialization_constants.size(), required_subgroup_size,
 +                                       (uint32_t)pipeline_shader_stage_create_flags, MAX_PARAMETER_COUNT, pipeline->push_constant_size,
