@@ -2128,7 +2128,8 @@ jobs:
           $k64 = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
           $k32 = 'HKLM:\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers'
           foreach ($e in @($k64, 'malivk.json'), @($k64, 'malivk_x64.json'), @($k32, 'malivk_x86.json')) {
-            New-Item -Force -Path $e[0] -ErrorAction SilentlyContinue | Out-Null
+            # Not again for one that is there: that would empty it.
+            if (-not (Test-Path $e[0])) { New-Item -Force -Path $e[0] | Out-Null }
             New-ItemProperty -Force -Path $e[0] -Name "$store\$($e[1])" -Value 0 -PropertyType DWord | Out-Null
           }
           $env:MALIKM_FAKE = '1'
@@ -2145,6 +2146,9 @@ jobs:
             Get-Content "$n.err" | Select-String 'malivk|ERROR|WARNING' | Select-Object -First 20 | Out-Host
             if ($p.ExitCode) { $bad += "$n exit $($p.ExitCode)" }
             if (-not (Select-String -Path "$n.out" -Pattern '^1 physical device' -Quiet)) { $bad += "$n does not see one device" }
+            # The 64-bit ones have to have met the other's DLL and gone on.
+            $other = @{ arm64 = 'x64'; x64 = 'arm64' }[$n]
+            if ($other -and -not (Select-String -Path "$n.err" -Pattern "malivk_$other\.dll was wrong bit-type" -Quiet)) { $bad += "$n was not offered malivk_$other.dll" }
           }
           if ($bad.Count) { throw ($bad -join '; ') }
       - uses: actions/upload-artifact@v4
