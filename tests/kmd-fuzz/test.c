@@ -130,7 +130,9 @@ static void close_file(void)
 static void test_query_overlap(void)
 {
     struct { struct csf_syncobj_timeline_array a; u32 room[8]; } m;
+    struct { struct csf_dev_query a; u32 room[4]; } q;
     struct csf_syncobj_create so = { 0, CSF_SYNCOBJ_CREATE_SIGNALED };
+    u32 i;
 
     puts("== SYNCOBJ_QUERY whose answers lie over its handles");
     open_file();
@@ -144,6 +146,28 @@ static void test_query_overlap(void)
     m.a.count_handles = 2;
     m.room[0] = m.room[1] = so.handle;
     CHECK(call(MALIKM_NR_SYNCOBJ_QUERY, &m, sizeof(m)) == 0);
+
+    puts("== ... over its own count, and DEV_QUERY's answer over its own size and place");
+    memset(&m, 0, sizeof(m));
+    m.a.handles = sizeof(m.a);
+    m.a.points = offsetof(__typeof__(m), room) + 16;
+    m.a.count_handles = 1;
+    for (i = 0; i < 8; i++)
+        m.room[i] = so.handle;
+    m.room[4] = 4096;
+    m.room[5] = 0;
+    CHECK(call(MALIKM_NR_SYNCOBJ_TIMELINE_SIGNAL, &m, sizeof(m)) == 0);
+    m.a.points = offsetof(struct csf_syncobj_timeline_array, count_handles);
+    for (i = 0; i < 8; i++)
+        m.room[i] = so.handle;
+    CHECK(call(MALIKM_NR_SYNCOBJ_QUERY, &m, sizeof(m)) == 0);
+    CHECK(m.a.count_handles == 4096);
+    memset(&q, 0, sizeof(q));
+    q.a.type = CSF_QUERY_MMU_INFO;
+    q.a.size = 24;
+    q.a.pointer = offsetof(struct csf_dev_query, size);
+    CHECK(call(MALIKM_NR_PANTHOR_DEV_QUERY, &q, sizeof(q)) == 0);
+    CHECK(q.a.size == 4096);
     close_file();
 }
 
