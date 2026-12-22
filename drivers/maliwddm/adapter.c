@@ -1050,6 +1050,9 @@ static BOOLEAN SyncThermDrop(PVOID Context)
 #define MW_G52DV_OFF_NO_STEPS   4u
 #define MW_G52DV_OFF_START_SEL  5u
 
+static KSYNCHRONIZE_ROUTINE SyncG52Request;
+static KDEFERRED_ROUTINE G52DvfsDpc;
+
 static BOOLEAN SyncG52Request(PVOID Context)
 {
     MW_CLK_REQ *r = (MW_CLK_REQ *)Context;

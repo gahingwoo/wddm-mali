@@ -19,6 +19,7 @@ codeql	cpp/offset-use-before-range-check	1	drivers/maliwddm/probe.c	noise	a term
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/malidod/malidod.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	PMD_DEVICE dev = (PMD_DEVICE)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MD_DEVICE), MD_TAG);
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_CONTEXT *ctx = (MW_CONTEXT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), MW_TAG);
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_DEVICE *dev = (MW_DEVICE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*dev), MW_TAG);
+codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	ExAllocatePool2 zeroes; three pointers and a size have no padding, and the block never leaves the driver	mine = (MW_ALLOC_KVA *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*mine), MW_TAG);
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/vdecexport.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	n = (MW_VDEC_EXPORT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*n), MW_TAG);
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/wddm2x.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_PROCESS *p = (MW_PROCESS *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), MW_TAG);
 prefast	C26110	1	drivers/maliwddm/csfgpu.c	annotation	unlock helper: its caller holds the lock	ExReleaseResourceLite(&c->Lock);
@@ -81,7 +82,6 @@ prefast	C28156	1	drivers/maliwddm/wddm2x.c	noise	MwSubmitCommand works at any IR
 prefast	C28182	1	drivers/maliwddm/memory.c	noise	Mw2SegmentPass answers only when the pointer is there	d->BaseAddress.QuadPart = MK_VA_START;
 prefast	C6011	1	drivers/g610probe/g610_m2.c	noise	g610probe always sets d->p; the check is only a guard	MSG(d, "m2: M1 did not finish; not starting M2");
 prefast	C6011	1	drivers/malicsf/csf_core.c	noise	at least one chunk was made: the count is checked above	a->first_heap_chunk_gpu_va = h->chunks->va;
-prefast	C6011	1	drivers/maliwddm/command.c	noise	AllocationVa returned NULL already without a destination	dstW = (LONG)Op->Dst->Width;
 prefast	C6011	1	drivers/maliwddm/version.c	noise	only a known level gets the result ACTIVE	MwWddmVersion = level->Caps;
 prefast	C6262	1	drivers/g610probe/g610probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	static NTSTATUS LoadFirmware(PDEVICE_CONTEXT c)
 prefast	C6262	1	drivers/g610probe/g610probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	static void FindDriverDir(PUNICODE_STRING RegistryPath)

@@ -310,7 +310,8 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
                 return STATUS_INVALID_PARAMETER;
         if (group != 0) {
             MW_CSF *csf = MwCsfGet(ctx->Device->Adapter);
-            MwCsfGroupRendered(csf, ctx->Device, group, count / 2);
+            if (csf != NULL)
+                MwCsfGroupRendered(csf, ctx->Device, group, count / 2);
             MwCsfPut(ctx->Device->Adapter, csf);
         }
     } else {
@@ -951,8 +952,8 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         dstH = (LONG)lh;
         dstPitch = (LONG)A->Fb.Pitch;
     } else {
-        dst = AllocationVa(Op->Dst, DstMdl);
-        if (dst == NULL ||
+        dst = Op->Dst != NULL ? AllocationVa(Op->Dst, DstMdl) : NULL;
+        if (Op->Dst == NULL || dst == NULL ||
             !MwPixelsFit(Op->Dst->Width, Op->Dst->Height, Op->Dst->Pitch, MwAllocKvaBytes(Op->Dst))) {
             A->PresentSkips++;
             return;
