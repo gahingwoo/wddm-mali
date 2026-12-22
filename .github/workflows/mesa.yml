@@ -959,6 +959,13 @@ jobs:
           $r['g52'] = Run-Cs 'g52' 'cstest.exe' "`"$dll`" nocheck"
           $env:MALIKM_FAKE_GPU = 'g610'
           $r['g610'] = Run-Cs 'g610' 'cstest.exe' "`"$dll`" nocheck"
+          # 0125: nothing runs the shaders here, so read what the compiler
+          # was given: the pixel's integer position and the 0.5 to its centre.
+          $env:BIFROST_MESA_DEBUG = 'shaders'
+          $r['pos610'] = Run-Cs 'pos610' 'cstest.exe' "`"$dll`" nocheck only=pixel"
+          $env:MALIKM_FAKE_GPU = 'g52'
+          $r['pos52'] = Run-Cs 'pos52' 'cstest.exe' "`"$dll`" nocheck only=pixel"
+          Remove-Item Env:BIFROST_MESA_DEBUG
           Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
           Remove-Item -Recurse -Force C:\mali\log
 
@@ -976,6 +983,11 @@ jobs:
           foreach ($k in 'g52', 'g610') {
             $e = (Get-Content "cs-$k.err", "cs-$k.txt" -ErrorAction SilentlyContinue) -join "`n"
             if ($e -notmatch 'malikm-fake: submit') { throw "cstest ${k}: nothing was submitted" }
+          }
+          foreach ($k in 'pos52', 'pos610') {
+            $e = (Get-Content "cs-$k.err", "cs-$k.txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($e -notmatch 'load_pixel_coord') { throw "cstest ${k}: no pixel shader in the compiler's dump" }
+            if ($e -notmatch '(?s)load_pixel_coord.{0,2000}0x3f000000|0x3f000000.{0,2000}load_pixel_coord') { throw "cstest ${k}: SV_Position without its 0.5" }
           }
 
       - uses: actions/upload-artifact@v4

@@ -714,6 +714,32 @@ RenderAndCompute(Dev &v)
    return r;
 }
 
+/* The pixel's centre, (0.5, 0.5) in the first one, exactly. */
+static Words
+PixelPosition(Dev &v)
+{
+   Words r;
+   Tex2 rt = Tex(v, 8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 1, 1, D3D11_BIND_RENDER_TARGET);
+   ID3D11RenderTargetView *rtv = NULL;
+   ID3D11VertexShader *vs = NULL;
+   ID3D11PixelShader *ps = NULL;
+   ID3DBlob *vb = Compile("float4 main(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1); }\n", "vs_5_0");
+   ID3DBlob *pb = Compile("float4 main(float4 p : SV_Position) : SV_Target { return float4(p.xy, 3, 7); }\n", "ps_5_0");
+   if (!rt.t || !vb || !pb || !ok(v.d->CreateRenderTargetView(rt.t, NULL, &rtv), "CreateRenderTargetView") ||
+       !ok(v.d->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), NULL, &vs), "CreateVertexShader") ||
+       !ok(v.d->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), NULL, &ps), "CreatePixelShader"))
+      return r;
+   D3D11_VIEWPORT vp = { 0, 0, 8, 8, 0, 1 };
+   v.c->RSSetViewports(1, &vp);
+   v.c->OMSetRenderTargets(1, &rtv, NULL);
+   v.c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   v.c->VSSetShader(vs, NULL, 0);
+   v.c->PSSetShader(ps, NULL, 0);
+   v.c->Draw(3, 0);
+   v.c->ClearState();
+   return Read(v, rt);
+}
+
 static Words
 Groups256(Dev &v)
 {
@@ -741,6 +767,7 @@ static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
    { "clears", Clears },
    { "unbound views", Unbound },
    { "render, compute, render", RenderAndCompute },
+   { "pixel position", PixelPosition },
    { "256 threads a group", Groups256 },
 };
 

@@ -1,0 +1,81 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] tgsi-to-nir: the fragment position at pixel centres
+
+SV_Position in a pixel shader was the pixel's integer corner on every
+Bifrost and Valhall GPU: (0, 0) in the first pixel, where Direct3D has
+(0.5, 0.5).
+
+The hardware gives the pixel as an integer, and Panfrost says so with
+fs_coord_pixel_center_integer and without fs_coord_pixel_center_half_integer:
+whoever makes the shader has to add the 0.5. The GL state tracker does, in
+nir_lower_wpos_ytransform. tgsi_to_nir only recorded the shader's
+TGSI_PROPERTY_FS_COORD_PIXEL_CENTER, which nothing after it looks at.
+
+Add the 0.5 when the shader wants half integers, the TGSI default, and the
+driver has integers only. softpipe and llvmpipe have half integers and are
+unchanged.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index b46142f..b049227 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -103,6 +103,7 @@ struct ttn_compile {
+ 
+    bool cap_face_is_sysval;
+    bool cap_position_is_sysval;
++   bool cap_position_is_integer;
+    bool cap_point_is_sysval;
+    bool cap_samplers_as_deref;
+    bool cap_integers;
+@@ -567,6 +568,21 @@ ttn_emulate_tgsi_front_face(struct ttn_compile *c)
+    return nir_vec(&c->build, tgsi_frontface, 4);
+ }
+ 
++/* The driver's fragment position with its pixel centres where the shader asked
++ * for them (TGSI_PROPERTY_FS_COORD_PIXEL_CENTER, half integers by default).
++ * A driver that has only integer ones expects the 0.5 from whoever makes the
++ * shader: nir_lower_wpos_ytransform adds it for GLSL. */
++static nir_def *
++ttn_frag_coord(struct ttn_compile *c, nir_def *pos)
++{
++   nir_builder *b = &c->build;
++
++   if (!c->cap_position_is_integer || b->shader->info.fs.pixel_center_integer)
++      return pos;
++
++   return nir_fadd(b, pos, nir_imm_vec4(b, 0.5f, 0.5f, 0.0f, 0.0f));
++}
++
+ static nir_src
+ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+                            struct tgsi_ind_register *indirect,
+@@ -665,7 +681,7 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+          break;
+       case TGSI_SEMANTIC_POSITION:
+          assert(c->cap_position_is_sysval);
+-         load = nir_build_frag_coord(b, 4);
++         load = ttn_frag_coord(c, nir_build_frag_coord(b, 4));
+          break;
+       case TGSI_SEMANTIC_PCOORD:
+          assert(c->cap_point_is_sysval);
+@@ -715,7 +731,8 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+           * variable is fine; only its absence is an error. The d3d10umd
+           * frontend always declares the position as an input. */
+          assert(c->input_var_position);
+-         return nir_src_for_ssa(nir_load_var(&c->build, c->input_var_position));
++         return nir_src_for_ssa(
++            ttn_frag_coord(c, nir_load_var(&c->build, c->input_var_position)));
+       } else if (c->scan->processor == MESA_SHADER_FRAGMENT &&
+           c->scan->input_semantic_name[index] == TGSI_SEMANTIC_PCOORD) {
+          assert(!c->cap_point_is_sysval && c->input_var_point);
+@@ -2675,6 +2692,8 @@ ttn_read_pipe_caps(struct ttn_compile *c,
+    c->cap_samplers_as_deref = screen->caps.nir_samplers_as_deref;
+    c->cap_face_is_sysval = screen->caps.fs_face_is_integer_sysval;
+    c->cap_position_is_sysval = screen->caps.fs_position_is_sysval;
++   c->cap_position_is_integer = screen->caps.fs_coord_pixel_center_integer &&
++                                !screen->caps.fs_coord_pixel_center_half_integer;
+    c->cap_point_is_sysval = screen->caps.fs_point_is_sysval;
+    c->cap_integers = screen->shader_caps[c->scan->processor].integers;
+    c->cap_tg4_component_in_swizzle =
