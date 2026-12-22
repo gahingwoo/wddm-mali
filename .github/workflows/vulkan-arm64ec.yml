@@ -99,11 +99,11 @@ jobs:
             git -C mesa apply --whitespace=nowarn $p.FullName
             if ($LASTEXITCODE) { throw "patch failed: $($p.Name)" }
           }
-          # clang defines __x86_64__ for ARM64EC as well; Mesa took that for
-          # an x86 with SSE (the first trial: 356 files failed on it).
+          # clang defines __x86_64__ and __x86_64 for ARM64EC as well; Mesa
+          # took either for an x86 with SSE (355 files failed on it).
           $h = 'mesa\src\util\detect_arch.h'
           $t = [IO.File]::ReadAllText("$pwd\$h")
-          $n = $t.Replace('#if defined(__x86_64__) /* gcc */ || \', '#if (defined(__x86_64__) && !defined(__arm64ec__)) /* gcc */ || \')
+          $n = $t.Replace('#if defined(__x86_64__) /* gcc */ || \', '#if (defined(__x86_64__) && !defined(__arm64ec__)) /* gcc */ || \').Replace('defined(__x86_64) /* Sun cc */', '(defined(__x86_64) && !defined(__arm64ec__)) /* Sun cc */')
           if ($n -eq $t) { throw 'detect_arch.h is not as expected' }
           [IO.File]::WriteAllText("$pwd\$h", $n)
           $h = 'mesa\src\util\xxhash.h'
