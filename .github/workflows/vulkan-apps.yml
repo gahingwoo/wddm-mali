@@ -140,21 +140,33 @@ jobs:
           New-Item -ItemType Directory -Force logs | Out-Null
           New-Item -ItemType File -Force empty.txt | Out-Null
           Copy-Item sdk\bin\vulkan-1.dll out\   # after the upload: not shipped
+          @'
+          # Peak private memory: on the emulated G610 every GPU buffer is in it.
           function Run($tag, $exe, $sec) {
             $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
                    -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput empty.txt
             $null = $p.Handle
-            $code = if ($p.WaitForExit($sec * 1000)) { $p.ExitCode } else { $p.Kill(); 'timeout' }
-            Write-Host "== ${tag}: exit $code"
+            $peak = 0; $end = (Get-Date).AddSeconds($sec); $code = 'timeout'
+            while ((Get-Date) -lt $end) {
+              if ($p.WaitForExit(20)) { $code = $p.ExitCode; break }
+              $p.Refresh(); $peak = [Math]::Max($peak, $p.PrivateMemorySize64)
+            }
+            if ($code -eq 'timeout') { $p.Kill() }
+            $line = "== ${tag}: exit $code, peak $([int]($peak / 1MB)) MiB private"
+            Write-Host $line; Add-Content logs\summary.txt $line
             Get-Content "logs\$tag.out" -TotalCount 60 | Out-Host
-            Get-Content "logs\$tag.err" -Tail 40 | ForEach-Object { "stderr: $_" } | Out-Host
-            $code
+            Get-Content "logs\$tag.err" | Where-Object { $_ -notmatch 'malikm-fake: submit' } | Select-Object -Last 30 | ForEach-Object { "stderr: $_" } | Out-Host
+            $script:code = $code
           }
+          '@ | Set-Content run.ps1
+          . .\run.ps1
           $q = '"The capital of France is Paris. The capital of Germany is"'
-          $a = Run 'cpu-completion' 'llama-completion.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 48 --temp 0 --seed 1 -no-cnv -p $q
-          $b = Run 'cpu-cli' 'llama-cli.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 96 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
-          $c = Run 'cpu-bench' 'llama-bench.exe' 600 -m model.gguf -dev none -b 128 -ub 128 -p 128 -n 16 -r 1
-          if ($a -ne 0 -or $b -ne 0 -or $c -ne 0) { throw 'a CPU run failed' }
+          Run 'cpu-completion' 'llama-completion.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 48 --temp 0 --seed 1 -no-cnv -p $q
+          if ($code -ne 0) { throw 'a CPU run failed' }
+          Run 'cpu-cli' 'llama-cli.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 96 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
+          if ($code -ne 0) { throw 'a CPU run failed' }
+          Run 'cpu-bench' 'llama-bench.exe' 600 -m model.gguf -dev none -b 128 -ub 128 -p 128 -n 16 -r 1
+          if ($code -ne 0) { throw 'a CPU run failed' }
           if ((Get-Content logs\cpu-completion.out -Raw) -notmatch 'Berlin') { throw 'the CPU answer is wrong' }
 
       - name: Start on panvk, emulated G610
@@ -173,22 +185,22 @@ jobs:
           $env:PAN_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
           $env:MALIKM_FAKE = '1'
           $env:MALIKM_FAKE_GPU = 'g610'
-          function Run($tag, $exe, $sec) {
-            $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
-                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput empty.txt
-            $null = $p.Handle
-            $code = if ($p.WaitForExit($sec * 1000)) { $p.ExitCode } else { $p.Kill(); 'timeout' }
-            Write-Host "== ${tag}: exit $code"
-            Get-Content "logs\$tag.out" -TotalCount 60 | Out-Host
-            Get-Content "logs\$tag.err" | Where-Object { $_ -notmatch 'malikm-fake: (submit|bo|vm|sync)' } | Select-Object -Last 60 | ForEach-Object { "stderr: $_" } | Out-Host
-          }
+          . .\run.ps1
           Run 'fake-vulkaninfo-summary' 'vulkaninfo.exe' 60 --summary
           Run 'fake-vulkaninfo' 'vulkaninfo.exe' 120
           Run 'fake-vkcube' 'vkcube.exe' 120 --c 120 --suppress_popups
           Run 'fake-devices' 'llama-bench.exe' 120 --list-devices
           Run 'fake-completion' 'llama-completion.exe' 600 -m model.gguf -ngl 99 -fit off -c 1024 -b 128 -ub 128 -n 4 --temp 0 --seed 1 -no-cnv -v -p '"The capital of France is Paris. The capital of Germany is"'
-          Run 'fake-bench' 'llama-bench.exe' 600 -m model.gguf -ngl 99 -b 128 -ub 128 -p 128 -n 4 -r 1 -v
-          Run 'fake-ops' 'test-backend-ops.exe' 300 test -b Vulkan0 -o 'ADD,MUL_MAT' -p 'type_a=q4_0.*n=1,|type=f32,ne=\[10'
+          # panvk allocates a shader's shared memory again for every dispatch,
+          # so a prompt batch can need more than the 1 GB the board has.
+          foreach ($ub in 1, 8, 16, 32, 64, 128) {
+            Run "fake-ub$ub" 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b $ub -ub $ub -p $ub -n 0 -r 1 --no-warmup
+          }
+          Run 'fake-ub32-nofa' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 32 -ub 32 -p 32 -n 0 -r 1 --no-warmup -fa off
+          Run 'fake-bench' 'llama-bench.exe' 300 -m model.gguf -ngl 99 -b 16 -ub 16 -p 128 -n 16 -r 1
+          # Not a check: nothing is computed here, and reading back zeros on
+          # both sides counts as OK in this tool. Only its options are tried.
+          Run 'fake-ops' 'test-backend-ops.exe' 300 test -b Vulkan0 -o ADD
           exit 0
 
       - uses: actions/upload-artifact@v4
