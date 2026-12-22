@@ -6,7 +6,9 @@ on:
   push:
     paths:
       - 'tools/windows/board-test.ps1'
+      - 'tools/windows/restart-leak.ps1'
       - 'tests/board-test/**'
+      - 'tests/restart-leak/**'
       - '.github/workflows/board-test.yml'
   workflow_dispatch:
 
@@ -24,11 +26,14 @@ jobs:
       - name: Test
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\board-test\run.ps1 -Work %RUNNER_TEMP%\bt
+      - name: The restart leak test
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\restart-leak\run.ps1
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out\clips | Out-Null
-          Copy-Item tools\windows\board-test.ps1 out
+          Copy-Item tools\windows\board-test.ps1, tools\windows\restart-leak.ps1 out
           Copy-Item tests\data\* out\clips
       - uses: actions/upload-artifact@v4
         with:
