@@ -5,7 +5,7 @@
 //
 //   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--as-is]
 //               [--window <seconds> [--present fifo|mailbox|immediate] [--resize]]
-//               [--again] [--presentation]
+//               [--again] [--recover <seconds>] [--presentation]
 //   vkprobe.exe [<path to the ICD DLL> | loader] --pipeline <file.vkpl or wildcard>
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
@@ -52,6 +52,10 @@
 //     from the old one;
 //   - with --again: the VkDevice is destroyed, another made on the same
 //     VkInstance, and the fill and copy repeated on it, three times;
+//   - with --recover <s>: a fill every 20 ms for that long, checked. When the
+//     device is lost (restart the display adapter meanwhile), it does what a
+//     program should: destroys the VkDevice and makes another on the same
+//     VkInstance. Good if the last fill was, on whatever device;
 //   - with --presentation: no Vulkan. Whether Windows would let a program
 //     present buffers of its own (IPresentationManager) on the default
 //     adapter's Direct3D 11 driver, for docs/VULKAN.md.
@@ -1594,6 +1598,122 @@ fill_copy(VkFence fence)
    }
 }
 
+// One fill on a device that may be lost at any call. value: what to fill with.
+struct refill {
+   VkBuffer buf;
+   uint32_t *map;
+   VkFence fence;
+   VkCommandBuffer cb;
+};
+
+#define TRY(call)                                                          \
+   do {                                                                    \
+      VkResult r_ = (call);                                                \
+      if (r_ != VK_SUCCESS)                                                \
+         return r_;                                                        \
+   } while (0)
+
+static VkResult
+refill_make(refill *f)
+{
+   memset(f, 0, sizeof *f);
+   VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+   bi.size = 4096;
+   bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   TRY(pvkCreateBuffer(dev, &bi, NULL, &f->buf));
+   VkMemoryRequirements req;
+   pvkGetBufferMemoryRequirements(dev, f->buf, &req);
+   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+   ai.allocationSize = req.size;
+   ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   VkDeviceMemory mem;
+   TRY(pvkAllocateMemory(dev, &ai, NULL, &mem));
+   TRY(pvkBindBufferMemory(dev, f->buf, mem, 0));
+   TRY(pvkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, (void **)&f->map));
+   VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   TRY(pvkCreateFence(dev, &fi, NULL, &f->fence));
+   VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+   ca.commandPool = pool;
+   ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   ca.commandBufferCount = 1;
+   return pvkAllocateCommandBuffers(dev, &ca, &f->cb);
+}
+
+static VkResult
+refill_run(refill *f, uint32_t value)
+{
+   TRY(pvkResetCommandBuffer(f->cb, 0));
+   VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   TRY(pvkBeginCommandBuffer(f->cb, &bi));
+   pvkCmdFillBuffer(f->cb, f->buf, 0, VK_WHOLE_SIZE, value);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   pvkCmdPipelineBarrier(f->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, NULL, 0, NULL);
+   TRY(pvkEndCommandBuffer(f->cb));
+   TRY(pvkResetFences(dev, 1, &f->fence));
+   VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   si.commandBufferCount = 1;
+   si.pCommandBuffers = &f->cb;
+   TRY(pvkQueueSubmit(queue, 1, &si, f->fence));
+   TRY(pvkWaitForFences(dev, 1, &f->fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
+   if (!emulated && (f->map[0] != value || f->map[1023] != value)) {
+      printf("recover: a fill with 0x%08x that came back 0x%08x\n", value, f->map[0]);
+      return VK_ERROR_UNKNOWN;
+   }
+   return VK_SUCCESS;
+}
+
+static int
+recover_test(VkPhysicalDevice pd, const VkDeviceCreateInfo *dci, const VkCommandPoolCreateInfo *pci,
+             uint32_t qfi, double seconds)
+{
+   const ULONGLONG end = GetTickCount64() + (ULONGLONG)(seconds * 1000);
+   uint32_t fills = 0, lost = 0, wrong = 0;
+   refill f;
+   VkResult r = refill_make(&f);
+
+   while (GetTickCount64() < end) {
+      if (r == VK_SUCCESS)
+         r = refill_run(&f, 0x5a000000u + fills);
+      if (r == VK_SUCCESS) {
+         fills++;
+         Sleep(20);
+         continue;
+      }
+      if (r == VK_ERROR_UNKNOWN) {
+         wrong++;
+         r = VK_SUCCESS;
+         continue;
+      }
+      const ULONGLONG t0 = GetTickCount64();
+      printf("recover: %s after %u fills; another VkDevice\n", vkr(r), fills);
+      if (dev)
+         pvkDestroyDevice(dev, NULL);
+      dev = VK_NULL_HANDLE;
+      lost++;
+      r = pvkCreateDevice(pd, dci, NULL, &dev);
+      if (r != VK_SUCCESS) {
+         printf("recover: vkCreateDevice %s after %llu ms\n", vkr(r), GetTickCount64() - t0);
+         dev = VK_NULL_HANDLE;
+         Sleep(500);
+         continue;
+      }
+      if (load_device_fns(dev))
+         return 4;
+      pvkGetDeviceQueue(dev, qfi, 0, &queue);
+      r = pvkCreateCommandPool(dev, pci, NULL, &pool);
+      if (r == VK_SUCCESS)
+         r = refill_make(&f);
+      printf("recover: a new device after %llu ms: %s\n", GetTickCount64() - t0, vkr(r));
+   }
+   printf("recover: %u fills, %u wrong, %u time(s) without a device, at the end %s\n", fills, wrong,
+          lost, r == VK_SUCCESS ? "ok" : vkr(r));
+   return r != VK_SUCCESS || wrong || !fills;
+}
+
 static int
 presentation_probe(void)
 {
@@ -1651,6 +1771,7 @@ main(int argc, char **argv)
    const char *icd = NULL;
    const char *pipelines = NULL;
    double window_s = 0;
+   double recover_s = 0;
    bool resize = false, as_is = false, again = false;
    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
    for (int i = 1; i < argc; i++) {
@@ -1671,6 +1792,8 @@ main(int argc, char **argv)
          as_is = true;
       else if (!strcmp(argv[i], "--again"))
          again = true;
+      else if (!strcmp(argv[i], "--recover") && i + 1 < argc)
+         recover_s = atof(argv[++i]);
       else if (!strcmp(argv[i], "--presentation"))
          return presentation_probe();
       else
@@ -1836,6 +1959,9 @@ main(int argc, char **argv)
             pvkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
       return compile_files(pipelines);
    }
+
+   if (recover_s > 0)
+      return recover_test(pd, &dci, &pci, qfi, recover_s);
 
    // Fences and events: what the shim's syncobj state has to get right.
    printf("synchronisation:\n");

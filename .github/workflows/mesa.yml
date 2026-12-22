@@ -1992,7 +1992,9 @@ jobs:
               $sw["$t-$m"] = Run-Vk "win-$t-$m" "--emulated --as-is --window 3 --resize --present $m"
             }
           }
-          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:MALI_VK_PRESENT
+          Remove-Item Env:MALI_VK_PRESENT
+          $rec = Run-Vk 'recover' '--emulated --as-is --recover 2'
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU
           $flip = @(Select-String -Path win-flip-*.err -Pattern 'presenting through Direct3D 11, flip model').Count
           Write-Host "swap chains presented through Direct3D 11: $flip"
           if (-not $flip) { Write-Host '::warning::no swap chain was presented through Direct3D 11 on this runner' }
@@ -2022,6 +2024,7 @@ jobs:
           foreach ($e in 'VK_KHR_external_memory_fd', 'VK_EXT_external_memory_dma_buf', 'VK_EXT_physical_device_drm') {
             if ($gout -match "$e\b") { throw "$e is offered on Windows" }
           }
+          if ($rec -ne 0) { throw "vkprobe --recover failed ($rec)" }
           foreach ($t in $sw.Keys) {
             if ($sw[$t] -ne 0) { throw "swap chain $t failed: $($sw[$t])" }
             if (-not (Select-String -Path "win-$t.out" -Pattern '[4-9] swap chain\(s\)' -Quiet)) { throw "swap chain ${t}: not resized" }
@@ -2049,6 +2052,7 @@ jobs:
             fake.*
             fakeg610.*
             win-*
+            recover.*
             lost-*
             *-hang.txt
             *-crash.txt
