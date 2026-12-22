@@ -1,0 +1,375 @@
+# run.ps1 - tests tools/windows/board-test.ps1 without a board: the whole
+# command, its supervisor and its engine as real processes, on the pretend
+# board of mock.ps1. On Windows also the parts that need no Mali: event logs,
+# registry, scheduled tasks, the desktop helpers, the WebGL page in Edge.
+#
+#   powershell -ExecutionPolicy Bypass -File tests/board-test/run.ps1 [-Only name]
+#
+# PowerShell 7 on Linux runs the first half.
+#
+# Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+# SPDX-License-Identifier: GPL-2.0-only
+
+param([string]$Only = '', [string]$Work = (Join-Path ([IO.Path]::GetTempPath()) "board-test-ci"))
+
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot; $onlyCase = $Only; $work = $Work
+$source = Join-Path $here '../../tools/windows/board-test.ps1'
+$shell = (Get-Process -Id $PID).Path
+$windows = $env:OS -eq 'Windows_NT'
+$failures = @(); $checks = 0
+
+function Check($Ok, [string]$What) {
+    $script:checks++; $Ok = [bool]$Ok      # an array of matches counts
+    if ($Ok) { Write-Host "    ok    $What" } else { Write-Host "    WRONG $What"; $script:failures += "${script:case}: $What" }
+}
+
+# A new pretend board; $With replaces parts of it.
+function New-Board([hashtable]$With = @{}) {
+    $d = Join-Path $script:work ($script:case -replace '\W+', '-')
+    if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+    [void](New-Item -ItemType Directory -Force "$d/clips")
+    foreach ($c in 'a.264', 'b.hevc', 'c-p0.ivf', 'd.av1.ivf', 'e-main10.hevc') { [IO.File]::WriteAllText("$d/clips/$c", 'x') }
+    $m = [pscustomobject]@{ mali = $true; virtual = $false; width = 2560; height = 1440; hz = 60; adapter = 'mock' }
+    $w = [ordered]@{ chip = 'RK3588'; device = 'ACPI\RKCP7410\0'; status = 'OK'; problem = 0; boot = 7; user = 'PC\u'; nologon = $false
+        dwm = @(500); dumps = @('C:\Windows\Minidump\old.dmp 1'); record = 100; events = @(); did = @(); faults = @{}; limits = @{}; absent = @()
+        trace = @{ Started = 1; GpuUp = 1; WddmVersion = 0x2000; Build = 9; TdrCount = 0; CsfResetsFull = 0; CsfMmuFaults = 0 }
+        reg = @{ 'DEVKEY|G610Csg' = 3; 'DEVKEY|CsfIsolate' = 1; 'DEVKEY|UmdVideo10Bit' = 1 }; screens = @($m); score = 512; load = $false
+        webgl = 'OK n=9 bad=0 fps=59.8 err=0 renderer=ANGLE (Mali-G610)'; hwmd5 = 'MD5=0123456789abcdef0123456789abcdef'; hwerr = ''
+        awake = 0; supervisor = 0; engine = 0; enabletask = $false; blind = ''; nomarker = $false; realtasks = $false }
+    foreach ($k in $With.Keys) { $w[$k] = $With[$k] }
+    [IO.File]::WriteAllText("$d/world.json", (ConvertTo-Json ([pscustomobject]$w) -Depth 8))
+    Copy-Item "$here/mock.ps1" $d
+    $t = [IO.File]::ReadAllText($source); $at = '# Dot-sourced (tests/board-test): only the functions.'
+    if (-not $t.Contains($at)) { throw 'board-test.ps1 has no place for the mock' }
+    [IO.File]::WriteAllText("$d/board-test.ps1", $t.Replace($at, ". '$d/mock.ps1'`n$at"))
+    $script:board = $d
+}
+function Get-Board { for ($i = 0; ; $i++) { try { $w = ConvertFrom-Json ([IO.File]::ReadAllText("$($script:board)/world.json")); if ($w.device) { return $w } } catch { }; if ($i -gt 100) { throw 'no world' }; Start-Sleep -Milliseconds 10 } }
+function Invoke-Script([string[]]$A) {
+    # Windows PowerShell turns a program's stderr into errors.
+    $ErrorActionPreference = 'Continue'
+    $script:text = (& $shell -NoProfile -ExecutionPolicy Bypass -File "$($script:board)/board-test.ps1" @A 2>&1 | Out-String)
+    $script:code = $LASTEXITCODE
+}
+function Get-RunDir { (Get-ChildItem "$($script:board)/runs" -Directory | Sort-Object Name | Select-Object -Last 1).FullName }
+function Invoke-Test([string[]]$A = @()) { Invoke-Script (@('-Out', "$($script:board)/runs") + $A) }
+# What Windows does at its next start: the task's command again.
+function Start-Again {
+    $ErrorActionPreference = 'Continue'
+    & $shell -NoProfile -ExecutionPolicy Bypass -File "$(Get-RunDir)/board-test.ps1" -Supervise -Run (Get-RunDir) 2>&1 | Out-Null
+}
+function Get-Result { $f = "$(Get-RunDir)/result.json"; if (Test-Path $f) { ConvertFrom-Json ([IO.File]::ReadAllText($f)) } else { throw "no result.json. $($script:text)" } }
+function Get-Step($r, [string]$n) { @($r.steps | Where-Object { $_.name -eq $n })[0] }
+function Show($r) { foreach ($s in $r.steps) { Write-Host ('          {0,-5} {1,-13} {2}' -f $s.status, $s.name, $s.detail) } }
+
+function Test-Case([string]$Name, [scriptblock]$Body) {
+    if ($onlyCase -and $Name -notlike "*$onlyCase*") { return }
+    $script:case = $Name; Write-Host "== $Name"
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    try { & $Body } catch { Write-Host "    WRONG $($_.Exception.Message)`n$($_.ScriptStackTrace)"; $script:failures += "${Name}: $($_.Exception.Message)" }
+    Write-Host "    $([int]$w.Elapsed.TotalSeconds) s"
+}
+
+# ---------------------------------------------------------------- whole runs
+
+Test-Case 'quick run, all well' {
+    New-Board
+    Invoke-Test '-AllowBlackScreen'
+    $r = Get-Result; Show $r
+    Check ($code -eq 0 -and $r.result -eq 'PASS') "exit code 0 and PASS (got $code, $($r.result))"
+    Check (-not @($r.steps | Where-Object status -ne 'PASS').Count) 'every step passed'
+    Check ((@($r.steps).name -join ' ') -eq 'adapter desktop pacing furmark webgl decode-h264 decode-hevc decode-vp9 decode-av1 decode-10bit restart settings logs') 'the steps of quick mode'
+    Check ($r.wddm -eq '2.0' -and $r.driver -eq '1.2.3.4' -and $r.windows -eq '26300.1 26H2' -and @($r.settings).Count -eq 3) 'versions and settings are in the result'
+    Check ($text -match 'PASS: 13 PASS, 0 FAIL, 0 SKIP') 'the last line counts'
+    Check (Test-Path "$(Get-RunDir)/result.txt") 'result.txt'
+    $b = Get-Board
+    Check (@($b.did -eq 'adapter-off').Count -eq 2 -and $b.status -eq 'OK' -and -not $b.enabletask) 'two restarts, adapter on, safety task gone'
+    Check ($b.awake -ge 1) 'the screen was kept awake'
+    Invoke-Test '-Status'
+    Check ($code -eq 0 -and $text -match '13 PASS') '-Status shows the same'
+}
+
+Test-Case 'dwm crash at every driver stop' {
+    New-Board @{ faults = @{ 'adapter-off' = 'dwmcrash' } }
+    Invoke-Test '-AllowBlackScreen'
+    $r = Get-Result; Show $r; $s = Get-Step $r 'restart'
+    Check ($code -eq 1) "exit code 1 (got $code)"
+    Check ($s.status -eq 'FAIL' -and $s.detail -match 'dwm\.exe crashed in d3d10umd\.dll \(0xc0000005\)') 'restart fails and names dwm.exe and the module'
+    Check (@($s.findings | Where-Object kind -eq 'dwm').Count -eq 2) 'the new process id is seen on its own, each time'
+    Check ((Get-Step $r 'logs').status -eq 'FAIL') 'the logs step fails too'
+}
+
+Test-Case 'dwm crash seen without any log entry' {
+    New-Board @{ faults = @{ 'desk:webgl#1' = 'dwmcrash' }; blind = 'Application' }
+    Invoke-Test
+    $r = Get-Result; Show $r
+    Check ((Get-Step $r 'webgl').status -eq 'FAIL' -and @((Get-Step $r 'webgl').findings | Where-Object kind -eq 'dwm').Count -eq 1) 'webgl fails: dwm.exe is another process'
+    Check ((Get-Step $r 'logs').evidence -match 'cannot be trusted') 'an unreadable log is a finding'
+}
+
+Test-Case 'blue screen while the adapter is off, then resumed' {
+    New-Board @{ faults = @{ 'adapter-off#2' = 'crash' } }
+    Invoke-Test '-AllowBlackScreen'
+    Check ($code -eq 3) "the command says it is not finished (got $code)"
+    $b = Get-Board
+    Check ($b.problem -eq 22 -and $b.enabletask) 'the adapter is off and the task that turns it on is there'
+    Start-Again
+    $r = Get-Result; Show $r; $s = Get-Step $r 'restart'
+    Check ($s.status -eq 'FAIL' -and $s.crashed -and $s.detail -match 'round 2 of 2: turning the adapter off') 'the step and the round that crashed are named'
+    Check (@($s.findings | Where-Object kind -eq 'bugcheck').Count -eq 1 -and $s.detail -match '0x1A') 'with the blue screen'
+    Check ((Get-Step $r 'settings').status -eq 'PASS' -and (Get-Step $r 'logs').status -eq 'FAIL') 'the rest ran; logs fails'
+    $b = Get-Board
+    Check ($b.status -eq 'OK' -and -not $b.enabletask) 'the adapter is on again'
+    Check (@($r.steps).Count -eq 13 -and $r.crashes -eq 1 -and $r.restarts -eq 1) 'every step has a result'
+    Invoke-Test '-Status'; Check ($code -eq 1 -and $text -match 'Windows went down') '-Status shows it afterwards'
+}
+
+Test-Case 'crash in the hang test puts its setting back' {
+    New-Board @{ faults = @{ 'exe:m5test' = 'crash' } }
+    Invoke-Test @('-Mode', 'full')
+    Check ((Get-Board).reg.'DEVKEY|CsfHangTest' -eq 1) 'CsfHangTest was set when it crashed'
+    Start-Again
+    $r = Get-Result; Show $r
+    Check ($null -eq (Get-Board).reg.'DEVKEY|CsfHangTest') 'CsfHangTest is gone'
+    Check ((Get-Step $r 'hang').crashed -and (Get-Step $r 'settings').status -eq 'PASS') 'hang crashed, settings as before'
+}
+
+Test-Case 'full run: the hang test may reset the GPU, nothing else' {
+    New-Board
+    Invoke-Test @('-Mode', 'full', '-AllowBlackScreen')
+    $r = Get-Result; Show $r; $h = Get-Step $r 'hang'
+    Check ($r.result -eq 'PASS') 'PASS'
+    Check ($h.status -eq 'PASS' -and @($h.findings).Count -ge 3 -and -not @($h.findings | Where-Object { -not $_.expected }).Count) 'the reset, its event and its dump are listed as expected'
+    Check (@((Get-Board).did -eq 'adapter-off').Count -eq 10) 'ten restarts'
+    Check ((Get-Step $r 'displays').status -eq 'SKIP') 'one screen: no display arrangements'
+}
+
+Test-Case 'the process ends, a step stalls' {
+    New-Board @{ faults = @{ 'desk:webgl#1' = 'die'; 'desk:pace#1' = 'stall' }; limits = @{ pacing = 4 } }
+    Invoke-Test
+    $r = Get-Result; Show $r
+    Check ((Get-Step $r 'pacing').detail -match 'no end after 4 s') 'pacing: ended by the supervisor'
+    Check ((Get-Step $r 'webgl').detail -match "process ended during this step") 'webgl: the process ended'
+    Check ((Get-Step $r 'decode-h264').status -eq 'PASS' -and @($r.steps).Count -eq 13) 'the others ran'
+    Check ($r.restarts -eq 0) 'no restart of Windows is claimed'
+}
+
+Test-Case 'every screen on the Mali: no restart unless asked' {
+    New-Board
+    Invoke-Test
+    $r = Get-Result; Show $r
+    Check ((Get-Step $r 'restart').status -eq 'SKIP' -and -not @((Get-Board).did -eq 'adapter-off').Count) 'the adapter was not touched'
+    Check ($r.result -eq 'PASS' -and $text -match '1 SKIP \(a SKIP is not tested\)') 'the skip is counted'
+    $m = (Get-Board).screens
+    New-Board @{ screens = @(@($m) + [pscustomobject]@{ mali = $false; virtual = $false; width = 1; height = 1; hz = 60; adapter = 'other' }) }
+    Invoke-Test; Check ((Get-Step (Get-Result) 'restart').status -eq 'PASS') 'another adapter has a screen: it runs'
+    New-Board @{ screens = @(@($m) + [pscustomobject]@{ mali = $false; virtual = $true; width = 1; height = 1; hz = 60; adapter = 'other' }) }
+    Invoke-Test; Check ((Get-Step (Get-Result) 'restart').status -eq 'SKIP') 'a virtual screen does not count'
+    New-Board @{ faults = @{ 'desk:screens' = 'no answer' } }
+    Invoke-Test; Check ((Get-Step (Get-Result) 'restart').status -eq 'SKIP') 'cannot tell: it does not run'
+}
+
+Test-Case 'the adapter does not come back' {
+    New-Board @{ faults = @{ 'adapter-on' = 'problem 43' } }
+    Invoke-Test '-AllowBlackScreen'
+    $r = Get-Result; Show $r
+    Check ((Get-Step $r 'restart').detail -match 'did not start: problem 43.*not put back: the adapter is still off') 'said twice: did not start, is still off'
+    Check ((Get-Board).enabletask) 'the task that turns it on at the next start stays'
+}
+
+Test-Case 'other chips and missing tools' {
+    New-Board @{ chip = 'RK3576'; device = 'ACPI\RKCP7402\0'; absent = @('GpuTest', 'm5test') }
+    Invoke-Test @('-Mode', 'full'); $r = Get-Result; Show $r
+    Check ($r.result -eq 'PASS' -and (Get-Step $r 'hang').status -eq 'SKIP' -and (Get-Step $r 'decode-10bit').status -eq 'SKIP' -and (Get-Step $r 'decode-av1').status -eq 'PASS') 'RK3576: no hang test, no 10 bit'
+    Check ((Get-Step $r 'furmark').detail -match 'GpuTest\.exe not found') 'no GpuTest: skipped with the reason'
+    New-Board @{ chip = 'RK3566'; device = 'ACPI\RKCP6402\0' }
+    Invoke-Test; $r = Get-Result; Show $r
+    Check (@($r.steps | Where-Object { $_.name -like 'decode-*' -and $_.status -eq 'SKIP' }).Count -eq 5) 'RK3566: no decode'
+    New-Board @{ absent = @('RKCP0981', 'ffmpeg') }
+    Invoke-Test; Check ((Get-Step (Get-Result) 'decode-h264').detail -match 'ffmpeg') 'no ffmpeg: skipped'
+    New-Board @{ absent = @('RKCP0981') }
+    Invoke-Test; Check ((Get-Step (Get-Result) 'decode-av1').detail -match 'RKCP0981') 'no AV1 decoder device: skipped'
+}
+
+Test-Case 'wrong results are found' {
+    New-Board @{ hwmd5 = 'MD5=ffffffffffffffffffffffffffffffff'; webgl = 'OK n=9 bad=12 fps=59.8 err=0 renderer=ANGLE (Mali-G610)'; score = 0 }
+    Invoke-Test; $r = Get-Result; Show $r
+    Check ((Get-Step $r 'decode-h264').detail -match 'differ') 'decoded pictures differ'
+    Check ((Get-Step $r 'webgl').detail -match '12 of 65536') 'pixel positions'
+    Check ((Get-Step $r 'furmark').detail -match 'no score') 'an old score does not count'
+    New-Board @{ hwmd5 = ''; hwerr = 'Impossible to convert between the formats'; webgl = 'OK n=9 bad=0 fps=59.8 err=0 renderer=SwiftShader' }
+    Invoke-Test; $r = Get-Result
+    Check ((Get-Step $r 'decode-hevc').detail -match 'no hardware decode' -and (Get-Step $r 'webgl').detail -match 'not on the Mali') 'software instead of the Mali'
+}
+
+Test-Case 'a setting changed behind the test' {
+    New-Board @{ reg = @{ 'DEVKEY|G610Csg' = 3; 'S|WddmProbe' = 0x2400 }; faults = @{} }
+    Invoke-Test '-NoWait'
+    for ($i = 0; $i -lt 200 -and @((Get-Board).did) -notcontains 'desk:webgl'; $i++) { Start-Sleep -Milliseconds 50 }
+    # The world file has one writer at a time only by luck: try until it stays.
+    for ($i = 0; $i -lt 40; $i++) { try { $w = Get-Board; $w.reg.PSObject.Properties.Remove('S|WddmProbe'); [IO.File]::WriteAllText("$board/world.json", (ConvertTo-Json $w -Depth 8)); Start-Sleep -Milliseconds 40; if ($null -eq (Get-Board).reg.'S|WddmProbe') { break } } catch { } }
+    for ($i = 0; $i -lt 300 -and -not (Test-Path "$(Get-RunDir)/result.json"); $i++) { Start-Sleep -Milliseconds 200 }
+    $r = Get-Result; $s = Get-Step $r 'settings'
+    Check ($s.status -eq 'FAIL' -and $s.detail -match 'WddmProbe; put back' -and (Get-Board).reg.'S|WddmProbe' -eq 0x2400) "named and put back ($($s.detail))"
+}
+
+Test-Case 'the search of the logs proves itself' {
+    New-Board @{ nomarker = $true }
+    Invoke-Test; $r = Get-Result
+    Check ((Get-Step $r 'logs').status -eq 'FAIL' -and (Get-Step $r 'logs').evidence -match 'own mark') 'its own mark missing: FAIL'
+}
+
+Test-Case 'three crashes, then nobody logs on' {
+    New-Board @{ faults = @{ 'desk:screens' = 'crash'; 'desk:pace' = 'crash'; 'desk:furmark' = 'crash' } }
+    Invoke-Test; Start-Again; Start-Again; Start-Again
+    $r = Get-Result; Show $r
+    Check ($r.crashes -eq 3 -and (Get-Step $r 'webgl').detail -match 'not run: 3 steps') 'stops after three'
+    Check ((Get-Step $r 'logs').status -eq 'FAIL' -and (Get-Step $r 'settings').status -eq 'PASS') 'the last two still run'
+    New-Board @{ user = '' }
+    Invoke-Test; Check ($code -eq 2 -and $text -match 'nobody is logged on') 'nobody logged on: does not start'
+    Invoke-Test '-NoDesktop'; $r = Get-Result
+    Check ((Get-Step $r 'webgl').status -eq 'SKIP' -and (Get-Step $r 'adapter').status -eq 'PASS') '-NoDesktop: skips'
+}
+
+Test-Case 'stopped by hand' {
+    New-Board @{ faults = @{ 'exe:m5test' = 'stall' } }
+    Invoke-Test @('-Mode', 'full', '-NoWait')
+    for ($i = 0; $i -lt 400 -and @((Get-Board).did) -notcontains 'exe:m5test'; $i++) { Start-Sleep -Milliseconds 100 }
+    Check ((Get-Board).reg.'DEVKEY|CsfHangTest' -eq 1) 'in the middle of the hang test'
+    Invoke-Test; Check ($code -eq 2 -and $text -match 'is running') 'a second test is refused'
+    Invoke-Test '-Stop'
+    Check ($text -match 'everything put back' -and $null -eq (Get-Board).reg.'DEVKEY|CsfHangTest') "-Stop puts it back"
+}
+
+# ---------------------------------------------------------------- pieces
+
+Test-Case 'journal, report and comparison' {
+    New-Board
+    . $source
+    $script:RunDir = "$board/j"; [void](New-Item -ItemType Directory $script:RunDir)
+    Add-Journal 'start' @{ config = @{ mode = 'quick'; chip = 'RK3588' }; plan = @(Get-Plan 'quick' @()); settings = @(); boot = '1'; cursor = @{ System = 1 } }
+    Add-Journal 'begin' @{ name = 'adapter'; limit = 5 }
+    [IO.File]::AppendAllText("$script:RunDir/journal.jsonl", '{"ev":"result","name":"adap' + "`0`0`0")
+    Add-Journal 'mark' @{ text = 'here' }
+    $s = Get-RunState $script:RunDir
+    Check ($s.open.name -eq 'adapter' -and $s.marks[0] -eq 'here' -and -not $s.results.Count) 'a torn line loses itself only'
+    $r = New-Report $script:RunDir
+    Check ($r.result -eq 'FAIL' -and -not @($r.steps | Where-Object { $_.detail -ne 'did not run' }).Count) 'steps without a result are FAIL: did not run'
+    Check ((Get-Plan 'quick' @('restart')).name -join ' ' -eq 'restart settings logs') '-Only keeps the last two'
+
+    $mk = { param($score, $p99, $st) [pscustomobject]@{ schema = 1; chip = 'RK3588'; mode = 'quick'; driver = '1'; settings = @([pscustomobject]@{ key = 'D'; name = 'G610Csg'; value = $score })
+        steps = @([pscustomobject]@{ name = 'furmark'; status = 'PASS'; metrics = [pscustomobject]@{ score = $score; p99 = $p99 } }, [pscustomobject]@{ name = 'webgl'; status = $st; metrics = [pscustomobject]@{} }) } }
+    $c = Compare-Report (& $mk 500 24 'PASS') (& $mk 480 27 'PASS')
+    Check (-not $c.worse.Count) 'small changes are noise'
+    $c = Compare-Report (& $mk 500 24 'PASS') (& $mk 400 50 'SKIP')
+    Check (($c.worse -join ',') -eq 'furmark score,furmark p99,webgl') "slower, and no longer tested: $($c.worse -join ',')"
+    Check (($c.lines -join ' ') -match 'setting G610Csg: 500 -> 400') 'a changed setting is shown'
+    $c = Compare-Report (& $mk 400 50 'FAIL') (& $mk 500 24 'PASS'); Check (-not $c.worse.Count) 'faster is not worse'
+}
+
+Test-Case 'what events mean' {
+    . $source
+    function E($l, $p, $id, $lv, $d) { Get-EventMeaning ([pscustomobject]@{ log = $l; provider = $p; id = $id; level = $lv; data = @($d); text = 't' }) }
+    Check ((E 'System' 'Display' 4101 3 @('maliwddm')).kind -eq 'tdr') '4101'
+    Check ((E 'System' 'Microsoft-Windows-Kernel-Power' 41 1 @('278')).text -match '0x116') '41 with a code'
+    Check ((E 'System' 'Microsoft-Windows-Kernel-Power' 41 1 @('0')).text -match 'without a blue screen') '41 without'
+    Check ((E 'Application' 'Windows Error Reporting' 1001 4 @('', '0', 'LiveKernelEvent', 'x', '', '141')).text -eq 'LiveKernelEvent 141') 'live kernel event'
+    Check ($null -eq (E 'Application' 'Windows Error Reporting' 1001 4 @('', '0', 'APPCRASH', 'x', '', 'a.exe'))) 'a report of an older crash is not a new one'
+    Check ((E 'System' 'User32' 1074 4 @('TrustedInstaller.exe')).kind -eq 'restart') 'a planned restart'
+    Check ((E 'System' 'disk' 7 2 @()).kind -eq 'note' -and $null -eq (E 'System' 'disk' 7 4 @())) 'other errors are noted'
+}
+
+# ---------------------------------------------------------------- Windows itself
+
+if ($windows) {
+    Test-Case 'windows: crashes are found in the real logs' {
+        New-Board
+        . $source
+        function Read-Trace { @{ TdrCount = 0 } }
+        $script:Dev = 'x'
+        foreach ($l in 'System', 'Application') {
+            $h = Get-LogHead $l; Write-LogMarker $l 'ci'
+            Check (@(Get-LogEvents $l $h | Where-Object { $_.provider -eq $Markers[$l] }).Count -eq 1) "own mark in the $l log"
+        }
+        $script:Cursor = New-Cursor
+        Check (-not @(Get-Health | Where-Object kind -in 'blind', 'appcrash').Count) 'nothing at first'
+        $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', '[Environment]::FailFast(''board-test'')' -PassThru -WindowStyle Hidden
+        [void]$p.WaitForExit(60000)
+        $f = @(); [void](Wait-For { $script:f = @($script:f) + @(Get-Health); @($script:f | Where-Object kind -eq 'appcrash').Count } 60 2)
+        Check (@($script:f | Where-Object { $_.kind -eq 'appcrash' -and $_.app -eq 'powershell.exe' }).Count -ge 1) "a crash of powershell.exe: $((@($script:f) | Where-Object { $_ } | ForEach-Object { "$($_.kind) $($_.text)" }) -join '; ')"
+        Check (-not @($script:f | Where-Object kind -eq 'blind').Count) 'no gap in the record numbers'
+        Remove-LogMarkers
+        Check (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\board-test-app')) 'the event sources are gone again'
+    }
+
+    Test-Case 'windows: registry settings' {
+        New-Board
+        . $source
+        $k = 'HKLM:\SOFTWARE\board-test-ci'; [void](New-Item $k -Force); Write-RegDword $k 'Old' -5
+        function Get-MaliDevice { [pscustomobject]@{ status = 'OK'; problem = 0 } }
+        $script:RunDir = "$board/reg"; [void](New-Item -ItemType Directory $script:RunDir)
+        Set-TestSetting $k 'Old' 1; Set-TestSetting $k 'New' 2; Set-TestSetting $k 'Old' 3
+        Check ((Read-RegValue $k 'Old') -eq 3 -and (Read-RegValue $k 'New') -eq 2) 'set'
+        $left = Restore-All
+        Check (-not $left.Count -and (Read-RegValue $k 'Old') -eq -5 -and $null -eq (Read-RegValue $k 'New')) "back to the first value, and gone $left"
+        Remove-Item $k
+    }
+
+    Test-Case 'windows: the task that turns the adapter on' {
+        . $source
+        Set-EnableTask 'ACPI\RKCP7410\0'
+        $t = Get-ScheduledTask $EnableTask
+        Check ($t.Actions[0].Arguments -eq '/enable-device "ACPI\RKCP7410\0"' -and $t.Principal.UserId -in 'SYSTEM', 'S-1-5-18' -and @($t.Triggers).Count -eq 2) 'SYSTEM, once and at every start'
+        Remove-EnableTask
+        Check (-not (Get-ScheduledTask $EnableTask -ErrorAction SilentlyContinue)) 'removed'
+    }
+
+    Test-Case 'windows: as real SYSTEM tasks, killed and started again' {
+        New-Board @{ realtasks = $true; faults = @{ 'desk:webgl#1' = 'stall' } }
+        Invoke-Test '-NoWait'
+        Check ($code -eq 0) "started ($text)"
+        for ($i = 0; $i -lt 300 -and @((Get-Board).did) -notcontains 'desk:webgl'; $i++) { Start-Sleep -Milliseconds 200 }
+        Check (@((Get-Board).did) -contains 'desk:webgl') 'the engine works in its task'
+        $j = "$(Get-RunDir)\board-test.ps1"
+        Check (-not ((Get-Acl $j).Access | Where-Object { $_.IdentityReference -match 'Users$' -and "$($_.FileSystemRights)" -match 'Write|Modify|Full' })) 'users cannot change what SYSTEM runs'
+        Stop-ScheduledTask 'board-test'
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*-Engine*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+        $w = Get-Board; $w.boot++; [IO.File]::WriteAllText("$board/world.json", (ConvertTo-Json $w -Depth 8))
+        Start-ScheduledTask 'board-test'
+        for ($i = 0; $i -lt 400 -and -not (Test-Path "$(Get-RunDir)\result.json"); $i++) { Start-Sleep -Milliseconds 500 }
+        $r = Get-Result; Show $r
+        Check ((Get-Step $r 'webgl').crashed -and (Get-Step $r 'decode-av1').status -eq 'PASS' -and @($r.steps).Count -eq 13) 'resumed after webgl'
+        Start-Sleep 3
+        Check (-not (Get-ScheduledTask 'board-test*' -ErrorAction SilentlyContinue)) 'no task is left'
+    }
+
+    Test-Case 'windows: no Mali here' {
+        New-Board
+        Copy-Item $source "$board/board-test.ps1" -Force
+        Invoke-Test; Check ($code -eq 2 -and $text -match 'no Mali') "refused: $text"
+    }
+
+    Test-Case 'windows: desktop helpers' {
+        New-Board
+        . $source
+        Add-Type -TypeDefinition $script:Native
+        Check ([Runtime.InteropServices.Marshal]::SizeOf([type][BtDesk+PATH]) -eq 72 -and [Runtime.InteropServices.Marshal]::SizeOf([type][BtDesk+MODE]) -eq 64) 'structure sizes'
+        try { $s = Desk-screens $null; Write-Host "          screens: $(ConvertTo-Json $s -Compress -Depth 4)" } catch { Write-Host "          no screens in this session: $($_.Exception.Message)" }
+        try { $p = Desk-pace @{ seconds = 3 }; Write-Host "          pace: $(ConvertTo-Json $p -Compress)" } catch { Write-Host "          no composed desktop: $($_.Exception.Message)" }
+        $Run = $board; $Id = 'x-1'; [void](New-Item -ItemType Directory "$board\desk")
+        $r = Desk-exec @{ exe = "$env:SystemRoot\System32\cmd.exe"; arg = '/c echo hello & exit 3'; seconds = 20 }
+        Check ($r.code -eq 3 -and $r.out -match 'hello') 'a program and its answer'
+        $r = Desk-exec @{ exe = "$env:SystemRoot\System32\ping.exe"; arg = '-n 30 127.0.0.1'; seconds = 2 }
+        Check ($r.timedout) 'a program that does not end is ended'
+        $e = Find-Edge
+        if ($e) {
+            $r = Desk-webgl @{ exe = $e; flags = '--headless=new --enable-unsafe-swiftshader'; hold = 1 }
+            Check ($r.title -match '^OK n=\d+ bad=0 fps=[\d.]+ err=0 renderer=') "the page in Edge: $($r.title)"
+        } else { Write-Host '          no Edge on this machine' }
+    }
+}
+
+Write-Host "`n$checks checks, $($failures.Count) wrong"
+foreach ($f in $failures) { Write-Host "  $f" }
+exit [int]($failures.Count -gt 0)
