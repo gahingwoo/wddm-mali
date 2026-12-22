@@ -464,9 +464,11 @@ With the other settings of the G610:
 | `MALI_VK_PRESENT=flip` | 2: into a shared Direct3D 11 texture, then into the back buffer of a flip-model swap chain | none |
 
 `MALI_VK_PRESENT` is an environment variable of the program
-([SETTINGS.md](SETTINGS.md)). It is off by default: CI has run it with
-Windows' software renderer as the Direct3D device, no board has. If Direct3D
-refuses, the program gets GDI and says so on stderr.
+([SETTINGS.md](SETTINGS.md)). It is off by default. On the board
+(15.8.8.272) `vkprobe` presented 1450 frames a second with it, but `vkcube`
+stopped twice after a GPU engine timeout. What was changed for that has not
+been on a board yet. If Direct3D refuses, the program gets GDI and says so on
+stderr.
 
 FIFO (vsync) waits for the compositor. Before, it did not, so older frame
 rates here are those of what is now `IMMEDIATE`. `MAILBOX` exists with `flip`

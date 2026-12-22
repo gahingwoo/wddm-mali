@@ -210,10 +210,10 @@ index a0ce4ef..6437cd9 100644
        void *ppvBits;
     } sw;
 +   /* Presenting through Direct3D 11: the texture blit.buffer lies on, and
-+    * the query for the copy out of it. */
++    * the pixel that says when Direct3D is done with it (flip_mark). */
 +   struct {
 +      ID3D11Texture2D *tex;
-+      ID3D11Query *copied;
++      ID3D11Texture2D *pixel;
 +   } flip;
  };
  
@@ -323,8 +323,8 @@ index a0ce4ef..6437cd9 100644
        DeleteObject(image->sw.bmp);
     wsi_destroy_image(&chain->base, &image->base);
 +
-+   if (image->flip.copied)
-+      image->flip.copied->Release();
++   if (image->flip.pixel)
++      image->flip.pixel->Release();
 +   if (image->flip.tex)
 +      image->flip.tex->Release();
  }
@@ -357,7 +357,7 @@ index a0ce4ef..6437cd9 100644
     char *ptr = (char *)image->base.cpu_map;
     char *dptr = (char *)image->sw.ppvBits;
  
-@@ -832,11 +905,363 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -832,11 +905,388 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
        chain->status = VK_ERROR_MEMORY_MAP_FAILED;
  
@@ -385,8 +385,11 @@ index a0ce4ef..6437cd9 100644
 + * the window's bitmap.
 + *
 + * The two APIs' work on the texture is ordered by waiting on the CPU: for the
-+ * blit's fence before Direct3D's copy, for that copy's query before the image
-+ * goes back to the application. The application's thread waits for neither.
++ * blit's fence before Direct3D's copy, for that copy before the image goes
++ * back to the application. The application's thread waits for neither, and
++ * neither wait is for ever: a GPU reset ends both, and the swapchain is then
++ * out of date. (On the board, 2026-12-23, vkcube stood still for good after
++ * one.)
 + *
 + * The idea, a presenter on Direct3D 11 with a thread of its own, is from
 + * BigfootACA's mesa-expej-windows (MIT), commit 5e9a210315d2, "pvr/vulkan,
@@ -410,16 +413,31 @@ index a0ce4ef..6437cd9 100644
 +   }
 +}
 +
-+/* Until the GPU is past the query, or the device is gone. */
++/* A pixel of the image's texture into a buffer the CPU can read: once it can
++ * be mapped, Direct3D is past everything recorded before. Not an event query:
++ * maliwddm's Direct3D driver answers those at once unless UmdD3D11Fixes has
++ * 1, and the next blit then went into a texture still being read. */
 +static void
-+wsi_win32_flip_wait(struct wsi_win32_swapchain *chain, ID3D11Query *query)
++wsi_win32_flip_mark(struct wsi_win32_swapchain *chain, struct wsi_win32_image *image)
 +{
-+   for (unsigned n = 0; chain->flip.ctx->GetData(query, NULL, 0, 0) == S_FALSE; n++) {
-+      if (n < 16)
-+         SwitchToThread();
-+      else
-+         Sleep(1);
++   const D3D11_BOX one = { 0, 0, 0, 1, 1, 1 };
++
++   chain->flip.ctx->CopySubresourceRegion(image->flip.pixel, 0, 0, 0, 0, image->flip.tex, 0, &one);
++}
++
++/* Until then, or until the device is gone or was reset: the driver ends its
++ * wait and the runtime knows. */
++static HRESULT
++wsi_win32_flip_wait(struct wsi_win32_swapchain *chain, struct wsi_win32_image *image)
++{
++   D3D11_MAPPED_SUBRESOURCE map;
++   HRESULT hr = chain->flip.ctx->Map(image->flip.pixel, 0, D3D11_MAP_READ, 0, &map);
++
++   if (SUCCEEDED(hr)) {
++      chain->flip.ctx->Unmap(image->flip.pixel, 0);
++      hr = chain->flip.dev->GetDeviceRemovedReason();
 +   }
++   return hr;
 +}
 +
 +static VkResult
@@ -446,9 +464,14 @@ index a0ce4ef..6437cd9 100644
 +   desc.Usage = D3D11_USAGE_DEFAULT;
 +   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 +   desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-+   D3D11_QUERY_DESC query = { D3D11_QUERY_EVENT, 0 };
++   D3D11_TEXTURE2D_DESC pixel = desc;
++   pixel.Width = pixel.Height = 1;
++   pixel.Usage = D3D11_USAGE_STAGING;
++   pixel.BindFlags = 0;
++   pixel.MiscFlags = 0;
++   pixel.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 +   if (FAILED(chain->flip.dev->CreateTexture2D(&desc, NULL, &win32_image->flip.tex)) ||
-+       FAILED(chain->flip.dev->CreateQuery(&query, &win32_image->flip.copied)) ||
++       FAILED(chain->flip.dev->CreateTexture2D(&pixel, NULL, &win32_image->flip.pixel)) ||
 +       FAILED(chain->flip.dev->CreateRenderTargetView(win32_image->flip.tex, NULL, &rtv)))
 +      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +
@@ -458,9 +481,9 @@ index a0ce4ef..6437cd9 100644
 +   const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 +   chain->flip.ctx->ClearRenderTargetView(rtv, black);
 +   rtv->Release();
-+   chain->flip.ctx->End(win32_image->flip.copied);
-+   chain->flip.ctx->Flush();
-+   wsi_win32_flip_wait(chain, win32_image->flip.copied);
++   wsi_win32_flip_mark(chain, win32_image);
++   if (FAILED(wsi_win32_flip_wait(chain, win32_image)))
++      return VK_ERROR_INITIALIZATION_FAILED;
 +
 +   result = wsi->win32.import_d3d11_texture(chain->base.device, win32_image->flip.tex,
 +                                            desc.Width, desc.Height,
@@ -524,10 +547,12 @@ index a0ce4ef..6437cd9 100644
 +      if (SUCCEEDED(hr)) {
 +         chain->flip.ctx->CopyResource(back, image->flip.tex);
 +         back->Release();
-+         chain->flip.ctx->End(image->flip.copied);
++         wsi_win32_flip_mark(chain, image);
 +         const bool fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
 +         hr = chain->flip.swap->Present(fifo ? 1 : 0, 0);
-+         wsi_win32_flip_wait(chain, image->flip.copied);
++         const HRESULT waited = wsi_win32_flip_wait(chain, image);
++         if (SUCCEEDED(hr) && FAILED(waited))
++            hr = waited;
 +         /* Nobody sees the window, and nothing waits for a refresh. */
 +         if (hr == DXGI_STATUS_OCCLUDED && fifo)
 +            Sleep(16);
@@ -721,7 +746,7 @@ index a0ce4ef..6437cd9 100644
  static VkResult
  wsi_win32_surface_create_swapchain_dxgi(
     wsi_win32_surface *surface,
-@@ -912,12 +1337,13 @@ wsi_win32_surface_create_swapchain_dxgi(
+@@ -912,12 +1362,13 @@ wsi_win32_surface_create_swapchain_dxgi(
  }
  
  static VkResult
@@ -736,7 +761,7 @@ index a0ce4ef..6437cd9 100644
     struct wsi_swapchain **swapchain_out)
  {
     wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
-@@ -993,6 +1419,10 @@ wsi_win32_surface_create_swapchain(
+@@ -993,6 +1444,10 @@ wsi_win32_surface_create_swapchain(
        result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
        if (result != VK_SUCCESS)
           goto fail;
@@ -747,7 +772,7 @@ index a0ce4ef..6437cd9 100644
     }
  
     for (uint32_t image = 0; image < num_images; image++) {
-@@ -1019,6 +1449,37 @@ fail:
+@@ -1019,6 +1474,37 @@ fail:
     return result;
  }
  
