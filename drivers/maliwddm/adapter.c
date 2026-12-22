@@ -2845,6 +2845,11 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_ALLOC_INFO_DATA))
             return STATUS_INVALID_PARAMETER;
         return MwEscapeAllocInfo(a, Esc, (MW_ESCAPE_ALLOC_INFO_DATA *)Esc->pPrivateDriverData);
+    case MW_ESCAPE_AFBC:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_AFBC_DATA))
+            return STATUS_INVALID_PARAMETER;
+        MwAfbcEscape(a, (MW_ESCAPE_AFBC_DATA *)Esc->pPrivateDriverData);
+        return STATUS_SUCCESS;
     case MW_ESCAPE_VDEC_EXPORT:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_VDEC_EXPORT_DATA))
             return STATUS_INVALID_PARAMETER;
@@ -3048,6 +3053,7 @@ static void StatsTrace(MW_ADAPTER *a)
     MwLog(a, L"T_CopyWhyRotated", a->WhyRotated);
     MwLog(a, L"T_CopyWhyInvisible", a->WhyInvisible);
     MwLog(a, L"T_ScanFlips", a->ScanFlips);
+    MwAfbcTrace(a);
     MwLog(a, L"T_ScanMaps", a->ScanMaps);
     MwLog(a, L"T_ScanMismatch", a->ScanMismatch);
     MwLog(a, L"T_ScanNoSlot", a->ScanNoSlot);

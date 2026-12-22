@@ -1,0 +1,92 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: a compressed primary where the KMD can show it
+
+A primary is linear because the driver makes every shared resource linear
+when nobody names a modifier. Ask the kernel driver (MW_ESCAPE_AFBC, off by
+default there) before each one, and make it with the AFBC modifier it names.
+Everything else about the primary stays: its size, the pitch told, the
+exchange of buffers at a rotation.
+
+A resource the driver will not make that way becomes a linear one.
+---
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index e428165..87e7e5a 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -712,6 +712,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+     */
+    bool direct = false;
+    unsigned direct_pitch = 0;
++   struct pipe_resource *compressed = NULL;
+    if (pCreateResource->pPrimaryDesc && !shared && templat.target == PIPE_TEXTURE_2D &&
+        templat.last_level == 0 && templat.array_size == 1 && templat.nr_samples <= 1 &&
+        (templat.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+@@ -725,9 +726,25 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+       d3d10_primary_begin_create(CastDevice(hDevice)->hDevice, hRTResource.handle,
+                                  templat.width0, templat.height0, direct_pitch,
+                                  pCreateResource->pPrimaryDesc->VidPnSourceId);
++
++      /* Compressed, when the kernel driver can show it that way (off by
++       * default, docs/SCANOUT.md of wddm-mali). A driver that will not
++       * make it so gets the linear one, on a fresh begin: the first one
++       * told the kernel driver "compressed". */
++      uint64_t modifier = screen->resource_create_with_modifiers ? d3d10_primary_afbc() : 0;
++      if (modifier) {
++         compressed = screen->resource_create_with_modifiers(screen, &templat, &modifier, 1);
++         if (!compressed) {
++            DebugPrintf("  primary: no compressed resource, linear instead\n");
++            d3d10_shared_end();
++            d3d10_primary_begin_create(CastDevice(hDevice)->hDevice, hRTResource.handle,
++                                       templat.width0, templat.height0, direct_pitch,
++                                       pCreateResource->pPrimaryDesc->VidPnSourceId);
++         }
++      }
+    }
+ 
+-   pResource->resource = screen->resource_create(screen, &templat);
++   pResource->resource = compressed ? compressed : screen->resource_create(screen, &templat);
+ 
+    if (direct) {
+       Device *pDevice = CastDevice(hDevice);
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index f7f3664..3ed7f74 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -373,6 +373,7 @@ enum {
+ /* Primaries the driver renders into; see Resource.cpp. */
+ void d3d10_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
+                                 unsigned pitch, unsigned vidpn_source);
++unsigned long long d3d10_primary_afbc(void);
+ void d3d10_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource);
+ /* The surface a windowed present is blted from by the kernel driver: the
+  * buffer the driver creates between this and d3d10_shared_end. */
+diff --git a/src/gallium/targets/d3d10umd/d3d10_gdi.c b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+index b56774b..f60707a 100644
+--- a/src/gallium/targets/d3d10umd/d3d10_gdi.c
++++ b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+@@ -241,6 +241,7 @@ long malikm_present_allocation(void *hRTDevice, unsigned src_allocation, unsigne
+                                void *dxgi_context);
+ void malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
+                                  unsigned pitch, unsigned vidpn_source);
++unsigned long long malikm_primary_afbc(void);
+ void malikm_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource);
+ void malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
+ int malikm_wait_idle(void *hRTDevice);
+@@ -287,6 +288,17 @@ d3d10_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsig
+ #endif
+ }
+ 
++/* The modifier to make that primary with, compressed; 0 for linear. */
++unsigned long long
++d3d10_primary_afbc(void)
++{
++#ifdef GALLIUM_PANFROST
++   return malikm_primary_afbc();
++#else
++   return 0;
++#endif
++}
++
+ /* The surface a windowed present is blted from: the buffer the driver
+  * creates between this and d3d10_shared_end is an allocation maliwddm knows
+  * the size and pitch of. See malikm_drm.c. */

@@ -92,6 +92,7 @@
     <ClCompile Include="command.c" />
     <ClCompile Include="hitch.c" />
     <ClCompile Include="scanout.c" />
+    <ClCompile Include="afbc.c" />
     <ClCompile Include="rk356x.c" />
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />
