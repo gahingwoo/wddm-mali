@@ -1053,18 +1053,20 @@ static BOOLEAN SyncThermDrop(PVOID Context)
 static KSYNCHRONIZE_ROUTINE SyncG52Request;
 static KDEFERRED_ROUTINE G52DvfsDpc;
 
-static BOOLEAN SyncG52Request(PVOID Context)
+static BOOLEAN SyncG52Request(_In_opt_ PVOID Context)
 {
     MW_CLK_REQ *r = (MW_CLK_REQ *)Context;
 
+    if (r == NULL)
+        return FALSE;
     (void)ClkRequest(r->A, r->Val);
     return TRUE;
 }
 
-static VOID G52DvfsDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+static VOID G52DvfsDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    MW_G52DVFS *g = &a->G52Dvfs;
+    MW_G52DVFS *g;
     ULONG64 now, busy, us, busyUs;
     ULONG cur, want, cap;
     KIRQL old;
@@ -1073,6 +1075,9 @@ static VOID G52DvfsDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
 
+    if (a == NULL)
+        return;
+    g = &a->G52Dvfs;
     if (!g->On || a->CruClkVa == NULL || a->PerfHz == 0)
         return;
     now = MwTick();
