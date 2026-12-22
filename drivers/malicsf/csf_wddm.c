@@ -13,6 +13,7 @@
 static void hang_free(struct csf_wddm *w, struct csf_vm *vm);
 static void probe_free(struct csf_wddm *w, struct csf_vm *vm);
 static int client_run(struct csf_wddm *w, struct csf_wddm_sub *e, u32 n);
+static struct csf_wddm_client *client_get(struct csf_wddm *w, u32 handle);
 static int client_done(struct csf_wddm *w, const struct csf_wddm_sub *e);
 static int client_end(struct csf_wddm *w, struct csf_wddm_client *cl);
 static void clients_check(struct csf_wddm *w);
@@ -482,6 +483,7 @@ static int find_running(struct csf_wddm *w, u32 lane, u64 *done, int *first, int
  * jobs it is done when the one before it is (fences complete in order). */
 static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
 {
+    struct csf_wddm_client *cl;
     u32 i, h, n = e->ncmds, gen = csf_wddm_gen(w, e->owner), lane = e->lane;
     u64 seq = 0;
 
@@ -504,8 +506,17 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
     if (lane == CSF_WDDM_LANE_CLIENT) {
         e->seqno = 0;
         e->pin = e->node == 0 ? w->pin : 0;
-        if (client_run(w, e, n))
-            w->client_dropped++;
+        cl = client_get(w, e->client);
+        if (client_run(w, e, n) == 0 && n == e->ncmds) {
+            if (cl)
+                cl->ran += n;
+            return;
+        }
+        /* The fence of these completes all the same: the device finds out
+         * by the count (MW_CSF_OP_GROUP). */
+        w->client_dropped++;
+        if (cl)
+            cl->dropped += e->ncmds;
         return;
     }
     h = *lane_handle(w, lane);
@@ -1658,6 +1669,38 @@ u32 csf_wddm_client_queues(const struct csf_wddm *w, const void *owner, u32 hand
         if (w->clients[k].handle == handle && w->clients[k].owner == owner)
             return w->clients[k].nqueues;
     return 0;
+}
+
+int csf_wddm_client_lost(const struct csf_wddm *w, const void *owner)
+{
+    u32 k;
+
+    for (k = 0; owner && k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].owner == owner && (w->clients[k].ended || w->clients[k].dropped))
+            return 1;
+    return 0;
+}
+
+s32 csf_wddm_client_count(const struct csf_wddm *w, const void *owner, u32 handle,
+                          struct csf_wddm_client *out)
+{
+    u32 k;
+
+    for (k = 0; handle && owner && k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].handle == handle && w->clients[k].owner == owner) {
+            *out = w->clients[k];
+            return 0;
+        }
+    return -MK_EINVAL;
+}
+
+void csf_wddm_client_rendered(struct csf_wddm *w, const void *owner, u32 handle, u32 n)
+{
+    u32 k;
+
+    for (k = 0; handle && owner && k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].handle == handle && w->clients[k].owner == owner)
+            w->clients[k].rendered += n;
 }
 
 /* End a client group: its jobs fail, its slot and memory go back. -1 when

@@ -100,6 +100,8 @@ struct csf_wddm_client {
     u32 ended;                  /* it ended by itself: nobody else's reset is to blame */
     const void *owner;          /* the WDDM device */
     u32 sync[CSF_WDDM_CLIENT_QUEUES];   /* a timeline syncobj per queue: its jobs' seqnos */
+    u32 ran, dropped;           /* streams put on its queues, and not (MW_CSF_OP_GROUP) */
+    u32 rendered;               /* what the caller counted (csf_wddm_client_rendered) */
 };
 
 /* A DMA buffer handed back by a preemption (csf_wddm_preempt) whose jobs
@@ -362,6 +364,18 @@ int csf_wddm_reset_engine_node(struct csf_wddm *w, u32 node, u32 *aborted);
  * lock: an entry of owner's is only made and destroyed by owner's own calls
  * (or a reset, after which csf_wddm_submit_full finds nothing). */
 u32 csf_wddm_client_queues(const struct csf_wddm *w, const void *owner, u32 handle);
+
+/* A client group of owner's ended by itself or had a stream dropped. Without
+ * the lock, as above. */
+int csf_wddm_client_lost(const struct csf_wddm *w, const void *owner);
+
+/* MW_CSF_OP_GROUP: 0, or -MK_EINVAL when owner has no such group (any more). */
+s32 csf_wddm_client_count(const struct csf_wddm *w, const void *owner, u32 handle,
+                          struct csf_wddm_client *out);
+
+/* DxgkDdiRender took n streams for the group. Without the lock: one device's
+ * renders come one at a time. */
+void csf_wddm_client_rendered(struct csf_wddm *w, const void *owner, u32 handle, u32 n);
 
 /* MW_CSF_OP_DRM: DEV_QUERY, TILER_HEAP_CREATE, TILER_HEAP_DESTROY,
  * VM_GET_STATE, and GROUP_CREATE, GROUP_DESTROY and GROUP_GET_STATE for

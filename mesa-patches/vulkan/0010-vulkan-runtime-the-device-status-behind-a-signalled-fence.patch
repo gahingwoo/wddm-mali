@@ -1,0 +1,46 @@
+vulkan runtime: ask for the device's status behind a signalled fence
+
+vkWaitForFences and vkWaitSemaphores ask the driver for the status of its
+queues once the wait is over and return VK_ERROR_DEVICE_LOST if one has died.
+vkGetFenceStatus and vkGetSemaphoreCounterValue only look at the flag an
+earlier call has left, so a program that polls takes the fence of a dead
+group's work for a success. Over maliwddm that matters more than on Linux:
+a WDDM fence completes whether or not the work ran, and the group's state is
+where the shim says that it did not (win32-compat/malikm_panthor.c,
+ptw_group_lost).
+
+--- a/src/vulkan/runtime/vk_fence.c
++++ b/src/vulkan/runtime/vk_fence.c
+@@ -242,8 +242,13 @@
+                                   0 /* abs_timeout_ns */);
+    if (result == VK_TIMEOUT)
+       return VK_NOT_READY;
+-   else
+-      return result;
++
++   /* As vkWaitForFences: signalled does not say that the work ran. */
++   VkResult device_status = vk_device_check_status(device);
++   if (device_status != VK_SUCCESS)
++      return device_status;
++
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -320,7 +320,13 @@
+       return VK_ERROR_DEVICE_LOST;
+ 
+    struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
+-   return vk_sync_get_value(device, sync, pValue);
++   VkResult result = vk_sync_get_value(device, sync, pValue);
++
++   VkResult device_status = vk_device_check_status(device);
++   if (device_status != VK_SUCCESS)
++      return device_status;
++
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL

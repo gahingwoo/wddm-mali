@@ -582,19 +582,30 @@ static const uint32_t compute_spv[] = {
    0x00000028, 0x00000027, 0x000100fd, 0x00010038,
 };
 
-// x = x * k + i, 32 times over a buffer pair. Every step is a submit of its
-// own that waits for the step before by a binary semaphore alone, so a wait
-// the driver loses shows in the result. 1 if the result is wrong.
-static int
-compute_test(VkFence fence)
-{
-   const uint32_t words = 64 * 1024, steps = 32;
+// compute_spv over a pair of buffers, forth (set[0]) and back (set[1]).
+struct chain {
    hbuf b[2];
-   for (int i = 0; i < 2; i++) {
-      b[i] = host_buffer(words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   VkShaderModule sm;
+   VkPipelineLayout pl;
+   VkPipeline pipe;
+   VkDescriptorSet set[2];
+};
+
+static void
+chain_fill(chain *c, uint32_t words)
+{
+   for (int i = 0; i < 2; i++)
       for (uint32_t w = 0; w < words; w++)
-         ((uint32_t *)b[i].map)[w] = i ? 0 : w ^ 0x5a5a;
-   }
+         ((uint32_t *)c->b[i].map)[w] = i ? 0 : w ^ 0x5a5a;
+}
+
+static chain
+chain_make(uint32_t words)
+{
+   chain c = {};
+   for (int i = 0; i < 2; i++)
+      c.b[i] = host_buffer(words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   chain_fill(&c, words);
    VkDescriptorSetLayoutBinding lb[2] = {};
    for (uint32_t i = 0; i < 2; i++) {
       lb[i].binding = i;
@@ -613,21 +624,18 @@ compute_test(VkFence fence)
    pli.pSetLayouts = &dsl;
    pli.pushConstantRangeCount = 1;
    pli.pPushConstantRanges = &pr;
-   VkPipelineLayout pl;
-   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &pl));
+   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &c.pl));
    VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
    smi.codeSize = sizeof(compute_spv);
    smi.pCode = compute_spv;
-   VkShaderModule sm;
-   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &sm));
+   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &c.sm));
    VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-   cpi.stage.module = sm;
+   cpi.stage.module = c.sm;
    cpi.stage.pName = "main";
-   cpi.layout = pl;
-   VkPipeline pipe;
-   CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
+   cpi.layout = c.pl;
+   CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &c.pipe));
    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
    dpi.maxSets = 2;
@@ -635,21 +643,50 @@ compute_test(VkFence fence)
    dpi.pPoolSizes = &ps;
    VkDescriptorPool dp;
    CHECK(pvkCreateDescriptorPool(dev, &dpi, NULL, &dp));
-   VkDescriptorSet set[2];
    for (int i = 0; i < 2; i++) {
       VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
       dai.descriptorPool = dp;
       dai.descriptorSetCount = 1;
       dai.pSetLayouts = &dsl;
-      CHECK(pvkAllocateDescriptorSets(dev, &dai, &set[i]));
-      VkDescriptorBufferInfo bi[2] = {{b[i].buf, 0, VK_WHOLE_SIZE}, {b[!i].buf, 0, VK_WHOLE_SIZE}};
+      CHECK(pvkAllocateDescriptorSets(dev, &dai, &c.set[i]));
+      VkDescriptorBufferInfo bi[2] = {{c.b[i].buf, 0, VK_WHOLE_SIZE}, {c.b[!i].buf, 0, VK_WHOLE_SIZE}};
       VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-      wr.dstSet = set[i];
+      wr.dstSet = c.set[i];
       wr.descriptorCount = 2;
       wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       wr.pBufferInfo = bi;
       pvkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
    }
+   return c;
+}
+
+static void
+chain_step(const chain *c, VkCommandBuffer cb, uint32_t s, uint32_t words)
+{
+   const uint32_t k = 3 + 2 * s;
+   pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe);
+   pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 0, 1, &c->set[s & 1], 0, NULL);
+   pvkCmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &k);
+   pvkCmdDispatch(cb, words / 64, 1, 1);
+}
+
+static void
+chain_barrier(VkCommandBuffer cb, VkPipelineStageFlags to, VkAccessFlags access)
+{
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+   mb.dstAccessMask = access;
+   pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, to, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+// x = x * k + i, 32 times over a buffer pair. Every step is a submit of its
+// own that waits for the step before by a binary semaphore alone, so a wait
+// the driver loses shows in the result. 1 if the result is wrong.
+static int
+compute_test(VkFence fence)
+{
+   const uint32_t words = 64 * 1024, steps = 32;
+   chain c = chain_make(words);
    VkSemaphore sem[32];
    VkSemaphoreCreateInfo semi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
    for (uint32_t s = 0; s < steps; s++)
@@ -659,19 +696,10 @@ compute_test(VkFence fence)
    QueryPerformanceFrequency(&freq);
    QueryPerformanceCounter(&t0);
    for (uint32_t s = 0; s < steps; s++) {
-      const uint32_t k = 3 + 2 * s;
       VkCommandBuffer cb = begin_cmd();
-      pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-      pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set[s & 1], 0, NULL);
-      pvkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &k);
-      pvkCmdDispatch(cb, words / 64, 1, 1);
-      if (s == steps - 1) {
-         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                               &mb, 0, NULL, 0, NULL);
-      }
+      chain_step(&c, cb, s, words);
+      if (s == steps - 1)
+         chain_barrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
       CHECK(pvkEndCommandBuffer(cb));
       const VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
       VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -687,10 +715,10 @@ compute_test(VkFence fence)
    CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
    CHECK(pvkResetFences(dev, 1, &fence));
    QueryPerformanceCounter(&t);
-   pvkDestroyPipeline(dev, pipe, NULL);
-   pvkDestroyShaderModule(dev, sm, NULL);
+   pvkDestroyPipeline(dev, c.pipe, NULL);
+   pvkDestroyShaderModule(dev, c.sm, NULL);
 
-   const uint32_t *got = (const uint32_t *)b[steps & 1].map;
+   const uint32_t *got = (const uint32_t *)c.b[steps & 1].map;
    uint32_t bad = 0, first = UINT32_MAX;
    for (uint32_t w = 0; w < words; w++) {
       uint32_t x = w ^ 0x5a5a;
@@ -704,6 +732,78 @@ compute_test(VkFence fence)
           (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart,
           emulated && bad ? ", not judged: emulated" : "");
    return bad && !emulated;
+}
+
+// The same steps as llama.cpp runs a graph with few nodes per submit: one
+// recorded command buffer a step, kept and submitted again for the next
+// graph, each with a vkQueueSubmit of its own, then an empty submit whose
+// fence is polled. Only barriers order the steps. The command buffers stay
+// alive, so their number (and that of their buffers) grows from line to
+// line. A submit the driver drops leaves its step out of the result. 1 if a
+// result is wrong; the lines after the first wrong one are not run.
+static int
+many_test(VkFence fence)
+{
+   const uint32_t words = 1024, rounds = 3;
+   static const uint32_t counts[] = {8, 32, 64, 100, 150, 200, 300, 400};
+   static VkCommandBuffer cbs[400];
+   chain c = chain_make(words);
+   uint32_t made = 0;
+
+   for (uint32_t n : counts) {
+      for (; made < n; made++) {
+         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+         ai.commandPool = pool;
+         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         ai.commandBufferCount = 1;
+         CHECK(pvkAllocateCommandBuffers(dev, &ai, &cbs[made]));
+         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+         CHECK(pvkBeginCommandBuffer(cbs[made], &bi));
+         chain_step(&c, cbs[made], made, words);
+         chain_barrier(cbs[made], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+         CHECK(pvkEndCommandBuffer(cbs[made]));
+      }
+      for (uint32_t r = 0; r < rounds; r++) {
+         chain_fill(&c, words);
+         for (uint32_t s = 0; s < n; s++) {
+            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cbs[s];
+            CHECK(pvkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+         }
+         CHECK(pvkQueueSubmit(queue, 0, NULL, fence));
+         LARGE_INTEGER freq, t0, t;
+         QueryPerformanceFrequency(&freq);
+         QueryPerformanceCounter(&t0);
+         VkResult st;
+         do {
+            st = pvkGetFenceStatus(dev, fence);
+            QueryPerformanceCounter(&t);
+         } while (st == VK_NOT_READY && t.QuadPart - t0.QuadPart < 10 * freq.QuadPart);
+         CHECK(st);
+         const uint32_t *got = (const uint32_t *)c.b[0].map;     // n is even
+         uint32_t bad = 0;
+         for (uint32_t w = 0; w < words; w++) {
+            uint32_t x = w ^ 0x5a5a;
+            for (uint32_t s = 0; s < n; s++)
+               x = x * (3 + 2 * s) + w;
+            bad += got[w] != x;
+         }
+         // The status of the device, which polling the fence does not ask for.
+         CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 0));
+         CHECK(pvkResetFences(dev, 1, &fence));
+         if (bad) {
+            printf("many submits: WRONG (%u small submits, round %u: %u of %u words wrong)%s\n", n,
+                   r + 1, bad, words, emulated ? ", not judged: emulated" : "");
+            if (!emulated)
+               return 1;
+         }
+      }
+      if (!emulated)
+         printf("many submits: ok (%u small submits, %u times)\n", n, rounds);
+   }
+   return 0;
 }
 
 // #version 450
@@ -1623,6 +1723,7 @@ main(int argc, char **argv)
    gpu_bad |= clear_test("clear + square", VK_IMAGE_TILING_OPTIMAL, true, true, fence);
 
    gpu_bad |= compute_test(fence);
+   gpu_bad |= many_test(fence);
    gpu_bad |= shared_test(fence);
 
    int win = 0;
