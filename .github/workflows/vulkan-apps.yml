@@ -214,6 +214,14 @@ jobs:
           Run 'fake-completion' 'llama-completion.exe' 600 @gpu -fit off -c 512 -b 2 -ub 2 -n 48 --temp 0 --seed 1 -no-cnv -p '"The capital of France is Paris. The capital of Germany is"'
           Run 'fake-cli' 'llama-cli.exe' 600 @gpu -fit off -c 512 -b 2 -ub 2 -n 16 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
           Run 'fake-bench' 'llama-bench.exe' 300 @gpu -b 2 -ub 2 -p 32 -n 32
+          # Submits per graph: with fewer nodes each there are more of them, and
+          # every one has to reach the driver (the last count in the log).
+          foreach ($n in 100, 50, 25, 10, 1) {
+            $env:GGML_VK_MAX_NODES_PER_SUBMIT = "$n"
+            Run "fake-nodes$n" 'llama-bench.exe' 300 @gpu -b 2 -ub 2 -p 32 -n 32
+            Get-Content "logs\fake-nodes$n.err" | Select-String 'malikm-fake: submit' | Select-Object -Last 1 | Out-Host
+          }
+          Remove-Item Env:GGML_VK_MAX_NODES_PER_SUBMIT
           Run 'fake-small' 'llama-bench.exe' 300 -m small.gguf -ngl 99 -b 2 -ub 2 -p 32 -n 32
           # Memory and compile times per batch size. GPU buffers are private
           # memory here, so a peak over 1 GB would not fit on the board.
