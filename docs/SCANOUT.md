@@ -55,7 +55,7 @@ There was no RK3566 or RK3588 TRM to check against.
 
 Two things to know before the RK3576 or the RK3566:
 
-- A comment in `mesa-patches/0099` says the G52's Panfrost does not use
+- A comment in Mesa patch 0099 says the G52's Panfrost does not use
   AFBC here. By the code it would, if `GPU_AFBC_FEATURES` (0x4C) reads 0.
   Nobody has written the value down. If it is not 0, there is no AFBC.
 - The RK3566 copies every frame by default (`Rk356xIommu` 0).
@@ -240,12 +240,12 @@ Missing here before a first try:
 
 ## windows-sunxi
 
-[BigfootACA/windows-sunxi][sunxi], `drivers/sunxi_gpu`, read at commit
+The sunxi_gpu driver of [BigfootACA/windows-sunxi][sunxi], read at commit
 `e75c6962`; the files read say GPL-2.0-or-later. Nothing was copied. What
 its code shows, not its status table:
 
 - Compression is a flag on the bound buffer, checked for width and
-  alignment, with a registry switch. The same flow as here, but always on.
+  alignment, with a registry switch. The same flow as here.
 - On its second display a compressed frame is not shown directly, and as
   read, the code then goes on to a CPU copy of the pages with no check that
   they are linear (`wddm_mpo_display.cxx`). This driver refuses instead.

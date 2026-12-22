@@ -1599,7 +1599,11 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
         return;
     }
     if (P->Flags & MW_ALLOC_AFBC) {     /* not rows of pixels (afbc.c) */
-        MwAfbcDeny(A, MW_AFBC_DENY_COPY);
+        ULONG why = MwScanWhy(A, P);
+        /* One of another size is left over from before a mode change, or
+         * early for one: dwm makes new ones with the mode. */
+        if (why != 0 && why != MW_SCAN_WHY_SIZE)
+            MwAfbcDeny(A, MW_AFBC_DENY_COPY);
         A->FlipCopySkips++;
         return;
     }
