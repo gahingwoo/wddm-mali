@@ -121,7 +121,7 @@ jobs:
           $slow = @(Get-ChildItem C:\mali\slow -Filter 'present.exe-*' | ForEach-Object { Get-Content $_.FullName })
           $slow | Select-Object -First 40
           Remove-Item -Recurse -Force C:\mali\slow, C:\mali\slow-ms
-          if (-not ($slow -match ' frame .*driver .* calls, thread cpu .* longest outside [2-9]\d\d\.\d, \w+ to PresentImpl; most: \w')) { throw 'no frame line in the slow-operation log' }
+          if (-not ($slow -match ' frame .*driver .* calls, thread cpu .* longest outside [2-9]\d\d\.\d, ClearRenderTargetView to \w+; most: \w')) { throw 'no frame line in the slow-operation log' }
           # Geometry shaders and stream output: softpipe has them; with
           # D3D10UMD_NO_GS=1 the frontend takes the path it takes on Panfrost
           # (every create fails, nothing after that crashes).
