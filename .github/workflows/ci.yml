@@ -206,6 +206,8 @@ jobs:
             https://github.com/chaotic-cx/mesa-mirror.git "$RUNNER_TEMP/mesa"
           git -C "$RUNNER_TEMP/mesa" sparse-checkout set include/drm-uapi
           make -C tests/panthor-shim-host run FW="$RUNNER_TEMP/mali_csffw.bin" UAPI="$RUNNER_TEMP/mesa/include"
+      - name: the UMD's kernel side (win32-compat/malikm_drm.c) when the adapter goes away, every kernel call failing in turn
+        run: make -C tests/umd-lost-host run UAPI="$RUNNER_TEMP/mesa/include"
 
   vdec-host-arm64:
     # The same video backend test on ARM64, where the NV15 to P010 unpack
