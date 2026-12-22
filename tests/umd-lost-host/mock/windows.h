@@ -215,6 +215,7 @@ typedef struct { D3DKMT_HANDLE hDevice; int StateType; D3DKMT_DEVICEEXECUTION_ST
 #define DXGI_DDI_ERR_NONEXCLUSIVEMODE ((HRESULT)0x887A0014)
 #define D3DDDIFMT_A8R8G8B8 21
 #define D3DDDIFMT_X8R8G8B8 22
+#define D3DDDIFMT_A2B10G10R10 31
 typedef struct { HANDLE hResource; D3DKMT_HANDLE hKMResource; const void *pPrivateDriverData; UINT PrivateDriverDataSize, NumAllocations; D3DDDI_ALLOCATIONINFO *pAllocationInfo; } D3DDDICB_ALLOCATE;
 typedef struct { HANDLE hResource; UINT NumAllocations; const D3DKMT_HANDLE *HandleList; } D3DDDICB_DEALLOCATE;
 typedef struct { D3DKMT_HANDLE hAllocation; struct { UINT IgnoreSync; } Flags; void *pData; } D3DDDICB_LOCK;
