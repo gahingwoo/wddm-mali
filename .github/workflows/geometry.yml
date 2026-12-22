@@ -38,14 +38,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build \
-            libwaffle-dev libxkbcommon-dev libgl-dev libegl-dev libgles-dev libpng-dev \
+            libwaffle-dev libgl-dev libegl-dev libgles-dev libpng-dev \
             python3-mako python3-numpy zstd
           git init -q piglit && git -C piglit fetch -q --depth 1 "$PIGLIT_URL" "$PIGLIT_REV" && git -C piglit checkout -q FETCH_HEAD
           cmake -S piglit -B piglit -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DPIGLIT_BUILD_GLX_TESTS=OFF -DPIGLIT_BUILD_CL_TESTS=OFF \
             -DPIGLIT_BUILD_VK_TESTS=OFF -DPIGLIT_BUILD_GLES1_TESTS=OFF \
             -DPIGLIT_BUILD_GLES2_TESTS=OFF -DPIGLIT_BUILD_GLES3_TESTS=OFF \
-            -DPIGLIT_USE_WAFFLE=ON
+            -DPIGLIT_USE_WAFFLE=ON -DPIGLIT_USE_WAYLAND=OFF -DPIGLIT_USE_X11=OFF
           ninja -C piglit
           rm -rf piglit/.git
           tar -c piglit --exclude='*.o' --exclude='*.a' | zstd -T0 -6 -o piglit.tar.zst
