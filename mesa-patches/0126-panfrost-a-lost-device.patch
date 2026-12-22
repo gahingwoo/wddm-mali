@@ -2,7 +2,7 @@ From: gahingwoo <gahing@gahingwoo.com>
 Subject: [PATCH] panfrost: a context that outlives its device draws nothing
 
 dwm.exe died in csf_emit_tiler_desc() at nearly every stop of the display
-adapter. The submit fails, the group cannot be asked for its state, and
+adapter. The submit fails, the group says that it timed out, and
 panfrost_context_reinit() makes the queue again: that frees everything and
 then cannot set any of it up, which only an assert looked at. The next
 batch read the freed geometry buffer.
@@ -19,16 +19,43 @@ batch read the freed geometry buffer.
   manager path (v4 to v9) and on the CSF path.
 - context_create, a map, a resource, a query and a fence that fail do so
   without following a NULL pointer, and free what they had.
+- pipe_buffer_create_with_data() does not fill a buffer it did not get, and
+  a missing vertex buffer is an empty one on Valhall too.
 
 Nothing changes while the kernel driver answers.
 
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
+diff --git a/src/gallium/auxiliary/util/u_inlines.h b/src/gallium/auxiliary/util/u_inlines.h
+index ec5631f..35d53d9 100644
+--- a/src/gallium/auxiliary/util/u_inlines.h
++++ b/src/gallium/auxiliary/util/u_inlines.h
+@@ -620,7 +620,8 @@ pipe_buffer_create_with_data(struct pipe_context *pipe,
+ {
+    struct pipe_resource *res = pipe_buffer_create(pipe->screen,
+                                                   bind, usage, size);
+-   pipe_buffer_write_nooverlap(pipe, res, 0, size, ptr);
++   if (res)
++      pipe_buffer_write_nooverlap(pipe, res, 0, size, ptr);
+    return res;
+ }
+ 
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
-index 61623c9..1b6a44d 100644
+index 61623c9..473d19a 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -3714,7 +3714,8 @@ panfrost_draw_indirect(struct pipe_context *pipe,
+@@ -974,6 +974,10 @@ panfrost_emit_vertex_buffers(struct panfrost_batch *batch)
+       struct panfrost_resource *rsrc = pan_resource(prsrc);
+       assert(!vb.is_user_buffer);
+ 
++      /* One that could not be made: the empty descriptor. */
++      if (!rsrc)
++         continue;
++
+       panfrost_batch_read_rsrc(batch, rsrc, MESA_SHADER_VERTEX);
+ 
+       /* A buffer only per-instance attributes read starts at the base
+@@ -3714,7 +3718,8 @@ panfrost_draw_indirect(struct pipe_context *pipe,
  
     struct panfrost_batch *batch = prepare_draw(pipe, info);
     if (!batch) {
@@ -38,7 +65,7 @@ index 61623c9..1b6a44d 100644
        return;
     }
  
-@@ -3769,7 +3770,8 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
+@@ -3769,7 +3774,8 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
     struct panfrost_context *ctx = pan_context(pipe);
     struct panfrost_batch *batch = prepare_draw(pipe, info);
     if (!batch) {
@@ -48,7 +75,7 @@ index 61623c9..1b6a44d 100644
        return;
     }
  
-@@ -3916,6 +3918,8 @@ panfrost_launch_grid(struct pipe_context *pipe,
+@@ -3916,6 +3922,8 @@ panfrost_launch_grid(struct pipe_context *pipe,
     panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
  
     struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
@@ -57,7 +84,7 @@ index 61623c9..1b6a44d 100644
     panfrost_launch_grid_on_batch(pipe, batch, info);
  
     panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
-@@ -4148,15 +4152,16 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info
+@@ -4148,15 +4156,16 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info
  
     struct pipe_constant_buffer saved_const = {};
     struct panfrost_constant_buffer *pbuf =

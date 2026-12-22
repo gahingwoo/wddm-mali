@@ -1047,8 +1047,8 @@ jobs:
           $env:MALIKM_FAKE = '1'
           foreach ($g in 'g52', 'g610') {
             $env:MALIKM_FAKE_GPU = $g
-            & $loop -Var MALIKM_FAKE_FAIL -Tag "failone-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Suffix '-' -Runs 100 -Report
-            & $loop -Var MALIKM_FAKE_FAIL -Tag "failall-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Runs 60 -Report
+            & $loop -Var MALIKM_FAKE_FAIL -Tag "failone-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Suffix '-' -Runs 200
+            & $loop -Var MALIKM_FAKE_FAIL -Tag "failall-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Runs 200
           }
           exit 0
 
