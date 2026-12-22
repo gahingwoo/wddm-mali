@@ -136,6 +136,9 @@ jobs:
             "-Dc_args=$f" "-Dcpp_args=$f" '-Dc_link_args=/machine:arm64ec' '-Dcpp_link_args=/machine:arm64ec'
           Write-Host "meson: exit $LASTEXITCODE"
           if ($LASTEXITCODE) { Get-Content build\meson-logs\meson-log.txt -Tail 60 -ErrorAction SilentlyContinue; exit 0 }
+          # meson knows no ARM64EC and tells the archiver and the linker ARM64.
+          $t = [IO.File]::ReadAllText("$pwd\build\build.ninja")
+          [IO.File]::WriteAllText("$pwd\build\build.ninja", ($t -replace '(?i)([/-]machine:)arm64(?!ec)', '$1arm64ec'))
           ninja -C build -k 0 src/panfrost/vulkan/vulkan_panfrost.dll 2>&1 | Out-File -Encoding utf8 build.log
           Write-Host "ninja: exit $LASTEXITCODE"
           $all = @(Select-String -Path build.log -Pattern '^\[\d+/(\d+)\]' | Select-Object -Last 1)
@@ -144,6 +147,30 @@ jobs:
           Select-String -Path build.log -Pattern 'FAILED:' | Select-Object -First 60 | ForEach-Object { $_.Line }
           Select-String -Path build.log -Pattern 'error:|error LNK|error C\d|unresolved' | ForEach-Object { $_.Line -replace '^.*?(error)', '$1' } | Group-Object | Sort-Object Count -Descending | Select-Object -First 40 Count, Name | Format-Table -AutoSize -Wrap
           exit 0
+      - name: An x64 program on it, over the emulated G610
+        if: always()
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dll = 'build\src\panfrost\vulkan\vulkan_panfrost.dll'
+          if (-not (Test-Path $dll)) { Write-Host 'no DLL'; exit 0 }
+          dumpbin /nologo /headers $dll | Select-String 'machine|hybrid' | ForEach-Object { $_.Line.Trim() }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $dll out\malivk_arm64ec.dll
+          Copy-Item ($dll -replace '\.dll$', '.pdb') out\malivk_arm64ec.pdb -ErrorAction SilentlyContinue
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          # From a clean environment: this one is set up for ARM64.
+          $cmd = "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" arm64_amd64 >nul && cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe-x64.exe"
+          cmd /c $cmd
+          dumpbin /nologo /headers out\vkprobe-x64.exe | Select-String 'machine' | Select-Object -First 1 | ForEach-Object { "vkprobe: $($_.Line.Trim())" }
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g610'
+          .\out\vkprobe-x64.exe out\malivk_arm64ec.dll --emulated --as-is --window 2 2>probe.err | Select-String -NotMatch '^    VK_' | Out-Host
+          Write-Host "x64 vkprobe on the ARM64EC driver: exit $LASTEXITCODE"
+          Get-Content probe.err | Select-Object -Last 15
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -151,3 +178,4 @@ jobs:
           path: |
             build.log
             build/meson-logs/meson-log.txt
+            out/
