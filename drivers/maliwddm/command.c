@@ -279,7 +279,16 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     if (count > MW_MAX_COMMANDS)
         return STATUS_INVALID_PARAMETER;
 
-    /* pCommand is the UMD's buffer, mapped in the caller's process. */
+    /* pCommand is the UMD's buffer, mapped in the caller's process, which
+     * can write it meanwhile: read once, and only the copy is checked and
+     * used. */
+    C_ASSERT(sizeof(priv->Commands) >= MW_MAX_COMMANDS * sizeof(MW_COMMAND));
+    priv->Count = 0;
+    __try {
+        RtlCopyMemory(priv->Commands, Arg->pCommand, Arg->CommandLength);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
     if (MwSocHas(ctx->Device->Adapter, MK_SOC_CAP_CSF)) {
         /* MW_CSF_COMMANDs, two MW_COMMAND slots each, kept as they are:
          * Count counts the slots. */
@@ -287,39 +296,22 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         ULONG group = 0, queues = 1;
         if (count % 2 != 0)
             return STATUS_INVALID_PARAMETER;
-        __try {
-            for (ULONG i = 0; i < count / 2; i++) {
-                MW_CSF_COMMAND c = ((const MW_CSF_COMMAND *)Arg->pCommand)[i];
-                /* Queue 0 of the shared group, or a queue of one group
-                 * this device made (MW_CSF_COMMAND.Group). */
-                if (i == 0 && c.Group != 0) {
-                    group = c.Group;
-                    MW_CSF *csf = MwCsfGet(ctx->Device->Adapter);
-                    queues = MwCsfGroupQueues(csf, ctx->Device, group);
-                    MwCsfPut(ctx->Device->Adapter, csf);
-                }
-                if (c.Group != group || (c.Queue & MW_CSF_QUEUE_MASK) >= queues ||
-                    (c.Queue & ~(group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL : 0u)) != 0)
-                    return STATUS_INVALID_PARAMETER;
-                if (c.Type != MW_CMD_CSF || c.StreamAddr == 0 || (c.StreamAddr & 63) != 0 ||
-                    c.StreamSize == 0 || (c.StreamSize & 7) != 0)
-                    return STATUS_INVALID_PARAMETER;
-                out[i] = c;             /* Gen is kept: csf_wddm_submit compares it */
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return STATUS_INVALID_USER_BUFFER;
+        /* Queue 0 of the shared group, or a queue of one group this
+         * device made (MW_CSF_COMMAND.Group). Gen is kept:
+         * csf_wddm_submit compares it. */
+        if (count != 0 && out[0].Group != 0) {
+            MW_CSF *csf = MwCsfGet(ctx->Device->Adapter);
+            group = out[0].Group;
+            queues = MwCsfGroupQueues(csf, ctx->Device, group);
+            MwCsfPut(ctx->Device->Adapter, csf);
         }
+        for (ULONG i = 0; i < count / 2; i++)
+            if (!MwCsfCommandOk(&out[i], group, queues))
+                return STATUS_INVALID_PARAMETER;
     } else {
-        __try {
-            for (ULONG i = 0; i < count; i++) {
-                MW_COMMAND c = ((const MW_COMMAND *)Arg->pCommand)[i];
-                if (c.Type != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
-                    return STATUS_INVALID_PARAMETER;
-                priv->Commands[i] = c;
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return STATUS_INVALID_USER_BUFFER;
-        }
+        for (ULONG i = 0; i < count; i++)
+            if (!MwJobCommandOk(&priv->Commands[i]))
+                return STATUS_INVALID_PARAMETER;
     }
     priv->Count = count;
     priv->Reserved = MW_DMA_MAGIC;
@@ -484,6 +476,7 @@ typedef struct _MW_ALLOC_KVA {
     PMDL SrcMdl;            /* VidMm's, the pages were copied from */
     PMDL Mdl;               /* ours */
     PUCHAR Va;              /* page MdlPage of SrcMdl */
+    SIZE_T Bytes;           /* mapped at Va */
 } MW_ALLOC_KVA;
 
 static void KvaFree(MW_ALLOC_KVA *K)
@@ -522,6 +515,7 @@ PUCHAR MwAllocKva(MW_ALLOCATION *Alloc, PMDL Mdl)
     if (mine == NULL)
         return NULL;
     mine->SrcMdl = Mdl;
+    mine->Bytes = pages << PAGE_SHIFT;
     mine->Mdl = (PMDL)ExAllocatePool2(POOL_FLAG_NON_PAGED, MmSizeOfMdl(NULL, pages << PAGE_SHIFT), MW_TAG);
     if (mine->Mdl == NULL) {
         KvaFree(mine);
@@ -545,6 +539,13 @@ PUCHAR MwAllocKva(MW_ALLOCATION *Alloc, PMDL Mdl)
         return k->SrcMdl == Mdl ? k->Va : NULL;
     }
     return mine->Va;
+}
+
+SIZE_T MwAllocKvaBytes(const MW_ALLOCATION *Alloc)
+{
+    const MW_ALLOC_KVA *k = Alloc->Kva;
+
+    return k != NULL ? k->Bytes : 0;
 }
 
 /* Nobody can be using it: pins drained, CopyLock held or the copy thread
@@ -600,6 +601,28 @@ static void Unpin(MW_ALLOCATION *Alloc)
     InterlockedDecrement(&Alloc->Pins);
 }
 
+BOOLEAN MwAllocPinLive(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
+{
+    KIRQL irql;
+    BOOLEAN found = FALSE;
+
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink) {
+        if (CONTAINING_RECORD(e, MW_ALLOCATION, Live) == Alloc) {
+            InterlockedIncrement(&Alloc->Pins);
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    return found;
+}
+
+void MwAllocUnpin(MW_ALLOCATION *Alloc)
+{
+    Unpin(Alloc);
+}
+
 /* The CPU view of a resident allocation, or NULL. */
 static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
 {
@@ -608,14 +631,6 @@ static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
         return NULL;
     va = MwAllocKva(Alloc, Mdl);
     return va;
-}
-
-static void ClipRect(RECT *R, LONG W, LONG H)
-{
-    if (R->left < 0) R->left = 0;
-    if (R->top < 0) R->top = 0;
-    if (R->right > W) R->right = W;
-    if (R->bottom > H) R->bottom = H;
 }
 
 /* ---- the present trace (Pt*, docs/G610-M4.md) ----
@@ -830,8 +845,10 @@ NTSTATUS MwCsfProbePrimary(MW_ADAPTER *A, MW_CSF_PROBE_DATA *D)
     D->AllocPitch = pitch;
     D->AllocFlags = p->Flags;
     off = (SIZE_T)(p->Height / 2) * pitch + (SIZE_T)(p->Width / 2) * 4;
-    va = off + 4 > (SIZE_T)p->MdlPages * PAGE_SIZE ? NULL :
-         MwAllocKva(p, mdl);
+    va = MwAllocKva(p, mdl);
+    if (va != NULL && (!MwPixelsFit(p->Width, p->Height, p->Pitch, MwAllocKvaBytes(p)) ||
+                       off + 4 > (SIZE_T)p->MdlPages * PAGE_SIZE))
+        va = NULL;
     if (va == NULL) {
         Unpin(p);
         D->ProbeResult = -14;      /* EFAULT */
@@ -930,7 +947,8 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         dstPitch = (LONG)A->Fb.Pitch;
     } else {
         dst = AllocationVa(Op->Dst, DstMdl);
-        if (dst == NULL) {
+        if (dst == NULL ||
+            !MwPixelsFit(Op->Dst->Width, Op->Dst->Height, Op->Dst->Pitch, MwAllocKvaBytes(Op->Dst))) {
             A->PresentSkips++;
             return;
         }
@@ -939,8 +957,11 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         dstPitch = (LONG)(Op->Dst->Pitch ? Op->Dst->Pitch : Op->Dst->Width * 4);
     }
     if (Op->Kind == MW_PRESENT_BLT) {
+        SIZE_T srcBytes;
+
         src = AllocationVa(Op->Src, SrcMdl);
-        if (src == NULL) {
+        srcBytes = src != NULL ? MwAllocKvaBytes(Op->Src) : 0;
+        if (src == NULL || !MwPixelsFit(Op->Src->Width, Op->Src->Height, Op->Src->Pitch, srcBytes)) {
             A->PresentSkips++;
             return;
         }
@@ -953,25 +974,30 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
              (A->Csf != NULL && !(Op->Src->Flags & MW_ALLOC_CPU))) && srcW > 0 && srcH > 0) {
             LONG top = Op->SrcRect.top < 0 ? 0 : Op->SrcRect.top;
             LONG bottom = Op->SrcRect.bottom > srcH ? srcH : Op->SrcRect.bottom;
-            if (bottom > top)
-                MwDcCleanInvalidate(src + (SIZE_T)top * srcPitch, (SIZE_T)(bottom - top) * srcPitch);
+            if (bottom > top) {
+                SIZE_T at = (SIZE_T)top * srcPitch, len = (SIZE_T)(bottom - top) * srcPitch;
+                /* the last row may end before its pitch does */
+                MwDcCleanInvalidate(src + at, min(len, srcBytes - at));
+            }
         }
     }
 
     for (ULONG i = 0; i < n; i++) {
         RECT r = Op->NumRects ? Op->Rects[i] : Op->DstRect;
-        LONG dx = Op->SrcRect.left - Op->DstRect.left, dy = Op->SrcRect.top - Op->DstRect.top;
+        LONG dx, dy;
+        MW_CLIP c;
 
-        ClipRect(&r, dstW, dstH);
-        if (Op->Kind == MW_PRESENT_BLT) {
-            /* Keep the source side inside the source too. */
-            if (r.left + dx < 0) r.left = -dx;
-            if (r.top + dy < 0) r.top = -dy;
-            if (r.right + dx > srcW) r.right = srcW - dx;
-            if (r.bottom + dy > srcH) r.bottom = srcH - dy;
-        }
-        if (r.right <= r.left || r.bottom <= r.top)
+        /* Inside the destination, and inside the source too. */
+        if (!MwClipBlt(r.left, r.top, r.right, r.bottom, Op->Kind == MW_PRESENT_BLT,
+                       Op->SrcRect.left, Op->SrcRect.top, Op->DstRect.left, Op->DstRect.top,
+                       dstW, dstH, srcW, srcH, &c))
             continue;
+        r.left = c.Left;
+        r.top = c.Top;
+        r.right = c.Right;
+        r.bottom = c.Bottom;
+        dx = c.Dx;
+        dy = c.Dy;
         if (rot != 0) {
             MW_ROT_RECT l;
             l.Left = r.left;
@@ -1546,6 +1572,7 @@ static NTSTATUS FlushGpuCaches(MW_ADAPTER *A)
 static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     PUCHAR src;
+    SIZE_T bytes;
     ULONG w, h, pitch;
     ULONG64 t0 = MwTick();
     UINT sw = MwScrW(A), sh = MwScrH(A);
@@ -1567,12 +1594,9 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
      * the 4M, 2026-12-16). Out of the caches first, as the blt present
      * does for a cached source. A primary only the CPU writes has nothing
      * to lose. */
-    if (A->Csf != NULL && !(P->Flags & MW_ALLOC_CPU) && P->Size != 0) {
-        SIZE_T len = P->Size;
-        if (P->MdlPages != 0 && len > ((SIZE_T)P->MdlPages << PAGE_SHIFT))
-            len = (SIZE_T)P->MdlPages << PAGE_SHIFT;
-        MwDcCleanInvalidate(src, len);
-    }
+    bytes = MwAllocKvaBytes(P);
+    if (A->Csf != NULL && !(P->Flags & MW_ALLOC_CPU))
+        MwDcCleanInvalidate(src, bytes);
     {
         UINT deg = MwFlipDegrees(A, P);
         if (deg != 0) {
@@ -1582,7 +1606,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
             l.Top = 0;
             l.Right = (long)P->Width;
             l.Bottom = (long)P->Height;
-            if (rp < P->Width * 4 || (SIZE_T)rp * P->Height > P->Size) {
+            if (!MwPixelsFit(P->Width, P->Height, rp, bytes)) {
                 A->FlipCopySkips++;
                 return;
             }
@@ -1600,6 +1624,10 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
+    if (!MwPixelsFit(w, h, pitch, bytes)) {
+        A->FlipCopySkips++;
+        return;
+    }
     {
         RECT r = {0, 0, (LONG)w, (LONG)h};
         ULONG nz;

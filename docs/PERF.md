@@ -331,6 +331,10 @@ them submits GPU work.
 | `m5test hitch [n]` | what the driver recorded around long waits of dwm's; see [Hitches](#hitches) |
 | `m5test temp [s]` | the performance data dxgkrnl gets ([PERFDATA.md](PERFDATA.md)) |
 
+Setting the clock or the scan-out, `m5test hitch on`, `off` and `clear`, and
+`m5test csf probe` need an elevated prompt; without one they fail with
+0xC0000022. The reports do not.
+
 What to read first in `m5test prof`: `collected by` (if the poll timer
 collects most chains, interrupts are not arriving); `GPU busy` (above 80%
 the GPU clock is the limit, below 20% the CPU side is); `renders` and the
