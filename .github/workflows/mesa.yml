@@ -1014,13 +1014,22 @@ jobs:
             try { & $loop -Tag "cs-$g" -Exe cst\cstest.exe -Argl "`"$dll`" nocheck" -Runs 24 -Seconds 240 } catch { $fail += "$_"; Write-Host $_ }
             Remove-Item Env:D3D10UMD_UMDDDI, Env:D3D10UMD_KMT_WDDM, Env:D3D10UMD_UMDCOMPUTE
           }
-          # The program is told: triangle.exe's Map of a lost device fails.
-          $env:MALIKM_FAKE_LOST = '40'
-          $o = (& .\out\triangle.exe $dll 2>&1 | Out-String)
+          # The program is told, in CreateDevice (40) and later. Between two
+          # draws on the G610 the queue cannot be made again: dwm.exe crashed
+          # in the draw after that.
+          $env:MALIKM_FAKE_GPU = 'g610'
+          $again = 0
+          foreach ($n in 40, 100, 110, 120, 130, 140) {
+            $env:MALIKM_FAKE_LOST = "$n"
+            $o = (& .\out\triangle.exe $dll 2>&1 | Out-String)
+            Write-Host "== lost at $n, exit ${LASTEXITCODE}: $(($o -split "`n" | Select-String -Pattern 'FAIL|set up again|re-init') -join ' / ')"
+            if ($o -notmatch '(?i)887A000[57]') { $fail += "triangle.exe, device lost at request ${n}: no DXGI_ERROR_DEVICE_REMOVED" }
+            if ($o -match 'could not be set up again') { $again++ }
+          }
           Remove-Item Env:MALIKM_FAKE_LOST
-          Write-Host $o
-          if ($o -notmatch '(?i)887A000[57]') { $fail += 'triangle.exe on a lost device did not see DXGI_ERROR_DEVICE_REMOVED' }
+          if (-not $again) { $fail += 'no run got to a queue that could not be made again' }
           if ($fail) { throw ($fail -join '; ') }
+          exit 0 # not the last program's
 
       - name: Each request to the kernel driver failing (MALIKM_FAKE_FAIL)
         timeout-minutes: 15
@@ -1037,6 +1046,7 @@ jobs:
             & $loop -Var MALIKM_FAKE_FAIL -Tag "failone-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Suffix '-' -Runs 100 -Report
             & $loop -Var MALIKM_FAKE_FAIL -Tag "failall-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Runs 60 -Report
           }
+          exit 0
 
       - uses: actions/upload-artifact@v4
         if: always()

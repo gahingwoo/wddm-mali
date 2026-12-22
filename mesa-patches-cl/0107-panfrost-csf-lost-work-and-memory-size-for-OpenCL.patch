@@ -8,7 +8,7 @@ Also the GPU's own time of a launch_grid() and how many threads it runs at
 once, for the pieces of 0106.
 
 diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
-index c77739b..5bae9fa 100644
+index aab467c..725fc25 100644
 --- a/src/gallium/drivers/panfrost/pan_context.c
 +++ b/src/gallium/drivers/panfrost/pan_context.c
 @@ -12,6 +12,7 @@
@@ -19,9 +19,9 @@ index c77739b..5bae9fa 100644
  
  #include "util/format/u_format.h"
  #include "util/half_float.h"
-@@ -1255,3 +1256,63 @@ panfrost_context_reinit(struct panfrost_context *ctx)
-    ASSERTED int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
-    assert(!ret);
+@@ -1274,3 +1275,63 @@ panfrost_context_reinit(struct panfrost_context *ctx)
+       ctx->lost = true;
+    }
  }
 +
 +/* wddm-mali-g52: see pan_public.h. */
@@ -84,10 +84,10 @@ index c77739b..5bae9fa 100644
 +   return pan_gpu_time_to_ns(dev, end - start);
 +}
 diff --git a/src/gallium/drivers/panfrost/pan_csf.c b/src/gallium/drivers/panfrost/pan_csf.c
-index 4b1e95e..f7a4e3a 100644
+index f1f3696..18e645e 100644
 --- a/src/gallium/drivers/panfrost/pan_csf.c
 +++ b/src/gallium/drivers/panfrost/pan_csf.c
-@@ -846,6 +846,11 @@ csf_check_ctx_state_and_reinit(struct panfrost_context *ctx)
+@@ -848,6 +848,11 @@ csf_check_ctx_state_and_reinit(struct panfrost_context *ctx)
  
     mesa_loge("Group became unusable, re-initializing context");
     panfrost_context_reinit(ctx);
@@ -99,7 +99,7 @@ index 4b1e95e..f7a4e3a 100644
  }
  
  static void
-@@ -957,6 +962,8 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
+@@ -963,6 +968,8 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
        ret = csf_attach_sync_points(batch, vm_sync_handle, vm_sync_signal_point);
     } else {
        csf_check_ctx_state_and_reinit(batch->ctx);
@@ -108,7 +108,7 @@ index 4b1e95e..f7a4e3a 100644
     }
  
  out_free_syncops:
-@@ -1247,6 +1254,26 @@ csf_emit_shader_regs(struct panfrost_batch *batch, mesa_shader_stage stage,
+@@ -1253,6 +1260,26 @@ csf_emit_shader_regs(struct panfrost_batch *batch, mesa_shader_stage stage,
     cs_move64_to(b, cs_reg64(b, 16 + offset), shader);
  }
  
@@ -135,7 +135,7 @@ index 4b1e95e..f7a4e3a 100644
  void
  GENX(csf_launch_grid)(struct panfrost_batch *batch,
                        const struct pipe_grid_info *info)
-@@ -1261,6 +1288,11 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
+@@ -1267,6 +1294,11 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
     struct panfrost_device *dev = pan_device(ctx->base.screen);
     struct panfrost_compiled_shader *cs = ctx->prog[MESA_SHADER_COMPUTE];
     struct cs_builder *b = batch->csf.cs.builder;
@@ -147,7 +147,7 @@ index 4b1e95e..f7a4e3a 100644
  
     csf_emit_shader_regs(batch, MESA_SHADER_COMPUTE,
                          batch->rsd[MESA_SHADER_COMPUTE]);
-@@ -1371,6 +1403,9 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
+@@ -1377,6 +1409,9 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
        cs_run_compute(b, task_increment, task_axis,
                       cs_shader_res_sel(0, 0, 0, 0));
     }
@@ -157,7 +157,7 @@ index 4b1e95e..f7a4e3a 100644
  }
  
  void
-@@ -1819,6 +1854,10 @@ get_device_reset_status(struct pipe_context *pctx)
+@@ -1831,6 +1866,10 @@ get_device_reset_status(struct pipe_context *pctx)
      * paths don't observe, so it's reported instead of silently dropped. */
     enum pipe_reset_status reset_status = csf_sync_ctx_state(ctx);
  
@@ -168,10 +168,10 @@ index 4b1e95e..f7a4e3a 100644
     /* Reset the status before returning. */
     ctx->csf.reset_status = PIPE_NO_RESET;
     return reset_status;
-@@ -2029,6 +2068,9 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
-    panfrost_bo_unreference(ctx->csf.heap.desc_bo);
-    panfrost_bo_unreference(ctx->csf.tiler_oom_handler.cs_bo);
-    panfrost_bo_unreference(ctx->csf.tiler_oom_handler.save_bo);
+@@ -2054,6 +2093,9 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
+    ctx->csf.heap.desc_bo = NULL;
+    ctx->csf.tiler_oom_handler.cs_bo = NULL;
+    ctx->csf.tiler_oom_handler.save_bo = NULL;
 +   panfrost_bo_unreference(ctx->csf.grid_time_bo);
 +   ctx->csf.grid_time_bo = NULL;
 +   ctx->csf.grid_time_next = false;
