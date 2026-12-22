@@ -999,6 +999,58 @@ t_null_call(void)
    malikm_unbind_d3dddi(RT_DEVICE(2));
 }
 
+/* After a restart of the adapter dwm.exe makes its next device, in the place
+ * the one before had here. The driver counted the new one's submissions from
+ * 1 again, but remembered how far the old one had come: everything the new
+ * one submitted was "done" at once, until it had submitted as much, and Mesa
+ * gave buffers out again that the GPU was still using. MMU faults and failed
+ * jobs in the seconds after each restart (board, 2026-12-22). */
+static void
+t_slot_again(void)
+{
+   enum { OLD = 40, NEW = 27 };
+   struct dev d = {.fd = -1, .i = 1}, n = {.fd = -1, .i = 2};
+   unsigned early = 0;
+   uint32_t left;
+   struct wdev *slot;
+
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1), &callbacks, &dxgi_callbacks) == 0);
+   slot = wactive;
+   CHECK(screen_up(&d) == 0 && context_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   for (int i = 0; i < OLD; i++) {
+      CHECK(draw(&d) == 0);
+      CHECK(drmSyncobjWait(d.fd, &d.sync, 1, INT64_MAX, 0, NULL) == 0);
+   }
+   /* One it did not wait for: over with the device, whoever still asks. */
+   CHECK(draw(&d) == 0);
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, 0, 0, NULL) != 0);
+   left = d.sync;
+   k.mode = LOST;
+   k.dead = 1;
+   malikm_unbind_d3dddi(RT_DEVICE(1));
+   k_restart();
+
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(2), &callbacks, &dxgi_callbacks) == 0);
+   CHECK(wactive == slot);
+   CHECK(screen_up(&n) == 0 && context_up(&n) == 0);
+   malikm_bind_done();
+   CHECK(drmSyncobjWait(n.fd, &left, 1, 0, 0, NULL) == 0);
+   CHECK(buf_new(&n, &n.b[0], 8192) == 0 && buf_new(&n, &n.b[1], 8192) == 0);
+   for (int i = 0; i < NEW; i++) {
+      CHECK(draw(&n) == 0);
+      early += drmSyncobjWait(n.fd, &n.sync, 1, 0, 0, NULL) == 0;       /* the GPU has not run it */
+      CHECK(drmSyncobjWait(n.fd, &n.sync, 1, INT64_MAX, 0, NULL) == 0);
+      CHECK(drmSyncobjWait(n.fd, &n.sync, 1, 0, 0, NULL) == 0);
+   }
+   if (early)
+      fprintf(stderr, "%u of %d submissions were done before the GPU ran them\n", early, NEW);
+   CHECK(early == 0);
+   screen_down(&n);
+   malikm_unbind_d3dddi(RT_DEVICE(2));
+}
+
 /* An OpenGL program started while the adapter restarts. */
 static void
 t_gl_restart(void)
@@ -1112,7 +1164,7 @@ main(int argc, char **argv)
 {
    static const struct { const char *name; void (*f)(void); int each; } s[] = {
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"vk", s_vk, 1},
-      {"null-call", t_null_call, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
+      {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},
    };
    const char *only = argc > 1 ? argv[1] : NULL;

@@ -1310,6 +1310,10 @@ wload(const struct wstate *s)
    wring = s->ring;
 }
 
+/* How far each device's submissions are known done (s_done). It outlives the
+ * device: the next one in its place counts on from there (wdev_forget). */
+static uint64_t sdone[WDEV_MAX];
+
 /* Under wddm_lock. */
 static void wmerge_flush(void);
 
@@ -2981,6 +2985,13 @@ out:
 static void
 wdev_forget(struct wdev *dev)
 {
+   /* Nothing of it runs any more: its fences, which its syncobjs and those of
+    * other devices name by place and number, are done. The next device here
+    * takes the numbers after them. Were it to start at 1 again, all it
+    * submitted would be done at once, and its buffers used again under the
+    * GPU, until it had submitted as much as this one. */
+   if (sdone[dev - wdevs] < wseq)
+      sdone[dev - wdevs] = wseq;
    for (uint32_t i = 0; i < wbo_cap; i++)
       if (wbo[i].h && wbo[i].dummy && wbo[i].cpu)
          VirtualFree(wbo[i].cpu, 0, MEM_RELEASE);
@@ -3039,6 +3050,7 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
    memset(dev, 0, sizeof(*dev));
    dev->used = 1;
    dev->rt_device = hRTDevice;
+   dev->st.wseq = sdone[dev - wdevs];
    wselect(dev);
    /* Ask the adapter through the callbacks: a software runtime routes them
     * to d3d10umd's own D3DKMT stubs, which fail. */
@@ -4585,7 +4597,6 @@ struct sobj {
 };
 static struct sobj *sobjs;
 static uint32_t sobj_cap;
-static uint64_t sdone[WDEV_MAX];
 
 void
 malikm_syncobj_state(int on)
