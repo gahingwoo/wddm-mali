@@ -39,6 +39,7 @@ VOID MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
 
 typedef struct {
     ULONG Fence, Count, Prio;
+    ULONG Node;                         /* csf_wddm's: 0, or 1 the desktop node (G610Csg 3) */
     const void *Owner;                  /* the WDDM device, NULL for paging */
     const void *Ctx;                    /* the WDDM context, NULL for paging */
     MW_CSF_COMMAND Cmds[MW_MAX_CSF_COMMANDS];
@@ -83,6 +84,7 @@ struct _MW_CSF {
     ULONG PreemptSerial, PreemptServed;
     ULONG PreemptRetries, PreemptAtIdle;
     volatile LONG Busy;                 /* DMA buffers submitted and not done */
+    volatile LONG BusyNode[CSF_WDDM_NODES];     /* the same per node (csf_wddm's numbering) */
     /* Busy time for the clock governor (r88dvfs.c), under InLock: from the
      * submission that made Busy 1 to the round that saw it 0 again
      * (panthor_devfreq.c's busy and idle accounting, at this driver's
@@ -107,6 +109,7 @@ struct _MW_CSF {
     volatile LONG WantPublish, WantOwnerPublish;
     ULONG WorkMaxMs;                    /* the longest Work() round */
     int LanesResult;                    /* csf_wddm_set_lanes at boot (G610Csg) */
+    int NodesResult;                    /* csf_wddm_set_nodes at boot (G610Csg 3) */
     ULONG HighSubmits;                  /* DMA buffers from high-priority contexts */
     ULONG PublishRounds;                /* of the 5 s trace */
 
@@ -664,7 +667,7 @@ static void Work(MW_CSF *c)
 {
     MW_CSF_IN *in = &c->WorkIn;
     struct csf_wddm_cmd cmds[CSF_WDDM_MAX_CMDS];
-    u32 fence = 0, before, popped;
+    u32 fence = 0, before, popped, before_node[CSF_WDDM_NODES], mask, k;
     int done;
     BOOLEAN idle, recovered = FALSE, preempt;
     ULONG serial;
@@ -689,16 +692,18 @@ static void Work(MW_CSF *c)
         for (u32 i = 0; i < n; i++) {
             cmds[i].stream_addr = in->Cmds[i].StreamAddr;
             cmds[i].stream_size = in->Cmds[i].StreamSize;
-            cmds[i].queue = in->Cmds[i].Queue;
+            cmds[i].queue = in->Cmds[i].Queue & MW_CSF_QUEUE_MASK;
             cmds[i].gen = in->Cmds[i].Gen;
+            cmds[i].client = in->Cmds[i].Group;
+            cmds[i].after_all = (in->Cmds[i].Queue & MW_CSF_QUEUE_AFTER_ALL) != 0;
         }
         if ((c->Hooks.FlushMode & 2) && n)
             (void)csf_gpu_flush(&c->Dev);
-        r = csf_wddm_submit_full(&c->W, in->Fence, in->Prio, in->Owner, in->Ctx, cmds, n);
+        r = csf_wddm_submit_node(&c->W, in->Fence, in->Node, in->Prio, in->Owner, in->Ctx, cmds, n);
         if (r == -MK_EINVAL) {
             /* Render checked them; still, the fence must come in order. */
             c->BadCommands++;
-            r = csf_wddm_submit_full(&c->W, in->Fence, in->Prio, in->Owner, in->Ctx, NULL, 0);
+            r = csf_wddm_submit_node(&c->W, in->Fence, in->Node, in->Prio, in->Owner, in->Ctx, NULL, 0);
         }
         if (r) {
             /* Cannot happen: Busy keeps the total under the depth. */
@@ -706,7 +711,10 @@ static void Work(MW_CSF *c)
         }
     }
     before = csf_wddm_busy(&c->W);
+    for (k = 0; k < CSF_WDDM_NODES; k++)
+        before_node[k] = csf_wddm_busy_node(&c->W, k);
     done = csf_wddm_poll(&c->W, &fence);
+    mask = c->W.done_mask;
     /* The group ended by itself (CS fatal, MMU fault): until 2026-12-16 its
      * fences waited for dxgkrnl's TDR, 2 s with the 3D node stalled and a
      * preemption request that could not be answered (it waits for the
@@ -719,6 +727,7 @@ static void Work(MW_CSF *c)
             fence = f;
             done = 1;
         }
+        mask |= c->W.done_mask;
         recovered = TRUE;
     }
     if (preempt) {
@@ -741,6 +750,12 @@ static void Work(MW_CSF *c)
     /* Under the lock: a reset (which zeroes Busy) is either before or after. */
     if (popped)
         InterlockedAdd(&c->Busy, -(LONG)popped);
+    for (k = 0; k < CSF_WDDM_NODES; k++) {
+        u32 p = before_node[k] - csf_wddm_busy_node(&c->W, k);
+
+        if (p)
+            InterlockedAdd(&c->BusyNode[k], -(LONG)p);
+    }
     if (c->BusyOn && c->Busy == 0) {
         KeAcquireSpinLock(&c->InLock, &irql);   /* Work's own irql */
         if (c->Busy == 0)
@@ -760,18 +775,23 @@ static void Work(MW_CSF *c)
      * completed fence for dxgkrnl. A fence popped here and said only after
      * that reset would be one dxgkrnl has already submitted again under
      * another number. The hook only goes to interrupt level and back. */
-    if (done) {
-        c->Completions++;
-        c->LastCompleted = fence;
-        c->Hooks.Completed(c->Hooks.Owner, fence);
-    }
+    (void)done;
+    (void)fence;
+    /* Each node's newest done fence (a node's own order). */
+    for (k = 0; k < CSF_WDDM_NODES; k++)
+        if (mask & (1u << k)) {
+            c->Completions++;
+            if (k == 0)
+                c->LastCompleted = c->W.node_completed[0];
+            c->Hooks.Completed(c->Hooks.Owner, k ? MW_CSF_DESKTOP_NODE : 0, c->W.node_completed[k]);
+        }
     OsUnlock(c);
     /* After the completions: DMA_PREEMPTED names the last one. */
     if (preempt && c->Hooks.Preempted != NULL)
         c->Hooks.Preempted(c->Hooks.Owner, serial);
     if (recovered)
         MwCsfPublish(c);        /* by the trace writer */
-    idle = c->Busy == 0;
+    idle = c->BusyNode[0] == 0 || c->BusyNode[1] == 0;
     if (idle && c->Hooks.Idle != NULL)
         c->Hooks.Idle(c->Hooks.Owner);
     /* A few values every 5 s while jobs run, for a look from outside
@@ -1084,13 +1104,25 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
      * memory) everything stays on the one group. */
     if (!r && c->Hooks.Csg >= 1)
         c->LanesResult = csf_wddm_set_lanes(&c->W, 2);
-    c->W.preempt = c->Hooks.Csg >= 2;
+    c->W.preempt = c->Hooks.Csg == 2;
+    /* G610Csg 3: dxgkrnl has a node for the high group; its fences come
+     * apart from node 0's. */
+    if (!r && c->Hooks.Csg == 3 && c->Hooks.DesktopNode)
+        c->NodesResult = csf_wddm_set_nodes(&c->W, 2);
+    /* G610Vulkan. Not with G610Csg 2: its preemption hands back what is
+     * not done, and a Vulkan group's work cannot be taken up again. */
+    c->W.client_max = c->Hooks.ClientGroups && !c->W.preempt ? CSF_WDDM_CLIENTS : 0;
     OsUnlock(c);
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);
     Log(c, L"CsfIsolate", c->W.isolate);
     Log(c, L"G610Csg", c->Hooks.Csg);
+    Log(c, L"G610Vulkan", c->W.client_max != 0 ? 1 : 0);        /* in effect */
     if (c->Hooks.Csg >= 1)
         Log(c, L"CsfLanesResult", (ULONG)c->LanesResult);
+    if (c->Hooks.Csg == 3) {
+        Log(c, L"CsfNodesResult", (ULONG)c->NodesResult);
+        Log(c, L"CsfNodes", c->W.nodes);
+    }
     Log(c, L"CsfInitResult", (ULONG)r);
     if (r) {
         MwCsfQuiesce(c);
@@ -1175,10 +1207,17 @@ ULONG64 MwCsfShaderPresent(const MW_CSF *c)
 NTSTATUS MwCsfSubmit(MW_CSF *c, ULONG Fence, const void *Owner, ULONG Prio, const void *Ctx, const void *Cmds,
                      ULONG Count)
 {
+    return MwCsfSubmitNode(c, 0, Fence, Owner, Prio, Ctx, Cmds, Count);
+}
+
+NTSTATUS MwCsfSubmitNode(MW_CSF *c, ULONG Node, ULONG Fence, const void *Owner, ULONG Prio, const void *Ctx,
+                         const void *Cmds, ULONG Count)
+{
     KIRQL irql;
     MW_CSF_IN *e;
+    ULONG node = Node == MW_CSF_DESKTOP_NODE ? 1u : 0u;
 
-    if (Count > MW_MAX_CSF_COMMANDS)
+    if (Count > MW_MAX_CSF_COMMANDS || (node && c->W.nodes < 2))
         return STATUS_INVALID_PARAMETER;
     if (InterlockedIncrement(&c->Busy) > IN_DEPTH) {
         InterlockedDecrement(&c->Busy);
@@ -1194,7 +1233,9 @@ NTSTATUS MwCsfSubmit(MW_CSF *c, ULONG Fence, const void *Owner, ULONG Prio, cons
     e->Count = Count;
     e->Owner = Owner;
     e->Prio = Prio != 0 ? 1u : 0u;
+    e->Node = node;
     e->Ctx = Ctx;
+    InterlockedIncrement(&c->BusyNode[node]);
     if (Prio != 0)
         c->HighSubmits++;
     c->InTotal++;
@@ -1233,7 +1274,22 @@ ULONG MwCsfBusy(MW_CSF *c)
     return c != NULL && c->Busy > 0 ? (ULONG)c->Busy : 0;
 }
 
-NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages)
+ULONG MwCsfBusyNode(MW_CSF *c, ULONG Node)
+{
+    LONG b;
+
+    if (c == NULL)
+        return 0;
+    b = c->BusyNode[Node == MW_CSF_DESKTOP_NODE ? 1 : 0];
+    return b > 0 ? (ULONG)b : 0;
+}
+
+ULONG MwCsfGroupQueues(const MW_CSF *c, const void *Owner, ULONG Handle)
+{
+    return c != NULL ? csf_wddm_client_queues(&c->W, Owner, Handle) : 0;
+}
+
+NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN Uncached)
 {
     u64 *pa;
     int r;
@@ -1246,7 +1302,8 @@ NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages)
     for (ULONG i = 0; i < Pages; i++)
         pa[i] = (u64)Pfn[i] << PAGE_SHIFT;
     OsLock(c);
-    r = csf_wddm_map(&c->W, Va, pa, Pages, 0);     /* read, write, execute, GPU-cached */
+    /* read, write, execute, and GPU-cached unless asked not to */
+    r = csf_wddm_map(&c->W, Va, pa, Pages, Uncached ? CSF_BIND_MAP_UNCACHED : 0);
     if (c->Hooks.FlushMode & 4)
         (void)csf_gpu_flush(&c->Dev);
     OsUnlock(c);
@@ -1277,6 +1334,8 @@ ULONG MwCsfReset(MW_CSF *c)
     c->InHead = 0;
     c->InTaken = c->InTotal;
     InterlockedExchange(&c->Busy, 0);
+    InterlockedExchange(&c->BusyNode[0], 0);
+    InterlockedExchange(&c->BusyNode[1], 0);
     BusyClose(c);
     KeReleaseSpinLock(&c->InLock, irql);
     r = csf_wddm_reset(&c->W);
@@ -1299,6 +1358,8 @@ NTSTATUS MwCsfResetEngine(MW_CSF *c, ULONG *AbortedFence)
     c->InHead = 0;
     c->InTaken = c->InTotal;
     InterlockedExchange(&c->Busy, 0);
+    InterlockedExchange(&c->BusyNode[0], 0);
+    InterlockedExchange(&c->BusyNode[1], 0);
     BusyClose(c);
     KeReleaseSpinLock(&c->InLock, irql);
     r = csf_wddm_reset_engine(&c->W, &aborted);
@@ -1306,6 +1367,51 @@ NTSTATUS MwCsfResetEngine(MW_CSF *c, ULONG *AbortedFence)
     *AbortedFence = aborted;
     Log(c, L"CsfEngineResetResult", (ULONG)r);
     Log(c, L"CsfEngineResetAborted", aborted);
+    MwCsfPublish(c);
+    return r == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+NTSTATUS MwCsfResetEngineNode(MW_CSF *c, ULONG Node, ULONG *AbortedFence)
+{
+    ULONG node = Node == MW_CSF_DESKTOP_NODE ? 1u : 0u, i, n = 0, dropped = 0, head;
+    KIRQL irql;
+    u32 aborted = 0, before;
+    int r;
+
+    if (c->W.nodes < 2)
+        return MwCsfResetEngine(c, AbortedFence);
+    OsLock(c);
+    /* That node's buffers the worker has not taken go; the other node's
+     * stay, in their order. */
+    KeAcquireSpinLock(&c->InLock, &irql);
+    head = c->InHead;
+    for (i = 0; i < c->InCount; i++) {
+        MW_CSF_IN *e = &c->In[(head + i) % IN_DEPTH];
+
+        if (e->Node == node) {
+            dropped++;
+            continue;
+        }
+        if (n != i)
+            c->In[(head + n) % IN_DEPTH] = *e;
+        n++;
+    }
+    c->InCount = n;
+    c->InTaken += dropped;
+    KeReleaseSpinLock(&c->InLock, irql);
+    before = csf_wddm_busy_node(&c->W, node);
+    r = csf_wddm_reset_engine_node(&c->W, node, &aborted);
+    if (r == 0) {
+        dropped += before - csf_wddm_busy_node(&c->W, node);
+        InterlockedExchange(&c->BusyNode[node], 0);
+        InterlockedAdd(&c->Busy, -(LONG)dropped);
+        if (c->Busy < 0)
+            InterlockedExchange(&c->Busy, 0);
+    }
+    OsUnlock(c);
+    *AbortedFence = aborted;
+    Log(c, node ? L"CsfEngineResetResultDesktop" : L"CsfEngineResetResult", (ULONG)r);
+    Log(c, node ? L"CsfEngineResetAbortedDesktop" : L"CsfEngineResetAborted", aborted);
     MwCsfPublish(c);
     return r == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
@@ -1326,7 +1432,8 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
      * caused leaves it where it was. */
     d->ResetGen = csf_wddm_gen(&c->W, Owner);
     d->State = ((c->W.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
-               ((c->W.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0);
+               ((c->W.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
+               (c->W.client_max != 0 ? MW_CSF_STATE_GROUPS : 0);
     switch (d->Op) {
     case MW_CSF_OP_INFO:
         d->Result = 0;
@@ -1405,11 +1512,24 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfIsolated", w->isolated);
     Log(c, L"CsfReplayed", w->replayed);
     Log(c, L"CsfSuspendOomWaits", d->suspend_oom_waits);
+    if (w->client_max != 0) {
+        Log(c, L"CsfClientGroups", w->clients_made);
+        Log(c, L"CsfClientRefused", w->clients_refused);
+        Log(c, L"CsfClientJobs", w->client_jobs);
+        Log(c, L"CsfClientDropped", w->client_dropped);
+        Log(c, L"CsfClientsLost", w->clients_lost);
+    }
     Log(c, L"CsfOomGrown", d->oom_grown);
     Log(c, L"CsfOomRefused", d->oom_refused);
     Log(c, L"CsfWorkMaxMs", c->WorkMaxMs);
     Log(c, L"CsfTraceDropped", c->TraceDropped);
     Log(c, L"CsfLanes", w->lanes);
+    if (w->nodes > 1) {
+        Log(c, L"CsfNodes", w->nodes);
+        Log(c, L"CsfDesktopSubmitted", w->node_submitted[1]);
+        Log(c, L"CsfDesktopCompleted", w->node_completed[1]);
+        Log(c, L"CsfDesktopBusy", (ULONG)c->BusyNode[1]);
+    }
     Log(c, L"CsfHighSubmits", c->HighSubmits);
     Log(c, L"CsfLaneJobsHigh", w->lane_jobs[CSF_WDDM_LANE_HIGH]);
     if (w->preempt) {
@@ -1440,10 +1560,13 @@ void MwCsfDescribe(MW_CSF *c, PCHAR Buf, SIZE_T Size)
     (void)RtlStringCbPrintfA(Buf, Size,
                              "maliwddm csf: state 0x%x submitted %u completed %u busy %ld jobs %u done %u "
                              "failed %u timedout %u csfault %u mmufault %u resets %u/%u irqs %ld "
-                             "hung %u fault 0x%x@0x%llx fatal %u 0x%x@0x%llx",
+                             "hung %u fault 0x%x@0x%llx fatal %u 0x%x@0x%llx "
+                             "nodes %u desktop %u/%u busy %ld/%ld",
                              c->W.state, c->W.last_submitted, c->W.last_completed, c->Busy, c->W.jobs,
                              c->Dev.jobs_done, c->Dev.jobs_failed, c->Dev.jobs_timed_out, c->Dev.cs_faults,
                              c->Dev.mmu_faults, c->W.resets_group, c->W.resets_full, c->Irqs, c->W.hung_seen,
                              c->Dev.last_cs_fault, (ULONG64)c->Dev.last_cs_fault_info, c->Dev.cs_fatals,
-                             c->Dev.last_cs_fatal, (ULONG64)c->Dev.last_cs_fatal_info);
+                             c->Dev.last_cs_fatal, (ULONG64)c->Dev.last_cs_fatal_info,
+                             c->W.nodes, c->W.node_submitted[1], c->W.node_completed[1], c->BusyNode[0],
+                             c->BusyNode[1]);
 }

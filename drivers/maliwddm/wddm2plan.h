@@ -259,7 +259,8 @@ static __inline unsigned Mw2StageNow(unsigned Recorded, unsigned Presents, unsig
 
 #define MW2_NODE_3D         0u
 #define MW2_NODE_COPY       1u
-#define MW2_MAX_NODES       2u
+#define MW2_NODE_DESKTOP    2u  /* G610Csg 3: a second 3D node, the Mali-G610's high-priority group */
+#define MW2_MAX_NODES       3u
 
 typedef struct {
     unsigned Nodes;                 /* DRIVERCAPS.GpuEngineTopology, PHYSICALADAPTERCAPS.NumExecutionNodes */
@@ -458,6 +459,22 @@ static __inline unsigned Mw2RotationSupportFault(unsigned Bits, unsigned Primary
     if (PrimaryClonePath)
         return !(Bits & 0x10u) ? 1u : (Bits & 0xE0u) ? 2u : 0u;
     return (Bits & 0xF0u) ? 0u : 3u;    /* dxgkrnl's P3 0, shifted so 0 means none */
+}
+
+
+/* G610Csg 3 (docs/G610-M4.md): a third node, a 3D engine of its own for
+ * dwm's contexts, so that their fences complete apart from node 0's. Only
+ * on a 2.x plan with the copy node (2 nodes); the paging node stays. 1 if
+ * the node was added (or was there). */
+static __inline int Mw2PlanDesktopNode(MW2_PLAN *P)
+{
+    if (P->Nodes == 3 && P->Engine[MW2_NODE_DESKTOP] == MW2_ENGINE_3D)
+        return 1;
+    if (P->Nodes != 2 || P->Engine[MW2_NODE_COPY] != MW2_ENGINE_COPY)
+        return 0;
+    P->Engine[MW2_NODE_DESKTOP] = MW2_ENGINE_3D;
+    P->Nodes = 3;
+    return 1;
 }
 
 /* ---- DXGKQAITYPE_QUERYSEGMENT4: which of the two calls this is ----

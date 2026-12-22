@@ -38,7 +38,8 @@ boards see [below](#other-rk3588-boards).
 | A GPU hang or fault resets only the program that caused it (`CsfIsolate` 1) | board-tested, off by default | [G610-M4.md](docs/G610-M4.md) |
 | Desktop at a higher GPU priority than programs (`G610Csg` 1) | board-tested, off by default | [G610-M4.md](docs/G610-M4.md) |
 | OpenCL (rusticl): 15.2 GFLOP/s in SGEMM 1024, 14.4 GB/s in vecadd | board-tested, ARM64 programs only | [OPENCL.md](docs/OPENCL.md) |
-| Vulkan, GPU temperature in Task Manager | not yet | |
+| Vulkan 1.4 (panvk, not conformant, `G610Vulkan`) | off by default, not board-tested; ARM64 programs only | [VULKAN.md](docs/VULKAN.md) |
+| GPU temperature in Task Manager | not yet | |
 
 ### RK3576 (Mali-G52)
 
@@ -60,6 +61,7 @@ milestones ran on the ArmSoM CM5-IO. ACPI `RKCP7402`.
 | Edge and Chrome page rendering on the GPU, Direct3D 11 windows (blt and flip model) | board-tested | [EDGE-PRESENT.md](docs/EDGE-PRESENT.md) |
 | Video decode, H.264, HEVC, VP9, AV1, zero copy (`UmdVideo`), in Edge, Chrome and mpv | board-tested, on by default | [VIDEO-DECODE.md](docs/VIDEO-DECODE.md), [CHROMIUM-VIDEO.md](docs/CHROMIUM-VIDEO.md) |
 | Feature level 11_0 for Chromium's video decoder (`UmdReportFL11`) | board-tested, on by default | [CHROMIUM-VIDEO.md](docs/CHROMIUM-VIDEO.md) |
+| Direct3D 11 compute shaders (`UmdCompute`) | off by default, not run on a board, no application gets them | [D3D11-FL11.md](docs/D3D11-FL11.md) |
 | OpenCL (rusticl) | board-tested | [OPENCL.md](docs/OPENCL.md) |
 | Vulkan 1.0 (panvk, not conformant, opt-in) | board-tested, windows at about 6 frames a second | [VULKAN.md](docs/VULKAN.md) |
 | DisplayPort over USB-C as a second display (`UsbcDp`) | off by default, not run on the RK3576 | [USBC-DP.md](docs/USBC-DP.md) |

@@ -18,17 +18,20 @@ is always there (the runtime offers it over any DDI); d3dprobe's "D3D11.1
 DDI seen" line (`discard`, `copy/update flags`) shows whether the
 runtime is really using the D3D11.1 DDI.
 
-Feature level 11_0 for everything is out of reach: the G52 has no
-tessellation, and Panfrost has no D3D11 compute model through this
-frontend. 10_1 is what ANGLE needs for OpenGL ES 3.0, and so what Edge
+Applications do not get feature level 11_0: hull, domain and geometry
+shaders are missing, and more. [D3D11-FL11.md](D3D11-FL11.md) has the list
+and the order of work. 10_1 is what ANGLE needs for OpenGL ES 3.0, and so what Edge
 needs ([EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md)).
 
 At 11_0, `DrawInstancedIndirect` and `DrawIndexedInstancedIndirect`
 work (Mesa patch 0097): the G52 has no indirect draws in hardware, so the
 arguments are read on the CPU after the GPU work that writes them. At
 10_x the runtime refuses an indirect-arguments buffer (`E_INVALIDARG`),
-so no program there reaches them. `DispatchIndirect` does nothing, as `Dispatch`
-does: there is no compute stage. Test: `tools/windows/indirecttest.cpp`.
+so no program there reaches them. Test: `tools/windows/indirecttest.cpp`.
+
+`Dispatch` and `DispatchIndirect` do nothing and no compute shader can be
+made, unless `UmdCompute` is 1 (off by default,
+[D3D11-FL11.md](D3D11-FL11.md)). Test: `tools/windows/cstest.cpp`.
 
 Not implemented:
 
@@ -57,9 +60,10 @@ From the 2026-11-13 study, still true:
   `src/poly`, used so far only by Vulkan drivers). Panfrost forbids memory
   writes in vertex shaders, so full 11_1 (UAVs in every stage) is not
   reachable without running vertex shaders as compute.
-- **Shader translation:** TGSI cannot carry SM5 and Mesa is removing it
-  (upstream also removed the d3d10umd frontend in 2026-09). SM5 needs DXBC
-  to NIR, directly or through SPIR-V.
+- **Shader translation:** TGSI carries shader model 5 vertex, pixel and
+  compute shaders, not hull and domain shaders in a form Panfrost can use,
+  and Mesa is removing it (upstream also removed the d3d10umd frontend in
+  2026-09). Those stages need DXBC to NIR, directly or through SPIR-V.
 - **PanVK plus DXVK is not a route on Bifrost:** PanVK on arch 6 and 7
   loads only with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`, reports Vulkan 1.0
   without geometry or tessellation shaders, and DXVK requires both.
@@ -93,12 +97,14 @@ started afterwards without a reboot or reinstall.
 | `Msaa` | `UmdMsaa` | who gets multisample answers ([EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md)) |
 | `Redirect` | `UmdRedirect` | who gets DXGI redirection: 1 none, 2 browsers, 3 all; default 3 at WDDM 2.x and 2 at 1.3; 0 from an older KMD ([EDGE-PRESENT.md](EDGE-PRESENT.md)) |
 | `ReportFl11` | `UmdReportFL11` | 1: feature level 11_0 for Chromium's GPU process |
-| `Reserved[4]` | | zero |
+| `Reserved[3]` | | zero |
+| `Compute` | `UmdCompute` | 1: compute shaders where the UMD offers 11_0 ([D3D11-FL11.md](D3D11-FL11.md)) |
 
 A KMD that does not answer the query means `UmdDdi` 100, so a new UMD on
 an old KMD offers the D3D10.0 DDI. On the CI runner, with no maliwddm,
 the environment variables `D3D10UMD_UMDDDI`, `D3D10UMD_UMDMSAA`,
-`D3D10UMD_UMDVIDEO` and `D3D10UMD_UMDFL11` stand in for the settings.
+`D3D10UMD_UMDVIDEO`, `D3D10UMD_UMDFL11` and `D3D10UMD_UMDCOMPUTE` stand in
+for the settings.
 They are never read when the KMD answered.
 
 The UMD log (`C:\mali\log`, [EDGE-PRESENT.md](EDGE-PRESENT.md#umd-log))

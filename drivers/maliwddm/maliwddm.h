@@ -721,6 +721,13 @@ struct _MW_ADAPTER {
      * second at a higher priority for dwm's contexts, 2 that and
      * preemption by CSG suspend. */
     ULONG CsfCsg;
+    /* G610Csg 3: dxgkrnl was given the desktop node (MW_DESKTOP_NODE),
+     * and its fences, at interrupt level: the newest submitted and
+     * reported done, DMA_COMPLETEDs, and a preemption request on it. */
+    BOOLEAN DeskNode;
+    ULONG DeskSubmitted, DeskCompleted, DeskNotifies, DeskSubmits;
+    BOOLEAN DeskPreemptPending;
+    ULONG DeskPreemptFence, DeskPreemptAnswered, DeskResets;
     /* G610Csg 2: the serial (MwCsfPreempt) of the newest node-0 request
      * and of the last one the worker finished; interrupt level. */
     ULONG CsfPreemptAsked, CsfPreemptServed;

@@ -1657,7 +1657,7 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     MwCommandSettings(A);
     /* G610Csg 2 on the Mali-G610: a CSG SUSPEND stops a DMA buffer part
      * way, and its resubmission goes on from there (csfgpu.h). */
-    if ((A->Slice != 0 || A->CsfCsg >= 2) && FITS(size, DXGK_DRIVERCAPS, PreemptionCaps)) {
+    if ((A->Slice != 0 || A->CsfCsg == 2) && FITS(size, DXGK_DRIVERCAPS, PreemptionCaps)) {
         caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
         caps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
     }
@@ -1682,7 +1682,7 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     return STATUS_SUCCESS;
 }
 
-static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
+static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D, HANDLE hDevice)
 {
     const GPU_FEATURES *f = &A->Gpu.F;
     mw_u64 v[MW_GPU_PARAMS] = {0};
@@ -1698,6 +1698,11 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
         D->Value[2] = MwCsfShaderPresent(A->Csf);
         D->Count = MW_GPU_PARAMS;
         D->Valid = A->GpuUp && A->Csf != NULL ? 0x7 : 0;
+        /* G610Csg 3: the node dwm's devices make their contexts on. */
+        if (D->Valid && A->DeskNode && hDevice != NULL && ((MW_DEVICE *)hDevice)->HighPriority) {
+            D->Value[MW_GPU_INFO_CSF_NODE] = MW_DESKTOP_NODE;
+            D->Valid |= 1ull << MW_GPU_INFO_CSF_NODE;
+        }
         return;
     }
 
@@ -1816,6 +1821,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11",
                              MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ? 1 : 0;
+    /* UmdCompute (default 0, not run on a board): D3D11 compute shaders in
+     * the processes that have feature level 11_0 (docs/D3D11-FL11.md). */
+    u.Compute = MwSetting(A, L"UmdCompute", 0) == 1 ? 1 : 0;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;
@@ -2417,7 +2425,7 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
     case MW_ESCAPE_GPU_INFO:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_GPU_INFO_DATA))
             return STATUS_INVALID_PARAMETER;
-        GpuInfo(a, (MW_ESCAPE_GPU_INFO_DATA *)Esc->pPrivateDriverData);
+        GpuInfo(a, (MW_ESCAPE_GPU_INFO_DATA *)Esc->pPrivateDriverData, Esc->hDevice);
         return STATUS_SUCCESS;
     case MW_ESCAPE_WDDM: {
         MW_ESCAPE_WDDM_DATA *w = (MW_ESCAPE_WDDM_DATA *)Esc->pPrivateDriverData;

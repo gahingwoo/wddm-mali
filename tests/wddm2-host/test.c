@@ -458,9 +458,30 @@ static void check_budget_knobs(void)
         }
 }
 
+/* G610Csg 3: a third node, 3D, for dwm; only on a 2.x plan, the paging
+ * node unchanged; at 1.3 nothing. */
+static void check_desktop_node(void)
+{
+    MW2_PLAN p;
+
+    Mw2Plan(MW2_WDDM_1_3, 0, 0, &p);
+    CHECK(!Mw2PlanDesktopNode(&p) && p.Nodes == 1, "1.3: no desktop node");
+    for (unsigned shape = 0; shape <= 1; shape++) {
+        Mw2Plan(MW2_WDDM_2_0, shape, MW2_BUDGET_LOCAL, &p);
+        CHECK(Mw2PlanDesktopNode(&p), "2.0 shape %u: desktop node added", shape);
+        CHECK(p.Nodes == 3 && MW2_NODE_DESKTOP < MW2_MAX_NODES, "2.0: three nodes, got %u", p.Nodes);
+        CHECK(p.Engine[MW2_NODE_DESKTOP] == MW2_ENGINE_3D, "2.0: node 2 is a 3D node");
+        CHECK(p.Engine[MW2_NODE_3D] == MW2_ENGINE_3D && p.Engine[MW2_NODE_COPY] == MW2_ENGINE_COPY,
+              "2.0: nodes 0 and 1 as before");
+        CHECK(p.PagingNode == MW2_NODE_COPY && p.VprPagingNode == MW2_NODE_COPY, "2.0: paging node stays 1");
+        CHECK(Mw2PlanDesktopNode(&p) && p.Nodes == 3, "2.0: a second call changes nothing");
+    }
+}
+
 int main(void)
 {
     check_stage_confirm();
+    check_desktop_node();
     for (unsigned shape = 0; shape <= 1; shape++)
         for (unsigned budget = MW2_BUDGET_NONE; budget <= MW2_BUDGET_LOCAL; budget++) {
             check_plan(MW2_WDDM_1_3, shape, budget);

@@ -33,6 +33,10 @@ typedef __int32 mw_s32;
 #define MW_ALLOC_CPU            0x8     /* with MW_ALLOC_CACHED: only the CPU reads and writes it
                                          * (dxgkrnl's shadow and staging surfaces), so nothing
                                          * has to be invalidated. Set by maliwddm alone. */
+#define MW_ALLOC_GPU_UNCACHED   0x10    /* CSF Malis: mapped uncached for the GPU, as Panthor's
+                                         * VM_BIND_OP_MAP_UNCACHED (words the CPU and the GPU
+                                         * both write while a job runs). A KMD that does not say
+                                         * MW_CSF_STATE_GROUPS ignores it. */
 /* Bits 8..11 of a primary: its VidPnSourceId + 1, set by maliwddm on the
  * runtime's shared primary and by the UMD on the primaries it creates
  * (0: not known, as from an older UMD). Sources of the same size are told
@@ -79,17 +83,27 @@ typedef struct _MW_COMMAND {
  * the KMD's last reset belongs to a context whose tiler heap may be gone
  * (the UMD starts every context again after a reset): it is not run, and its
  * fence completes with the one before it.
+ *
+ * Group is 0 for the KMD's shared group, which has the one queue 0, or the
+ * handle GROUP_CREATE gave this WDDM device through MW_ESCAPE_CSF: a group
+ * of its own with several queues, for Vulkan (docs/VULKAN.md). All commands
+ * of a render name the same group. MW_CSF_QUEUE_AFTER_ALL in Queue: the
+ * stream does not start before everything the device's own groups were given
+ * in earlier renders is done; without it, only the order within one queue
+ * holds.
  */
 #define MW_CMD_CSF              2
+#define MW_CSF_QUEUE_MASK       0xFFu
+#define MW_CSF_QUEUE_AFTER_ALL  0x80000000u
 
 typedef struct _MW_CSF_COMMAND {
     mw_u32 Type;                        /* MW_CMD_CSF */
-    mw_u32 Queue;                       /* 0: the one queue of the KMD's group */
+    mw_u32 Queue;                       /* the group's queue, and MW_CSF_QUEUE_AFTER_ALL */
     mw_u64 StreamAddr;                  /* GPU address, 64-byte aligned */
     mw_u32 StreamSize;                  /* bytes, a multiple of 8, not 0 */
     mw_u32 LatestFlush;
     mw_u32 Gen;                         /* ResetGen + 1 when the context was made; 0: any */
-    mw_u32 Reserved;
+    mw_u32 Group;                       /* 0: the shared group, else this device's own */
 } MW_CSF_COMMAND;
 
 #define MW_MAX_CSF_COMMANDS     (MW_MAX_COMMANDS / 2)
@@ -120,8 +134,10 @@ typedef char mw_csf_command_size[(sizeof(MW_CSF_COMMAND) == 2 * sizeof(MW_COMMAN
  * MW_CSF_OP_DRM: one Panthor ioctl, carried as IOCTL_MALIKM_DRM carries it
  * (the Linux struct, its arrays appended, pointers as offsets from the
  * struct; include/malikm_ioctl.h), Size bytes of it after this header.
- * DEV_QUERY, TILER_HEAP_CREATE and TILER_HEAP_DESTROY only; a heap belongs
- * to the device that made it and goes with it.
+ * DEV_QUERY, VM_GET_STATE, TILER_HEAP_CREATE and TILER_HEAP_DESTROY, and
+ * with MW_CSF_STATE_GROUPS also GROUP_CREATE (2 to 4 queues), GROUP_DESTROY
+ * and GROUP_GET_STATE; a heap or a group belongs to the device that made it
+ * and goes with it.
  */
 #define MW_CSF_OP_INFO          0
 #define MW_CSF_OP_DRM           1
@@ -153,6 +169,7 @@ typedef struct _MW_CSF_PROBE_DATA {
 
 #define MW_CSF_STATE_UP         0x1u    /* the MCU runs and the KMD's group exists */
 #define MW_CSF_STATE_HUNG       0x2u    /* the group was ended (fault or timeout); a TDR will reset it */
+#define MW_CSF_STATE_GROUPS     0x4u    /* groups with several queues may be made (the setting G610Vulkan) */
 
 typedef struct _MW_ESCAPE_CSF_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_CSF */
@@ -225,6 +242,12 @@ typedef struct _MW_ESCAPE_GPU_INFO_DATA {
     mw_u64 Value[MW_GPU_PARAMS];        /* out; index = DRM_PANFROST_PARAM_* */
     mw_u64 Valid;                       /* out: bit n = Value[n] is meaningful */
 } MW_ESCAPE_GPU_INFO_DATA;
+
+/* A CSF Mali's MW_ESCAPE_GPU_INFO: Value[0] GPU_ID >> 16, [1] its low half,
+ * [2] SHADER_PRESENT, and with Valid bit 3 [3] the node ordinal the asking
+ * device makes its contexts on (G610Csg 3: dwm's, the desktop node); bit 3
+ * clear: node 0. */
+#define MW_GPU_INFO_CSF_NODE    3
 
 /* What the user-mode driver does on the CPU and on the GPU, by kind: each
  * process's UMD counts these and hands the KMD what it counted since the
@@ -320,7 +343,12 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[4];
+    mw_u32 Reserved[3];                 /* taken from the front */
+    mw_u32 Compute;                     /* UmdCompute: 1 compute shaders and unordered
+                                         * access views where the UMD offers 11_0, and
+                                         * 11_0 for cstest.exe, the test of them (Mesa
+                                         * patch 0124, docs/D3D11-FL11.md); 0 none
+                                         * (default 0) */
 } MW_UMD_ADAPTER_INFO;
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0
