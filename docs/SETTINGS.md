@@ -220,6 +220,7 @@ variables are not read.
 | `C:\mali\dealloc-one` | Closed allocations are freed one `pfnDeallocateCb` each instead of all in one call. Slow; to compare. |
 | `C:\mali\present-readback` | A window's blt present reads the frame back on the CPU instead of copying it on the GPU ([EDGE-PRESENT.md](EDGE-PRESENT.md)). Slow; to compare. |
 | `C:\mali\open-write` | Surfaces opened from another process are listed as written. Freezes the session at the first flip model present; to compare. |
+| `MALI_VK_PRESENT=flip` | A Vulkan program's frames go to the window through Direct3D 11 instead of GDI ([VULKAN.md](VULKAN.md), "Getting a frame to the window"). Off by default, not run on a board yet. |
 | `MALIKM_FAKE=1` | No device: the shim answers every call itself ([M3.md](M3.md)). 2 also logs each call. |
 | `MALIKM_FAKE_LOST=N` | With `MALIKM_FAKE`: the device is lost from the Nth request on; `N-`: it also refuses submissions. For tests. |
 | `MALIKM_FAKE_FAIL=N` | With `MALIKM_FAKE`: the Nth request and all after it fail; `N-`: only the Nth. For tests. |

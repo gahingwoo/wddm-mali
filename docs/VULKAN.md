@@ -101,12 +101,8 @@ From the loader's `LoaderDriverInterface.md`, "Driver Discovery on Windows":
   handle; `D3DKMTEnumAdapters2` gives its LUID.
 
 The document names no ARM64-specific value. An x64 program on ARM64 runs an
-x64 loader, which reads `VulkanDriverName` too and would find an ARM64 DLL it
-cannot load. The answer is the one the D3D UMD and the OpenGL ICD already use:
-an ARM64X forwarder (`maliumd.dll`, `maligl.dll`), with an x64 build of
-panvk behind it. That is not in the minimal path; the first package ships
-ARM64 only, with `library_arch` "64" and a note that x64 and x86 programs see
-no Vulkan device yet.
+x64 loader, which reads `VulkanDriverName` too. The value is a list, so it
+names an ARM64 and an x64 build; see "x64 and x86 programs" in section 11.
 
 For CI and for trying a build by hand, `VK_DRIVER_FILES` (or
 `VK_ICD_FILENAMES`) pointing at the manifest bypasses the registry. The test
@@ -381,16 +377,18 @@ Work in progress and off by default. The first board results are below.
 
 To try it:
 
-1. Set `G610Vulkan` to 1 and reboot (one line, administrator prompt):
+Set `G610Vulkan` to 1 and reboot (one line, administrator prompt):
 
-   ```
-   reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v G610Vulkan /t REG_DWORD /d 1 /f
-   ```
+```
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v G610Vulkan /t REG_DWORD /d 1 /f
+```
 
-2. Set `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER` to 1 for the program, or for
-   everyone with `setx /M` and a new sign-in, as on the G52.
+Without it a program sees no Vulkan device. The variable
+`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER` is only needed on the G52: Mesa asks for
+it on v7 on every system, and on the G610 on none.
 
-Without either one a program sees no Vulkan device. Only ARM64 programs do.
+Programs also need the Vulkan loader, `vulkan-1.dll`. Windows has none and
+this package does not bring one; see "Before it can be on by default".
 
 What a program gets: Vulkan 1.4, without conformance (panvk's G610 results
 are from Linux), one graphics and compute family with two queues, timeline
@@ -451,8 +449,73 @@ With the other settings of the G610:
   compiles its shaders again at each start.
 - One DMA buffer that runs longer than 2 s is a TDR, which every program
   sees. Compute programs must split their work.
+- After a TDR or an update of the driver a program gets
+  `VK_ERROR_DEVICE_LOST`. A new `VkDevice` on the same `VkInstance` works
+  again; it is on a kernel device of its own. No board has shown it yet.
 - dxgkrnl reports fences in order, so the desktop waits for a long Vulkan
   job, also with `G610Csg` 1.
+
+### Getting a frame to the window
+
+| | Copies on the GPU | Copies on the CPU |
+|---|---|---|
+| GDI, the default | 1: the tiled image into a linear buffer | 2, the first out of write-combined memory: into a bitmap, then into the window. The compositor's own upload comes on top |
+| `MALI_VK_PRESENT=flip` | 2: into a shared Direct3D 11 texture, then into the back buffer of a flip-model swap chain | none |
+
+`MALI_VK_PRESENT` is an environment variable of the program
+([SETTINGS.md](SETTINGS.md)). It is off by default: CI has run it with
+Windows' software renderer as the Direct3D device, no board has. If Direct3D
+refuses, the program gets GDI and says so on stderr.
+
+FIFO (vsync) waits for the compositor. Before, it did not, so older frame
+rates here are those of what is now `IMMEDIATE`. `MAILBOX` exists with `flip`
+only.
+
+The way to no copy at all, in two steps:
+
+1. `IPresentationManager` (Windows 11) presents textures the program made
+   itself, so the image of a swap chain can lie on what the compositor reads:
+   one copy, tiled to linear. Direct3D 11's own swap chain cannot do that, it
+   shows a program only its current back buffer. `vkprobe --presentation`
+   says whether Windows allows it with our driver.
+2. Rendering straight into that linear texture: no copy, but without tiling
+   and AFBC the drawing itself is slower. To be measured, not assumed.
+
+After that the compositor's frame is still copied to the screen by the CPU at
+each flip ([G610-M4.md](G610-M4.md), "Present cost"); that is not Vulkan's.
+
+### x64 and x86 programs
+
+Windows runs them under emulation, and each loads a driver of its own
+architecture. The package has panvk built for ARM64, x64 and x86, each with a
+manifest. `VulkanDriverName` lists the two 64-bit ones: a loader goes on past
+the DLL that is not for its process. `VulkanDriverNameWow` names the 32-bit
+one. The driver's own code (the shader compiler first of all) then runs
+emulated too; the GPU's work does not.
+
+An ARM64X forwarder, as for Direct3D and OpenGL, is not needed here. An
+ARM64EC build would run the driver natively in an x64 program;
+`vulkan-arm64ec.yml` tries one and logs how far it gets.
+
+### Before it can be on by default
+
+Open, the first three being conditions:
+
+1. Board time. What is new since the results below has run on emulated
+   drivers only: recovery after a lost device, waits, `flip`, x64 and x86.
+2. The 1 GB segment and the one address space. One program can fill the
+   segment for everyone, dwm.exe included, and a shader with a wild pointer
+   can write into another program's buffers. That needs page tables per
+   process (WDDM 2.0 GpuMmu, [WDDM2.md](WDDM2.md)).
+3. A conformance run (Khronos CTS). None was made on Windows.
+4. `vulkan-1.dll` for ARM64, x64 and x86 in the package, as `OpenCL.dll` is.
+5. Four queues at once for the whole machine; the fifth `vkCreateDevice`
+   fails.
+6. A job of more than 2 s resets the GPU, and one TDR ends the Vulkan
+   programs that have work queued.
+7. Shaders are compiled again at each start: no cache on disk.
+8. Suspend and hibernation: the driver does not stop or restart the GPU's
+   firmware around them, for any API. Not tested.
 
 ### Board results, 2026-12-22
 
@@ -475,12 +538,15 @@ copied the image without waiting for the render pass.
   resets, late DMA buffers, and `CsfIsolate` with `G610Csg` 1.
 - `tests/panthor-shim-host`: panvk's queue calls through the shim to that
   KMD, with one DMA buffer at a time on the GPU.
-- `mesa.yml`, "Vulkan ICD, panvk (ARM64)": `vkprobe` on the emulated G610.
-  Nothing executes the shaders there.
+- `tests/umd-lost-host`: the device lost at each kernel call of a `VkDevice`,
+  and the next one made after it.
+- `mesa.yml`, "Vulkan ICD, panvk": `vkprobe` on the emulated G610, for each
+  architecture, and "Vulkan through the loader": ARM64, x64 and x86 programs
+  on ARM64 Windows. Nothing executes the shaders there.
 
 ### Board test
 
-TaishanPi 4M, package of this branch, both switches above set, `G610Csg` 1
+TaishanPi 4M, package of this branch, `G610Vulkan` 1, `G610Csg` 1
 and `CsfIsolate` 1. Stop at the
 first failure and collect the program's output, a run with `MALIKM_TRACE=1`,
 `C:\mali\log\*-vk.txt`, `reg export` of the `maliwddm` trace key and
