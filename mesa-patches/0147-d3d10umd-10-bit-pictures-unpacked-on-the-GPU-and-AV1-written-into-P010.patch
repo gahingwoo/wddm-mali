@@ -56,7 +56,7 @@ index 0e85475..d22f7da 100644
        pResource->p010 = p010;
        pResource->nv12_luma_height = pCreateResource->pMipInfoList[0].TexelHeight;
 diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
-index 634d9e1..18c136a 100644
+index 634d9e1..f067ee5 100644
 --- a/src/gallium/frontends/d3d10umd/Video.cpp
 +++ b/src/gallium/frontends/d3d10umd/Video.cpp
 @@ -32,6 +32,17 @@
@@ -173,7 +173,7 @@ index 634d9e1..18c136a 100644
     t->refresh = ZeroCopyRefresh;
     t->refresh_ctx = r;
     return true;
-@@ -931,6 +970,175 @@ SurfaceIndex(const VideoDecoder *d)
+@@ -931,6 +970,183 @@ SurfaceIndex(const VideoDecoder *d)
     }
  }
  
@@ -264,10 +264,14 @@ index 634d9e1..18c136a 100644
 +   if (!v.resource)
 +      return false;
 +   /* A surface just made may not be resident yet, and the first picture
-+    * decides for the stream: a few milliseconds for it. */
++    * decides for the stream: a few milliseconds for it, once. */
++   const bool fresh = v.resource->vdec_export_tries == 0;
 +   for (unsigned i = 0; !ZeroCopyTarget(&v, t); i++) {
-+      if (i == 5)
++      if (i == 5 || !fresh) {
++         if (!d->nv15_gpu)
++            d->nv15_off = true;
 +         return false;
++      }
 +      v.resource->vdec_export_tries = 0;
 +      Sleep(2);
 +   }
@@ -339,6 +343,10 @@ index 634d9e1..18c136a 100644
 +      ok = CopyToTarget(pDevice, d, d->target, &p);
 +      pipe_texture_unmap(pipe, xfer);
 +   } else {
++      /* The first picture not in a surface of ours: the decoder has settled
++       * on its own for the stream (vdec.c), so none are made any more. */
++      if (!d->nv15_gpu)
++         d->nv15_off = true;
 +      ok = CopyToTarget(pDevice, d, d->target, pic);
 +   }
 +   d->nv15_cpu++;
@@ -349,7 +357,7 @@ index 634d9e1..18c136a 100644
  static VOID APIENTRY
  VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
  {
-@@ -947,7 +1155,10 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+@@ -947,7 +1163,10 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
     } else {
        vdec_target tgt;
  
@@ -361,7 +369,7 @@ index 634d9e1..18c136a 100644
           ZeroCopyWaitGpu(pDevice->pipe, d->target);
           vdec_set_target(d->dec, &tgt);
        }
-@@ -968,7 +1179,11 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+@@ -968,7 +1187,11 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
                                 d->bitstream_len, &pic, err, sizeof err);
           break;
        }
@@ -374,7 +382,7 @@ index 634d9e1..18c136a 100644
           ok = true;                     /* the decoder wrote the texture */
           d->zero_copy++;
           /* Its plane views, if it has any, read it back when used. */
-@@ -992,7 +1207,10 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+@@ -992,7 +1215,10 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
     } else if (d->frames <= 3 || (d->frames % 300) == 0) {
        DebugPrintf("video: %s frame %u decoded into slice %u (surface %u, %ux%u, %u slices, %u bytes), %s\n",
                    d->profile->name, d->frames, d->target->slice, SurfaceIndex(d), pic.width, pic.height,
