@@ -525,6 +525,14 @@ static __inline int Mw2PlanDesktopNode(MW2_PLAN *P)
     return 1;
 }
 
+/* May a render of Jobs jobs go to a context on Node? The copy node only
+ * reports its fences: its work is done on the CPU when the paging buffer is
+ * built, so a GPU job there would never run and still count as done. */
+static __inline int Mw2JobNodeOk(unsigned Node, unsigned Nodes, unsigned long Jobs)
+{
+    return Jobs == 0 || Nodes <= 1 || Node != MW2_NODE_COPY;
+}
+
 /* ---- DXGKQAITYPE_QUERYSEGMENT4: which of the two calls this is ----
  * Microsoft: "First time, NbSegment will be set to 0. The driver should
  * return STATUS_SUCCESS and set NbSegment ... without accessing any other

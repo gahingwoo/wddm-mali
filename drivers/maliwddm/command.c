@@ -213,6 +213,7 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
     if (ctx == NULL)
         return STATUS_NO_MEMORY;
     ctx->Device = (MW_DEVICE *)hDevice;
+    ctx->Node = Arg->NodeOrdinal;
     MwBc("CreateContext: node %u engine %u flags 0x%08x", Arg->NodeOrdinal, Arg->EngineAffinity, Arg->Flags.Value);
     Arg->hContext = ctx;
     Arg->ContextInfo.DmaBufferSize = MW_DMA_BUFFER_SIZE;
@@ -270,6 +271,9 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         return STATUS_INVALID_PARAMETER;
     count = Arg->CommandLength / sizeof(MW_COMMAND);
     if (count > MW_MAX_COMMANDS)
+        return STATUS_INVALID_PARAMETER;
+    /* An error the UMD sees, not a picture that is never drawn. */
+    if (!Mw2JobNodeOk(ctx->Node, MwNodeCount(), count))
         return STATUS_INVALID_PARAMETER;
 
     /* pCommand is the UMD's buffer, mapped in the caller's process. */
@@ -2029,7 +2033,8 @@ static BOOLEAN SyncDeskSubmitted(PVOID Context)
 
     s->A->DeskSubmitted = s->New->FenceId;
     s->A->DeskSubmits++;
-    HitchSubmitted(s->New, FALSE);
+    /* Done already: the worker can be faster than this (as SyncCsfSubmitted). */
+    HitchSubmitted(s->New, (BOOLEAN)(s->A->DeskNotifies != 0 && !FenceBefore(s->A->DeskCompleted, s->New->FenceId)));
     return TRUE;
 }
 

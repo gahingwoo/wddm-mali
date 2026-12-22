@@ -318,7 +318,9 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence);
 u32 csf_wddm_busy(const struct csf_wddm *w);
 u32 csf_wddm_busy_node(const struct csf_wddm *w, u32 node);
 
-/* Two nodes (n 2: the high lane is node 1, two lanes needed first) or one.
+/* Two nodes (n 2: the high lane is node 1) or one. dxgkrnl was told of the
+ * nodes before the groups were made: without the high lane's group both
+ * run on the normal one, and one node's engine reset fails.
  * Only while nothing is queued. */
 int csf_wddm_set_nodes(struct csf_wddm *w, u32 n);
 

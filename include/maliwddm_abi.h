@@ -249,6 +249,17 @@ typedef struct _MW_ESCAPE_GPU_INFO_DATA {
  * clear: node 0. */
 #define MW_GPU_INFO_CSF_NODE    3
 
+/* The node a device's contexts go on, from that answer. Entry 3 is a node
+ * on a CSF Mali only: a job-manager one has TILER_PRESENT there, always
+ * valid and 1 on the G52, and node 1 is the copy node. */
+static __inline mw_u32 MwGpuInfoNode(const MW_ESCAPE_GPU_INFO_DATA *D)
+{
+    if (!(D->Valid & 1u) || MW_GPU_ARCH_MAJOR(D->Value[0]) < MW_GPU_ARCH_CSF ||
+        !(D->Valid & ((mw_u64)1 << MW_GPU_INFO_CSF_NODE)))
+        return 0;
+    return (mw_u32)D->Value[MW_GPU_INFO_CSF_NODE];
+}
+
 /* What the user-mode driver does on the CPU and on the GPU, by kind: each
  * process's UMD counts these and hands the KMD what it counted since the
  * last time, about once a second (MW_ESCAPE_UMD); MW_ESCAPE_STATS returns

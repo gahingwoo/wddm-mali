@@ -6,6 +6,7 @@
 #include "maliwddm.h"
 #include "../common/malisoc_km.h"
 #include "wddm2.h"
+#include "deferwork.h"
 
 /* ---- settings: DWORDs in the device's Device Parameters key ---- */
 
@@ -516,30 +517,30 @@ static void ClkLogAll(MW_ADAPTER *a)
 static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    LONG why = InterlockedExchange(&a->DeferWhy, 0);
     UNREFERENCED_PARAMETER(IoObject);
     UNREFERENCED_PARAMETER(Item);
 
-    if (why & DWORK_UMDFLAGS)
-        InterlockedExchange(&a->UmdFlagsNow, (LONG)UmdFlags(a));
-    if (why & DWORK_VSYNC) {
-        LONG batch = MwLogBegin();
-        MwLog(a, L"VsyncPeriod100ns", (ULONG)a->VsyncPeriod);
-        MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
-        MwLogEnd(a, batch, FALSE);
-    }
-    if (why & DWORK_CLK)
-        ClkLogAll(a);
-    InterlockedExchange(&a->ClkLogQueued, 0);
-    /* Asked for while this ran: the item was taken, so it goes again. */
-    if (a->DeferWhy != 0 && InterlockedCompareExchange(&a->ClkLogQueued, 1, 0) == 0)
-        IoQueueWorkItemEx(Item, ClkLogWork, DelayedWorkQueue, a);
+    do {
+        LONG why = MwDeferTake(&a->DeferWhy);
+
+        if (why & DWORK_UMDFLAGS)
+            InterlockedExchange(&a->UmdFlagsNow, (LONG)UmdFlags(a));
+        if (why & DWORK_VSYNC) {
+            LONG batch = MwLogBegin();
+            MwLog(a, L"VsyncPeriod100ns", (ULONG)a->VsyncPeriod);
+            MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
+            MwLogEnd(a, batch, FALSE);
+        }
+        if (why & DWORK_CLK)
+            ClkLogAll(a);
+        /* Again if asked for while this ran. Else that was the last touch:
+         * StopGpu may free the item and RemoveDevice the adapter now. */
+    } while (!MwDeferEnd(&a->DeferWhy));
 }
 
 static void DeferQueue(MW_ADAPTER *A, LONG Why)
 {
-    InterlockedOr(&A->DeferWhy, Why);
-    if (A->ClkLogItem != NULL && InterlockedCompareExchange(&A->ClkLogQueued, 1, 0) == 0)
+    if (A->ClkLogItem != NULL && MwDeferAsk(&A->DeferWhy, Why))
         IoQueueWorkItemEx(A->ClkLogItem, ClkLogWork, DelayedWorkQueue, A);
 }
 
@@ -777,8 +778,10 @@ common:
     MwLog(A, L"GpuClkRestoreHoldMs", (ULONG)A->RestoreHoldMs);
     if (A->ClkLogItem == NULL && MwDriverObject != NULL) {
         A->ClkLogItem = (PIO_WORKITEM)ExAllocatePool2(POOL_FLAG_NON_PAGED, IoSizeofWorkItem(), MW_TAG);
-        if (A->ClkLogItem != NULL)
+        if (A->ClkLogItem != NULL) {
             IoInitializeWorkItem(MwDriverObject, A->ClkLogItem);
+            InterlockedExchange(&A->DeferWhy, 0);   /* the last stop closed it */
+        }
     }
     /* The RK3588 has no clock of this driver's and so no guard, but its
      * temperature still goes to Task Manager (QAI 25, MwGpuTempMilliC). */
@@ -1512,19 +1515,21 @@ static void StopGpu(MW_ADAPTER *A)
         KeCancelTimer(&A->ThermTimer);
         KeFlushQueuedDpcs();
     }
-    InterlockedExchange(&A->DeferWhy, 0);       /* it does not queue itself again */
     /* The trace's work item, if one is queued, ends before the adapter's
      * state goes: RemoveDevice frees the adapter it writes from. It only
      * writes the registry, but each value is a flush to disk, some twenty
      * of them, and eighty more for each TDR: far more than the 200 rounds
      * this used to wait. Still bounded, by the clock. */
-    for (ULONG64 end = KeQueryInterruptTime() + 30ull * 10000000;
-         A->ClkLogQueued != 0 && KeQueryInterruptTime() < end;) {
+    BOOLEAN idle = FALSE;
+    for (ULONG64 end = KeQueryInterruptTime() + 30ull * 10000000; A->ClkLogItem != NULL;) {
         LARGE_INTEGER d;
+        idle = (BOOLEAN)(MwDeferClose(&A->DeferWhy) != 0);
+        if (idle || KeQueryInterruptTime() >= end)
+            break;
         d.QuadPart = -10LL * 10000;
         KeDelayExecutionThread(KernelMode, FALSE, &d);
     }
-    if (A->ClkLogQueued == 0 && A->ClkLogItem != NULL) {
+    if (idle) {
         IoUninitializeWorkItem(A->ClkLogItem);
         ExFreePoolWithTag(A->ClkLogItem, MW_TAG);
         A->ClkLogItem = NULL;

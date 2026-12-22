@@ -541,6 +541,7 @@ typedef struct _MW_DEVICE {
 
 typedef struct _MW_CONTEXT {
     MW_DEVICE *Device;
+    ULONG Node;                 /* the node it was made on (Mw2JobNodeOk) */
     /* A submission of this context that was preempted part way (TimeSlice,
      * command.c): its commands, the one to resume at and where in it. The
      * scheduler resubmits it with a new fence; the first submission of the
@@ -962,8 +963,8 @@ struct _MW_ADAPTER {
     LONG HighFaultsSeen;
     ULONG64 RestoreHoldMs;
     PIO_WORKITEM ClkLogItem;
-    volatile LONG ClkLogQueued;
-    volatile LONG DeferWhy;     /* what the work item is to do (adapter.c, DWORK_*) */
+    volatile LONG DeferWhy;     /* what the work item is to do (adapter.c, DWORK_*), and
+                                 * whether it is taken (deferwork.h) */
     volatile LONG UmdFlagsNow;  /* the UMD's switches as last read, 0 not yet */
     ULONG64 UmdFlagsAt;
     PCWSTR LastFailName;        /* the last DDI failure traced (MwRet) */
