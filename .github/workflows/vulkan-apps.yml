@@ -146,13 +146,14 @@ jobs:
             $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
                    -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput empty.txt
             $null = $p.Handle
-            $peak = 0; $end = (Get-Date).AddSeconds($sec); $code = 'timeout'
+            [long]$peak = 0; $end = (Get-Date).AddSeconds($sec); $code = 'timeout'
             while ((Get-Date) -lt $end) {
               if ($p.WaitForExit(20)) { $code = $p.ExitCode; break }
-              try { $p.Refresh(); $peak = [Math]::Max($peak, $p.PrivateMemorySize64) } catch { }   # just gone
+              $p.Refresh(); [long]$now = $p.PrivateMemorySize64
+              if ($now -gt $peak) { $peak = $now }
             }
             if ($code -eq 'timeout') { $p.Kill() }
-            $line = "== ${tag}: exit $code, peak $([int]($peak / 1MB)) MiB private"
+            $line = "== ${tag}: exit $code, peak $([long]($peak / 1MB)) MiB private"
             Write-Host $line; Add-Content logs\summary.txt $line
             Get-Content "logs\$tag.out" -TotalCount 60 | Out-Host
             Get-Content "logs\$tag.err" | Where-Object { $_ -notmatch 'malikm-fake: submit' } | Select-Object -Last 30 | ForEach-Object { "stderr: $_" } | Out-Host
@@ -193,10 +194,15 @@ jobs:
           Run 'fake-completion' 'llama-completion.exe' 600 -m model.gguf -ngl 99 -fit off -c 1024 -b 128 -ub 128 -n 4 --temp 0 --seed 1 -no-cnv -v -p '"The capital of France is Paris. The capital of Germany is"'
           # panvk allocates a shader's shared memory again for every dispatch,
           # so a prompt batch can need more than the 1 GB the board has.
-          foreach ($ub in 1, 8, 16, 32, 64, 128) {
+          foreach ($ub in 1, 2, 4, 8, 16, 32, 64, 128) {
             Run "fake-ub$ub" 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b $ub -ub $ub -p $ub -n 0 -r 1 --no-warmup
           }
           Run 'fake-ub32-nofa' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 32 -ub 32 -p 32 -n 0 -r 1 --no-warmup -fa off
+          Run 'fake-ub8-nofa' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 8 -ub 8 -p 8 -n 0 -r 1 --no-warmup -fa off
+          $env:GGML_VK_DISABLE_INTEGER_DOT_PRODUCT = '1'
+          Run 'fake-ub8-nodot' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 8 -ub 8 -p 8 -n 0 -r 1 --no-warmup
+          Remove-Item Env:GGML_VK_DISABLE_INTEGER_DOT_PRODUCT
+          Run 'fake-ub1-long' 'llama-bench.exe' 300 -m model.gguf -ngl 99 -b 1 -ub 1 -p 32 -n 32 -r 1 --no-warmup
           Run 'fake-bench' 'llama-bench.exe' 300 -m model.gguf -ngl 99 -b 16 -ub 16 -p 128 -n 16 -r 1
           # Not a check: nothing is computed here, and reading back zeros on
           # both sides counts as OK in this tool. Only its options are tried.
