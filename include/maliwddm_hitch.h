@@ -377,7 +377,7 @@ static __inline int MwHxBefore(mw_u64 A, mw_u64 B)
 }
 
 /* The tick of the first event Code for Fence; for DONE also a later
- * fence's (it covers the ones before it). 0: not there. */
+ * fence's of the same node (it covers the ones before it). 0: not there. */
 static __inline mw_u64 MwHxFind(const MW_HITCH_EVENT *Ev, mw_u32 N, mw_u32 Code, mw_u32 Fence)
 {
     mw_u32 i;
@@ -386,7 +386,8 @@ static __inline mw_u64 MwHxFind(const MW_HITCH_EVENT *Ev, mw_u32 N, mw_u32 Code,
     for (i = 0; i < N; i++) {
         if ((Ev[i].Code & 0xFFFFu) != Code)
             continue;
-        if (Ev[i].A == Fence || (Code == MW_HX_DONE && (mw_s32)(Ev[i].A - Fence) > 0))
+        if (Ev[i].A == Fence || (Code == MW_HX_DONE && !((Ev[i].A ^ Fence) & MW_HX_DESKTOP_FENCE) &&
+                                (mw_s32)((Ev[i].A - Fence) << 1) > 0))
             if (best == 0 || MwHxBefore(Ev[i].Tick, best))
                 best = Ev[i].Tick;
     }

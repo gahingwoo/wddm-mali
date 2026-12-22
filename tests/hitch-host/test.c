@@ -258,6 +258,25 @@ static void test_out(void)
     CHECK_EQ(h->OutN, 0);
 }
 
+/* G610Csg 3: each node numbers its own fences. One node's DONE says nothing
+ * of the other's, whichever number is larger. */
+static void test_nodes(void)
+{
+    MW_HITCH_EVENT e[4];
+
+    memset(e, 0, sizeof(e));
+    for (unsigned i = 0; i < 4; i++)
+        e[i].Code = MW_HX_DONE;
+    e[0].Tick = 1; e[0].A = 5;                          /* node 0 */
+    e[1].Tick = 2; e[1].A = 900 | MW_HX_DESKTOP_FENCE;
+    e[2].Tick = 3; e[2].A = 700;
+    e[3].Tick = 4; e[3].A = 1001 | MW_HX_DESKTOP_FENCE;
+    CHECK_EQ(MwHxFind(e, 4, MW_HX_DONE, 1000 | MW_HX_DESKTOP_FENCE), 4);
+    CHECK_EQ(MwHxFind(e, 4, MW_HX_DONE, 600), 3);
+    CHECK_EQ(MwHxFind(e, 4, MW_HX_DONE, 701), 0);
+    CHECK_EQ(MwHxFind(e, 4, MW_HX_DONE, 899 | MW_HX_DESKTOP_FENCE), 2);
+}
+
 /* Writers on four threads against a reader: no torn event is captured. */
 static MW_HITCH *shared;
 
@@ -309,6 +328,7 @@ int main(void)
     test_keep();
     test_overflow();
     test_out();
+    test_nodes();
     test_threads();
     printf("hitch-host: %d checks, %d failed\n", checks, failures);
     return failures != 0;

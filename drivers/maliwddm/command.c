@@ -1950,7 +1950,8 @@ static BOOLEAN SyncDeskSubmitted(PVOID Context)
 
     s->A->DeskSubmitted = s->New->FenceId;
     s->A->DeskSubmits++;
-    HitchSubmitted(s->New, FALSE);
+    /* Done already: the worker can be faster than this (as SyncCsfSubmitted). */
+    HitchSubmitted(s->New, (BOOLEAN)(s->A->DeskNotifies != 0 && !FenceBefore(s->A->DeskCompleted, s->New->FenceId)));
     return TRUE;
 }
 
