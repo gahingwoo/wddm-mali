@@ -67,9 +67,17 @@ struct csf_wddm_cmd {
 /* Not a lane: a client group's submission (csf_wddm_sub.client). */
 #define CSF_WDDM_LANE_CLIENT    2
 
+/* Nodes (G610Csg 3): with two, dxgkrnl sees a second 3D node, the high
+ * lane's, and each node's fences complete in order on their own: dwm's
+ * fence no longer waits for an earlier one of another program. Node 1
+ * here is the KMD's NodeOrdinal 2 (1 is the copy node). */
+#define CSF_WDDM_NODES          2
+
 struct csf_wddm_sub {
     u32 fence;
     u8 lane;
+    u8 node;                    /* 0, or 1 with two nodes (csf_wddm_set_nodes) */
+    u8 reported;                /* done and reported, waiting for the ones before it to go */
     u64 seqno;                  /* the lane queue's seqno of its last job; 0: needs nothing */
     u64 first;                  /* the seqno of its first job; 0: it has none */
     u64 pin;                    /* the normal lane's seqno it also waits for (hang test, probe); 0: none */
@@ -148,13 +156,19 @@ struct csf_wddm {
     u32 vm_id, group;           /* group: the normal lane's */
     u32 high_group;             /* the high lane's, 0 with one lane */
     u32 lanes;                  /* 1 or 2: csf_wddm_set_lanes */
+    u32 nodes;                  /* 1 or 2: csf_wddm_set_nodes */
     u32 state;
 
     struct csf_wddm_sub q[CSF_WDDM_DEPTH];
     u32 head, count;
     u64 pin;                    /* the normal lane's seqno every later fence waits for, 0 since the last reset */
-    u32 last_submitted, last_completed;
+    u32 last_submitted, last_completed;     /* node 0's */
     int any_completed;
+    /* Per node: the newest fence submitted and reported done, and which
+     * nodes reported since the last csf_wddm_poll or csf_wddm_recover
+     * (bit n: node n). nreported: entries reported, not yet off the ring. */
+    u32 node_submitted[CSF_WDDM_NODES], node_completed[CSF_WDDM_NODES];
+    u32 done_mask, nreported;
 
     struct csf_wddm_map *maps;  /* sorted by va */
     u32 nmaps, cap;
@@ -296,8 +310,18 @@ u32 csf_wddm_gen(const struct csf_wddm *w, const void *owner);
  * 1 and *fence (the newest done) if any completed since the last call. */
 int csf_wddm_poll(struct csf_wddm *w, u32 *fence);
 
-/* Submissions not done yet. */
+/* Submissions not done yet: all, or one node's. */
 u32 csf_wddm_busy(const struct csf_wddm *w);
+u32 csf_wddm_busy_node(const struct csf_wddm *w, u32 node);
+
+/* Two nodes (n 2: the high lane is node 1, two lanes needed first) or one.
+ * Only while nothing is queued. */
+int csf_wddm_set_nodes(struct csf_wddm *w, u32 n);
+
+/* csf_wddm_submit_full on a node: with two nodes, node 1's buffers run on
+ * the high lane and node 0's on the normal one, whatever prio says. */
+int csf_wddm_submit_node(struct csf_wddm *w, u32 fence, u32 node, u32 prio, const void *owner,
+                         const void *ctx, const struct csf_wddm_cmd *cmds, u32 n);
 
 /* A TDR: every submission is dropped, the group ended and made again (or
  * the MCU rebooted). 0, or a negative errno if the GPU could not be brought
@@ -322,6 +346,10 @@ int csf_wddm_reset(struct csf_wddm *w);
  * (its streams keep state in the queues' registers), so it ends in any
  * case and its device's generation moves on; an idle one stays. */
 int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted);
+/* The same for one node of two (DxgkDdiResetEngine names one node): only
+ * that node's lane (and, for node 0, the client groups) is made again and
+ * only its submissions are dropped; the other node goes on. */
+int csf_wddm_reset_engine_node(struct csf_wddm *w, u32 node, u32 *aborted);
 
 /* The queues of client group handle if it is owner's, else 0. Without the
  * lock: an entry of owner's is only made and destroyed by owner's own calls

@@ -2710,7 +2710,9 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
    HRESULT ehr = cb->pfnEscapeCb(hRTAdapter, &e), chr = E_FAIL;
    if (ehr >= 0 && g.Count != 0 && g.Valid != 0) {
       D3DDDICB_CREATECONTEXT c = {0};
-      c.NodeOrdinal = 0;
+      /* The KMD names the node for this device: dwm's own with G610Csg 3
+       * (its fences then complete apart from other programs'), else 0. */
+      c.NodeOrdinal = (g.Valid & (1ull << MW_GPU_INFO_CSF_NODE)) ? (UINT)g.Value[MW_GPU_INFO_CSF_NODE] : 0;
       c.EngineAffinity = 1;
       chr = cb->pfnCreateContextCb(hRTDevice, &c);
       if (chr >= 0) {

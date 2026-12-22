@@ -20,13 +20,18 @@ typedef struct _MW_CSF MW_CSF;
 /* adapter.c: the setting KdPrint, for the core's DbgPrints too. */
 extern volatile LONG MwKdPrintOn;
 
+/* G610Csg 3's node ordinal (wddm2.h MW_DESKTOP_NODE; 1 is the copy node). */
+#define MW_CSF_DESKTOP_NODE     2u
+
 typedef struct _MW_CSF_HOOKS {
     void *Owner;
     /* A value for the device's registry trace. */
     void (*Log)(void *Owner, PCWSTR Name, ULONG Value);
-    /* Every submission up to Fence is done (in order). */
-    void (*Completed)(void *Owner, ULONG Fence);
-    /* Nothing is left on the GPU: a preemption request may be answered. */
+    /* Every submission of node Node (0, or MW_CSF_DESKTOP_NODE with G610Csg 3)
+     * up to Fence is done (in order). */
+    void (*Completed)(void *Owner, ULONG Node, ULONG Fence);
+    /* A node has nothing left on the GPU (MwCsfBusyNode): a preemption
+     * request on it may be answered. */
     void (*Idle)(void *Owner);
     /* Every 5 s from the worker: the owner's own live trace (may be NULL). */
     void (*Publish)(void *Owner);
@@ -58,6 +63,9 @@ typedef struct _MW_CSF_HOOKS {
      * 2 that, and preemption by CSG SUSPEND (failed on the board,
      * 2026-12-22: docs/G610-M4.md; not for use). */
     ULONG Csg;
+    /* G610Csg 3 and dxgkrnl was told of the desktop node (MwNodeCount 3):
+     * node 2's submissions complete on their own, the high group's. */
+    ULONG DesktopNode;
     /* Every round of the worker, under the core's lock (never during a
      * reset, the MCU's boot, or a CSG suspend or resume: those are made
      * under the same lock and wait for their ack inside it), PASSIVE_LEVEL;
@@ -95,6 +103,9 @@ void MwCsfDpc(MW_CSF *C);
  * preemption. */
 NTSTATUS MwCsfSubmit(MW_CSF *C, ULONG Fence, const void *Owner, ULONG Prio, const void *Ctx, const void *Cmds,
                      ULONG Count);
+/* The same on a node: 0, or MW_CSF_DESKTOP_NODE (G610Csg 3, DesktopNode). */
+NTSTATUS MwCsfSubmitNode(MW_CSF *C, ULONG Node, ULONG Fence, const void *Owner, ULONG Prio, const void *Ctx,
+                         const void *Cmds, ULONG Count);
 /* G610Csg 2: dxgkrnl's preemption request (DxgkDdiPreemptCommand, at most
  * DISPATCH_LEVEL), at the end of what was submitted so far. The worker
  * suspends the busy groups, hands back every submission not done, and
@@ -105,6 +116,8 @@ ULONG MwCsfPreempt(MW_CSF *C);
 /* The WDDM context is gone (DestroyContext, PASSIVE_LEVEL). */
 void MwCsfContextGone(MW_CSF *C, const void *Ctx);
 ULONG MwCsfBusy(MW_CSF *C);
+/* Submissions of one node (0 or MW_CSF_DESKTOP_NODE) not done; any IRQL. */
+ULONG MwCsfBusyNode(MW_CSF *C, ULONG Node);
 /* The time work was queued or running since the start, in 100 ns units
  * (interrupt time); any IRQL up to DISPATCH_LEVEL. */
 ULONG64 MwCsfBusyTime(MW_CSF *C);
@@ -142,6 +155,10 @@ ULONG MwCsfReset(MW_CSF *C);
  * not let the group go: the caller fails the DDI, and dxgkrnl resets the
  * adapter (DxgkDdiResetFromTimeout, MwCsfReset). PASSIVE_LEVEL. */
 NTSTATUS MwCsfResetEngine(MW_CSF *C, ULONG *AbortedFence);
+/* The same for one node of two (G610Csg 3): only that node's group is
+ * made again and only its submissions dropped; the other node goes on.
+ * Node 0 or MW_CSF_DESKTOP_NODE. */
+NTSTATUS MwCsfResetEngineNode(MW_CSF *C, ULONG Node, ULONG *AbortedFence);
 BOOLEAN MwCsfIsolate(const MW_CSF *C);
 
 /* MW_ESCAPE_CSF (maliwddm_abi.h): Data is the escape's private data, Size

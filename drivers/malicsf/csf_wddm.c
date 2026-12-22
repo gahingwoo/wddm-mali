@@ -136,6 +136,7 @@ int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os
     w->d = d;
     w->os = os;
     w->lanes = 1;
+    w->nodes = 1;
     w->fw = fw;
     w->fw_size = fw_size;
     r = csf_init(d, os, fw, fw_size);
@@ -705,8 +706,8 @@ int csf_wddm_preempt(struct csf_wddm *w)
     u64 t0;
     u32 l, i, n;
 
-    if (!d || !(w->state & CSF_WDDM_UP))
-        return 0;
+    if (!d || !(w->state & CSF_WDDM_UP) || w->nodes > 1)
+        return 0;               /* not with G610Csg 3's nodes */
     w->preempts++;
     if (!w->count)
         return 0;
@@ -764,6 +765,7 @@ int csf_wddm_preempt(struct csf_wddm *w)
     }
     w->count = 0;
     w->head = 0;
+    w->nreported = 0;
     w->preempt_handed_back += n;
     t0 = csf_now_us(d) - t0;
     if (t0 > w->preempt_max_us) {
@@ -789,9 +791,17 @@ void csf_wddm_context_gone(struct csf_wddm *w, const void *ctx)
 int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *owner, const void *ctx,
                          const struct csf_wddm_cmd *cmds, u32 n)
 {
+    return csf_wddm_submit_node(w, fence, 0, prio, owner, ctx, cmds, n);
+}
+
+int csf_wddm_submit_node(struct csf_wddm *w, u32 fence, u32 node, u32 prio, const void *owner,
+                         const void *ctx, const struct csf_wddm_cmd *cmds, u32 n)
+{
     struct csf_wddm_sub *e;
     u32 i, sig;
 
+    if (node >= w->nodes)
+        return -MK_EINVAL;
     if (w->count == CSF_WDDM_DEPTH)
         return -MK_EBUSY;
     if (n > CSF_WDDM_MAX_CMDS)
@@ -804,10 +814,13 @@ int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *ow
     sig = cmds_sig(cmds, n);
     e = &w->q[(w->head + w->count) % CSF_WDDM_DEPTH];
     e->fence = fence;
+    e->node = (u8)node;
+    e->reported = 0;
     e->owner = owner;
     e->ctx = ctx;
     e->sig = sig;
     e->ncmds = n;
+    w->node_submitted[node] = fence;
     if (n)
         memcpy(e->cmds, cmds, (usize)n * sizeof(*cmds));
     /* Submitted again after a preemption: its jobs are in the lane's ring
@@ -838,7 +851,10 @@ int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *ow
             pre_give_up(w, i, CSF_WDDM_GIVEUP_MISMATCH);
         lanes_end(w);
     }
-    e->lane = (u8)(prio && w->lanes > 1 ? CSF_WDDM_LANE_HIGH : CSF_WDDM_LANE_NORMAL);
+    if (w->nodes > 1)            /* node 1 is the high lane, while it has a group */
+        e->lane = (u8)(node && w->lanes > 1 ? CSF_WDDM_LANE_HIGH : CSF_WDDM_LANE_NORMAL);
+    else
+        e->lane = (u8)(prio && w->lanes > 1 ? CSF_WDDM_LANE_HIGH : CSF_WDDM_LANE_NORMAL);
     e->client = n ? cmds[0].client : 0;
     memset(e->cseq, 0, sizeof(e->cseq));
     if (e->client)
@@ -870,6 +886,45 @@ static int sub_done(struct csf_wddm *w, const struct csf_wddm_sub *e)
     return 1;
 }
 
+/* The submissions that are done, each node's in order of its own: one
+ * waits only for the earlier ones of its node. A done one behind an
+ * unfinished one of the other node is reported now and leaves the ring
+ * when everything before it has. 1 if node 0 reported (last_completed);
+ * done_mask and node_completed say it per node. */
+static int pop_done(struct csf_wddm *w)
+{
+    u32 i, blocked = 0;
+    int any = 0;
+
+    for (i = 0; i < w->count && blocked != (1u << w->nodes) - 1; i++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (e->reported || (blocked & (1u << e->node)))
+            continue;
+        if (!sub_done(w, e)) {
+            blocked |= 1u << e->node;
+            continue;
+        }
+        e->reported = 1;
+        w->nreported++;
+        w->node_completed[e->node] = e->fence;
+        w->done_mask |= 1u << e->node;
+        w->completions++;
+        if (e->node == 0) {
+            w->last_completed = e->fence;
+            w->any_completed = 1;
+            any = 1;
+        }
+    }
+    while (w->count && w->q[w->head].reported) {
+        w->q[w->head].reported = 0;
+        w->nreported--;
+        w->head = (w->head + 1) % CSF_WDDM_DEPTH;
+        w->count--;
+    }
+    return any;
+}
+
 int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
 {
     struct csf_group *g;
@@ -892,18 +947,8 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     clients_check(w);
     w->cs_faults_seen = w->d->cs_faults;
     w->mmu_faults_seen = w->d->mmu_faults;
-    while (w->count) {
-        const struct csf_wddm_sub *e = &w->q[w->head];
-
-        if (!sub_done(w, e))
-            break;
-        w->last_completed = e->fence;
-        w->any_completed = 1;
-        w->completions++;
-        any = 1;
-        w->head = (w->head + 1) % CSF_WDDM_DEPTH;
-        w->count--;
-    }
+    w->done_mask = 0;
+    any = pop_done(w);
     if (any)
         *fence = w->last_completed;
     return any;
@@ -911,7 +956,30 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
 
 u32 csf_wddm_busy(const struct csf_wddm *w)
 {
-    return w->count;
+    return w->count - w->nreported;
+}
+
+u32 csf_wddm_busy_node(const struct csf_wddm *w, u32 node)
+{
+    u32 i, n = 0;
+
+    for (i = 0; i < w->count; i++) {
+        const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        n += e->node == node && !e->reported;
+    }
+    return n;
+}
+
+int csf_wddm_set_nodes(struct csf_wddm *w, u32 n)
+{
+    if (n < 1 || n > CSF_WDDM_NODES || (n > 1 && w->lanes < 2))
+        return -MK_EINVAL;
+    if (w->count)
+        return -MK_EBUSY;
+    w->nodes = n;
+    csf_log(w->d, "CsfWddmNodes", n);
+    return 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1123,6 +1191,7 @@ int csf_wddm_reset(struct csf_wddm *w)
 
     w->count = 0;
     w->head = 0;
+    w->nreported = 0;
     w->pin = 0;
     w->npre = 0;                /* their jobs go with the groups */
     w->reset_gen++;
@@ -1255,12 +1324,62 @@ struct lane_pos {
     const void *owner;
 };
 
+/* Which lanes a node mask covers: with two nodes, the node's own lane;
+ * with one, every lane. */
+static u32 lanes_of(const struct csf_wddm *w, u32 nodes)
+{
+    if (w->nodes < 2)
+        return (1u << w->lanes) - 1;
+    return ((nodes & 1u) ? 1u << CSF_WDDM_LANE_NORMAL : 0) | ((nodes & 2u) ? 1u << CSF_WDDM_LANE_HIGH : 0);
+}
+
+/* Everything of the nodes in the mask leaves the ring; the rest stays, in
+ * its order. */
+static void drop_nodes(struct csf_wddm *w, u32 nodes)
+{
+    u32 i, n = 0, count = w->count;
+
+    for (i = 0; i < count; i++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (nodes & (1u << e->node)) {
+            if (e->reported)
+                w->nreported--;
+            continue;
+        }
+        if (n != i)
+            w->q[(w->head + n) % CSF_WDDM_DEPTH] = *e;
+        n++;
+    }
+    w->count = n;
+    if (!n) {
+        w->head = 0;
+        w->nreported = 0;
+    }
+}
+
+static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted);
+
 int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted)
+{
+    return reset_engine_nodes(w, (1u << w->nodes) - 1, aborted);
+}
+
+int csf_wddm_reset_engine_node(struct csf_wddm *w, u32 node, u32 *aborted)
+{
+    if (node >= w->nodes) {
+        *aborted = 0;
+        return -MK_EINVAL;
+    }
+    return reset_engine_nodes(w, 1u << node, aborted);
+}
+
+static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted)
 {
     struct lane_pos p[CSF_WDDM_LANES];
     const void *cowner = NULL;
     int first = -1, client = 0;
-    u32 l, i, k, guilty = 0;
+    u32 l, i, k, guilty = 0, lanes = lanes_of(w, nodes);
 
     memset(p, 0, sizeof(p));
     *aborted = 0;
@@ -1271,18 +1390,22 @@ int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted)
     /* The packet in execution is the oldest not done, on whichever lane:
      * its lane's running job is the one to blame. */
     for (l = 0; l < w->lanes; l++) {
+        if (!(lanes & (1u << l)))
+            continue;
         p[l].hang = find_running(w, l, &p[l].done, &p[l].first, &p[l].running, &p[l].owner);
         if (p[l].first >= 0 && (first < 0 || p[l].first < first)) {
             first = p[l].first;
             guilty = l;
         }
     }
+    if (!(lanes & 1u))
+        guilty = CSF_WDDM_LANE_HIGH;
     /* Or on a client group. (One that waits for the TDR test's job was
      * found with it above.) */
-    for (i = 0; i < w->count && (first < 0 || (int)i < first); i++) {
+    for (i = 0; (nodes & 1u) && i < w->count && (first < 0 || (int)i < first); i++) {
         const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
 
-        if (e->lane == CSF_WDDM_LANE_CLIENT && !client_done(w, e)) {
+        if (e->lane == CSF_WDDM_LANE_CLIENT && !e->reported && !client_done(w, e)) {
             first = (int)i;
             client = 1;
             cowner = e->owner;
@@ -1297,7 +1420,7 @@ int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted)
      * from what is in the queues' registers and in memory), so one with
      * work not done ends, and its device starts again. Before the lanes:
      * they are only touched once these have let go. */
-    for (k = 0; k < CSF_WDDM_CLIENTS; k++) {
+    for (k = 0; (nodes & 1u) && k < CSF_WDDM_CLIENTS; k++) {
         struct csf_wddm_client *cl = &w->clients[k];
         const void *owner = cl->owner;
 
@@ -1313,14 +1436,15 @@ int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted)
         }
     }
     for (l = 0; l < w->lanes; l++)
-        if (group_renew(w, l)) {
+        if ((lanes & (1u << l)) && group_renew(w, l)) {
             csf_log(w->d, "CsfWddmEngineResetFailed", w->resets_engine);
             return -MK_EIO;
         }
-    w->count = 0;
-    w->head = 0;
-    w->pin = 0;
-    w->npre = 0;
+    drop_nodes(w, nodes);
+    if (lanes & 1u)
+        w->pin = 0;
+    if (lanes == (1u << w->lanes) - 1)
+        w->npre = 0;
     /* Nothing queued: the normal lane's (the TDR test's job, or nobody). */
     if (client)
         blame(w, cowner, 0);
@@ -1332,7 +1456,7 @@ int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted)
      * then a CS fatal). Their devices start again as well, as in
      * recover_isolated. */
     for (l = 0; l < w->lanes; l++)
-        if ((client || l != guilty) && p[l].owner &&
+        if ((lanes & (1u << l)) && (client || l != guilty) && p[l].owner &&
             p[l].owner != (client ? cowner : p[guilty].owner) &&
             (l == 0 || p[l].owner != p[0].owner))
             blame(w, p[l].owner, p[l].hang);
@@ -1380,7 +1504,7 @@ static int recover_isolated(struct csf_wddm *w, u32 *fence)
     for (i = 0; i < w->count; i++) {
         struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
 
-        if (e->lane == CSF_WDDM_LANE_CLIENT || !ended[e->lane])
+        if (e->lane == CSF_WDDM_LANE_CLIENT || !ended[e->lane] || e->reported)
             continue;
         if (i < cut[e->lane]) {
             e->seqno = 0;
@@ -1396,22 +1520,23 @@ static int recover_isolated(struct csf_wddm *w, u32 *fence)
     w->replayed += keep;
     if (keep)
         csf_log(w->d, "CsfWddmReplayed", w->replayed);
-    while (w->count && sub_done(w, &w->q[w->head])) {
-        w->last_completed = w->q[w->head].fence;
-        w->any_completed = 1;
-        w->completions++;
-        w->head = (w->head + 1) % CSF_WDDM_DEPTH;
-        w->count--;
-        any = 1;
-    }
+    w->done_mask = 0;
+    any = pop_done(w);
     if (any)
         *fence = w->last_completed;
-    return any;
+    return any || w->done_mask;
 }
 
 int csf_wddm_recover(struct csf_wddm *w, u32 *fence)
 {
-    u32 last = w->last_submitted, queued = w->count;
+    u32 last = w->last_submitted, queued = w->count - w->nreported, i, mask = 0;
+
+    for (i = 0; i < w->count; i++) {
+        const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (!e->reported)
+            mask |= 1u << e->node;
+    }
 
     if (!(w->state & CSF_WDDM_HUNG) || !w->d)
         return 0;
@@ -1428,12 +1553,20 @@ int csf_wddm_recover(struct csf_wddm *w, u32 *fence)
     /* The group is terminated (or the MCU stopped) before anything is
      * called done: the memory those fences cover is no longer in use. */
     (void)csf_wddm_reset(w);
+    w->done_mask = 0;
     if (!queued)
         return 0;
-    w->last_completed = last;
-    w->any_completed = 1;
+    /* Each node's newest is done: everything of it was queued here. */
+    for (i = 0; i < w->nodes; i++)
+        if (mask & (1u << i))
+            w->node_completed[i] = w->node_submitted[i];
+    w->done_mask = mask;
     w->completions += queued;
-    *fence = last;
+    if (!(mask & 1u))
+        return 1;
+    w->last_completed = w->nodes > 1 ? w->node_submitted[0] : last;
+    w->any_completed = 1;
+    *fence = w->last_completed;
     return 1;
 }
 

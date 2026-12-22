@@ -243,6 +243,12 @@ typedef struct _MW_ESCAPE_GPU_INFO_DATA {
     mw_u64 Valid;                       /* out: bit n = Value[n] is meaningful */
 } MW_ESCAPE_GPU_INFO_DATA;
 
+/* A CSF Mali's MW_ESCAPE_GPU_INFO: Value[0] GPU_ID >> 16, [1] its low half,
+ * [2] SHADER_PRESENT, and with Valid bit 3 [3] the node ordinal the asking
+ * device makes its contexts on (G610Csg 3: dwm's, the desktop node); bit 3
+ * clear: node 0. */
+#define MW_GPU_INFO_CSF_NODE    3
+
 /* What the user-mode driver does on the CPU and on the GPU, by kind: each
  * process's UMD counts these and hands the KMD what it counted since the
  * last time, about once a second (MW_ESCAPE_UMD); MW_ESCAPE_STATS returns

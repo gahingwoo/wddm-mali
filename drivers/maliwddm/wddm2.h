@@ -95,6 +95,7 @@ extern ULONG MwWddm2RotOffset;          /* Wddm2RotOffset: Offset0 on every path
 extern ULONG MwWddm2PowerDdis;          /* Wddm2PowerDdis: CalibrateGpuClock, SetStablePowerState at 2.x (default 1) */
 
 #define MW_COPY_NODE            MW2_NODE_COPY
+#define MW_DESKTOP_NODE         MW2_NODE_DESKTOP  /* G610Csg 3 */
 #define MW_GPUMMU_INDEX_BITS    MW2_PT_INDEX_BITS
 
 ULONG MwNodeCount(void);
