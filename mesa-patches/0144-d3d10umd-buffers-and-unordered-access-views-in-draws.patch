@@ -1,0 +1,691 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: buffers and unordered access views in draws
+
+Behind UmdD3D11Fixes 8, with UmdCompute 1 and at 11_0.
+
+Raw and structured buffers in vertex and pixel shaders read zero, and
+OMSetRenderTargetsAndUnorderedAccessViews dropped the views. Bind both for
+draws as for dispatches. A draw whose pixel shader writes memory is
+submitted on its own, so that what follows sees the writes.
+
+Panfrost took every shader storage buffer as written. It now keeps apart
+those bound read only, which a vertex shader needs too.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 97121bc..095b1be 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1280,10 +1280,14 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
+    struct panfrost_resource *rsrc = pan_resource(sb.buffer);
+    struct panfrost_bo *bo = rsrc->bo;
+ 
+-   panfrost_batch_write_rsrc(batch, rsrc, st);
+-
+-   util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                  sb.buffer_size);
++   /* Only a buffer the shader may write orders the batches that read it. */
++   if (ctx->ssbo_writable[st] & (1u << ssbo_id)) {
++      panfrost_batch_write_rsrc(batch, rsrc, st);
++      util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
++                     sb.buffer_size);
++   } else {
++      panfrost_batch_read_rsrc(batch, rsrc, st);
++   }
+ 
+    /* Upload address and size as sysval */
+    uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
+@@ -1569,10 +1573,13 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
+       struct panfrost_resource *rsrc = pan_resource(sb.buffer);
+       struct panfrost_bo *bo = rsrc->bo;
+ 
+-      panfrost_batch_write_rsrc(batch, rsrc, st);
+-
+-      util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                     sb.buffer_size);
++      if (ctx->ssbo_writable[st] & (1u << ssbo_id)) {
++         panfrost_batch_write_rsrc(batch, rsrc, st);
++         util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
++                        sb.buffer_size);
++      } else {
++         panfrost_batch_read_rsrc(batch, rsrc, st);
++      }
+       pan_pack(&bufs[ssbo_id], BUFFER, cfg) {
+          cfg.size = sb.buffer_size;
+          cfg.address = bo->ptr.gpu + sb.buffer_offset;
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index c77739b..c24488a 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -439,6 +439,8 @@ panfrost_set_shader_buffers(struct pipe_context *pctx,
+ 
+    util_set_shader_buffers_mask(ctx->ssbo[shader], &ctx->ssbo_mask[shader],
+                                 buffers, start, count);
++   ctx->ssbo_writable[shader] &= ~(u_bit_consecutive(start, count));
++   ctx->ssbo_writable[shader] |= (writable_bitmask << start) & ctx->ssbo_mask[shader];
+ 
+    ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_SSBO;
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 2675c58..61eb867 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -191,6 +191,7 @@ struct panfrost_context {
+ 
+    struct pipe_shader_buffer ssbo[MESA_SHADER_STAGES][PIPE_MAX_SHADER_BUFFERS];
+    uint32_t ssbo_mask[MESA_SHADER_STAGES];
++   uint32_t ssbo_writable[MESA_SHADER_STAGES];
+ 
+    struct pipe_image_view images[MESA_SHADER_STAGES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t image_mask[MESA_SHADER_STAGES];
+diff --git a/src/gallium/frontends/d3d10umd/Compute.cpp b/src/gallium/frontends/d3d10umd/Compute.cpp
+index 55002e7..4338d48 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.cpp
++++ b/src/gallium/frontends/d3d10umd/Compute.cpp
+@@ -303,9 +303,12 @@ DestroyUnorderedAccessView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVI
+    Device *pDevice = CastDevice(hDevice);
+    UnorderedAccessView *v = CastUnorderedAccessView(hView);
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(pDevice->bound_uavs); i++)
++   for (unsigned i = 0; i < ARRAY_SIZE(pDevice->bound_uavs); i++) {
+       if (pDevice->bound_uavs[i] == v)
+          pDevice->bound_uavs[i] = NULL;
++      if (pDevice->bound_om_uavs[i] == v)
++         pDevice->bound_om_uavs[i] = NULL;
++   }
+    pipe_resource_reference(&v->counter, NULL);
+    v->resource = NULL;
+ }
+@@ -503,36 +506,26 @@ CopyStructureCount(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT Offse
+ 
+ /* ----------------------------------------------------------- dispatches */
+ 
+-static void
+-Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
++/* What a shader's buffers and images are at the moment; returns the mask of
++ * the buffers it may write. */
++static unsigned
++GatherMemory(const Shader_cs_info *cs, ShaderResourceView *const *srvs,
++             UnorderedAccessView *const *uavs, struct pipe_shader_buffer *buffers,
++             struct pipe_image_view *images)
+ {
+-   Device *pDevice = CastDevice(hDevice);
+-   struct pipe_context *pipe = pDevice->pipe;
+-   Shader *pShader = pDevice->bound_cs;
+-
+-   if (!pShader || !pShader->handle) {
+-      LOG_FEW("compute: a dispatch without a compute shader, nothing run\n");
+-      return;
+-   }
+-   if (!CheckPredicate(pDevice))
+-      return;
+-
+-   const Shader_cs_info *cs = &pShader->cs;
+-   struct pipe_shader_buffer buffers[SHADER_CS_MAX_BUFFERS];
+-   struct pipe_image_view images[SHADER_CS_MAX_UAVS];
+    const unsigned num_images = util_last_bit(cs->images);
+    unsigned writable = 0;
+ 
+    /* What is not bound, or is not the kind of view the shader declares,
+     * stays zero: reads give zero, writes nothing. */
+-   memset(buffers, 0, sizeof buffers);
+-   memset(images, 0, sizeof images);
++   memset(buffers, 0, sizeof *buffers * SHADER_CS_MAX_BUFFERS);
++   memset(images, 0, sizeof *images * SHADER_CS_MAX_UAVS);
+    for (unsigned i = 0; i < cs->num_buffers; i++) {
+       const unsigned index = cs->buffers[i].index;
+       struct pipe_shader_buffer *b = &buffers[i];
+ 
+       if (cs->buffers[i].kind == SHADER_CS_BUFFER_SRV) {
+-         const ShaderResourceView *s = pDevice->bound_srvs[MESA_SHADER_COMPUTE][index];
++         const ShaderResourceView *s = srvs[index];
+          if (s && s->buffer) {
+             b->buffer = s->buffer;
+             b->buffer_offset = s->buffer_offset;
+@@ -541,7 +534,7 @@ Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
+          continue;
+       }
+ 
+-      const UnorderedAccessView *v = pDevice->bound_uavs[index];
++      const UnorderedAccessView *v = uavs ? uavs[index] : NULL;
+       writable |= 1u << i;
+       if (!v || !v->resource)
+          continue;
+@@ -555,12 +548,36 @@ Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
+       }
+    }
+    for (unsigned i = 0; i < num_images; i++) {
+-      const UnorderedAccessView *v = pDevice->bound_uavs[i];
++      const UnorderedAccessView *v = uavs ? uavs[i] : NULL;
+       if ((cs->images & (1u << i)) && v && v->resource && !v->bytes) {
+          images[i] = v->image;
+          images[i].resource = v->resource->resource;
+       }
+    }
++   return writable;
++}
++
++
++static void
++Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
++{
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++   Shader *pShader = pDevice->bound_cs;
++
++   if (!pShader || !pShader->handle) {
++      LOG_FEW("compute: a dispatch without a compute shader, nothing run\n");
++      return;
++   }
++   if (!CheckPredicate(pDevice))
++      return;
++
++   const Shader_cs_info *cs = &pShader->cs;
++   struct pipe_shader_buffer buffers[SHADER_CS_MAX_BUFFERS];
++   struct pipe_image_view images[SHADER_CS_MAX_UAVS];
++   const unsigned num_images = util_last_bit(cs->images);
++   const unsigned writable = GatherMemory(cs, pDevice->bound_srvs[MESA_SHADER_COMPUTE],
++                                          pDevice->bound_uavs, buffers, images);
+ 
+    VideoNv12BeforeDraw(pDevice);
+ 
+@@ -625,6 +642,111 @@ DispatchIndirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT Offset
+ }
+ 
+ 
++/* --------------------------------------------------------------- draws */
++
++const char *
++ComputeCheckGraphicsShader(const Device *pDevice, const Shader *pShader)
++{
++   /* The pixel stage's number for both: Panfrost promises none to a vertex
++    * shader, for what GLES asks of one that writes; these only read. */
++   const struct pipe_shader_caps *caps = &pDevice->screen->shader_caps[MESA_SHADER_FRAGMENT];
++
++   if (pShader->cs.num_buffers > caps->max_shader_buffers)
++      return "more raw, structured and counter buffers than the driver has";
++   if (util_last_bit(pShader->cs.images) > caps->max_shader_images)
++      return "more typed views than the driver has";
++   return NULL;
++}
++
++
++/* OMSetRenderTargetsAndUnorderedAccessViews: all the u# there are after the
++ * call, from Start on. */
++void
++ComputeSetOutputUavs(Device *pDevice, UINT Start, UINT Num, const D3D11DDI_HUNORDEREDACCESSVIEW *ph,
++                     const UINT *pInitialCounts)
++{
++   memset(pDevice->bound_om_uavs, 0, sizeof pDevice->bound_om_uavs);
++   for (UINT i = 0; i < Num; i++) {
++      UnorderedAccessView *v = ph ? CastUnorderedAccessView(ph[i]) : NULL;
++      if (Start + i >= ARRAY_SIZE(pDevice->bound_om_uavs)) {
++         if (v)
++            LOG_FEW("draws: u%u is past the %u of feature level 11_0\n", Start + i,
++                    (unsigned)ARRAY_SIZE(pDevice->bound_om_uavs));
++         continue;
++      }
++      pDevice->bound_om_uavs[Start + i] = v;
++      if (v && v->counter && pInitialCounts && pInitialCounts[i] != (UINT)-1) {
++         const uint32_t count = pInitialCounts[i];
++         pipe_buffer_write(pDevice->pipe, v->counter, 0, sizeof count, &count);
++      }
++   }
++}
++
++
++void
++ComputeBeforeDraw(Device *pDevice)
++{
++   static const mesa_shader_stage stages[2] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
++   struct pipe_context *pipe = pDevice->pipe;
++
++   pDevice->draw_writes = false;
++   for (unsigned s = 0; s < 2; s++) {
++      const Shader *pShader = s ? pDevice->bound_ps : pDevice->bound_vs;
++      struct pipe_shader_buffer buffers[SHADER_CS_MAX_BUFFERS];
++      struct pipe_image_view images[SHADER_CS_MAX_UAVS];
++
++      pDevice->draw_buffers[s] = pDevice->draw_images[s] = 0;
++      if (!pShader || !pShader->handle || !(pShader->cs.num_buffers || pShader->cs.images))
++         continue;
++      const unsigned writable = GatherMemory(&pShader->cs, pDevice->bound_srvs[stages[s]],
++                                             s ? pDevice->bound_om_uavs : NULL, buffers, images);
++      pDevice->draw_buffers[s] = pShader->cs.num_buffers;
++      pDevice->draw_images[s] = util_last_bit(pShader->cs.images);
++      if (pDevice->draw_buffers[s])
++         pipe->set_shader_buffers(pipe, stages[s], 0, pDevice->draw_buffers[s], buffers, writable);
++      if (pDevice->draw_images[s])
++         pipe->set_shader_images(pipe, stages[s], 0, pDevice->draw_images[s], 0, images);
++      if (writable || pShader->cs.images)
++         pDevice->draw_writes = true;
++   }
++
++   /* With no target bound, a draw covers its viewport. */
++   if (pDevice->draw_writes && !pDevice->fb.nr_cbufs && !pDevice->fb.zsbuf.texture) {
++      const unsigned max = pDevice->screen->caps.max_texture_2d_size;
++      const unsigned w = MIN2(pDevice->viewport_width, max), h = MIN2(pDevice->viewport_height, max);
++      if (w && h && (pDevice->fb.width != w || pDevice->fb.height != h)) {
++         pDevice->fb.width = w;
++         pDevice->fb.height = h;
++         pipe->set_framebuffer_state(pipe, &pDevice->fb);
++      }
++   }
++   /* What a copy or an earlier batch wrote, before a draw that also writes. */
++   if (pDevice->draw_writes && pipe->memory_barrier)
++      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
++}
++
++
++void
++ComputeAfterDraw(Device *pDevice)
++{
++   static const mesa_shader_stage stages[2] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
++   struct pipe_context *pipe = pDevice->pipe;
++
++   /* The next draw may read in its vertex shader what this one's pixel
++    * shader wrote: on a tiling GPU the vertex shaders of a batch all run
++    * before its pixel shaders, so it cannot be in the same one. */
++   if (pDevice->draw_writes && pipe->memory_barrier)
++      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
++   for (unsigned s = 0; s < 2; s++) {
++      if (pDevice->draw_buffers[s])
++         pipe->set_shader_buffers(pipe, stages[s], 0, pDevice->draw_buffers[s], NULL, 0);
++      if (pDevice->draw_images[s])
++         pipe->set_shader_images(pipe, stages[s], 0, pDevice->draw_images[s], 0, NULL);
++      pDevice->draw_buffers[s] = pDevice->draw_images[s] = 0;
++   }
++}
++
++
+ void
+ ComputeFillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f)
+ {
+diff --git a/src/gallium/frontends/d3d10umd/Compute.h b/src/gallium/frontends/d3d10umd/Compute.h
+index 4f616fc..2ea5fe9 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.h
++++ b/src/gallium/frontends/d3d10umd/Compute.h
+@@ -10,8 +10,7 @@
+ #define COMPUTE_H
+ 
+ #include "DriverIncludes.h"
+-
+-struct Device;
++#include "State.h"
+ 
+ /* The compute entry points in place of D3D11.cpp's, which do nothing. */
+ void
+@@ -23,6 +22,28 @@ bool
+ ComputeBufferView(const D3D11DDIARG_CREATESHADERRESOURCEVIEW *pCreate,
+                   struct pipe_resource **pBuffer, unsigned *pOffset, unsigned *pSize);
+ 
++/* D3D11_FIX_MEMORY: raw and structured t# in vertex and pixel shaders, and
++ * the output merger's u#. Bound for one draw, and left nowhere after it. */
++static inline bool
++MemoryInDraws(const Device *pDevice)
++{
++   return pDevice->compute && (pDevice->fixes & D3D11_FIX_MEMORY);
++}
++
++void
++ComputeBeforeDraw(Device *pDevice);
++
++void
++ComputeAfterDraw(Device *pDevice);
++
++void
++ComputeSetOutputUavs(Device *pDevice, UINT Start, UINT Num, const D3D11DDI_HUNORDEREDACCESSVIEW *ph,
++                     const UINT *pInitialCounts);
++
++/* Why a vertex or pixel shader's memory cannot be bound; NULL when it can. */
++const char *
++ComputeCheckGraphicsShader(const Device *pDevice, const Shader *pShader);
++
+ /* ClearView of an unordered access view: the colour is a float for each
+  * component, and an empty list of rectangles is the whole view. */
+ void
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+index 5d9c854..8dd9fc4 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -86,10 +86,13 @@ NoSetConstantBuffers11(D3D10DDI_HDEVICE, UINT, UINT, const D3D10DDI_HRESOURCE *,
+ static VOID APIENTRY
+ SetRenderTargets11(D3D10DDI_HDEVICE hDevice, const D3D10DDI_HRENDERTARGETVIEW *phRTV,
+                    UINT NumRTVs, UINT ClearSlots, D3D10DDI_HDEPTHSTENCILVIEW hDSV,
+-                   const D3D11DDI_HUNORDEREDACCESSVIEW *, const UINT *, UINT, UINT, UINT, UINT)
++                   const D3D11DDI_HUNORDEREDACCESSVIEW *phUAV, const UINT *pInitialCounts,
++                   UINT UAVStartSlot, UINT NumUAVs, UINT, UINT)
+ {
+    /* No unordered access views below feature level 11_0. */
+    SetRenderTargets(hDevice, phRTV, NumRTVs, ClearSlots, hDSV);
++   if (MemoryInDraws(CastDevice(hDevice)))
++      ComputeSetOutputUavs(CastDevice(hDevice), UAVStartSlot, NumUAVs, phUAV, pInitialCounts);
+ }
+ 
+ static BOOL APIENTRY
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index ebafbd3..82634b0 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -32,6 +32,7 @@
+ 
+ 
+ #include "Draw.h"
++#include "Compute.h"
+ #include "State.h"
+ #include "Query.h"
+ #include "Shader.h"
+@@ -129,6 +130,16 @@ ResolveState(Device *pDevice)
+       cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
+       pDevice->vbuffers_changed = false;
+    }
++   if (MemoryInDraws(pDevice))
++      ComputeBeforeDraw(pDevice);
++}
++
++/* After every draw that ResolveState() came before. */
++static void
++AfterDraw(Device *pDevice)
++{
++   if (MemoryInDraws(pDevice))
++      ComputeAfterDraw(pDevice);
+ }
+ 
+ 
+@@ -221,6 +232,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+                     pDevice->primitive,
+                     StartVertexLocation,
+                     VertexCount);
++   AfterDraw(pDevice);
+ }
+ 
+ 
+@@ -277,6 +289,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+    info.restart_index = restart_index;
+ 
+    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
++   AfterDraw(pDevice);
+ 
+    if (null_ib) {
+       pipe_resource_reference(&null_ib, NULL);
+@@ -323,6 +336,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+                               VertexCountPerInstance,
+                               StartInstanceLocation,
+                               InstanceCount);
++   AfterDraw(pDevice);
+ }
+ 
+ 
+@@ -388,6 +402,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+    info.restart_index = restart_index;
+ 
+    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
++   AfterDraw(pDevice);
+ 
+    if (null_ib) {
+       pipe_resource_reference(&null_ib, NULL);
+@@ -455,6 +470,7 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
+    memset(&draw, 0, sizeof draw);
+ 
+    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   AfterDraw(pDevice);
+ }
+ 
+ 
+@@ -581,6 +597,7 @@ DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+    memset(&draw, 0, sizeof draw);
+ 
+    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   AfterDraw(pDevice);
+ }
+ 
+ void APIENTRY
+@@ -628,4 +645,5 @@ DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+    memset(&draw, 0, sizeof draw);
+ 
+    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   AfterDraw(pDevice);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Rasterizer.cpp b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+index 39554c6..b95c842 100644
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.cpp
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+@@ -61,6 +61,11 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
+    ASSERT(NumViewports + ClearViewports <=
+           D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+ 
++   if (NumViewports) {
++      Device *pDevice = CastDevice(hDevice);
++      pDevice->viewport_width = (unsigned)MAX2(pViewports[0].TopLeftX + pViewports[0].Width, 0.0f);
++      pDevice->viewport_height = (unsigned)MAX2(pViewports[0].TopLeftY + pViewports[0].Height, 0.0f);
++   }
+    for (UINT i = 0; i < NumViewports; ++i) {
+       const D3D10_DDI_VIEWPORT *pViewport = &pViewports[i];
+       float width = pViewport->Width;
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index b061f87..0b9231a 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -32,6 +32,7 @@
+ 
+ 
+ #include "Shader.h"
++#include "Compute.h"
+ #include "ShaderParse.h"
+ #include "State.h"
+ #include "Query.h"
+@@ -55,11 +56,12 @@
+  * shader in every process.
+  */
+ static const struct tgsi_token *
+-TimedTranslate(const Device *pDevice, const unsigned *code, unsigned *output_mapping)
++TimedTranslate(const Device *pDevice, const unsigned *code, unsigned *output_mapping,
++               struct Shader_cs_info *info = NULL)
+ {
+    uint64_t t0 = mali_slow_now();
+    const unsigned flags = pDevice->fixes & D3D11_FIX_SHADERS ? SHADER_XLATE_SM5 : 0;
+-   const struct tgsi_token *tokens = Shader_tgsi_translate_flags(code, output_mapping, flags, NULL);
++   const struct tgsi_token *tokens = Shader_tgsi_translate_flags(code, output_mapping, flags, info);
+ 
+    MALI_SLOW(t0, "dxbc-to-tgsi", "type %u, %u dwords, dxbc hash 0x%08x",
+              code[0] >> 16, code[1], (unsigned)_mesa_hash_data(code, (size_t)code[1] * 4));
+@@ -67,6 +69,26 @@ TimedTranslate(const Device *pDevice, const unsigned *code, unsigned *output_map
+ }
+ 
+ 
++/* D3D11_FIX_MEMORY: where the translator lists what raw and structured t#
++ * and u# a vertex or pixel shader uses. NULL without the fix. */
++static struct Shader_cs_info *
++GraphicsMemory(D3D10DDI_HDEVICE hDevice, Shader *pShader)
++{
++   memset(&pShader->cs, 0, sizeof pShader->cs);
++   return MemoryInDraws(CastDevice(hDevice)) ? &pShader->cs : NULL;
++}
++
++static bool
++GraphicsMemoryFits(D3D10DDI_HDEVICE hDevice, const Shader *pShader)
++{
++   const char *why = ComputeCheckGraphicsShader(CastDevice(hDevice), pShader);
++   if (why)
++      DebugPrintf("shader: %u buffers, images 0x%x refused: %s\n", pShader->cs.num_buffers,
++                  pShader->cs.images, why);
++   return !why;
++}
++
++
+ /*
+  * A screen without a geometry shader stage (Panfrost) has no
+  * create_gs_state, and d3d10umd's stream output without a geometry shader
+@@ -386,6 +408,12 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
++   Device *pDevice = CastDevice(hDevice);
++
++   if (pDevice->bound_ps == pShader)
++      pDevice->bound_ps = NULL;
++   if (pDevice->bound_vs == pShader)
++      pDevice->bound_vs = NULL;
+ 
+    if (pShader->handle) {
+       switch (pShader->type) {
+@@ -641,8 +669,9 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
+    pShader->output_resolved = true;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+-   pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pCode, pShader->output_mapping);
+-   if (!pShader->state.tokens) {
++   pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pCode, pShader->output_mapping,
++                                          GraphicsMemory(hDevice, pShader));
++   if (!pShader->state.tokens || !GraphicsMemoryFits(hDevice, pShader)) {
+       pShader->handle = NULL;
+       SetError(hDevice, E_OUTOFMEMORY);
+       return;
+@@ -1142,8 +1171,9 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+    pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pShaderCode,
+-                                                 pShader->output_mapping);
+-   if (!pShader->state.tokens) {
++                                                 pShader->output_mapping,
++                                                 GraphicsMemory(hDevice, pShader));
++   if (!pShader->state.tokens || !GraphicsMemoryFits(hDevice, pShader)) {
+       pShader->handle = NULL;
+       SetError(hDevice, E_OUTOFMEMORY);
+       return;
+@@ -1179,6 +1209,7 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
+       state = pDevice->empty_fs;
+    }
+ 
++   pDevice->bound_ps = CastShader(hShader);
+    pipe->bind_fs_state(pipe, state);
+ }
+ 
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.h b/src/gallium/frontends/d3d10umd/ShaderParse.h
+index 58f38de..09bddbd 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -232,6 +232,12 @@ Shader_tgsi_translate_compute(const unsigned *code, struct Shader_cs_info *info)
+  */
+ #define SHADER_XLATE_SM5      0x1
+ 
++/*
++ * info: for a vertex or a pixel shader too, the raw and structured t# and
++ * (a pixel shader's) u# it uses, which its draw binds (Compute.cpp). NULL:
++ * they are not carried out, and read nothing. Its block stays zero.
++ */
++
+ const struct tgsi_token *
+ Shader_tgsi_translate_flags(const unsigned *code, unsigned *output_mapping, unsigned flags,
+                             struct Shader_cs_info *info);
+diff --git a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+index 61f03b5..fc5ca0f 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -273,8 +273,10 @@ struct Shader_xlate {
+    unsigned num_flow;
+    struct ureg_dst real_depth;   /* the output that output_depth is copied to */
+ 
+-   /* Compute shaders only: NULL for the other stages. */
++   /* A compute shader's resources, or another stage's where the caller
++    * wants them (Shader_tgsi_translate_flags()). */
+    struct Shader_cs_info *cs;
++   bool compute;
+    struct Shader_cs_scan scan;
+    const char *refused;          /* why the shader cannot be translated */
+    struct Shader_memory uavs[SHADER_CS_MAX_UAVS];
+@@ -2505,7 +2507,9 @@ translate(const unsigned *code,
+    if (cs) {
+       memset(cs, 0, sizeof *cs);
+       sx.cs = cs;
+-      if (!ureg || parser.header.type != D3D11_SB_COMPUTE_SHADER || !scan_compute(code, &sx.scan)) {
++      sx.compute = parser.header.type == D3D11_SB_COMPUTE_SHADER;
++      bool grouped = scan_compute(code, &sx.scan);
++      if (!ureg || (sx.compute && !grouped)) {
+          DebugPrintf("shader: not a compute shader with a thread group\n");
+          if (ureg)
+             ureg_destroy(ureg);
+@@ -2514,6 +2518,8 @@ translate(const unsigned *code,
+          FREE(sxp);
+          return NULL;
+       }
++   }
++   if (sx.compute) {
+       memcpy(cs->block, sx.scan.block, sizeof cs->block);
+       ureg_property(ureg, TGSI_PROPERTY_CS_FIXED_BLOCK_WIDTH, cs->block[0]);
+       ureg_property(ureg, TGSI_PROPERTY_CS_FIXED_BLOCK_HEIGHT, cs->block[1]);
+@@ -2548,7 +2554,8 @@ translate(const unsigned *code,
+             Shader_opcode_free(&opcode);
+             continue;
+          }
+-         check_cs_opcode(&sx, &opcode);
++         if (sx.compute)
++            check_cs_opcode(&sx, &opcode);
+       }
+       if (sx.refused) {
+          Shader_opcode_free(&opcode);
+@@ -3226,7 +3233,7 @@ translate(const unsigned *code,
+          break;
+ 
+       case D3D10_SB_OPCODE_DCL_INPUT:
+-         if (sx.cs) {
++         if (sx.compute) {
+             dcl_cs_input(&sx, ureg, &opcode.dst[0]);
+          } else if (parser.header.type == D3D10_SB_VERTEX_SHADER) {
+             dcl_vs_input(&sx, ureg, &opcode.dst[0]);
+@@ -3424,7 +3431,7 @@ translate(const unsigned *code,
+             /* A compute shader's as one TGSI array: tgsi_to_nir takes an
+              * indexed write to nothing else. */
+             struct ureg_dst array = ureg_dst_undef();
+-            bool in_array = sx.cs || sx.sm5;
++            bool in_array = sx.compute || sx.sm5;
+             if (in_array && opcode.specific.dcl_indexable_temp.count)
+                array = ureg_DECL_array_temporary(ureg, opcode.specific.dcl_indexable_temp.count,
+                                                  false);
+@@ -3661,7 +3668,7 @@ translate(const unsigned *code,
+    FREE(sx.calls);
+ 
+    if (sx.refused) {
+-      DebugPrintf("shader: %s shader refused: %s\n", sx.cs ? "compute" : "graphics", sx.refused);
++      DebugPrintf("shader: %s shader refused: %s\n", sx.compute ? "compute" : "graphics", sx.refused);
+       ureg_destroy(ureg);
+       FREE(sxp);
+       return NULL;
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index d947768..3817ab2 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -31,6 +31,8 @@
+  */
+ 
+ 
++#pragma once
++
+ #include "DriverIncludes.h"
+ #include "util/u_hash_table.h"
+ #include "cso_cache/cso_context.h"
+@@ -108,7 +110,8 @@ struct Shader
+    struct pipe_shader_state state;
+    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
+    bool output_resolved;
+-   struct Shader_cs_info cs;     /* a compute shader's resources */
++   struct Shader_cs_info cs;     /* a compute shader's resources; with D3D11_FIX_MEMORY
++                                  * a vertex or pixel shader's too */
+ };
+ 
+ struct Query;
+@@ -160,6 +163,13 @@ struct Device
+    /* The compute stage (Compute.cpp). */
+    Shader *bound_cs;
+    struct UnorderedAccessView *bound_uavs[SHADER_CS_MAX_UAVS];
++   /* D3D11_FIX_MEMORY: the output merger's, for pixel shaders, and what the
++    * draw at hand bound of them and of raw and structured t#. */
++   struct UnorderedAccessView *bound_om_uavs[SHADER_CS_MAX_UAVS];
++   unsigned draw_buffers[2], draw_images[2];    /* vertex, fragment */
++   bool draw_writes;
++   Shader *bound_ps;
++   unsigned viewport_width, viewport_height;    /* the first one's far edges */
+ 
+    /* Whether the screen has a geometry shader stage (create/bind/delete_gs_state
+     * and shader caps for it). Without one, stream output has nowhere to come

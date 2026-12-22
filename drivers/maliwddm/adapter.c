@@ -2179,6 +2179,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     /* UmdCompute (default 0, not run on a board): D3D11 compute shaders in
      * the processes that have feature level 11_0 (docs/D3D11-FL11.md). */
     u.Compute = MwSetting(A, L"UmdCompute", 0) == 1 ? 1 : 0;
+    /* UmdD3D11Fixes (default 0, not run on a board): a mask of D3D11
+     * corrections in the UMD (docs/D3D11-FL11.md). */
+    u.Fixes = MwSetting(A, L"UmdD3D11Fixes", 0) & 0x1F;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;

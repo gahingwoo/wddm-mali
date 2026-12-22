@@ -370,7 +370,14 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[3];                 /* taken from the front */
+    mw_u32 Reserved[2];                 /* taken from the front */
+    mw_u32 Fixes;                       /* UmdD3D11Fixes, a mask: 1 queries, 2 format
+                                         * answers and ClearView, 4 shader model 5
+                                         * instructions in every stage, 8 buffers and
+                                         * unordered access views in draws, 16 feature
+                                         * level 11_0 for applications (Mesa patches
+                                         * 0141 to 0144, docs/D3D11-FL11.md); 0 none
+                                         * (default 0) */
     mw_u32 Compute;                     /* UmdCompute: 1 compute shaders and unordered
                                          * access views where the UMD offers 11_0, and
                                          * 11_0 for cstest.exe, the test of them (Mesa

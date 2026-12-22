@@ -188,6 +188,7 @@ static unsigned counters[8];
 static struct { unsigned texel[8][8][4]; unsigned w, h; enum pipe_format seen; } img[8];
 
 static struct Shader_cs_info info;
+static unsigned flags;      /* SHADER_XLATE_* */
 
 static void *
 lookup(const struct tgsi_buffer *b, uint32_t unit, uint32_t *size)
@@ -270,7 +271,8 @@ finish(void)
 {
    op0(D3D10_SB_OPCODE_RET);
    code[1] = n;
-   return Shader_tgsi_translate_compute(code, &info);
+   return flags ? Shader_tgsi_translate_flags(code, NULL, flags, &info)
+                : Shader_tgsi_translate_compute(code, &info);
 }
 
 /* As softpipe_launch_grid. */
@@ -640,6 +642,105 @@ test_branches(void)
    check("branches no thread takes, in a loop", mem_u[0], want, 4);
 }
 
+static void sw_case(unsigned v) { op(D3D10_SB_OPCODE_CASE, 0); imm1(v); end(); }
+static void add(unsigned mask, unsigned swz, unsigned v) { op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 0, mask); src(T_TEMP, 0, swz); imm1(v); end(); }
+static void
+when(unsigned opcode, unsigned type, int index, unsigned swz, unsigned v)
+{
+   /* r1.w = register == v, then a conditional instruction on it */
+   op(D3D10_SB_OPCODE_IEQ, 0); dst(T_TEMP, 1, 8); src(type, index, swz); imm1(v); end();
+   op(opcode, ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO)); src(T_TEMP, 1, SWZ(W, W, W, W)); end();
+}
+
+static unsigned
+switch_model(unsigned id)
+{
+   unsigned y = 0;
+   for (unsigned x = 0; ; ) {
+      if (x >= 6)
+         break;
+      x++;
+      switch (x + id) {
+      case 1: y += 1; break;
+      case 2:                       /* runs into the next */
+      case 3: y += 10; if (id == 1) break; y += 5;
+      default: y += 100; break;     /* in the middle; 3 falls into it */
+      case 5: continue;
+      case 6:
+         switch (id) {
+         case 2: continue;
+         case 3: y += 1000; break;
+         }
+         y += 7;
+         break;
+      }
+      y += 10000;
+   }
+   return y;
+}
+
+static void
+test_switch(void)
+{
+   unsigned want[8];
+   reset();
+   flags = SHADER_XLATE_SM5;
+   uav_raw(0); input(T_ID, 1); temps(2); group(8, 1, 1);
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 15); imm4(0, 0, 0, 0); end();
+   op0(D3D10_SB_OPCODE_LOOP);
+   op(D3D10_SB_OPCODE_UGE, 0); dst(T_TEMP, 1, 1); src(T_TEMP, 0, SWZ(X, X, X, X)); imm1(6); end();
+   op(D3D10_SB_OPCODE_BREAKC, ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO)); src(T_TEMP, 1, SWZ(X, X, X, X)); end();
+   add(1, SWZ(X, X, X, X), 1);
+   op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 1, 2); src(T_TEMP, 0, SWZ(X, X, X, X)); src(T_ID, -1, SWZ(X, X, X, X)); end();
+   op(D3D10_SB_OPCODE_SWITCH, 0); src(T_TEMP, 1, SWZ(Y, Y, Y, Y)); end();
+   sw_case(1); add(2, SWZ(Y, Y, Y, Y), 1); op0(D3D10_SB_OPCODE_BREAK);
+   sw_case(2); sw_case(3); add(2, SWZ(Y, Y, Y, Y), 10);
+   when(D3D10_SB_OPCODE_BREAKC, T_ID, -1, SWZ(X, X, X, X), 1);
+   add(2, SWZ(Y, Y, Y, Y), 5);
+   op0(D3D10_SB_OPCODE_DEFAULT); add(2, SWZ(Y, Y, Y, Y), 100); op0(D3D10_SB_OPCODE_BREAK);
+   sw_case(5); op0(D3D10_SB_OPCODE_CONTINUE);
+   sw_case(6);
+   op(D3D10_SB_OPCODE_SWITCH, 0); src(T_ID, -1, SWZ(X, X, X, X)); end();
+   sw_case(2); op0(D3D10_SB_OPCODE_CONTINUE);
+   sw_case(3); add(2, SWZ(Y, Y, Y, Y), 1000); op0(D3D10_SB_OPCODE_BREAK);
+   op0(D3D10_SB_OPCODE_ENDSWITCH);
+   add(2, SWZ(Y, Y, Y, Y), 7); op0(D3D10_SB_OPCODE_BREAK);
+   op0(D3D10_SB_OPCODE_ENDSWITCH);
+   add(2, SWZ(Y, Y, Y, Y), 10000);
+   op0(D3D10_SB_OPCODE_ENDLOOP);
+   op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 1); src(T_ID, -1, SWZ(X, X, X, X)); imm1(2); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 1); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 0, SWZ(Y, Y, Y, Y)); end();
+   check_that("switch: lowered, translated", dispatch(1, 1, 1) && !info.needs_tgsi_driver);
+   for (unsigned i = 0; i < 8; i++)
+      want[i] = switch_model(i);
+   check("switch: fall through, default in the middle, break, continue, nested", mem_u[0], want, 8);
+   flags = 0;
+}
+
+static void
+test_half(void)
+{
+   const unsigned want[8] = { 0x3c00, 0xc000, 0x3800, 0, 0x3f800000, 0xc0000000, 0x3f000000, 0x477fe000 };
+   reset();
+   flags = SHADER_XLATE_SM5;
+   uav_raw(0); temps(2); group(1, 1, 1);
+   op(D3D11_SB_OPCODE_F32TOF16, 0); dst(T_TEMP, 0, 15); imm4(0x3f800000, 0xc0000000, 0x3f000000, 0); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 15); imm1(0); src(T_TEMP, 0, NOSWZ); end();
+   /* the upper half is not read; written over its own source */
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_TEMP, 0, 15); imm4(0x7bff3c00, 0x1234c000, 0x3800, 0x7bff); end();
+   op(D3D11_SB_OPCODE_F16TOF32, 0); dst(T_TEMP, 0, 15); src(T_TEMP, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 15); imm1(16); src(T_TEMP, 0, NOSWZ); end();
+   dispatch(1, 1, 1);
+   check("f32tof16, f16tof32", mem_u[0], want, 8);
+
+   reset();
+   temps(1); group(1, 1, 1);
+   op(D3D10_SB_OPCODE_CALL, 0);
+   dword(operand(D3D10_SB_OPERAND_TYPE_LABEL, D3D10_SB_OPERAND_INDEX_1D)); dword(0); end();
+   check_that("refused: a subroutine", !dispatch(1, 1, 1));
+   flags = 0;
+}
+
 static void
 test_refused(void)
 {
@@ -683,6 +784,8 @@ main(int argc, char **argv)
    test_images();
    test_carry();
    test_branches();
+   test_switch();
+   test_half();
    test_refused();
    printf("%s\n", failed ? "FAILED" : "PASS");
    return failed != 0;

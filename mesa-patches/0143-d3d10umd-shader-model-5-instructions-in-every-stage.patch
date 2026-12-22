@@ -1,0 +1,1019 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: shader model 5 instructions in every stage
+
+Behind UmdD3D11Fixes 4: gather4 with its component, offsets and compare,
+lod, sample_info, f16tof32 and f32tof16, ld2dms with its sample, switch (as
+a loop of one iteration: tgsi_to_nir takes no switch and ended the process),
+indexed writes to x#, conservative depth outputs as plain depth, and
+earlydepthstencil. A shader with subroutines is refused.
+
+Not behind it: gather4, lod, sample_pos and sample_info were emitted as an
+invalid opcode, which ended the process in tgsi_to_nir. Without the setting
+they now give zero.
+
+tgsi_to_nir and tgsi_exec learn the instructions used, and Panfrost the
+sample count of a texture on Bifrost.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index b049227..91e9482 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -1527,6 +1527,28 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+ }
+ 
++/* The samples of a sampler view, in every component. */
++static nir_def *
++ttn_sample_info(struct ttn_compile *c)
++{
++   nir_builder *b = &c->build;
++   unsigned sview = c->token->FullInstruction.Src[0].Register.Index;
++   unsigned target = sview < c->num_samp_types ? c->sview_targets[sview] : TGSI_TEXTURE_2D_MSAA;
++   nir_alu_type type = sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
++   nir_tex_instr *instr = nir_tex_instr_create(b->shader, 1);
++
++   instr->op = nir_texop_texture_samples;
++   get_texture_info(target, &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
++   instr->dest_type = nir_type_int32;
++   nir_variable *var = get_sampler_var(c, sview, instr->sampler_dim, instr->is_shadow,
++                                       instr->is_array, base_type_for_alu_type(type), instr->op);
++   nir_deref_instr *deref = nir_build_deref_var(b, var);
++   instr->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
++   nir_def_init(&instr->instr, &instr->def, nir_tex_instr_dest_size(instr), 32);
++   nir_builder_instr_insert(b, &instr->instr);
++   return &instr->def;
++}
++
+ /*
+  * The SAMPLE family: Direct3D 10 style sampling, where the texture (a
+  * sampler view) and the sampler state are separate registers.
+@@ -1550,7 +1572,8 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
+    struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+    unsigned opcode = tgsi_inst->Instruction.Opcode;
+    bool fetch = opcode == TGSI_OPCODE_SAMPLE_I || opcode == TGSI_OPCODE_SAMPLE_I_MS;
+-   bool compare = opcode == TGSI_OPCODE_SAMPLE_C || opcode == TGSI_OPCODE_SAMPLE_C_LZ;
++   bool compare = opcode == TGSI_OPCODE_SAMPLE_C || opcode == TGSI_OPCODE_SAMPLE_C_LZ ||
++                  (opcode == TGSI_OPCODE_GATHER4 && tgsi_inst->Instruction.NumSrcRegs == 4);
+    unsigned sview, samp, num_srcs, i;
+    nir_tex_instr *instr;
+    nir_texop op;
+@@ -1596,6 +1619,14 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
+       op = nir_texop_txf_ms;
+       num_srcs += 1;
+       break;
++   case TGSI_OPCODE_GATHER4:
++      op = nir_texop_tg4;
++      if (compare)
++         num_srcs += 1;
++      break;
++   case TGSI_OPCODE_LOD:
++      op = nir_texop_lod;
++      break;
+    default:
+       UNREACHABLE("not a SAMPLE opcode");
+    }
+@@ -1608,20 +1639,29 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
+    get_texture_info(target, &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
+    if (compare)
+       instr->is_shadow = true;
++   /* gather4's component is the sampler operand's swizzle. */
++   if (op == nir_texop_tg4)
++      instr->component = compare ? 0 : tgsi_inst->Src[2].Register.SwizzleX;
+ 
+    instr->coord_components =
+       glsl_get_sampler_dim_coordinate_components(instr->sampler_dim);
+    unsigned spatial = instr->coord_components;
+    if (instr->is_array)
+       instr->coord_components++;
++   const bool is_array = instr->is_array;
++   /* The level of detail has no array index; the texture still has. */
++   if (op == nir_texop_lod && is_array) {
++      instr->is_array = false;
++      instr->coord_components--;
++   }
+ 
+    nir_alu_type sampler_type =
+       sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+-   instr->dest_type = compare ? nir_type_float32 : sampler_type;
++   instr->dest_type = compare || op == nir_texop_lod ? nir_type_float32 : sampler_type;
+ 
+    nir_variable *tex_var =
+       get_sampler_var(c, sview, instr->sampler_dim, instr->is_shadow,
+-                      instr->is_array, base_type_for_alu_type(sampler_type), op);
++                      is_array, base_type_for_alu_type(sampler_type), op);
+    nir_deref_instr *tex_deref = nir_build_deref_var(b, tex_var);
+    nir_deref_instr *samp_deref = tex_deref;
+ 
+@@ -1653,6 +1693,10 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
+    case TGSI_OPCODE_SAMPLE_L:
+       instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[3], X));
+       break;
++   case TGSI_OPCODE_GATHER4:
++      if (!compare)
++         break;
++      FALLTHROUGH;
+    case TGSI_OPCODE_SAMPLE_C:
+       instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ttn_channel(b, src[3], X));
+       break;
+@@ -2406,9 +2450,27 @@ ttn_emit_instruction(struct ttn_compile *c)
+    case TGSI_OPCODE_SAMPLE_D:
+    case TGSI_OPCODE_SAMPLE_I:
+    case TGSI_OPCODE_SAMPLE_I_MS:
++   case TGSI_OPCODE_GATHER4:
++   case TGSI_OPCODE_LOD:
+       dst = ttn_sample(c, src);
+       break;
+ 
++   case TGSI_OPCODE_SAMPLE_INFO:
++      dst = ttn_sample_info(c);
++      break;
++
++   case TGSI_OPCODE_PK2H:
++      dst = nir_pack_32_2x16_split(b, nir_f2f16(b, nir_channel(b, src[0], 0)),
++                                   nir_f2f16(b, nir_channel(b, src[0], 1)));
++      break;
++
++   case TGSI_OPCODE_UP2H: {
++      nir_def *lo = nir_f2f32(b, nir_unpack_32_2x16_split_x(b, nir_channel(b, src[0], 0)));
++      nir_def *hi = nir_f2f32(b, nir_unpack_32_2x16_split_y(b, nir_channel(b, src[0], 0)));
++      dst = nir_vec4(b, lo, hi, lo, hi);
++      break;
++   }
++
+    case TGSI_OPCODE_TXQ:
+       dst = ttn_txq(c, src);
+       break;
+@@ -2777,6 +2839,10 @@ ttn_compile_init(const void *tgsi_tokens,
+          if (s->info.stage == MESA_SHADER_FRAGMENT)
+             s->info.fs.pixel_center_integer = value == TGSI_FS_COORD_PIXEL_CENTER_INTEGER;
+          break;
++      case TGSI_PROPERTY_FS_EARLY_DEPTH_STENCIL:
++         if (s->info.stage == MESA_SHADER_FRAGMENT)
++            s->info.fs.early_fragment_tests = value != 0;
++         break;
+       case TGSI_PROPERTY_FS_DEPTH_LAYOUT:
+          if (s->info.stage == MESA_SHADER_FRAGMENT)
+             s->info.fs.depth_layout = ttn_get_depth_layout(value);
+diff --git a/src/gallium/auxiliary/tgsi/tgsi_exec.c b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+index 78d6755..524e93d 100644
+--- a/src/gallium/auxiliary/tgsi/tgsi_exec.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+@@ -2503,6 +2503,11 @@ exec_sample(struct tgsi_exec_machine *mach,
+          control = TGSI_SAMPLER_LOD_EXPLICIT;
+       }
+       else if (modifier == TEX_MODIFIER_GATHER) {
++         /* The component, from the sampler operand's swizzle, where the
++          * samplers look for it (get_gather_component()). */
++         for (chan = 0; chan < TGSI_QUAD_SIZE; chan++)
++            c1.u[chan] = inst->Src[2].Register.SwizzleX;
++         lod = &c1;
+          control = TGSI_SAMPLER_GATHER;
+       }
+       else {
+@@ -5652,7 +5657,7 @@ exec_instruction(
+       break;
+ 
+    case TGSI_OPCODE_GATHER4:
+-      exec_sample(mach, inst, TEX_MODIFIER_GATHER, false);
++      exec_sample(mach, inst, TEX_MODIFIER_GATHER, inst->Instruction.NumSrcRegs == 4);
+       break;
+ 
+    case TGSI_OPCODE_SVIEWINFO:
+@@ -5663,9 +5668,16 @@ exec_instruction(
+       assert(0);
+       break;
+ 
+-   case TGSI_OPCODE_SAMPLE_INFO:
+-      assert(0);
++   case TGSI_OPCODE_SAMPLE_INFO: {
++      /* One sample: nothing that runs this has multisampled textures. */
++      union tgsi_exec_channel one;
++      for (unsigned i = 0; i < TGSI_QUAD_SIZE; i++)
++         one.u[i] = 1;
++      for (unsigned chan = 0; chan < TGSI_NUM_CHANNELS; chan++)
++         if (inst->Dst[0].Register.WriteMask & (1 << chan))
++            store_dest(mach, &one, &inst->Dst[0], inst, chan);
+       break;
++   }
+ 
+    case TGSI_OPCODE_LOD:
+       exec_lodq(mach, inst);
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 61623c9..97121bc 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1185,6 +1185,8 @@ panfrost_upload_txs_sysval(struct panfrost_batch *batch,
+ 
+    if (dim > 2)
+       uniform->i[2] = u_minify(tex->texture->depth0, tex->u.tex.first_level);
++   else if (!is_array)
++      uniform->i[2] = MAX2(tex->texture->nr_samples, 1);    /* texture_samples */
+ 
+    if (is_array) {
+       unsigned size = tex->texture->array_size;
+diff --git a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+index 2d1783b..e6fbcb5 100644
+--- a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
++++ b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+@@ -147,7 +147,8 @@ uses_sysvals(unsigned arch, nir_shader *shader)
+                   return true;
+             } else if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+-               if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels)
++               if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
++                   tex->op == nir_texop_texture_samples)
+                   return true;
+             }
+          }
+@@ -200,7 +201,8 @@ lower(nir_builder *b, nir_instr *instr, void *data)
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       old = &tex->def;
+ 
+-      if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
++      if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels &&
++          tex->op != nir_texop_texture_samples)
+          return false;
+ 
+       /* The levels are the last word of the texture's size (Valhall reads
+@@ -208,6 +210,14 @@ lower(nir_builder *b, nir_instr *instr, void *data)
+       if (tex->op == nir_texop_query_levels)
+          offset = 12;
+ 
++      /* The samples are where a 2D texture that is no array has no size
++       * (panfrost_upload_txs_sysval()); an array is asked as one. */
++      bool is_array = tex->is_array;
++      if (tex->op == nir_texop_texture_samples) {
++         offset = 8;
++         is_array = false;
++      }
++
+       /* What nir_tex_instr_dest_size() says of a txs. */
+       unsigned dim = glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
+       if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+@@ -215,7 +225,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
+ 
+       /* XXX: This is broken for dynamic indexing */
+       sysval = PAN_SYSVAL(TEXTURE_SIZE,
+-                          PAN_TXS_SYSVAL_ID(tex->texture_index, dim, tex->is_array));
++                          PAN_TXS_SYSVAL_ID(tex->texture_index, dim, is_array));
+    } else {
+       return false;
+    }
+diff --git a/src/gallium/frontends/d3d10umd/Compute.cpp b/src/gallium/frontends/d3d10umd/Compute.cpp
+index 5b3bd11..55002e7 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.cpp
++++ b/src/gallium/frontends/d3d10umd/Compute.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "tgsi/tgsi_ureg.h"
+ #include "util/format/u_format.h"
++#include "util/box.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_transfer.h"
+@@ -86,7 +87,9 @@ CreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_HSHADE
+    memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_COMPUTE;
+    pShader->output_resolved = true;
+-   pShader->state.tokens = Shader_tgsi_translate_compute(pCode, cs);
++   pShader->state.tokens =
++      Shader_tgsi_translate_flags(pCode, NULL,
++                                  pDevice->fixes & D3D11_FIX_SHADERS ? SHADER_XLATE_SM5 : 0, cs);
+ 
+    const unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
+    if (!pShader->state.tokens)
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index 6296005..b061f87 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -55,10 +55,11 @@
+  * shader in every process.
+  */
+ static const struct tgsi_token *
+-TimedTranslate(const unsigned *code, unsigned *output_mapping)
++TimedTranslate(const Device *pDevice, const unsigned *code, unsigned *output_mapping)
+ {
+    uint64_t t0 = mali_slow_now();
+-   const struct tgsi_token *tokens = Shader_tgsi_translate(code, output_mapping);
++   const unsigned flags = pDevice->fixes & D3D11_FIX_SHADERS ? SHADER_XLATE_SM5 : 0;
++   const struct tgsi_token *tokens = Shader_tgsi_translate_flags(code, output_mapping, flags, NULL);
+ 
+    MALI_SLOW(t0, "dxbc-to-tgsi", "type %u, %u dwords, dxbc hash 0x%08x",
+              code[0] >> 16, code[1], (unsigned)_mesa_hash_data(code, (size_t)code[1] * 4));
+@@ -640,7 +641,12 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
+    pShader->output_resolved = true;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+-   pShader->state.tokens = TimedTranslate(pCode, pShader->output_mapping);
++   pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pCode, pShader->output_mapping);
++   if (!pShader->state.tokens) {
++      pShader->handle = NULL;
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
+ 
+    pShader->handle = pipe->create_vs_state(pipe, &pShader->state);
+ 
+@@ -779,7 +785,12 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
+    pShader->output_resolved = true;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+-   pShader->state.tokens = TimedTranslate(pShaderCode, pShader->output_mapping);
++   pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pShaderCode, pShader->output_mapping);
++   if (!pShader->state.tokens) {
++      pShader->handle = NULL;
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
+ 
+    pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+ }
+@@ -965,7 +976,7 @@ CreateGeometryShaderWithStreamOutput(
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+    if (pData->pShaderCode) {
+-      pShader->state.tokens = TimedTranslate(pData->pShaderCode,
++      pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pData->pShaderCode,
+                                                     pShader->output_mapping);
+    }
+    pShader->output_resolved = (pShader->state.tokens != NULL);
+@@ -1130,8 +1141,13 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
+    pShader->output_resolved = true;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+-   pShader->state.tokens = TimedTranslate(pShaderCode,
++   pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pShaderCode,
+                                                  pShader->output_mapping);
++   if (!pShader->state.tokens) {
++      pShader->handle = NULL;
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
+ 
+    pShader->handle = pipe->create_fs_state(pipe, &pShader->state);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.c b/src/gallium/frontends/d3d10umd/ShaderParse.c
+index 7f2d002..3d182b7 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.c
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.c
+@@ -56,6 +56,7 @@ Shader_parse_init(struct Shader_parser *parser,
+ #define OP_TEST_BOOLEAN (1 << 2) /* test boolean in opcode specific control */
+ #define OP_DCL (1 << 3) /* custom opcode specific control */
+ #define OP_RESINFO_RET_TYPE (1 << 4) /* return type for resinfo */
++#define OP_INSTR_RET_TYPE (1 << 6) /* return type for sampleinfo */
+ #define OP_NO_OPERANDS (1 << 5) /* operands not parsed (a stream index): skipped by length */
+ 
+ struct dx10_opcode_info {
+@@ -178,10 +179,10 @@ opcode_info[D3D10_SB_NUM_OPCODES] = {
+    {_(D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP),               0, 0, OP_DCL},
+    {_(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS),                 0, 0, OP_DCL},
+    {_(D3D10_SB_OPCODE_RESERVED0),                        0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_LOD),                            0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_GATHER4),                        0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_SAMPLE_POS),                     0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_SAMPLE_INFO),                    0, 0, OP_NOT_DONE},
++   {_(D3D10_1_SB_OPCODE_LOD),                            1, 3, 0},
++   {_(D3D10_1_SB_OPCODE_GATHER4),                        1, 3, 0},
++   {_(D3D10_1_SB_OPCODE_SAMPLE_POS),                     1, 2, 0},
++   {_(D3D10_1_SB_OPCODE_SAMPLE_INFO),                    1, 1, OP_INSTR_RET_TYPE},
+ 
+    /*
+     * Shader model 5, which the D3D11 runtime hands over only at feature
+@@ -214,6 +215,9 @@ opcode_info[D3D10_SB_NUM_OPCODES] = {
+    [D3D11_SB_OPCODE_USUBB] =              {_(D3D11_SB_OPCODE_USUBB),              2, 2, 0},
+    [D3D11_SB_OPCODE_SWAPC] =              {_(D3D11_SB_OPCODE_SWAPC),              2, 3, 0},
+    [D3D11_SB_OPCODE_BUFINFO] =            {_(D3D11_SB_OPCODE_BUFINFO),            1, 1, 0},
++   [D3D11_SB_OPCODE_GATHER4_C] =          {_(D3D11_SB_OPCODE_GATHER4_C),          1, 4, 0},
++   [D3D11_SB_OPCODE_GATHER4_PO] =         {_(D3D11_SB_OPCODE_GATHER4_PO),         1, 4, 0},
++   [D3D11_SB_OPCODE_GATHER4_PO_C] =       {_(D3D11_SB_OPCODE_GATHER4_PO_C),       1, 5, 0},
+ 
+    /*
+     * Compute shaders, unordered access views, raw and structured buffers
+@@ -482,6 +486,8 @@ Shader_parse_opcode(struct Shader_parser *parser,
+       break;
+    case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
+       opcode->specific.global_flags.refactoring_allowed = DECODE_D3D10_SB_GLOBAL_FLAGS(*curr) ? 1 : 0;
++      opcode->specific.global_flags.early_depth_stencil =
++         (*curr & D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL) != 0;
+       break;
+    default:
+       /* Parse opcode-specific control bits */
+@@ -496,6 +502,8 @@ Shader_parse_opcode(struct Shader_parser *parser,
+       } else if (info->flags & OP_RESINFO_RET_TYPE) {
+          opcode->specific.resinfo_ret_type =
+             DECODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(*curr);
++      } else if (info->flags & OP_INSTR_RET_TYPE) {
++         opcode->specific.sample_info_ret_type = DECODE_D3D10_SB_INSTRUCTION_RETURN_TYPE(*curr);
+       } else {
+          /* Warn if there are bits set in the opcode-specific controls (bits 23:11 inclusive)*/
+          if (*curr & ((1 << 24) - (1 << 11))) {
+@@ -643,6 +651,7 @@ Shader_parse_opcode(struct Shader_parser *parser,
+          assert(num_components == D3D10_SB_OPERAND_0_COMPONENT);
+          assert(DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_SAMPLER ||
+                 DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_RESOURCE ||
++                DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_RASTERIZER ||
+                 DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW ||
+                 DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_LABEL);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.h b/src/gallium/frontends/d3d10umd/ShaderParse.h
+index 3b2e9e2..58f38de 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -66,6 +66,7 @@ struct dx10_indexable_temp {
+ 
+ struct dx10_global_flags {
+    unsigned refactoring_allowed:1;
++   unsigned early_depth_stencil:1;      /* [earlydepthstencil] */
+ };
+ 
+ struct Shader_relative_index {
+@@ -137,6 +138,7 @@ struct Shader_opcode {
+       D3D10_SB_PRIMITIVE dcl_gs_input_primitive;
+       D3D10_SB_INSTRUCTION_TEST_BOOLEAN test_boolean;
+       D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE resinfo_ret_type;
++      D3D10_SB_INSTRUCTION_RETURN_TYPE sample_info_ret_type;
+       unsigned dcl_max_output_vertex_count;
+       unsigned dcl_num_temps;
+       struct dx10_indexable_temp dcl_indexable_temp;
+@@ -220,6 +222,20 @@ struct Shader_cs_info {
+ const struct tgsi_token *
+ Shader_tgsi_translate_compute(const unsigned *code, struct Shader_cs_info *info);
+ 
++/*
++ * The same two, with what the D3D11 fixes add (UmdD3D11Fixes, State.h).
++ * SHADER_XLATE_SM5: gather4 and its variants, lod, sample_info, f32tof16
++ * and f16tof32, the sample index of ld2dms, switch in a form tgsi_to_nir
++ * takes, indexed writes of x# in every stage, conservative depth and
++ * [earlydepthstencil]. A shader with subroutines is refused (NULL) in
++ * every stage: tgsi_to_nir ends the process at one.
++ */
++#define SHADER_XLATE_SM5      0x1
++
++const struct tgsi_token *
++Shader_tgsi_translate_flags(const unsigned *code, unsigned *output_mapping, unsigned flags,
++                            struct Shader_cs_info *info);
++
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+index 4c46c38..61f03b5 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -256,7 +256,23 @@ struct Shader_cs_scan {
+    unsigned typed_read;          /* mask of the u# loaded or used atomically */
+ };
+ 
++/* The open loops and switches (flow_*() below). */
++#define SHADER_MAX_FLOW 64
++
++struct Shader_flow {
++   bool is_switch;
++   bool open;                    /* inside "if (active)" of a case */
++   bool continues;               /* a continue left the switch */
++   struct ureg_dst sel;          /* x: the selector, y: a case matched, z: continue */
++   struct Shader_parser start;   /* just after the switch */
++};
++
+ struct Shader_xlate {
++   bool sm5;                     /* SHADER_XLATE_SM5 */
++   struct Shader_flow flow[SHADER_MAX_FLOW];
++   unsigned num_flow;
++   struct ureg_dst real_depth;   /* the output that output_depth is copied to */
++
+    /* Compute shaders only: NULL for the other stages. */
+    struct Shader_cs_info *cs;
+    struct Shader_cs_scan scan;
+@@ -1304,12 +1320,13 @@ Shader_add_label(struct Shader_xlate *sx,
+ 
+ 
+ static void
+-sample_ureg_emit(struct ureg_program *ureg,
+-                 unsigned tgsi_opcode,
+-                 unsigned num_src,
+-                 struct Shader_opcode *opcode,
+-                 struct ureg_dst dst,
+-                 struct ureg_src *src)
++sample_ureg_emit_offset(struct ureg_program *ureg,
++                        unsigned tgsi_opcode,
++                        unsigned num_src,
++                        struct Shader_opcode *opcode,
++                        struct ureg_dst dst,
++                        struct ureg_src *src,
++                        const struct ureg_src *offset)
+ {
+    unsigned num_offsets = 0;
+    struct tgsi_texture_offset texoffsets;
+@@ -1332,6 +1349,14 @@ sample_ureg_emit(struct ureg_program *ureg,
+       texoffsets.SwizzleY = offsetreg.SwizzleY;
+       texoffsets.SwizzleZ = offsetreg.SwizzleZ;
+    }
++   if (offset) {
++      num_offsets = 1;
++      texoffsets.File = offset->File;
++      texoffsets.Index = offset->Index;
++      texoffsets.SwizzleX = offset->SwizzleX;
++      texoffsets.SwizzleY = offset->SwizzleY;
++      texoffsets.SwizzleZ = offset->SwizzleZ;
++   }
+ 
+    ureg_tex_insn(ureg,
+                  tgsi_opcode,
+@@ -1341,6 +1366,17 @@ sample_ureg_emit(struct ureg_program *ureg,
+                  src, num_src);
+ }
+ 
++static void
++sample_ureg_emit(struct ureg_program *ureg,
++                 unsigned tgsi_opcode,
++                 unsigned num_src,
++                 struct Shader_opcode *opcode,
++                 struct ureg_dst dst,
++                 struct ureg_src *src)
++{
++   sample_ureg_emit_offset(ureg, tgsi_opcode, num_src, opcode, dst, src, NULL);
++}
++
+ typedef void (*unary_ureg_func)(struct ureg_program *ureg, struct ureg_dst dst,
+                                 struct ureg_src src);
+ static void
+@@ -2050,13 +2086,326 @@ translate_cs_opcode(struct Shader_xlate *sx, struct Shader_opcode *opcode)
+    }
+ }
+ 
++/* ------------------------------------------- shader model 4.1 and 5 fixes */
++
++/*
++ * gather4 dst, coord, t#, s#.component
++ * gather4_c dst, coord, t#, s#.component, reference
++ * gather4_po dst, coord, offset, t#, s#.component
++ * gather4_po_c dst, coord, offset, t#, s#.component, reference
++ *
++ * TGSI's GATHER4 with the component in the sampler operand's swizzle, and
++ * with a fourth operand where it compares.
++ */
++static void
++expand_gather(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   bool po = opcode->type == D3D11_SB_OPCODE_GATHER4_PO ||
++             opcode->type == D3D11_SB_OPCODE_GATHER4_PO_C;
++   bool compare = opcode->type == D3D11_SB_OPCODE_GATHER4_C ||
++                  opcode->type == D3D11_SB_OPCODE_GATHER4_PO_C;
++   unsigned t = po ? 2 : 1;
++   struct ureg_dst tmp = ureg_dst_undef();
++   struct ureg_src src[4], offset;
++
++   src[0] = translate_src_operand(sx, &opcode->src[0], OF_FLOAT);
++   src[1] = translate_src_operand(sx, &opcode->src[t], OF_UINT);
++   src[2] = translate_src_operand(sx, &opcode->src[t + 1], OF_UINT);
++   if (compare)
++      src[3] = translate_src_operand(sx, &opcode->src[t + 2], OF_FLOAT);
++   if (po) {
++      /* Six bits, signed (D3D11 functional spec, gather4_po). */
++      tmp = ureg_DECL_temporary(ureg);
++      ureg_IBFE(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_XY),
++                translate_src_operand(sx, &opcode->src[1], OF_INT), ureg_imm1i(ureg, 0),
++                ureg_imm1i(ureg, 6));
++      ureg_MOV(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_Z), ureg_imm1u(ureg, 0));
++      offset = ureg_src(tmp);
++   }
++   sample_ureg_emit_offset(ureg, TGSI_OPCODE_GATHER4, compare ? 4 : 3, opcode,
++                           translate_dst_operand(sx, &opcode->dst[0], opcode->saturate), src,
++                           po ? &offset : NULL);
++   if (po)
++      ureg_release_temporary(ureg, tmp);
++}
++
++/* f32tof16 and f16tof32, each component by itself. */
++static void
++expand_half(struct Shader_xlate *sx, struct Shader_opcode *opcode, bool pack)
++{
++   struct ureg_program *ureg = sx->ureg;
++   struct ureg_dst dst = translate_dst_operand(sx, &opcode->dst[0], false);
++   struct ureg_src src = translate_src_operand(sx, &opcode->src[0], pack ? OF_FLOAT : OF_UINT);
++   struct ureg_dst res = ureg_DECL_temporary(ureg);
++   struct ureg_dst tmp = ureg_DECL_temporary(ureg);
++
++   for (unsigned c = 0; c < 4; c++) {
++      if (!(dst.WriteMask & (1u << c)))
++         continue;
++      if (pack) {
++         ureg_MOV(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X), ureg_scalar(src, c));
++         ureg_MOV(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_Y), ureg_imm1f(ureg, 0.0f));
++         ureg_PK2H(ureg, ureg_writemask(res, 1u << c), ureg_src(tmp));
++      } else {
++         ureg_UP2H(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_XY), ureg_scalar(src, c));
++         ureg_MOV(ureg, ureg_writemask(res, 1u << c), ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X));
++      }
++   }
++   ureg_MOV(ureg, dst, ureg_src(res));
++   ureg_release_temporary(ureg, res);
++   ureg_release_temporary(ureg, tmp);
++}
++
++/* sampleinfo dst, t# or rasterizer: x is the number of samples. The number
++ * of the render target is not known here: 1, with a line in the log. */
++static void
++expand_sample_info(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   const struct Shader_src_operand *s = &opcode->src[0];
++   struct ureg_dst dst = translate_dst_operand(sx, &opcode->dst[0], opcode->saturate);
++   struct ureg_dst tmp = ureg_DECL_temporary(ureg);
++   struct ureg_src res = ureg_src(tmp);
++
++   ureg_MOV(ureg, tmp, ureg_imm4u(ureg, 1, 0, 0, 0));
++   if (s->base.type == D3D10_SB_OPERAND_TYPE_RESOURCE) {
++      struct ureg_src view = sx->sv[s->base.index[0].imm];
++      struct ureg_dst x = ureg_writemask(tmp, TGSI_WRITEMASK_X);
++      ureg_insn(ureg, TGSI_OPCODE_SAMPLE_INFO, &x, 1, &view, 1, 0);
++   } else {
++      DebugPrintf("shader: the render target's sample count taken as 1\n");
++   }
++   res = ureg_swizzle(res, s->swizzle[0], s->swizzle[1], s->swizzle[2], s->swizzle[3]);
++   if (opcode->specific.sample_info_ret_type == D3D10_SB_INSTRUCTION_RETURN_UINT)
++      ureg_MOV(ureg, dst, res);
++   else
++      ureg_U2F(ureg, dst, res);
++   ureg_release_temporary(ureg, tmp);
++}
++
++/*
++ * switch, as a loop that runs once: tgsi_to_nir has no SWITCH, and calls
++ * abort() at one. sel.y is set from the case that matches on, so that one
++ * case runs into the next; break leaves the loop; and a continue of the
++ * loop around the switch leaves the switch first (sel.z).
++ *
++ *    BGNLOOP
++ *       y |= sel == 1;   UIF y  ... BRK  ENDIF        case 1: ... break;
++ *       y |= no case matches;   UIF y ... ENDIF       default: ...
++ *       BRK
++ *    ENDLOOP
++ */
++static struct Shader_flow *
++flow_push(struct Shader_xlate *sx, bool is_switch)
++{
++   struct Shader_flow *f;
++
++   if (sx->num_flow == SHADER_MAX_FLOW) {
++      refuse(sx, "flow control nested too deep");
++      return NULL;
++   }
++   f = &sx->flow[sx->num_flow++];
++   memset(f, 0, sizeof *f);
++   f->is_switch = is_switch;
++   ureg_insn(sx->ureg, TGSI_OPCODE_BGNLOOP, NULL, 0, NULL, 0, 0);
++   return f;
++}
++
++static void
++flow_continue(struct Shader_xlate *sx, unsigned depth)
++{
++   struct Shader_flow *f = depth ? &sx->flow[depth - 1] : NULL;
++
++   if (f && f->is_switch) {
++      ureg_MOV(sx->ureg, ureg_writemask(f->sel, TGSI_WRITEMASK_Z), ureg_imm1u(sx->ureg, ~0u));
++      ureg_BRK(sx->ureg);
++      f->continues = true;
++   } else {
++      ureg_CONT(sx->ureg);
++   }
++}
++
++static struct ureg_dst
++flow_sel(const struct Shader_flow *f, unsigned c)
++{
++   return ureg_writemask(f->sel, 1u << c);
++}
++
++/* y |= the selector is none of the switch's cases: at its default. */
++static void
++flow_default(struct Shader_xlate *sx, struct Shader_flow *f)
++{
++   struct ureg_program *ureg = sx->ureg;
++   struct Shader_parser parser = f->start;
++   struct Shader_opcode opcode;
++   struct ureg_dst none = ureg_DECL_temporary(ureg);
++   struct ureg_dst x = ureg_writemask(none, TGSI_WRITEMASK_X);
++   struct ureg_dst y = ureg_writemask(none, TGSI_WRITEMASK_Y);
++   unsigned depth = 1;
++
++   ureg_MOV(ureg, x, ureg_imm1u(ureg, ~0u));
++   while (depth && Shader_parse_opcode(&parser, &opcode)) {
++      if (opcode.type == D3D10_SB_OPCODE_SWITCH)
++         depth++;
++      else if (opcode.type == D3D10_SB_OPCODE_ENDSWITCH)
++         depth--;
++      else if (opcode.type == D3D10_SB_OPCODE_CASE && depth == 1) {
++         ureg_USNE(ureg, y, ureg_scalar(ureg_src(f->sel), TGSI_SWIZZLE_X),
++                   ureg_imm1u(ureg, opcode.src[0].imm[0].u32));
++         ureg_AND(ureg, x, ureg_scalar(ureg_src(none), TGSI_SWIZZLE_X),
++                  ureg_scalar(ureg_src(none), TGSI_SWIZZLE_Y));
++      }
++      Shader_opcode_free(&opcode);
++   }
++   ureg_OR(ureg, flow_sel(f, 1), ureg_scalar(ureg_src(f->sel), TGSI_SWIZZLE_Y),
++           ureg_scalar(ureg_src(none), TGSI_SWIZZLE_X));
++   ureg_release_temporary(ureg, none);
++}
++
++/* Every loop and switch instruction; false when the opcode is none. */
++static bool
++translate_flow(struct Shader_xlate *sx, const struct Shader_parser *parser,
++               struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   struct Shader_flow *f = sx->num_flow ? &sx->flow[sx->num_flow - 1] : NULL;
++
++   /* The first instruction of a case's body. */
++   if (f && f->is_switch && !f->open && opcode->type != D3D10_SB_OPCODE_CASE &&
++       opcode->type != D3D10_SB_OPCODE_DEFAULT && opcode->type != D3D10_SB_OPCODE_ENDSWITCH) {
++      emit_if(sx, ureg_scalar(ureg_src(f->sel), TGSI_SWIZZLE_Y));
++      f->open = true;
++   }
++
++   switch (opcode->type) {
++   case D3D10_SB_OPCODE_LOOP:
++      flow_push(sx, false);
++      return true;
++   case D3D10_SB_OPCODE_ENDLOOP:
++      if (!f || f->is_switch) {
++         refuse(sx, "an endloop without its loop");
++         return true;
++      }
++      ureg_insn(ureg, TGSI_OPCODE_ENDLOOP, NULL, 0, NULL, 0, 0);
++      sx->num_flow--;
++      return true;
++   case D3D10_SB_OPCODE_CONTINUE:
++      flow_continue(sx, sx->num_flow);
++      return true;
++
++   case D3D10_SB_OPCODE_SWITCH: {
++      struct ureg_dst sel = ureg_DECL_temporary(ureg);
++      ureg_MOV(ureg, sel, ureg_imm1u(ureg, 0));
++      ureg_UADD(ureg, ureg_writemask(sel, TGSI_WRITEMASK_X),
++                translate_src_operand(sx, &opcode->src[0], OF_UINT), ureg_imm1u(ureg, 0));
++      f = flow_push(sx, true);
++      if (f) {
++         f->sel = sel;
++         f->start = *parser;
++      }
++      return true;
++   }
++   case D3D10_SB_OPCODE_CASE:
++   case D3D10_SB_OPCODE_DEFAULT:
++   case D3D10_SB_OPCODE_ENDSWITCH:
++      if (!f || !f->is_switch) {
++         refuse(sx, "a case without its switch");
++         return true;
++      }
++      if (f->open)
++         emit_endif(sx);
++      f->open = false;
++      if (opcode->type == D3D10_SB_OPCODE_DEFAULT) {
++         flow_default(sx, f);
++      } else if (opcode->type == D3D10_SB_OPCODE_CASE) {
++         struct ureg_dst t = ureg_DECL_temporary(ureg);
++         ureg_USEQ(ureg, ureg_writemask(t, TGSI_WRITEMASK_X),
++                   ureg_scalar(ureg_src(f->sel), TGSI_SWIZZLE_X),
++                   translate_src_operand(sx, &opcode->src[0], OF_UINT));
++         ureg_OR(ureg, flow_sel(f, 1), ureg_scalar(ureg_src(f->sel), TGSI_SWIZZLE_Y),
++                 ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X));
++         ureg_release_temporary(ureg, t);
++      } else {
++         ureg_BRK(ureg);
++         ureg_insn(ureg, TGSI_OPCODE_ENDLOOP, NULL, 0, NULL, 0, 0);
++         sx->num_flow--;
++         if (f->continues) {
++            emit_if(sx, ureg_scalar(ureg_src(f->sel), TGSI_SWIZZLE_Z));
++            flow_continue(sx, sx->num_flow);
++            emit_endif(sx);
++         }
++         ureg_release_temporary(ureg, f->sel);
++      }
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* The above for every stage; false when translate() is to go on. */
++static bool
++translate_sm5(struct Shader_xlate *sx, const struct Shader_parser *parser,
++              struct Shader_opcode *opcode)
++{
++   if (translate_flow(sx, parser, opcode))
++      return true;
++
++   switch ((unsigned)opcode->type) {
++   case D3D10_1_SB_OPCODE_GATHER4:
++   case D3D11_SB_OPCODE_GATHER4_C:
++   case D3D11_SB_OPCODE_GATHER4_PO:
++   case D3D11_SB_OPCODE_GATHER4_PO_C:
++      expand_gather(sx, opcode);
++      return true;
++   case D3D10_1_SB_OPCODE_LOD: {
++      struct ureg_src src[3];
++      src[0] = translate_src_operand(sx, &opcode->src[0], OF_FLOAT);
++      src[1] = translate_src_operand(sx, &opcode->src[1], OF_UINT);
++      src[2] = translate_src_operand(sx, &opcode->src[2], OF_UINT);
++      sample_ureg_emit(sx->ureg, TGSI_OPCODE_LOD, 3, opcode,
++                       translate_dst_operand(sx, &opcode->dst[0], opcode->saturate), src);
++      return true;
++   }
++   case D3D10_SB_OPCODE_LD_MS: {
++      struct ureg_src src[3];
++      src[0] = translate_src_operand(sx, &opcode->src[0], OF_INT);
++      src[1] = translate_src_operand(sx, &opcode->src[1], OF_INT);
++      src[2] = translate_src_operand(sx, &opcode->src[2], OF_INT);
++      sample_ureg_emit(sx->ureg, TGSI_OPCODE_SAMPLE_I_MS, 3, opcode,
++                       translate_dst_operand(sx, &opcode->dst[0], opcode->saturate), src);
++      return true;
++   }
++   case D3D10_1_SB_OPCODE_SAMPLE_INFO:
++      expand_sample_info(sx, opcode);
++      return true;
++   case D3D11_SB_OPCODE_F32TOF16:
++      expand_half(sx, opcode, true);
++      return true;
++   case D3D11_SB_OPCODE_F16TOF32:
++      expand_half(sx, opcode, false);
++      return true;
++   case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
++      if (opcode->specific.global_flags.early_depth_stencil)
++         ureg_property(sx->ureg, TGSI_PROPERTY_FS_EARLY_DEPTH_STENCIL, 1);
++      return true;
++   case D3D10_SB_OPCODE_CALL:
++   case D3D10_SB_OPCODE_CALLC:
++   case D3D10_SB_OPCODE_LABEL:
++      refuse(sx, "a subroutine");
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /* Whether the compute shader's instruction is one translate() below does
+  * nothing with, or something TGSI alone can say. */
+ static void
+ check_cs_opcode(struct Shader_xlate *sx, const struct Shader_opcode *opcode)
+ {
+    switch (opcode->type) {
+-   case D3D10_SB_OPCODE_SWITCH:
++   case D3D10_SB_OPCODE_SWITCH:      /* these, unless translate_sm5() took them */
+    case D3D10_SB_OPCODE_CASE:
+    case D3D10_SB_OPCODE_DEFAULT:
+    case D3D10_SB_OPCODE_CALL:
+@@ -2092,7 +2441,8 @@ check_cs_opcode(struct Shader_xlate *sx, const struct Shader_opcode *opcode)
+ static const struct tgsi_token *
+ translate(const unsigned *code,
+           unsigned *output_mapping,
+-          struct Shader_cs_info *cs)
++          struct Shader_cs_info *cs,
++          unsigned flags)
+ {
+    /* About 90 KB (4096 temporaries and 4096 indexable temp offsets): on
+     * the heap. On the stack it took most of a DWM render thread's stack,
+@@ -2112,6 +2462,7 @@ translate(const unsigned *code,
+    if (!sxp)
+       return NULL;
+    memset(&sx, 0, sizeof sx);
++   sx.sm5 = (flags & SHADER_XLATE_SM5) != 0;
+ 
+    Shader_parse_init(&parser, code);
+ 
+@@ -2178,6 +2529,20 @@ translate(const unsigned *code,
+       assert(opcode.type < D3D10_SB_NUM_OPCODES);
+       ox = &opcode_xlate[opcode.type];
+ 
++      if (sx.sm5) {
++         /* oDepthGE and oDepthLE: the promise is not passed on. */
++         for (i = 0; i < opcode.num_dst; i++)
++            if ((unsigned)opcode.dst[i].base.type == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL ||
++                (unsigned)opcode.dst[i].base.type == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL)
++               opcode.dst[i].base.type = D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH;
++         if (translate_sm5(&sx, &parser, &opcode)) {
++            Shader_opcode_free(&opcode);
++            if (sx.refused)
++               break;
++            continue;
++         }
++      }
++
+       if (sx.cs && !sx.refused) {
+          if (translate_cs_opcode(&sx, &opcode)) {
+             Shader_opcode_free(&opcode);
+@@ -2900,6 +3265,17 @@ translate(const unsigned *code,
+                           opcode.specific.dcl_in_ps_interp);
+          break;
+ 
++      case D3D10_1_SB_OPCODE_LOD:
++      case D3D10_1_SB_OPCODE_GATHER4:
++      case D3D10_1_SB_OPCODE_SAMPLE_POS:
++      case D3D10_1_SB_OPCODE_SAMPLE_INFO:
++         /* Not carried out: zero, the centre of the pixel for a sample's
++          * position. (An opcode TGSI does not have would end the process
++          * in tgsi_to_nir.) */
++         DebugPrintf("shader: gather4, lod or a sample query not carried out, zero instead\n");
++         ureg_MOV(ureg, translate_dst_operand(&sx, &opcode.dst[0], false), ureg_imm1f(ureg, 0.0f));
++         break;
++
+       case D3D10_SB_OPCODE_DCL_OUTPUT:
+          if (parser.header.type == D3D10_SB_PIXEL_SHADER) {
+             /* Pixel shader outputs. */
+@@ -2909,6 +3285,13 @@ translate(const unsigned *code,
+ 
+                sx.output_depth = ureg_DECL_output_masked(ureg, TGSI_SEMANTIC_POSITION, 0, TGSI_WRITEMASK_Z, 0, 1);
+                sx.output_depth = ureg_writemask(sx.output_depth, TGSI_WRITEMASK_Z);
++               if (sx.sm5) {
++                  /* oDepth is a register of one component, TGSI's depth is
++                   * a z: written through a temporary's x, whatever the
++                   * instruction. */
++                  sx.real_depth = sx.output_depth;
++                  sx.output_depth = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);
++               }
+             } else {
+                /* Color outputs. */
+                assert(opcode.dst[0].base.index_dim == 1);
+@@ -3041,12 +3424,13 @@ translate(const unsigned *code,
+             /* A compute shader's as one TGSI array: tgsi_to_nir takes an
+              * indexed write to nothing else. */
+             struct ureg_dst array = ureg_dst_undef();
+-            if (sx.cs && opcode.specific.dcl_indexable_temp.count)
++            bool in_array = sx.cs || sx.sm5;
++            if (in_array && opcode.specific.dcl_indexable_temp.count)
+                array = ureg_DECL_array_temporary(ureg, opcode.specific.dcl_indexable_temp.count,
+                                                  false);
+             for (i = 0; i < opcode.specific.dcl_indexable_temp.count; i++) {
+-               sx.temps[sx.declared_temps + i] = sx.cs ? ureg_dst_array_offset(array, i)
+-                                                       : ureg_DECL_temporary(ureg);
++               sx.temps[sx.declared_temps + i] = in_array ? ureg_dst_array_offset(array, i)
++                                                          : ureg_DECL_temporary(ureg);
+             }
+             sx.declared_temps += opcode.specific.dcl_indexable_temp.count;
+          }
+@@ -3093,7 +3477,7 @@ translate(const unsigned *code,
+             ureg_RET(ureg);
+             break;
+          case D3D10_SB_OPCODE_CONTINUEC:
+-            ureg_CONT(ureg);
++            flow_continue(&sx, sx.num_flow);
+             break;
+          case D3D10_SB_OPCODE_CALLC: {
+             unsigned label = opcode.src[1].base.index[0].imm;
+@@ -3228,7 +3612,8 @@ translate(const unsigned *code,
+             }
+ 
+             /* Try to re-route output depth to Z channel. */
+-            if (opcode.dst[0].base.type == D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH) {
++            if (opcode.num_dst && !sx.sm5 &&
++                opcode.dst[0].base.type == D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH) {
+                LOG_UNSUPPORTED(opcode.type != D3D10_SB_OPCODE_MOV);
+                dst[0] = ureg_writemask(dst[0], TGSI_WRITEMASK_Z);
+                src[0] = ureg_scalar(src[0], TGSI_SWIZZLE_X);
+@@ -3243,6 +3628,12 @@ translate(const unsigned *code,
+          }
+       }
+ 
++      if (sx.real_depth.File == TGSI_FILE_OUTPUT && opcode.type != D3D10_SB_OPCODE_DCL_OUTPUT)
++         for (i = 0; i < opcode.num_dst; i++)
++            if (opcode.dst[i].base.type == D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH)
++               ureg_MOV(ureg, sx.real_depth,
++                        ureg_scalar(ureg_src(sx.output_depth), TGSI_SWIZZLE_X));
++
+       Shader_opcode_free(&opcode);
+    }
+ 
+@@ -3270,7 +3661,7 @@ translate(const unsigned *code,
+    FREE(sx.calls);
+ 
+    if (sx.refused) {
+-      DebugPrintf("shader: compute shader refused: %s\n", sx.refused);
++      DebugPrintf("shader: %s shader refused: %s\n", sx.cs ? "compute" : "graphics", sx.refused);
+       ureg_destroy(ureg);
+       FREE(sxp);
+       return NULL;
+@@ -3318,11 +3709,18 @@ const struct tgsi_token *
+ Shader_tgsi_translate(const unsigned *code,
+                       unsigned *output_mapping)
+ {
+-   return translate(code, output_mapping, NULL);
++   return translate(code, output_mapping, NULL, 0);
+ }
+ 
+ const struct tgsi_token *
+ Shader_tgsi_translate_compute(const unsigned *code, struct Shader_cs_info *info)
+ {
+-   return translate(code, NULL, info);
++   return translate(code, NULL, info, 0);
++}
++
++const struct tgsi_token *
++Shader_tgsi_translate_flags(const unsigned *code, unsigned *output_mapping, unsigned flags,
++                            struct Shader_cs_info *info)
++{
++   return translate(code, output_mapping, info, flags);
+ }

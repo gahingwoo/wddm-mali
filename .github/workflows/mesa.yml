@@ -21,6 +21,7 @@ on:
       - 'tools/windows/minprectest.cpp'
       - 'tools/windows/indirecttest.cpp'
       - 'tools/windows/cstest.cpp'
+      - 'tools/windows/d3d11gaps.cpp'
       - 'tools/windows/vdectest/**'
       - 'video/**'
       - 'drivers/malicsf/**'
@@ -1076,6 +1077,77 @@ jobs:
             out/cstest.exe
             cs-*.txt
             cs-*.err
+
+      - name: Direct3D 11 corrections (d3d11gaps, UmdD3D11Fixes)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          # 0141 to 0144: D3D10UMD_UMDFIXES stands in for UmdD3D11Fixes
+          # without a KMD. As for cstest: softpipe is compared with WARP,
+          # Panfrost has to compile and submit everything.
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          cl /nologo /W3 /O2 /EHsc /MT tools\windows\d3d11gaps.cpp /Fe:out\d3d11gaps.exe
+          if ($LASTEXITCODE) { throw 'd3d11gaps build failed' }
+          New-Item -ItemType Directory -Force gap | Out-Null
+          Copy-Item out\d3d11gaps.exe gap\d3d11gaps.exe
+          Copy-Item out\d3d11gaps.exe gap\someapp.exe
+          function Run-Gap($tag, $exe, $argl) {
+            if (Test-Path C:\mali\log) { Remove-Item -Recurse -Force C:\mali\log }
+            New-Item -ItemType Directory -Force C:\mali\log | Out-Null
+            $p = Start-Process -FilePath (Resolve-Path gap\$exe).Path -ArgumentList $argl -NoNewWindow -PassThru `
+                   -RedirectStandardOutput "gap-$tag.txt" -RedirectStandardError "gap-$tag.err"
+            if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
+            Write-Host "===== ${tag}: $exe $argl -> exit $c"
+            Get-Content "gap-$tag.txt", "gap-$tag.err" -ErrorAction SilentlyContinue | Select-String -NotMatch 'ioctl|  ->|malikm-fake' | Select-Object -Last 160 | Out-Host
+            Get-ChildItem C:\mali\log -File -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName } | Set-Content "gap-$tag-umd.txt"
+            Get-Content "gap-$tag-umd.txt" -ErrorAction SilentlyContinue | Select-String -CaseSensitive 'refused|ddi-error|not carried out|UmdD3D11Fixes|XXX [a-z]' | Select-Object -First 40 | ForEach-Object { "  umd: $($_.Line)" } | Out-Host
+            return $c
+          }
+          $r = @{}
+          $env:GALLIUM_DRIVER = 'softpipe'
+          $env:D3D10UMD_UMDDDI = '101'
+          $env:D3D10UMD_KMT_WDDM = '1300'
+          $r['warp'] = Run-Gap 'warp' 'd3d11gaps.exe' 'warp'
+          $env:D3D10UMD_UMDCOMPUTE = '1'
+          # Off: 10_1, for this program too.
+          $r['off'] = Run-Gap 'off' 'd3d11gaps.exe' "`"$dll`""
+          # Every correction but 11_0 for applications: another program stays at 10_1.
+          $env:D3D10UMD_UMDFIXES = '15'
+          $r['other'] = Run-Gap 'other' 'someapp.exe' "`"$dll`""
+          $r['softpipe'] = Run-Gap 'softpipe' 'd3d11gaps.exe' "`"$dll`" formats"
+          $env:D3D10UMD_UMDFIXES = '31'
+          $r['app'] = Run-Gap 'app' 'someapp.exe' "`"$dll`" only=event"
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          $r['g52'] = Run-Gap 'g52' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
+          $env:MALIKM_FAKE_GPU = 'g610'
+          $r['g610'] = Run-Gap 'g610' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDFIXES, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
+          Remove-Item -Recurse -Force C:\mali\log
+
+          $t = @{}
+          foreach ($k in $r.Keys) { $t[$k] = (Get-Content "gap-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }
+          if ($r['warp'] -ne 0) { throw "d3d11gaps on WARP against WARP failed ($($r['warp'])): the test is wrong" }
+          foreach ($k in 'off', 'other') {
+            if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "d3d11gaps ${k}: expected 10_1, exit 3 ($($r[$k]))" }
+          }
+          foreach ($k in 'app', 'softpipe', 'g52', 'g610') {
+            if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done, 0 failed') { throw "d3d11gaps ${k} failed ($($r[$k]))" }
+            if ($t[$k] -notmatch 'feature level 11_0') { throw "d3d11gaps ${k}: not at 11_0" }
+          }
+          foreach ($k in 'g52', 'g610') {
+            $e = (Get-Content "gap-$k.err", "gap-$k.txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($e -notmatch 'malikm-fake: submit') { throw "d3d11gaps ${k}: nothing was submitted" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d11gaps-arm64
+          path: |
+            out/d3d11gaps.exe
+            gap-*.txt
+            gap-*.err
 
       - name: The runtime's view of the multisample answers (d3dprobe, MALIKM_FAKE)
         timeout-minutes: 10
