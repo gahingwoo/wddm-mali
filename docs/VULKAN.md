@@ -493,9 +493,15 @@ the DLL that is not for its process. `VulkanDriverNameWow` names the 32-bit
 one. The driver's own code (the shader compiler first of all) then runs
 emulated too; the GPU's work does not.
 
-An ARM64X forwarder, as for Direct3D and OpenGL, is not needed here. An
-ARM64EC build would run the driver natively in an x64 program;
-`vulkan-arm64ec.yml` tries one and logs how far it gets.
+An ARM64X forwarder, as for Direct3D and OpenGL, is not needed here.
+
+An ARM64EC build runs the driver as native code inside an x64 program.
+`vulkan-arm64ec.yml` makes one: clang-cl needs two one-line changes in Mesa's
+headers (clang defines `__x86_64__` for ARM64EC too) and `/machine:arm64ec`
+for the archiver and the linker, and an x64 `vkprobe` ran on it over the
+emulated G610. It is not in the package yet. It could take the place of the
+x64 build, after a board has compared the two. There is no such thing for
+x86.
 
 ### Before it can be on by default
 

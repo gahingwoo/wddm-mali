@@ -1,9 +1,10 @@
 name: Vulkan ICD as ARM64EC (trial)
 
-# Can panvk be built as ARM64EC, so that an x64 program under Windows'
-# emulation runs the driver as native code? This says how far it gets; it
-# fails nothing and its result goes nowhere (docs/VULKAN.md, "x64 and x86
-# programs"). The package has a plain x64 build, which Windows emulates.
+# panvk as ARM64EC, so that an x64 program under Windows' emulation runs the
+# driver as native code. It builds, and an x64 vkprobe runs on it (artifact
+# vulkan-arm64ec-log). A trial: it fails nothing and goes into no package
+# (docs/VULKAN.md, "x64 and x86 programs"), which has a plain x64 build that
+# Windows emulates.
 on:
   push:
     paths: ['.github/workflows/vulkan-arm64ec.yml']
