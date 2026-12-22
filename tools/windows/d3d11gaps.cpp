@@ -493,13 +493,19 @@ static Words
 BcBlocks(Dev &v)
 {
    Words r;
-   UINT blocks[16], s = 0;
-   for (DXGI_FORMAT f : kBc) {
-      v.d->CheckFormatSupport(f, &s);
-      if (!(s & D3D11_FORMAT_SUPPORT_TEXTURE2D)) {
-         g_skip = "the device does not offer BC6H and BC7";
+   UINT blocks[16];
+   /* CheckFormatSupport has the bits of these on any 11_0 device, so only a
+    * texture tells. The GPU that CI emulates as a G52 has no BC formats; on
+    * a real one 11_0 requires them and their absence is a failure. */
+   if (g_nocheck) {
+      const D3D11_TEXTURE2D_DESC d = { 8, 8, 1, 1, DXGI_FORMAT_BC7_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+                                       D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+      ID3D11Texture2D *t = NULL;
+      if (FAILED(v.d->CreateTexture2D(&d, NULL, &t))) {
+         g_skip = "the device makes no texture of BC7";
          return r;
       }
+      t->Release();
    }
    for (DXGI_FORMAT f : { DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_SF16 }) {
       UINT x = 0x12345678 + f;
