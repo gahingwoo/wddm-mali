@@ -1,0 +1,118 @@
+name: Static analysis
+
+# Checks of the kernel drivers that the normal builds do not make: MSVC
+# /analyze with the WDK's driver rules (IRQL, locks, pool, annotations),
+# InfVerif in the strictest modes each INF passes, ApiValidator, and CodeQL
+# with Microsoft's Windows driver queries. A finding that
+# .github/analysis/baseline.tsv does not have fails the run; how to accept
+# one is at the top of .github/analysis/analysis.py.
+#
+# On pull requests that touch the drivers and once a week, not on every
+# push: the only pushes that run it change the analysis itself.
+
+on:
+  pull_request:
+    paths:
+      - 'drivers/**'
+      - 'build/**'
+      - 'include/**'
+      - '.github/analysis/**'
+      - '.github/workflows/static-analysis.yml'
+  push:
+    paths:
+      - '.github/analysis/**'
+      - '.github/workflows/static-analysis.yml'
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-analysis-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WDK_VERSION: '10.0.26100.0'
+  # Microsoft's query pack; wants CodeQL 2.24.1 or later (the runner's own).
+  DRIVER_QUERIES: 'microsoft/windows-drivers@1.10.0'
+  CPP_QUERIES: 'microsoft/cpp-queries@0.0.5'
+  PYTHONUTF8: '1'
+
+jobs:
+  analyze:
+    name: /analyze, InfVerif, ApiValidator (ARM64)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+
+      - name: Build with /analyze
+        shell: pwsh
+        run: .github\analysis\build.ps1 -Analyze -Wdk $env:WDK_VERSION
+
+      - name: /analyze findings
+        if: ${{ !cancelled() }}
+        run: python .github/analysis/analysis.py prefast
+
+      - name: InfVerif
+        if: ${{ !cancelled() }}
+        run: python .github/analysis/analysis.py inf
+
+      - name: ApiValidator
+        if: ${{ !cancelled() }}
+        run: python .github/analysis/analysis.py api
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: static-analysis-msvc
+          path: analysis-out
+          retention-days: 14
+
+  codeql:
+    name: CodeQL, Windows driver queries (ARM64)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+
+      - name: Database and queries
+        shell: pwsh
+        run: |
+          $cq = Get-ChildItem "$env:RUNNER_TOOL_CACHE\CodeQL\*\x64\codeql\codeql.exe" |
+                Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName
+          if (-not $cq) { throw 'no CodeQL in the runner''s tool cache' }
+          & $cq version
+          $db = Join-Path $env:RUNNER_TEMP 'db'
+          & $cq pack download $env:DRIVER_QUERIES $env:CPP_QUERIES
+          if ($LASTEXITCODE) { throw 'codeql pack download failed' }
+          & $cq database create $db --language=cpp --source-root=. --threads=0 `
+                --command="pwsh -NoProfile -File .github\analysis\build.ps1 -Wdk $env:WDK_VERSION"
+          if ($LASTEXITCODE) { throw 'codeql database create failed' }
+          New-Item -ItemType Directory -Force analysis-out | Out-Null
+          & $cq database analyze $db "${env:DRIVER_QUERIES}:windows-driver-suites/recommended.qls" `
+                "${env:DRIVER_QUERIES}:windows-driver-suites/mustfix.qls" "${env:DRIVER_QUERIES}:windows-driver-suites/mustrun.qls" `
+                --threads=0 --format=sarifv2.1.0 --output=analysis-out\codeql.sarif
+          if ($LASTEXITCODE) { throw 'codeql database analyze failed' }
+
+      - name: Findings
+        run: python .github/analysis/analysis.py codeql analysis-out/codeql.sarif
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: static-analysis-codeql
+          path: analysis-out
+          retention-days: 14

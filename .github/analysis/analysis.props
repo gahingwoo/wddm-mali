@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MSVC /analyze with the WDK's driver rules, for every project of a build:
+     msbuild x.vcxproj "/p:ForceImportBeforeCppTargets=<this file>" (build.ps1 -Analyze).
+     No project file names it, so the normal builds do not change. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <RunCodeAnalysis>true</RunCodeAnalysis>
+    <CodeAnalysisRuleSet>$(DriverRuleSet)</CodeAnalysisRuleSet>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <EnablePREfast>true</EnablePREfast>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <!-- Report, never stop: analysis.py compares the log with baseline.tsv. -->
+      <AdditionalOptions>/analyze:WX- %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

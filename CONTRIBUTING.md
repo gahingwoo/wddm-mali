@@ -26,3 +26,10 @@ You stay the author of your commits when they are merged.
 CI builds and test-signs the driver; you need no local Windows toolchain. The
 package to test is the `wddm-mali-g52-driver-arm64` artifact of the CI run,
 and its `INSTALL.txt` has the steps.
+
+`static-analysis.yml` checks the drivers on pull requests and every Monday
+with MSVC `/analyze`, InfVerif, ApiValidator and CodeQL. It fails on a finding
+that [baseline.tsv](.github/analysis/baseline.tsv) does not have. Fix a real
+defect. For anything else, copy its line from the run's `static-analysis-*`
+artifact into `baseline.tsv` with a class (`annotation`, `noise` or
+`accepted`) and a reason.

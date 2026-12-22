@@ -1,0 +1,10 @@
+# The InfVerif modes each INF passes (analysis.py inf): v basic, k declarative,
+# u universal, h WHQL signature, w Windows Driver. A mode missing here is
+# known to fail, with the reason in the third column.
+g610probe.inf	v k u h w
+m1probe.inf	v k u h w
+malicsf.inf	v k u h w
+malidod.inf	v k u h w
+malikm.inf	v k u h w
+malivop.inf	v k u h w
+maliwddm.inf	v k u h	user mode drivers and OpenCL.dll in System32 (1322) and the scheduler preemption value (1321)
