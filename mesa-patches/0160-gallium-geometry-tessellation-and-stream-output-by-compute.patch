@@ -11,6 +11,8 @@ sized for the worst case; and the branches on the input topology are
 flattened before the search for a static output topology, which found none
 with lines or triangles as input.
 
+vtn_bindgen2: scratch memory can be kept, for the tessellator.
+
 Built with -Dpanfrost-geometry=true only.
 
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
@@ -44,6 +46,62 @@ index 93a60e3..b61b67d 100644
 +                'panfrost Gallium driver. Used with PAN_MESA_DEBUG=gl33 ' +
 +                'or gl40 only.'
 +)
+diff --git a/src/compiler/spirv/vtn_bindgen2.c b/src/compiler/spirv/vtn_bindgen2.c
+index 6838a23..f2b00eb 100644
+--- a/src/compiler/spirv/vtn_bindgen2.c
++++ b/src/compiler/spirv/vtn_bindgen2.c
+@@ -114,7 +114,8 @@ optimize(nir_shader *nir)
+ }
+ 
+ static nir_shader *
+-compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
++compile(void *memctx, const uint32_t *spirv, size_t spirv_size,
++        bool keep_scratch)
+ {
+    const nir_shader_compiler_options *nir_options = &generic_opts;
+ 
+@@ -231,7 +232,8 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
+     * makes progress, we need to lower the results.
+     */
+    bool scratch_lowered = false;
+-   NIR_PASS(scratch_lowered, nir, nir_lower_scratch_to_var);
++   if (!keep_scratch)
++      NIR_PASS(scratch_lowered, nir, nir_lower_scratch_to_var);
+    if (scratch_lowered) {
+       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+                nir_var_function_temp, ~0);
+@@ -278,8 +280,15 @@ print_signature(FILE *fp, nir_function *f)
+ int
+ main(int argc, char **argv)
+ {
+-   if (argc != 4) {
+-      fprintf(stderr, "Usage: %s [input spir-v] [output .c] [output .h]\n",
++   /* Scratch as variables means an if-else tree for each indirect access: a
++    * million of instructions for the tessellator. With --keep-scratch the
++    * caller sets nir_shader::scratch_size to BINDGEN_SCRATCH_SIZE instead. */
++   const bool keep_scratch = argc == 5 && !strcmp(argv[4], "--keep-scratch");
++
++   if (argc != 4 && !keep_scratch) {
++      fprintf(stderr,
++              "Usage: %s [input spir-v] [output .c] [output .h] "
++              "[--keep-scratch]\n",
+               argv[0]);
+       return 1;
+    }
+@@ -351,7 +360,12 @@ main(int argc, char **argv)
+       fprintf(fp, "#endif\n");
+    }
+ 
+-   nir_shader *nir = compile(mem_ctx, map, len);
++   nir_shader *nir = compile(mem_ctx, map, len, keep_scratch);
++
++   if (keep_scratch) {
++      fprintf(fp_h, "enum { BINDGEN_SCRATCH_SIZE = %u };\n\n",
++              nir->scratch_size);
++   }
+ 
+    nir_foreach_function(libfunc, nir) {
+       bool returns = libfunc->pass_flags;
 diff --git a/src/gallium/auxiliary/geom/geom.cl b/src/gallium/auxiliary/geom/geom.cl
 new file mode 100644
 index 0000000..5368eed
@@ -130,10 +188,10 @@ index 0000000..5368eed
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
 new file mode 100644
-index 0000000..4932fa3
+index 0000000..4e0d236
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,700 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -549,6 +607,7 @@ index 0000000..4932fa3
 +                   nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0),
 +                   nir_imm_int(&b, domain), nir_imm_int(&b, mode),
 +                   nir_imm_int(&b, flip));
++   b.shader->scratch_size = BINDGEN_SCRATCH_SIZE;
 +   return finish_compute(b.shader, ubo, 1);
 +}
 +
@@ -944,10 +1003,10 @@ index 0000000..fb29392
 +#endif
 diff --git a/src/gallium/auxiliary/geom/meson.build b/src/gallium/auxiliary/geom/meson.build
 new file mode 100644
-index 0000000..e865b94
+index 0000000..c75969a
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/meson.build
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +# Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 +# SPDX-License-Identifier: MIT
 +
@@ -967,7 +1026,8 @@ index 0000000..e865b94
 +geom_cl = custom_target(
 +  input : geom_cl_spv,
 +  output : ['geom_cl.cpp', 'geom_cl.h'],
-+  command : [prog_vtn_bindgen2, '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'],
++  command : [prog_vtn_bindgen2, '@INPUT@', '@OUTPUT0@', '@OUTPUT1@',
++             '--keep-scratch'],
 +)
 +
 +libgallium_geom = static_library(
