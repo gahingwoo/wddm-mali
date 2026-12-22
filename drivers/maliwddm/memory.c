@@ -257,6 +257,10 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
 
     if (In->Size == 0 || In->Size > MW_SEGMENT_SIZE)
         return STATUS_INVALID_PARAMETER;
+    /* A compressed primary nobody was allowed to make, or too small for its
+     * size: the UMD then makes a linear one. */
+    if ((In->Flags & MW_ALLOC_AFBC) && !MwAfbcAllocOk(A, In))
+        return STATUS_INVALID_PARAMETER;
     pages = (ULONG)((In->Size + PAGE_SIZE - 1) >> PAGE_SHIFT);
     alloc = (MW_ALLOCATION *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*alloc), MW_TAG);
     if (alloc == NULL)

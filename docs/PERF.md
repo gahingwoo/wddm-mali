@@ -48,7 +48,8 @@ user's session while a script drags an Explorer window in a circle.
   without a pixel copy.
 - `RotateResourceIdentities` exchanges buffers and re-points their views;
   it does not copy contents.
-- Primaries are linear (no AFBC, no tiling). The memory segment is
+- Primaries are linear (no AFBC, no tiling; the RK3588 can try AFBC with
+  `AfbcScanOut`, [SCANOUT.md](SCANOUT.md)). The memory segment is
   `CacheCoherent = FALSE`, so user-mode views are write-combined and CPU
   reads of them are slow.
 - The vsync is a timer, not the VOP2's interrupt: a high-resolution timer

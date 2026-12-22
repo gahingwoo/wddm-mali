@@ -366,6 +366,9 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
         if (Arg->Flags.ColorFill)
             InterlockedIncrement(&a->Hdmi.PresentFillsH);
     }
+    if (Arg->Flags.Flip && Arg->pAllocationList != NULL &&
+        MwAfbcRefuseFlip(a, (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation))
+        return STATUS_INVALID_PARAMETER;    /* afbc.c: a linear swap chain, please */
     if (Arg->Flags.Flip) {
         /* A flip is memory-mapped here (FlipOnVSyncMmIo): dxgkrnl calls
          * SetVidPnSourceAddress for it and there is nothing to put in a DMA
@@ -826,7 +829,7 @@ NTSTATUS MwCsfProbePrimary(MW_ADAPTER *A, MW_CSF_PROBE_DATA *D)
     for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink) {
         MW_ALLOCATION *x = CONTAINING_RECORD(e, MW_ALLOCATION, Live);
 
-        if (!(x->Flags & MW_ALLOC_PRIMARY) || x->Mdl == NULL || !x->Mapped)
+        if (!(x->Flags & MW_ALLOC_PRIMARY) || (x->Flags & MW_ALLOC_AFBC) || x->Mdl == NULL || !x->Mapped)
             continue;
         if (x == shown) {
             p = x;
@@ -921,6 +924,14 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     ULONG dsrc = (MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY))
                      ? MwDualSourceOfAlloc(A, Op->Dst)
                      : 0;
+
+    /* A compressed primary (afbc.c) is not rows of pixels. This present is
+     * dropped, and the primaries are linear from dwm's next swap chain on. */
+    if (Op->Kind == MW_PRESENT_BLT && Op->Src != NULL && (Op->Src->Flags & MW_ALLOC_AFBC)) {
+        MwAfbcDeny(A, MW_AFBC_DENY_CPU);
+        A->PresentSkips++;
+        return;
+    }
 
     if (dsrc != 0) {
         /* HdmiExtend: a primary of source 1's (or 2's, RK3588 UsbcDp)
@@ -1585,6 +1596,11 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
 
     if (A->FbVa == NULL || P->Mdl == NULL || A->Hdmi.Hold) {
         A->FlipCopySkips++;     /* Hold: HdmiDiag 2 keeps its test pattern on the screen */
+        return;
+    }
+    if (P->Flags & MW_ALLOC_AFBC) {     /* not rows of pixels (afbc.c) */
+        MwAfbcDeny(A, MW_AFBC_DENY_COPY);
+        A->FlipCopySkips++;
         return;
     }
     src = MwAllocKva(P, P->Mdl);

@@ -3275,6 +3275,7 @@ static __declspec(thread) struct {
    void *rt_resource;
    unsigned w, h;
    unsigned pitch, vidpn_source;   /* a primary's */
+   int afbc;                       /* a primary's: compressed (malikm_primary_afbc) */
    unsigned char priv[SHARED_PRIV_MAX];
    unsigned priv_size;
    D3DKMT_HANDLE allocation;    /* open: in; create: out */
@@ -3337,6 +3338,36 @@ malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsi
    shared_next.h = h;
    shared_next.pitch = pitch;
    shared_next.vidpn_source = vidpn_source;
+}
+
+/*
+ * Between malikm_primary_begin_create and the buffer's creation: may this
+ * primary be compressed? The DRM modifier to make it with, 0 for linear.
+ * maliwddm says (AfbcScanOut, docs/SCANOUT.md; the RK3588 only, off by
+ * default), and is asked every time: it takes a yes back for good when
+ * something needed to read a primary. The allocation then says it is.
+ */
+unsigned long long
+malikm_primary_afbc(void)
+{
+   MW_ESCAPE_AFBC_DATA d = {0};
+
+   wlock(__func__);
+   if (shared_next.mode == SHARED_PRIMARY && wselect_rt(shared_next.device) && ddi.on) {
+      d.Code = MW_ESCAPE_AFBC;
+      d.Source = shared_next.vidpn_source;
+      d.Width = shared_next.w;
+      d.Height = shared_next.h;
+      d.Pitch = shared_next.pitch;
+      if (w_escape(&d, sizeof(d)) < 0)
+         d.Allowed = 0;
+      shared_next.afbc = d.Allowed != 0;
+   }
+   wunlock();
+   if (!d.Allowed)
+      return 0;
+   DebugPrintf("primary: compressed, %ux%u source %u\n", d.Width, d.Height, d.Source);
+   return MW_AFBC_MODIFIER;
 }
 
 /*
@@ -3829,6 +3860,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          HRESULT hr;
 
          priv.pi.Flags = MW_ALLOC_NOEXEC | MW_ALLOC_PRIMARY | MW_ALLOC_SRC_FLAGS(shared_next.vidpn_source);
+         if (shared_next.afbc)
+            priv.pi.Flags |= MW_ALLOC_AFBC;
          priv.pi.Width = shared_next.w;
          priv.pi.Height = shared_next.h;
          priv.pi.Pitch = shared_next.pitch;

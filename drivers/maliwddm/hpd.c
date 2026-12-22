@@ -3088,6 +3088,9 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
     if (MwScanXWhy(A, s, p) == 0) {
         if (!s->Showing)
             (void)MwScanXFlip(A, s, p);
+    } else if (p != NULL && (p->Flags & MW_ALLOC_AFBC)) {
+        MwAfbcDeny(A, MW_AFBC_DENY_SOURCE);     /* source 0's only, and not rows of pixels (afbc.c) */
+        s->CopySkips++;
     } else if (p != NULL && p->Mdl != NULL && s->Visible && s->FbVa != NULL && !A->Hdmi.Hold && !A->Stopping) {
         /* CopyLock held and Mdl not NULL: the pages are still mapped. */
         PUCHAR src = MwAllocKva(p, p->Mdl);

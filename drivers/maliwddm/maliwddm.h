@@ -34,6 +34,7 @@
 #include "rk3588_hdmi_calc.h"
 #include "rk3588_dp_calc.h"
 #include "vop2x_calc.h"
+#include "afbc_calc.h"
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID
@@ -619,6 +620,31 @@ typedef struct {
     ULONG64 SubmitTick, DoneTick;
 } MW_SUB_REC;
 
+/* Compressed scan-out on the RK3588 (afbc.c, docs/SCANOUT.md), behind
+ * AfbcScanOut (0 by default). */
+#define MW_AFBC_DENY_FAULT      1u      /* the VOP2's IOMMU faulted */
+#define MW_AFBC_DENY_CPU        2u      /* a blt present wanted to read one (screen capture) */
+#define MW_AFBC_DENY_COPY       3u      /* a flip that would have had to be copied */
+#define MW_AFBC_DENY_OVERLAY    4u      /* the overlay is not what it was at the start */
+#define MW_AFBC_DENY_SOURCE     5u      /* one shown on another source */
+#define MW_AFBC_REFUSE_MAX      120
+typedef struct _MW_AFBC {
+    ULONG Setting;              /* AfbcScanOut as used: 0, 1 (this start), 2 */
+    BOOLEAN Ready;              /* the windows below are there */
+    volatile LONG Offer;        /* new primaries may be compressed */
+    volatile LONG Lock;         /* the switch between the windows (HIGH_LEVEL) */
+    volatile BOOLEAN On;        /* the Cluster window shows a primary, the Esmart is off */
+    unsigned Cluster, Esmart, LayerC, LayerE;
+    ULONG Mst, Cfg;             /* Win0Mst and Win0Cfg those are for */
+    ULONG W, H;
+    ULONG EsmartCtrl;           /* what the switch puts back */
+    MW_AFBC_NOW Now;
+    ULONG Mix[8][MW_MIX_WRITES];
+    ULONG Denied;               /* MW_AFBC_DENY_*, the first */
+    ULONG Flips, Enters, Leaves;
+    volatile LONG Refused;
+} MW_AFBC;
+
 /* The VOP2 hardware cursor and gamma LUT (vop2x.c, vop2x_calc.h,
  * docs/CURSOR-GAMMA.md), behind HwCursor and VopGamma (both 0 by
  * default). Per driver source (MwSrcIn): its cursor and its ramp. Lock
@@ -1088,6 +1114,9 @@ struct _MW_ADAPTER {
     /* HwCursor and VopGamma (vop2x.c). */
     MW_VX Vx;
 
+    /* AfbcScanOut (afbc.c). */
+    MW_AFBC Afbc;
+
     /* Zero-copy decode (vdecexport.c): allocations exported to vdpu383.sys.
      * VdecOn while the callback object is registered (UmdVideo and
      * UmdVideoZeroCopy on). VdecLock guards the export list and each
@@ -1327,6 +1356,7 @@ BOOLEAN MwScanUsable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 #define MW_SCAN_WHY_OFF         1   /* scan-out off, or the IOMMU not translating */
 #define MW_SCAN_WHY_NOT_MAPPED  2   /* the primary has no VOP2 address */
 #define MW_SCAN_WHY_ROTATED     3   /* the driver has to turn it */
+#define MW_SCAN_WHY_AFBC        5   /* compressed, and not to be shown that way now (afbc.c) */
 #define MW_SCAN_WHY_SIZE        4   /* HdmiHpd 3: entered, but not the size VP0 shows now */
 void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why);
 void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
@@ -1417,6 +1447,17 @@ ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
  * A->Hdmi.R68). MwR68Settings decides R68 (from MwHpdSettings). */
 BOOLEAN MwR68Settings(MW_ADAPTER *A);
 /* vop2x.c: the VOP2 cursor and gamma LUT */
+/* afbc.c */
+void MwAfbcSettings(MW_ADAPTER *A);
+void MwAfbcStart(MW_ADAPTER *A);
+void MwAfbcDeny(MW_ADAPTER *A, ULONG Why);
+void MwAfbcTrace(MW_ADAPTER *A);
+void MwAfbcEscape(MW_ADAPTER *A, MW_ESCAPE_AFBC_DATA *D);
+BOOLEAN MwAfbcAllocOk(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In);
+BOOLEAN MwAfbcUsable(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
+void MwAfbcOff(MW_ADAPTER *A);
+BOOLEAN MwAfbcFlip(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
+BOOLEAN MwAfbcRefuseFlip(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
 void MwVxStart(MW_ADAPTER *A);
 void MwVxStop(MW_ADAPTER *A);
 void MwVxFree(MW_ADAPTER *A);

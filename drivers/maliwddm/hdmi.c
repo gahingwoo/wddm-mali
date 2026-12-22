@@ -2065,6 +2065,7 @@ static void R88VpProgram(MW_ADAPTER *A, const MW_TIMING *T, const MW_VP_REGS *R,
         R88Vp0Program(A, T, R, FbAddr, Pitch);
         return;
     }
+    MwAfbcOff(A);               /* VP2's Cluster window off, the Esmart written below */
     H->R88IfCtrl = MwR88IfCtrlHdmi(H->R88IfCtrl, p);
     H->R88IfEn = MwR88IfEnHdmi(H->R88IfEn, p);
     MwLog(A, L"R88_W_IfEn", H->R88IfEn);
@@ -2182,6 +2183,7 @@ static NTSTATUS R88DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
         return STATUS_SUCCESS;
     }
     MwLog(A, L"Dsi_Step", 1);
+    MwAfbcOff(A);
     MwLog(A, L"Dsi_Hold", R88VpStandby(H));
     R88Dclk(H, (H->R88Snap.Clksel112 >> R88H_DCLK_VOP2_SHIFT) & 3);
     MwLog(A, L"Dsi_Step", 2);
@@ -2379,6 +2381,7 @@ void MwR88PanelWindow(MW_ADAPTER *A, BOOLEAN On)
 
     if (!H->R88 || H->R88HdmiVp != R88H_EXT_VP || !MwHdmiPowered(A))
         return;
+    MwAfbcOff(A);
     VopW(H, R88H_ESMART(H->R88Win) + R88H_WIN_REGION0_CTRL, On ? H->R88Snap.WinCtrl | 1u : H->R88Snap.WinCtrl & ~1u);
     R88CfgDone(H);
     MwLog(A, L"R88_PanelWin", On);

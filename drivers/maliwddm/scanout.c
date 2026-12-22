@@ -238,6 +238,7 @@ void MwScanStart(MW_ADAPTER *A)
     A->Win0Vir = MW_ESMART0_VIR;
     A->Win0Cfg = 0x00018001;
     A->ScanR88 = A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588 && MwSetting(A, L"Rk3588Scan", 1) != 0;
+    MwAfbcSettings(A);
     A->VopPa = 0x27D00000u;
     A->VopMapSize = 0x8000u;
     A->VopMmu0 = 0x7E00u;
@@ -314,6 +315,14 @@ void MwScanStart(MW_ADAPTER *A)
     }
     if (dpr != 0) {
         ULONG r = (ULONG)((dprBytes + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
+        if (r > A->ScanSlotBytes)
+            A->ScanSlotBytes = r;
+    }
+    /* AfbcScanOut: a compressed primary has headers and whole blocks on top
+     * (1920x1080 linear fits 8 MB, compressed it does not). */
+    if (A->Afbc.Setting != 0) {
+        ULONG r = MwAfbcBound((ULONG)max(max(A->FbSize, res != 0 ? A->Hdmi.ResBytes : 0), dpr != 0 ? dprBytes : 0));
+        r = (r + SCAN_PT_SPAN - 1) & ~(SCAN_PT_SPAN - 1);
         if (r > A->ScanSlotBytes)
             A->ScanSlotBytes = r;
     }
@@ -409,6 +418,7 @@ void MwScanStart(MW_ADAPTER *A)
     A->Vx.BufMapped = cur != 0;
     A->Scaled = FALSE;
     A->WinVir = A->Fb.Pitch / 4;
+    MwAfbcStart(A);
     MwLog(A, L"ScanSlotBytes", A->ScanSlotBytes);
     /* On from the start unless the setting says 0 (m5test scan 4, or
      * reg add ... /v ScanOut /d 0), on the RK3588 too since the 4M ran
@@ -436,6 +446,7 @@ void MwScanToFb(MW_ADAPTER *A)
         A->WinVir = A->Fb.Pitch / 4;
         W(A, A->Win0Vir, A->WinVir);
     }
+    MwAfbcOff(A);
     /* Source 0's window: Esmart0 on VP0 unless HdmiExtend has the panel,
      * source 0's, on VP2. */
     W(A, A->Win0Mst, A->Fb.PhysicAddress.LowPart);
@@ -467,6 +478,8 @@ ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
      * (MwScanMap), which is the same condition. */
     if (!A->Hdmi.Switch && A->ScaledModes && (P->Width != MwScrW(A) || P->Height != MwScrH(A)))
         return MW_SCAN_WHY_SIZE;
+    if ((P->Flags & MW_ALLOC_AFBC) && !MwAfbcUsable(A, P))
+        return MW_SCAN_WHY_AFBC;
     return 0;
 }
 
@@ -544,6 +557,7 @@ static void R68FaultCheck(MW_ADAPTER *A)
     }
     if (!fault)
         return;
+    MwAfbcDeny(A, MW_AFBC_DENY_FAULT);
     if (A->ScanOn) {
         InterlockedExchange(&A->ScanOn, 0);
         A->Hdmi.ToFbFrom = 5;
@@ -673,6 +687,16 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     if (!MwScanUsable(A, P) || A->Hdmi.Busy || A->Hdmi.Hold)
         return FALSE;
+    /* Compressed: another window, on at the same config done (afbc.c). */
+    if (P->Flags & MW_ALLOC_AFBC) {
+        if (!MwAfbcFlip(A, P))
+            return FALSE;
+        W(A, VOP_CFG_DONE, A->Win0Cfg);
+        A->ScanShowing = TRUE;
+        A->ScanFlips++;
+        return TRUE;
+    }
+    MwAfbcOff(A);
     /* A primary of a smaller source mode has a stride of its own. One of
      * the firmware's size has the framebuffer's, and nothing is written. */
     if (!A->Hdmi.Switch) {
@@ -706,6 +730,8 @@ ULONG MwScanXWhy(MW_ADAPTER *A, const MW_SRC2 *S, MW_ALLOCATION *P)
         return MW_SCAN_WHY_NOT_MAPPED;
     if (P->Width != S->FbW || P->Height != S->FbH || P->Pitch != S->FbPitch)
         return MW_SCAN_WHY_SIZE;
+    if (P->Flags & MW_ALLOC_AFBC)
+        return MW_SCAN_WHY_AFBC;        /* source 0's window only */
     return 0;
 }
 

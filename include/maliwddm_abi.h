@@ -37,6 +37,9 @@ typedef __int32 mw_s32;
                                          * VM_BIND_OP_MAP_UNCACHED (words the CPU and the GPU
                                          * both write while a job runs). A KMD that does not say
                                          * MW_CSF_STATE_GROUPS ignores it. */
+#define MW_ALLOC_AFBC           0x20    /* with MW_ALLOC_PRIMARY: compressed, the layout of
+                                         * MW_AFBC_MODIFIER. Only after MW_ESCAPE_AFBC allowed
+                                         * it; Pitch is a linear picture's. */
 /* Bits 8..11 of a primary: its VidPnSourceId + 1, set by maliwddm on the
  * runtime's shared primary and by the UMD on the primaries it creates
  * (0: not known, as from an older UMD). Sources of the same size are told
@@ -306,6 +309,25 @@ typedef struct _MW_UMD_COUNT {
  * switches the KMD's settings give (UmdCopyOnGpu, UmdReadbackOneCopy,
  * UmdMergeSubmit and UmdCopyBatch in Device Parameters, each on
  * unless 0). */
+/* MW_ESCAPE_AFBC: may the UMD make the primary it is about to create
+ * compressed (AfbcScanOut, docs/SCANOUT.md). Asked for each one: the answer
+ * changes to no for good when something needed a linear one. A KMD that
+ * does not know the code refuses it, which is a no as well.
+ *
+ * The one layout there is, as a DRM modifier: DRM_FORMAT_MOD_ARM_AFBC of
+ * 16 x 16 superblocks (1), the colour transform (YTR, bit 4) and sparse
+ * payloads (bit 6). Mesa renders it on the Mali-G610, and the RK3588's
+ * VOP2 reads it in its Cluster windows. */
+#define MW_ESCAPE_AFBC          13
+#define MW_AFBC_MODIFIER        0x0800000000000051ull
+
+typedef struct _MW_ESCAPE_AFBC_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_AFBC */
+    mw_u32 Allowed;                     /* out */
+    mw_u32 Source, Width, Height;       /* in: VidPnSourceId, pixels */
+    mw_u32 Pitch;                       /* in: bytes a row of the linear picture */
+} MW_ESCAPE_AFBC_DATA;
+
 #define MW_ESCAPE_UMD           7
 #define MW_UMD_FLAG_COPY_GPU    0x1     /* copies between textures may run on the GPU */
 #define MW_UMD_FLAG_READBACK_1  0x2     /* a read-back present copies once, straight into the surface */
