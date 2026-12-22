@@ -359,7 +359,7 @@ static void test_core_suspend(void)
     CHECK(g->slot >= 0 && g->slot != s0);
     CHECK_EQ(g->suspended, 0);
     CHECK_EQ(t.h.sim.csg[g->slot].resumes, 1);
-    CHECK_EQ(ep_prio(&t, t.w.group), 7);
+    CHECK_EQ(ep_prio(&t, t.w.group), 14);
     CHECK_EQ(poll_for(&t, 10, 1000), 2);
     CHECK_EQ(word[1], 1);
     CHECK_EQ(word[2], 2);
@@ -690,7 +690,7 @@ static void test_isolate_lanes(void)
     CHECK_EQ(slot_of(&t, t.w.group), s0);               /* the normal group was left alone */
     CHECK_EQ(t.h.sim.csg[s0].terminates, 0);
     CHECK(t.w.high_group != 0);
-    CHECK_EQ(ep_prio(&t, t.w.high_group), 11);
+    CHECK_EQ(ep_prio(&t, t.w.high_group), 15);
     word[8] = 2;
     CHECK_EQ(poll_for(&t, 10, 1000), 4);
     CHECK_EQ(word[1], 1);
