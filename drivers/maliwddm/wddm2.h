@@ -19,7 +19,6 @@ extern ULONG MwWddmProbe;       /* the 2.x version in effect (WddmProbe or the d
 extern BOOLEAN MwWddmDefault;   /* it is the default: no WddmProbe value */
 extern BOOLEAN MwWddmRk3588;    /* GPU0 is an RK3588's (RKCP7410): its own default */
 extern BOOLEAN MwWddmFellToDefault; /* a refused probe fell back to the default, not 1.3 */
-extern ULONG MwWddmCapsOverride;    /* WddmProbeCaps in effect, 0 none */
 extern ULONG MwWddmProbeResult;
 
 #define MW_PROBE_NONE       MW2_RESULT_NONE

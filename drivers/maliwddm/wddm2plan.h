@@ -29,12 +29,10 @@
 #define MW2_WDDM_DEFAULT    MW2_WDDM_2_0
 
 /* The default where GPU0 is an RK3588's (RKCP7410, the TaishanPi 4M), which
- * DriverEntry tells from the ACPI enumeration (version.c). Task Manager on
- * 26100 and later shows the G610's temperature only when dxgkrnl asks the
- * performance caps (QAI 26), which it does at 2.4 and up (docs/PERFDATA.md
- * section 3). 2.4 has not confirmed on a 4M yet, so this stays 2.0 until
- * `WddmProbe 0x2400` has (one-shot, it costs one boot if refused); then
- * this line is the switch, for the RK3588 alone. */
+ * DriverEntry tells from the ACPI enumeration (version.c): 2.0 for good.
+ * 2.4 (Task Manager's GPU temperature on 26100 and later) was dropped on
+ * 2026-12-22: dxgkrnl tears the adapter down at any reported 2.3 or later
+ * (docs/PERFDATA.md section 3). */
 #define MW2_WDDM_2_4            0x2400u
 #define MW2_WDDM_DEFAULT_RK3588 MW2_WDDM_2_0
 
@@ -47,30 +45,10 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
  * the RK3588 1.3 is no fallback at all (a black desktop: the G610's path
  * was only ever brought up at 2.0, 2026-12-22), so any explicit 2.x probe
  * falls back to the default, armed and judged as the default; an explicit
- * 2.0 too, since it may carry WddmProbeCaps (which the fallback removes:
- * `set 2000 caps2400` fell back to 1.3 on the 4M, 2026-12-22). */
+ * 2.0 too (with other probe switches it is a probe of its own). */
 static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned Default)
 {
     return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Default >= MW2_WDDM_2_0;
-}
-
-/* WddmProbeCaps: DXGK_DRIVERCAPS.WDDMVersion of its own, with the DDI
- * interface of WddmProbe's version. dxgkrnl keys its checks on either:
- * the file version check and the DRIVER_INITIALIZATION_DATA size on the
- * interface; the performance caps (QAI 26, "D3DKMT version 2400",
- * ADAPTER_RENDER::Initialize) and the colorimetry query (QAI 19, 0x2200)
- * on the caps. WddmProbe 0x2000 with WddmProbeCaps 0x2400 asks dxgkrnl
- * for the temperature caps with the 2.0 DDI table, which is how the two
- * are told apart on the board. Taken only with an explicit WddmProbe, only
- * above the interface's own version and at most 2.5 (dxgkrnl 28000 refuses
- * caps above 2.5 with an interface up to 0xA00B). 0: no override. */
-static __inline unsigned Mw2CapsOverride(unsigned Want, unsigned WantCaps, unsigned LevelCaps)
-{
-    if (Want == 0 || WantCaps == 0 || WantCaps <= LevelCaps || WantCaps > 0x2500u)
-        return 0;
-    if ((WantCaps & 0xFFu) != 0 || (WantCaps >> 12) != 2u)
-        return 0;                   /* 0x2100, 0x2200, ... 0x2500 */
-    return WantCaps;
 }
 
 #define MW2_RESULT_NONE         0   /* 1.3 is the version wanted (WddmProbe 0x1300, or a 1.3 default) */

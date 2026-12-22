@@ -99,7 +99,6 @@ ULONG MwWddmProbe;              /* the 2.x version in effect (WddmProbe's or the
 BOOLEAN MwWddmDefault;          /* MwWddmProbe is the default, no WddmProbe value */
 BOOLEAN MwWddmRk3588;           /* GPU0 is an RK3588's: Mw2DefaultFor's default */
 BOOLEAN MwWddmFellToDefault;    /* a refused probe landed on the default (Mw2ProbeFallsToDefault) */
-ULONG MwWddmCapsOverride;       /* WddmProbeCaps in effect, 0 none */
 ULONG MwWddmProbeResult;        /* see MW_PROBE_* in maliwddm.h */
 ULONG MwWddmFallbackReason;     /* MW2_REASON_*: why this boot is 1.3 (m5test wddm, pcw.c) */
 
@@ -372,13 +371,6 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
 
     MwWddmVersion = level->Caps;
     MwDdiInterface = level->Interface;
-    /* WddmProbeCaps (wddm2plan.h Mw2CapsOverride): another DRIVERCAPS
-     * version over this interface, for an explicit probe only. */
-    MwWddmCapsOverride = Mw2CapsOverride(in.Want, ParamRead(L"WddmProbeCaps", 0), level->Caps);
-    if (MwWddmCapsOverride != 0 && FindLevel(MwWddmCapsOverride) != NULL)
-        MwWddmVersion = MwWddmCapsOverride;
-    else
-        MwWddmCapsOverride = 0;
     MwWddmProbe = out.Wanted;     /* "in effect": WddmProbe's value, or the default */
     MwWddmDefault = in.Want == 0;
     /* Wddm2LocalBudget 0 ("nonlocalbudget"): the segment in the non-local

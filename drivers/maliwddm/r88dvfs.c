@@ -109,6 +109,13 @@ void MwR88DvfsStart(MW_ADAPTER *A)
     if (D->Mode > MW_DV_MODE_CAPS)
         D->Mode = MW_DV_MODE_OFF;
     MwLog(A, L"GpuDvfs", D->Mode);
+    /* GpuDvfsPreset (gpugov_calc.h): 0 is simple_ondemand as GpuDvfs 1
+     * shipped; 1 performance, 2 balanced, 3 quiet. */
+    D->Preset = MwSetting(A, L"GpuDvfsPreset", MW_DV_PRESET_LEGACY);
+    if (D->Preset > MW_DV_PRESET_QUIET)
+        D->Preset = MW_DV_PRESET_LEGACY;
+    MwDvPreset(D->Preset, &D->Params);
+    MwLog(A, L"GpuDvfsPreset", D->Preset);
     if (D->Mode == MW_DV_MODE_OFF) {
         D->OffReason = DV_OFF_SETTING;
         goto off;
@@ -167,6 +174,7 @@ void MwR88DvfsStart(MW_ADAPTER *A)
     D->Cur = (ULONG)cur;
     D->CurHz = (ULONG)D->Steps[cur].Hz;
     D->Governor = D->Cur;
+    MwDvGovInit(&D->Gov, D->Cur);
     D->Guarded = A->TsadcVa != NULL;
     D->LastTick = D->LastTherm = D->LastTrace = KeQueryInterruptTime();
     D->LastBusy = MwCsfBusyTime(A->Csf);
@@ -242,15 +250,18 @@ void MwR88DvfsTick(void *Owner, ULONG64 BusyTime)
         /* The next sample starts afresh once back in D0. */
         D->LastTick = now;
         D->LastBusy = BusyTime;
+        D->Gov.Started = 0;
         return;
     }
-    if (now - D->LastTick < MW_DV_PERIOD_MS * DV_MS)
-        return;
-    total = now - D->LastTick;
-    busy = BusyTime >= D->LastBusy ? BusyTime - D->LastBusy : 0;
-    D->LastTick = now;
-    D->LastBusy = BusyTime;
-    D->BusyPct = total != 0 ? (ULONG)((busy > total ? total : busy) * 100 / total) : 0;
+    /* The busy share every period, for the trace only: the governor
+     * keeps its own windows (gpugov_calc.h). */
+    if (now - D->LastTick >= MW_DV_PERIOD_MS * DV_MS) {
+        total = now - D->LastTick;
+        busy = BusyTime >= D->LastBusy ? BusyTime - D->LastBusy : 0;
+        D->LastTick = now;
+        D->LastBusy = BusyTime;
+        D->BusyPct = total != 0 ? (ULONG)((busy > total ? total : busy) * 100 / total) : 0;
+    }
 
     /* The temperature, once a second. */
     D->Guarded = A->TsadcVa != NULL;
@@ -280,7 +291,9 @@ void MwR88DvfsTick(void *Owner, ULONG64 BusyTime)
     }
 
     pct = D->CoolPctPlus1 != 0 ? (ULONG)D->CoolPctPlus1 - 1u : 100u;
-    D->Governor = MwDvOndemand(D->Steps, D->N, busy, total, D->CurHz);
+    /* Every round of the worker (1 ms while work is queued, 20 ms idle):
+     * the governor decides when one of its windows ends, or on a burst. */
+    D->Governor = MwDvGovStep(&D->Gov, &D->Params, D->Steps, D->N, D->Cur, now / 10, BusyTime / 10);
     next = MwDvChoose(D->Steps, D->N, D->Mode, D->Governor, D->Stable != 0, D->Therm.Cap,
                       MwDvOsCap(D->Steps, D->N, pct), D->Guarded);
     if (next != D->Cur && !DvSwitch(A, next)) {
