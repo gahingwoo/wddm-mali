@@ -1842,6 +1842,10 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
     KeFlushQueuedDpcs();
     MwCommandFree(a);
     MwProbeStop(a);
+    /* What stays behind when the adapter is gone: the same every time, or
+     * a restart leaks (tools/windows/restart-leak.ps1). */
+    MwLog(a, L"LeftPages", (ULONG)MkPagesLive);
+    MwLog(a, L"LeftMaps", (ULONG)MkMapsLive);
     ExFreePoolWithTag(a, MW_TAG);
     MwStepNote(MW_STEP_REMOVED);
     return STATUS_SUCCESS;
