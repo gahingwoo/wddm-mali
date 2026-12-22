@@ -1010,7 +1010,7 @@ u32 csf_wddm_busy_node(const struct csf_wddm *w, u32 node)
 
 int csf_wddm_set_nodes(struct csf_wddm *w, u32 n)
 {
-    if (n < 1 || n > CSF_WDDM_NODES || (n > 1 && w->lanes < 2))
+    if (n < 1 || n > CSF_WDDM_NODES)
         return -MK_EINVAL;
     if (w->count)
         return -MK_EBUSY;
@@ -1362,10 +1362,10 @@ struct lane_pos {
 };
 
 /* Which lanes a node mask covers: with two nodes, the node's own lane;
- * with one, every lane. */
+ * with one, or without the high lane's group, every lane. */
 static u32 lanes_of(const struct csf_wddm *w, u32 nodes)
 {
-    if (w->nodes < 2)
+    if (w->nodes < 2 || w->lanes < 2)
         return (1u << w->lanes) - 1;
     return ((nodes & 1u) ? 1u << CSF_WDDM_LANE_NORMAL : 0) | ((nodes & 2u) ? 1u << CSF_WDDM_LANE_HIGH : 0);
 }
@@ -1424,6 +1424,10 @@ static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted)
         return -MK_EIO;
     if (w->full_next)
         return -MK_EIO;         /* a client group the firmware did not let go */
+    /* Both nodes on the one group (the high lane's could not be made): it
+     * cannot end for one node only, so dxgkrnl resets the adapter. */
+    if (w->lanes < 2 && nodes != (1u << w->nodes) - 1)
+        return -MK_EIO;
     /* The packet in execution is the oldest not done, on whichever lane:
      * its lane's running job is the one to blame. */
     for (l = 0; l < w->lanes; l++) {

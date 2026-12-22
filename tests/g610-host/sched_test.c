@@ -1165,6 +1165,51 @@ static void test_nodes(void)
     stop(&t);
 }
 
+/* G610Csg 3 when the high lane's group could not be made, at the start or
+ * at a full reset: dxgkrnl has its second node all the same. */
+static void test_nodes_one_lane(void)
+{
+    static int dev_a, dev_d;
+    struct wctx t;
+    struct alloc cs, data;
+    struct csf_wddm_cmd gated, sd;
+    u32 fence[CSF_WDDM_NODES] = {0}, aborted = 0, *word;
+
+    puts("== csf_sched nodes without the high group: both nodes on the normal one");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    CHECK_EQ(csf_wddm_set_nodes(&t.w, 2), 0);
+    CHECK_EQ(t.w.lanes, 1);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    word = data.mem.kva;
+    gated = gcmd(VA_STREAM + 0x100, stream_gated_store(&cs, 0x100, VA_DATA + 0x20, VA_DATA + 4, 1), 0);
+    sd = gcmd(VA_STREAM + 0x300, stream_store(&cs, 0x300, VA_DATA + 12, 3), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 20, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+    CHECK_EQ(fence[1], 20);
+    CHECK_EQ(word[3], 3);
+
+    puts("== csf_sched nodes without the high group: one node's engine reset is refused, nothing dropped");
+    word[3] = 0;
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 10, 0, 0, &dev_a, NULL, &gated, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 21, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 2, 1000, fence), 0);
+    CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 1, &aborted), -MK_EIO);
+    CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 0, &aborted), -MK_EIO);
+    CHECK_EQ(csf_wddm_busy(&t.w), 2);
+    /* The adapter's reset that follows, and work on both nodes after it. */
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 11, 0, 0, &dev_a, NULL, &sd, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 22, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 3);
+    CHECK_EQ(fence[0], 11);
+    CHECK_EQ(fence[1], 22);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
 static u8 *slurp(const char *path, usize *size)
 {
     FILE *f = fopen(path, "rb");
@@ -1201,6 +1246,7 @@ int main(int argc, char **argv)
     test_isolate_lanes();
     test_preempt_exits();
     test_nodes();
+    test_nodes_one_lane();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
