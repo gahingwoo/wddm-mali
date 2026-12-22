@@ -1,0 +1,67 @@
+name: Geometry shaders
+
+# mesa-patches/0160: geometry shaders lowered to compute, checked without a
+# Mali. tests/geom-host draws with the lowered shaders on llvmpipe, compares
+# with llvmpipe's own geometry stage, and compiles them for the G52 and the
+# G610. See docs/GEOMETRY-TESSELLATION.md.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/geometry.yml'
+      - 'mesa-patches/*.patch'
+      - 'tests/geom-host/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MESA_TAG: mesa-26.2.0
+  MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
+
+jobs:
+  geom-host:
+    name: The lowering on llvmpipe, and compiled for the G52 and G610 (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
+            python3-mako python3-yaml python3-packaging bison flex pkg-config \
+            libexpat1-dev zlib1g-dev ninja-build
+          python3 -m pip install --break-system-packages meson
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Mesa source
+        run: |
+          git clone --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
+          for p in repo/mesa-patches/*.patch; do echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
+          cp -r repo/tests/geom-host mesa/src/gallium/geom-host
+          echo "subdir('geom-host')" >> mesa/src/gallium/meson.build
+      - name: Configure
+        run: |
+          # Not a release build: Mesa's assertions and the NIR validator run.
+          meson setup build mesa -Dbuildtype=debugoptimized \
+            -Dgallium-drivers=llvmpipe,panfrost -Dvulkan-drivers= -Dplatforms= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
+            -Dpanfrost-geometry=true \
+            || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
+      - name: Build
+        run: ninja -C build src/gallium/geom-host/geom-host
+      - name: geom-host
+        run: |
+          set -o pipefail
+          build/src/gallium/geom-host/geom-host 2>&1 | tee geom-host.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geom-host
+          path: geom-host.txt
+          if-no-files-found: ignore
