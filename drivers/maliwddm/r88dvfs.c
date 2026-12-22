@@ -43,7 +43,7 @@
 #define DV_OFF_SETTING      1u      /* GpuDvfs 0 */
 #define DV_OFF_NOT_RK3588   2u
 #define DV_OFF_NO_GPU       3u
-#define DV_OFF_PVTPLL       4u      /* the start left the firmware's PVTPLL */
+#define DV_OFF_PVTPLL       4u      /* the start left the firmware's clock (GpuClkR88 0) */
 #define DV_OFF_NO_STEPS     5u      /* GPLL not sane, or nothing the rail covers */
 #define DV_OFF_START_SEL    6u      /* the start clock is none of the steps */
 #define DV_OFF_MAP          7u
@@ -79,9 +79,11 @@ static void DvOff(MW_ADAPTER *A, ULONG Reason)
     DvGiveBack(A);
 }
 
+/* 0 when the governor did not start: a GpuClkR88 that is none of the steps
+ * may run above the highest of them. */
 ULONG MwR88DvfsTopHz(MW_ADAPTER *A)
 {
-    return A->Dvfs.N != 0 ? (ULONG)A->Dvfs.Steps[A->Dvfs.N - 1].Hz : 0;
+    return A->Dvfs.N != 0 && A->Dvfs.CurHz != 0 ? (ULONG)A->Dvfs.Steps[A->Dvfs.N - 1].Hz : 0;
 }
 
 void MwR88DvfsStart(MW_ADAPTER *A)
@@ -131,6 +133,12 @@ void MwR88DvfsStart(MW_ADAPTER *A)
             D->OffReason = DV_OFF_NO_TEMP;
             goto off;
         }
+    }
+    /* The start set no clock (GpuClkR88 0): it is not this module's either,
+     * also when an earlier start took it off the PVTPLL. */
+    if (A->R88Cru == NULL) {
+        D->OffReason = DV_OFF_PVTPLL;
+        goto off;
     }
     pa.QuadPart = DV_CRU_PA;
     D->Cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
