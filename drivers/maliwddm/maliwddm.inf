@@ -78,6 +78,10 @@ maligl_x64.dll    = 1
 maligl_x86.dll    = 1
 malivk_arm64.dll  = 1
 malivk.json       = 1
+malivk_x64.dll    = 1
+malivk_x64.json   = 1
+malivk_x86.dll    = 1
+malivk_x86.json   = 1
 malicl_arm64.dll   = 1 ; [opencl]
 OpenCL.dll         = 1 ; [opencl]
 
@@ -133,11 +137,15 @@ maliwddm.sys
 ; directive installs a counter manifest; maliwddm-counters.cmd install runs
 ; lodctr /m on this copy. The driver provides the counters either way.
 maliwddm.man
-; The Vulkan ICD, Mesa's panvk on Panfrost (docs/VULKAN.md): its manifest
-; and the DLL the manifest names by a relative path, both in the driver
-; store. ARM64 processes only for now.
+; The Vulkan ICD, Mesa's panvk on Panfrost (docs/VULKAN.md), for ARM64, x64
+; and x86 processes: for each a manifest and the DLL it names by a relative
+; path, all in the driver store.
 malivk_arm64.dll
 malivk.json
+malivk_x64.dll
+malivk_x64.json
+malivk_x86.dll
+malivk_x86.json
 
 ; 0x00004000 is COPYFLG_IN_USE_RENAME: when dwm.exe or LogonUI.exe has the
 ; old maliumd.dll loaded, setup renames it and puts the new one in place at
@@ -218,13 +226,16 @@ HKR,,OpenGLFlags,%REG_DWORD%,1
 HKR,,OpenGLVersionWow,%REG_DWORD%,1
 HKR,,OpenGLFlagsWow,%REG_DWORD%,1
 ; The Vulkan loader reads these from the adapter's key (it finds the key
-; through DXGI): the full path of the ICD's JSON manifest, for 64-bit
-; processes. %13% is the driver store directory of this package. No
-; VulkanDriverNameWow: there is no 32-bit build. panvk itself still turns the
-; GPU down unless PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set (and on the RK3588
-; the setting G610Vulkan is 1), so with this entry and nothing else a program
+; through DXGI): the full paths of ICD manifests, one list for 64-bit
+; processes and one for 32-bit ones. %13% is the driver store directory of
+; this package. ARM64 and x64 processes read the same list; each fails to load
+; the other's DLL and goes on to its own (mesa.yml, vulkan-loader). panvk
+; itself still turns the RK3576's GPU down unless
+; PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set, and the RK3588's unless the
+; setting G610Vulkan is 1, so with these entries and nothing else a program
 ; sees no Vulkan device.
-HKR,,VulkanDriverName,%REG_MULTI_SZ%,%13%\malivk.json
+HKR,,VulkanDriverName,%REG_MULTI_SZ%,%13%\malivk.json,%13%\malivk_x64.json
+HKR,,VulkanDriverNameWow,%REG_MULTI_SZ%,%13%\malivk_x86.json
 ; The Khronos loader reads this from the adapter's key (D3DKMTQueryAdapterInfo
 ; with KMTQAITYPE_QUERYREGISTRY, and through the device's software key with
 ; CM_Open_DevNode_Key) and loads the ICD it names. x64 and x86 processes are
