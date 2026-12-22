@@ -12,6 +12,7 @@
 #include "../../drivers/malikm/malikm.h"
 #include "sim.h"
 
+extern volatile LONG64 MkPagesLive;    /* common/memcount.h */
 static DEVICE_CONTEXT dev;
 static FILE_CONTEXT file;
 static int fails, checks;
@@ -378,6 +379,42 @@ static void suite(const MK_SOC *soc)
               sim.started_while_active);
     }
 
+    /* A second program: its handles are its own, but the GPU has one
+     * address space for everybody (docs/GPU-ISOLATION.md), so its job
+     * reaches the first one's memory by address. That is the truth of this
+     * driver on every job-manager chip; a driver that keeps programs apart
+     * must turn the last check around. */
+    {
+        static FILE_CONTEXT other;
+        MK_GET_BO_OFFSET where = {bo, 0, 0};
+        MK_CREATE_BO mine = {4096, 0, 0, 0, 0};
+        MK_MMAP_BO m = {0, 0, 0};
+        MALIKM_MAP map = {0, 4096, 0};
+        struct { MK_SUBMIT s; mk_u32 bo; } job = {{0}, 0};
+
+        memset(&other, 0, sizeof(other));
+        InitializeListHead(&other.Mappings);
+        CHECK(MkDrmIoctl(&dev, &other, MALIKM_NR_PANFROST_GET_BO_OFFSET, (PUCHAR)&where, sizeof(where)) == -MK_ENOENT,
+              "the first program's handle works in the second");
+        CHECK(MkDrmIoctl(&dev, &other, MALIKM_NR_PANFROST_CREATE_BO, (PUCHAR)&mine, sizeof(mine)) == 0, "its own BO");
+        CHECK(mine.offset != va, "one address given out twice");
+        m.handle = mine.handle;
+        CHECK(MkDrmIoctl(&dev, &other, MALIKM_NR_PANFROST_MMAP_BO, (PUCHAR)&m, sizeof(m)) == 0, "mmap");
+        map.Offset = m.offset;
+        CHECK(MkMap(&dev, &other, &map) == 0, "map");
+        cpu[0x700 / 4] = 0;
+        write_job((volatile ULONG *)(uintptr_t)map.Address, va + 0x700, 0x0BADC0DE);
+        job.s.jc = mine.offset;
+        job.s.bo_handles = sizeof(job.s);
+        job.s.bo_handle_count = 1;
+        job.bo = mine.handle;
+        CHECK(MkDrmIoctl(&dev, &other, MALIKM_NR_PANFROST_SUBMIT, (PUCHAR)&job, sizeof(job)) == 0, "submit");
+        MK_WAIT_BO wait = {mine.handle, 0, SEC};
+        CHECK(MkDrmIoctl(&dev, &other, MALIKM_NR_PANFROST_WAIT_BO, (PUCHAR)&wait, sizeof(wait)) == 0, "wait");
+        CHECK(cpu[0x700 / 4] == 0x0BADC0DE, "the address spaces are apart now: turn this check around");
+        MkFileCleanup(&dev, &other);
+    }
+
     /* The process exits with BOs, a mapping and syncobjs still open. */
     MkFileCleanup(&dev, &file);
     MkWorkerStop(&dev);
@@ -385,6 +422,7 @@ static void suite(const MK_SOC *soc)
     MkGpuStop(&dev.Gpu);
     MkMmuFree(&dev.Gpu);
 
+    CHECK(MkPagesLive == 0, "%lld pages kept after the stop", (long long)MkPagesLive);
     CHECK(sim.bad_config == 0, "bad JS config/affinity %u", sim.bad_config);
     CHECK(sim.flush_without_lock == 0, "FLUSH_PT without LOCK %u", sim.flush_without_lock);
     CHECK(sim.started_while_locked == 0, "job started with AS locked %u", sim.started_while_locked);
@@ -543,7 +581,9 @@ int main(void)
 {
     socs();
     map_fails();
-    suite(MkSocById(MK_SOC_RK3576));
+    /* More than once: a restart leaves nothing and starts from nothing. */
+    for (int i = 0; i < 3; i++)
+        suite(MkSocById(MK_SOC_RK3576));
     suite(MkSocById(MK_SOC_RK3566));
     printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");
     return fails != 0;

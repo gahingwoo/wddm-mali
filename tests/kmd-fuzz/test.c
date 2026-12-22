@@ -322,6 +322,67 @@ static void test_seqno(void)
     close_wddm();
 }
 
+/* Start, work, stop, again and again. close_wddm() looks at what is left
+ * each time; here also with the memory running out half way through. */
+static void test_restart(void)
+{
+    struct csf_heap_create_args hc = { 0, 1, 128u << 10, 4, 65535, 0, 0, 0 };
+    struct csf_wddm_cmd c;
+    u64 pa[4] = { 0x200000000ull, 0x200001000ull, 0x200002000ull, 0x200003000ull };
+    static int one, two;
+    u32 i, fence = 0;
+
+    puts("== 50 starts and stops of the CSF backend: nothing is left");
+    for (i = 0; i < 50; i++) {
+        struct csf_heap_create_args a = hc, b = hc;
+
+        if (i & 1) {            /* a start that fails, at a new place each time */
+            memset(&w, 0, sizeof(w));
+            stub_init(&st, (u64)i * 16384);
+            if (csf_wddm_init(&w, &st.dev, &st.os, NULL, 0)) {
+                close_wddm();
+                continue;
+            }
+        } else {
+            open_wddm(32u << 20);
+            CHECK(csf_wddm_map(&w, 0x2000000, pa, 4, 0) == 0);
+        }
+        (void)csf_wddm_drm(&w, &one, MALIKM_NR_PANTHOR_TILER_HEAP_CREATE, (u8 *)&a, sizeof(a));
+        (void)csf_wddm_drm(&w, &two, MALIKM_NR_PANTHOR_TILER_HEAP_CREATE, (u8 *)&b, sizeof(b));
+        memset(&c, 0, sizeof(c));
+        c.stream_addr = 0x2000000;
+        c.stream_size = 64;
+        (void)csf_wddm_submit_owned(&w, ++fence, &one, &c, 1);  /* still running at the stop */
+        if (i % 3 == 0)
+            csf_wddm_owner_gone(&w, &one);
+        if (i % 5 == 0)
+            (void)csf_wddm_reset(&w);
+        close_wddm();
+    }
+}
+
+/* The truth about the CSF path in this tree (docs/GPU-ISOLATION.md): every
+ * program's work runs in one VM, so an address of one resolves for the
+ * other. The setting G610ProcessAs (branch gpu-process-as, with tests of its
+ * own in tests/g610-host) gives each a VM; when it is here, this is the
+ * test of its being off. */
+static void test_shared(void)
+{
+    u64 pa[1] = { 0x200000000ull };
+    u32 i, vms = 0;
+
+    puts("== two programs on the CSF path: one address space");
+    open_wddm(32u << 20);
+    CHECK(csf_wddm_map(&w, 0x2000000, pa, 1, 0) == 0);
+    for (i = 0; i < CSF_FILE_VMS; i++)
+        vms += w.f.vms[i] != NULL;
+    CHECK(vms == 1);
+    CHECK((csf_vm_lookup(&st.dev, csf_wddm_vm(&w), 0x2000000) & PTE_ADDR_MASK) == pa[0]);
+    csf_wddm_unmap(&w, 0x2000000);
+    CHECK(csf_vm_lookup(&st.dev, csf_wddm_vm(&w), 0x2000000) == 0);
+    close_wddm();
+}
+
 /* ---- seeds ---- */
 
 struct seed {
@@ -522,6 +583,8 @@ int main(int argc, char **argv)
     test_heaps();
     test_mmu_silent();
     test_seqno();
+    test_restart();
+    test_shared();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

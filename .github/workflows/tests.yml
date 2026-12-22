@@ -18,16 +18,22 @@ on:
       - 'tools/windows/scrcap.c'
       - 'tools/windows/abicheck.py'
       - 'include/**'
-      - 'drivers/maliwddm/bounds.h'
-      - 'drivers/maliwddm/rotate.h'
+      - 'drivers/maliwddm/**'
+      - 'drivers/malikm/**'
+      - 'drivers/common/**'
       - 'drivers/malicsf/**'
       - 'drivers/g610probe/**'
       - 'video/vdec_kmd.h'
       - 'video/vdpu383/**'
       - 'tests/kmd-fuzz/**'
       - 'tests/g610-host/mock/**'
+      - 'tests/malikm-host/**'
       - '.github/workflows/tests.yml'
   workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Fuzz for this long, each of the three (seconds, at most 5000); empty: 300,000 inputs'
+        default: ''
 
 permissions:
   contents: read
@@ -36,13 +42,19 @@ jobs:
   kmd-fuzz:
     name: The kernel drivers' checks on user input (libFuzzer, ASan, UBSan)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.fuzz_seconds && 300 || 30 }}
     steps:
       - uses: actions/checkout@v4
-      - name: One test per defect found
-        run: make -C tests/kmd-fuzz test CC=clang
-      - name: 90 seconds of fuzzing from the corpus
-        run: make -C tests/kmd-fuzz fuzz CC=clang SECS=90
+      - name: One test per defect found, and every request at every length
+        run: make -k -C tests/kmd-fuzz test CC=clang
+      - name: 300,000 inputs for each of the three fuzzers, or the time asked for
+        env:
+          SECS: ${{ inputs.fuzz_seconds }}
+        run: |
+          if [ -n "$SECS" ]; then make -C tests/kmd-fuzz fuzz CC=clang SECS="$SECS"
+          else make -C tests/kmd-fuzz ci CC=clang RUNS=300000; fi
+      - name: The job-manager driver on a simulated G52
+        run: make -C tests/malikm-host run CC=clang
       - name: The input that failed
         if: failure()
         uses: actions/upload-artifact@v4
