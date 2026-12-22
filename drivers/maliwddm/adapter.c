@@ -102,8 +102,78 @@ static void TraceClearStale(MW_ADAPTER *A)
     MwLog(A, L"TdrCount", 0);
 }
 
+/*
+ * Trace batches. ZwFlushKey writes the whole hive out and "blocks
+ * modifications to all keys by all processes in the registry hive that is
+ * being flushed until the flush operation completes" (Microsoft Learn,
+ * RegFlushKey). The periodic traces wrote some 50 to 200 values each, every
+ * 5 to 30 s, with a flush per value: that many synchronous writes in a row
+ * to the disk Windows runs from. Between MwLogBegin and MwLogEnd the calling
+ * thread's values are only set, and the hive is flushed once, in MwLogEnd.
+ *
+ * TraceFlush (Device Parameters, read at start): 1 (default) one flush per
+ * batch; 0 none (Windows' lazy flush writes them); 2 a flush per value and
+ * the probe watchdog's every second, as before 2026-12-22, to compare.
+ * Values outside a batch are flushed at once whatever it is: they are the
+ * ones written before something may go wrong.
+ */
+static struct {
+    volatile PKTHREAD Thread;
+    BOOLEAN Dirty;              /* the owning thread's only */
+} LogBatch[8];
+ULONG MwTraceFlush = 1;
+
+static LONG LogBatchFind(void)
+{
+    PKTHREAD t = KeGetCurrentThread();
+
+    for (LONG i = 0; i < (LONG)RTL_NUMBER_OF(LogBatch); i++)
+        if (LogBatch[i].Thread == t)
+            return i;
+    return -1;
+}
+
+/* A token for MwLogEnd: -1 when this thread is in a batch already (the
+ * outer one ends it), or none is free (its values are flushed one by one). */
+LONG MwLogBegin(void)
+{
+    PKTHREAD t = KeGetCurrentThread();
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || MwTraceFlush >= 2 || LogBatchFind() >= 0)
+        return -1;
+    for (LONG i = 0; i < (LONG)RTL_NUMBER_OF(LogBatch); i++)
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&LogBatch[i].Thread, t, NULL) == NULL) {
+            LogBatch[i].Dirty = FALSE;
+            return i;
+        }
+    return -1;
+}
+
+/* Flush 0: values of no weight after a crash; the lazy flush takes them. */
+void MwLogEnd(MW_ADAPTER *A, LONG Token, BOOLEAN Flush)
+{
+    BOOLEAN dirty;
+    HANDLE key;
+    ULONG64 t0;
+
+    if (Token < 0)
+        return;
+    dirty = LogBatch[Token].Dirty;
+    InterlockedExchangePointer((PVOID volatile *)&LogBatch[Token].Thread, NULL);
+    if (!dirty || !Flush || MwTraceFlush == 0 || A == NULL || A->Pdo == NULL)
+        return;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
+        return;
+    t0 = MwTick();
+    (void)ZwFlushKey(key);
+    MwHxSince(MW_HX_REG, MW_HX_PID(), t0, 0, 1);
+    ZwClose(key);
+}
+
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
 {
+    LONG batch;
+    ULONG64 t0;
     HANDLE key, sub;
     UNICODE_STRING name, subName = RTL_CONSTANT_STRING(L"maliwddm");
     OBJECT_ATTRIBUTES oa;
@@ -121,10 +191,18 @@ void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
         RtlInitUnicodeString(&name, Name);
         (void)ZwSetValueKey(sub, &name, 0, REG_DWORD, &Value, sizeof(Value));
         /* To disk now: a bugcheck loses registry writes still in memory,
-         * and the last value before one is the one that matters. */
-        (void)ZwFlushKey(sub);
+         * and the last value before one is the one that matters. In a
+         * batch: once, at its end (MwLogEnd). */
+        batch = LogBatchFind();
+        t0 = MwTick();
+        if (batch >= 0)
+            LogBatch[batch].Dirty = TRUE;
+        else
+            (void)ZwFlushKey(sub);
         /* In probe mode, again under Probe<version> (probe.c). */
-        MwProbeMirror(sub, &name, Value);
+        MwProbeMirror(sub, &name, Value, batch < 0);
+        if (batch < 0)
+            MwHxSince(MW_HX_REG, MW_HX_PID(), t0, 0, 0);
         ZwClose(sub);
     }
     ZwClose(key);
@@ -178,7 +256,12 @@ NTSTATUS MwRet(MW_ADAPTER *A, PCWSTR Name, NTSTATUS St)
         if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"Order_%ws", Name + 5)))
             MwLog(A, seen, ++A->CallOrder);
     }
-    if (!NT_SUCCESS(St)) {
+    /* The same DDI failing the same way again (a refused pointer shape, a
+     * query of a type we do not answer): it is on record already, and the
+     * caller must not wait for two hive flushes each time. */
+    if (!NT_SUCCESS(St) && (A->LastFailName != Name || A->LastFailStatus != St)) {
+        A->LastFailName = Name;
+        A->LastFailStatus = St;
         MwLog(A, Name, (ULONG)St);
         MwLog(A, L"LastFailedDdi", (ULONG)St);
     }
@@ -398,13 +481,13 @@ static void TdrLogNew(MW_ADAPTER *A)
     }
 }
 
+static ULONG UmdFlags(MW_ADAPTER *A);
+
 /* The registry trace of the guard and of TDRs (MwLog needs PASSIVE_LEVEL),
  * from a work item queued when something changed. */
-static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
+static void ClkLogAll(MW_ADAPTER *a)
 {
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    UNREFERENCED_PARAMETER(IoObject);
-    UNREFERENCED_PARAMETER(Item);
+    LONG batch = MwLogBegin();
 
     MwLog(a, L"GpuClkThermalDrops", a->GpuClkThermalDrops);
     MwLog(a, L"GpuClkThermalRestores", a->GpuClkThermalRestores);
@@ -422,13 +505,53 @@ static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
     if (a->R88SensorLost)
         MwLog(a, L"GpuClkR88SensorLost", 1);
     MwR88DvfsTrace(a);
+    MwLogEnd(a, batch, TRUE);
+}
+
+/* The registry work of callers that must not wait for it (DWORK_*). */
+#define DWORK_CLK       1       /* the clock and TDR trace */
+#define DWORK_VSYNC     2       /* ControlInterrupt's values, not flushed */
+#define DWORK_UMDFLAGS  4       /* the UMD's switches, read again */
+
+static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    LONG why = InterlockedExchange(&a->DeferWhy, 0);
+    UNREFERENCED_PARAMETER(IoObject);
+    UNREFERENCED_PARAMETER(Item);
+
+    if (why & DWORK_UMDFLAGS)
+        InterlockedExchange(&a->UmdFlagsNow, (LONG)UmdFlags(a));
+    if (why & DWORK_VSYNC) {
+        LONG batch = MwLogBegin();
+        MwLog(a, L"VsyncPeriod100ns", (ULONG)a->VsyncPeriod);
+        MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
+        MwLogEnd(a, batch, FALSE);
+    }
+    if (why & DWORK_CLK)
+        ClkLogAll(a);
     InterlockedExchange(&a->ClkLogQueued, 0);
+    /* Asked for while this ran: the item was taken, so it goes again. */
+    if (a->DeferWhy != 0 && InterlockedCompareExchange(&a->ClkLogQueued, 1, 0) == 0)
+        IoQueueWorkItemEx(Item, ClkLogWork, DelayedWorkQueue, a);
+}
+
+static void DeferQueue(MW_ADAPTER *A, LONG Why)
+{
+    InterlockedOr(&A->DeferWhy, Why);
+    if (A->ClkLogItem != NULL && InterlockedCompareExchange(&A->ClkLogQueued, 1, 0) == 0)
+        IoQueueWorkItemEx(A->ClkLogItem, ClkLogWork, DelayedWorkQueue, A);
 }
 
 static void ClkLogQueue(MW_ADAPTER *A)
 {
-    if (A->ClkLogItem != NULL && InterlockedCompareExchange(&A->ClkLogQueued, 1, 0) == 0)
-        IoQueueWorkItemEx(A->ClkLogItem, ClkLogWork, DelayedWorkQueue, A);
+    DeferQueue(A, DWORK_CLK);
+}
+
+/* The emulated vsync turned on or off (command.c). */
+void MwVsyncLogQueue(MW_ADAPTER *A)
+{
+    DeferQueue(A, DWORK_VSYNC);
 }
 
 /* After a TDR (command.c): the snapshot goes into the trace. */
@@ -1294,7 +1417,14 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwLog(a, L"AdapterLuidLow", StartInfo->AdapterLuid.LowPart);
     MwLog(a, L"AdapterLuidHigh", (ULONG)StartInfo->AdapterLuid.HighPart);
     MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
+    MwTraceFlush = MwSetting(a, L"TraceFlush", 1);
     TraceClearStale(a);
+    /* HitchMs (default 0, off): the hitch recorder's threshold (hitch.h). */
+    {
+        ULONG ms = MwSetting(a, L"HitchMs", 0);
+        if (ms != 0)
+            MwLog(a, L"HitchRecorder", (ULONG)MwHitchSet(ms));
+    }
     MwCommandSettings(a);
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
@@ -1378,6 +1508,7 @@ static void StopGpu(MW_ADAPTER *A)
         KeCancelTimer(&A->ThermTimer);
         KeFlushQueuedDpcs();
     }
+    InterlockedExchange(&A->DeferWhy, 0);       /* it does not queue itself again */
     /* The trace's work item, if one is queued, ends before the adapter's
      * state goes: RemoveDevice frees the adapter it writes from. It only
      * writes the registry, but each value is a flush to disk, some twenty
@@ -1530,6 +1661,7 @@ static VOID APIENTRY MwResetDevice(IN_CONST_PVOID Context)
 static VOID APIENTRY MwUnload(VOID)
 {
     MwPcwExit();
+    MwHitchFree();
     MwBcClose();
 }
 
@@ -2115,9 +2247,12 @@ static ULONG TicksEachUs(const MW_ADAPTER *A, ULONG64 Ticks, ULONG Count)
 }
 
 /* MW_ESCAPE_UMD: a UMD's counts since its last report go into the sums
- * and into its process's entry; the answer is the switches, read from the
- * settings each time (about once a second per process), so a change in
- * the registry reaches running processes without a restart. PASSIVE. */
+ * and into its process's entry; the answer is the switches. They are read
+ * from the settings again about once a second, by the work item, so a
+ * change in the registry reaches running processes without a restart: the
+ * caller is the thread that submits (dwm's among them, inside the UMD's
+ * lock), and gets what was read last instead of reading four values from
+ * the SYSTEM hive itself. PASSIVE. */
 static ULONG UmdFlags(MW_ADAPTER *A)
 {
     ULONG f = MW_UMD_FLAG_VALID;
@@ -2168,7 +2303,14 @@ static NTSTATUS UmdReport(MW_ADAPTER *A, MW_ESCAPE_UMD_DATA *D)
         e->Count[k].Ticks += in[k].Ticks;
     }
     ExReleaseFastMutex(&A->UmdLock);
-    D->Flags = UmdFlags(A);
+    if (A->UmdFlagsNow == 0) {
+        InterlockedExchange(&A->UmdFlagsNow, (LONG)UmdFlags(A));
+        A->UmdFlagsAt = KeQueryInterruptTime();
+    } else if (KeQueryInterruptTime() - A->UmdFlagsAt > 10000000ull) {
+        A->UmdFlagsAt = KeQueryInterruptTime();
+        DeferQueue(A, DWORK_UMDFLAGS);
+    }
+    D->Flags = (ULONG)A->UmdFlagsNow;
     return STATUS_SUCCESS;
 }
 
@@ -2377,10 +2519,13 @@ static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     return st;
 }
 
+static void StatsTrace(MW_ADAPTER *a);
+
 static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE *Esc)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     mw_u32 code;
+    LONG batch;
 
     if (Esc->PrivateDriverDataSize < sizeof(code)) {
         /* Run 6: an escape we do not know (DWM's, by the timing) failed
@@ -2458,6 +2603,10 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_PERF_DATA))
             return STATUS_INVALID_PARAMETER;
         return EscapePerf(a, (MW_ESCAPE_PERF_DATA *)Esc->pPrivateDriverData);
+    case MW_ESCAPE_HITCH:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_HITCH_DATA))
+            return STATUS_INVALID_PARAMETER;
+        return MwHitchEscape((MW_ESCAPE_HITCH_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_UMD:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_UMD_DATA))
             return STATUS_INVALID_PARAMETER;
@@ -2471,155 +2620,163 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
          * millisecond. */
         if (Esc->PrivateDriverDataSize <= (UINT)FIELD_OFFSET(MW_ESCAPE_STATS_DATA, Vsyncs))
             return STATUS_SUCCESS;
-        MwLog(a, L"T_CommitsPinned", a->CommitsPinned);
-        MwLog(a, L"T_CommitsUnpinned", a->CommitsUnpinned);
-        MwLog(a, L"T_CommitsNoPath", a->CommitsNoPath);
-        MwLog(a, L"T_CommitsNotOurs", a->CommitsNotOurs);
-        MwLog(a, L"T_VisibleOn", a->VisibleOn);
-        MwLog(a, L"T_VisibleOff", a->VisibleOff);
-        MwLog(a, L"T_SourceVisible", a->SourceVisible);
-        MwLog(a, L"T_PathActive", a->PathActive);
-        MwLog(a, L"T_Flips", a->Flips);
-        MwLog(a, L"T_FlipsNullAlloc", a->FlipsNullAlloc);
-        MwLog(a, L"T_FlipsInvisible", a->FlipsInvisible);
-        MwLog(a, L"T_LastFlipFlags", a->LastFlipFlags);
-        MwLog(a, L"T_LastFlipContexts", a->LastFlipContexts);
-        MwLog(a, L"T_ScanAllocSet", a->ScanAlloc != NULL);
-        MwLog(a, L"T_ShownAllocSet", a->ShownAlloc != NULL);
-        MwLog(a, L"T_ScanAddrLow", a->ScanAddr.LowPart);
-        MwLog(a, L"T_FlipCopies", a->FlipCopies);
-        MwLog(a, L"T_FlipCopySkips", a->FlipCopySkips);
-        MwLog(a, L"T_PresentFlips", a->PresentFlips);
-        MwLog(a, L"T_PresentGone", a->PresentGone);
-        MwLog(a, L"T_Presents", a->Presents);
-        /* Rotation (display.c): the path's degrees, and how many flips and
-         * presents the driver itself turned on the CPU. At 90 or 270 with
-         * T_RotFlipCopies 0, DWM did the turning. */
-        MwLog(a, L"T_Rotation", a->RotDeg);
-        MwLog(a, L"T_RotFlipCopies", a->RotFlipCopies);
-        MwLog(a, L"T_RotPresents", a->RotPresents);
-        /* The DSI panel's backlight (backlight.c): Windows' level, the
-         * DUTY written last, and how many levels and ramps there were. */
-        MwLog(a, L"T_BacklightLevel", a->BlVa != NULL ? a->BlLevel : 0);
-        MwLog(a, L"T_BacklightDuty", a->BlDuty);
-        MwLog(a, L"T_BacklightSets", a->BlSets);
-        MwLog(a, L"T_BacklightRamps", a->BlRamps);
-        MwLog(a, L"T_BacklightOff", a->BlOff);
-        /* Averages since the driver started, in microseconds; m5test perf
-         * gives them for an interval. */
-        MwLog(a, L"T_FlipCopyUsAvg", TicksEachUs(a, a->FlipCopyTicks, a->FlipCopies));
-        MwLog(a, L"T_FlipCopyUsMax", TicksToUs(a, a->FlipCopyMaxTicks));
-        MwLog(a, L"T_FlipWaitUsAvg", TicksEachUs(a, a->FlipWaitTicks, a->FlipCopies));
-        MwLog(a, L"T_FlipWaitUsMax", TicksToUs(a, a->FlipWaitMaxTicks));
-        MwLog(a, L"T_JobUsAvg", TicksEachUs(a, a->JobTicks, a->JobsDone + a->JobsFailed));
-        MwLog(a, L"T_JobUsMax", TicksToUs(a, a->JobMaxTicks));
-        MwLog(a, L"T_VsyncGapUsAvg", TicksEachUs(a, a->VsyncTicks, a->Vsyncs));
-        MwLog(a, L"T_VsyncGapUsMax", TicksToUs(a, a->VsyncGapMaxTicks));
-        MwLog(a, L"T_PresentBltUsAvg",
-              TicksEachUs(a, a->PresentBltTicks, a->PresentBlts + a->PresentFills));
-        MwLog(a, L"T_FlipsWhileBusy", a->FlipsWhileBusy);
-        MwLog(a, L"T_CopyThread", a->CopyThread != NULL);
-        MwLog(a, L"T_CopyDeferred", a->CopyDeferred);
-        MwLog(a, L"T_TimeSlice", a->Slice);
-        MwLog(a, L"T_PreemptRequests", a->PreemptRequests);
-        MwLog(a, L"T_PreemptIdle", a->PreemptIdle);
-        MwLog(a, L"T_PreemptOverlap", a->PreemptOverlap);
-        MwLog(a, L"T_PreemptDropped", a->PreemptDropped);
-        MwLog(a, L"T_PreemptUsAvg", TicksEachUs(a, a->PreemptTicks, a->PreemptRequests));
-        MwLog(a, L"T_PreemptUsMax", TicksToUs(a, a->PreemptMaxTicks));
-        MwLog(a, L"T_PreemptCalls", (ULONG)a->PreemptCalls);
-        MwLog(a, L"T_PreemptAnswered", a->PreemptAnswered);
-        MwLog(a, L"T_SoftStops", a->SoftStops);
-        MwLog(a, L"T_StopsTaken", a->StopsTaken);
-        MwLog(a, L"T_StopsRacedDone", a->StopsRacedDone);
-        MwLog(a, L"T_StopsAtBoundary", a->StopsAtBoundary);
-        MwLog(a, L"T_StopSlow", a->StopSlow);
-        MwLog(a, L"T_Resumes", a->Resumes);
-        MwLog(a, L"T_ResumeMismatch", a->ResumeMismatch);
-        MwLog(a, L"T_ResumeLost", a->ResumeLost);
-        MwLog(a, L"T_StopBadTail", a->StopBadTail);
-        MwLog(a, L"T_StopUnasked", a->StopUnasked);
-        MwLog(a, L"T_WaitUsAvg", TicksEachUs(a, a->WaitTicks, a->WaitCount));
-        MwLog(a, L"T_WaitUsMax", TicksToUs(a, a->WaitMaxTicks));
-        MwLog(a, L"T_WaitOtherUsMax", TicksToUs(a, a->WaitOtherMaxTicks));
-        /* How flips reach the screen (scanout.c, display.c). T_PresentPath
-         * is the last flip shown: 1 scanned out by the VOP2, 2 copied, 3
-         * copied and turned. T_FlipsScanned are the copies avoided; each
-         * T_CopyWhy* counts flips that were left to the copy, by reason.
-         * T_ScanState: 1 on, 2 translating, 4 a primary shown, 8 set up,
-         * 16 the ScanOut setting on. */
-        MwLog(a, L"T_PresentPath", a->LastPath);
-        MwLog(a, L"T_ScanState", ScanState(a));
-        MwLog(a, L"T_FlipsScanned", a->FlipsScanned);
-        MwLog(a, L"T_CopiesAvoided", a->FlipsScanned);
-        MwLog(a, L"T_CopyMBAvoided", (ULONG)(a->CopyBytesAvoided >> 20));
-        MwLog(a, L"T_CopyWhyScanOff", a->WhyScanOff);
-        MwLog(a, L"T_CopyWhyNotMapped", a->WhyNotMapped);
-        MwLog(a, L"T_CopyWhyRotated", a->WhyRotated);
-        MwLog(a, L"T_CopyWhyInvisible", a->WhyInvisible);
-        MwLog(a, L"T_ScanFlips", a->ScanFlips);
-        MwLog(a, L"T_ScanMaps", a->ScanMaps);
-        MwLog(a, L"T_ScanMismatch", a->ScanMismatch);
-        MwLog(a, L"T_ScanNoSlot", a->ScanNoSlot);
-        MwLog(a, L"T_ScanToFbs", a->ScanToFbs);
-        MwLog(a, L"T_ScanFaults", a->ScanFaults);
-        MwLog(a, L"T_ScanFaultAddr", a->ScanFaultAddr);
-        MwLog(a, L"T_ScanAutoOff", a->ScanAutoOff);
-        MwLog(a, L"T_ScanLastRefusedW", a->ScanLastW);
-        MwLog(a, L"T_ScanLastRefusedH", a->ScanLastH);
-        MwLog(a, L"T_ScanLastRefusedPitch", a->ScanLastPitch);
-        MwLog(a, L"T_FbWidth", a->Fb.Width);
-        MwLog(a, L"T_FbHeight", a->Fb.Height);
-        MwLog(a, L"T_FbPitch", a->Fb.Pitch);
-        /* Smaller source modes (scanout.c MwScanScale): the size the window
-         * reads now (0 when it is the firmware's window) and how many flips
-         * of such a primary were scanned out. */
-        MwLog(a, L"T_SclSrc", a->Scaled ? (a->ScrW << 16 | (a->ScrH & 0xFFFF)) : 0);
-        MwLog(a, L"T_SclFlips", a->SclFlips);
-        /* Per flip: the time between flips (1000000 / it is the flip rate),
-         * flip to the vsync that reported it shown, and the driver's own
-         * time in SetVidPnSourceAddress; T_FlipCopyMsTotal is all the CPU
-         * time the copies took since the start. */
-        MwLog(a, L"T_FlipIntervalUsAvg", TicksEachUs(a, a->FlipIntervalTicks, a->FlipIntervals));
-        MwLog(a, L"T_FlipIntervalUsMax", TicksToUs(a, a->FlipIntervalMaxTicks));
-        MwLog(a, L"T_FlipShowUsAvg", TicksEachUs(a, a->FlipShowTicks, a->FlipShows));
-        MwLog(a, L"T_FlipShowUsMax", TicksToUs(a, a->FlipShowMaxTicks));
-        MwLog(a, L"T_FlipCallUsAvg", TicksEachUs(a, a->FlipCallTicks, a->Flips));
-        MwLog(a, L"T_FlipCallUsMax", TicksToUs(a, a->FlipCallMaxTicks));
-        MwLog(a, L"T_FlipCopyMsTotal", TicksToUs(a, a->FlipCopyTicks) / 1000);
-        MwLog(a, L"T_PresentBltMB", (ULONG)(a->PresentBltBytes >> 20));
-        /* The UMDs' counts since the start, all processes: calls, MB and
-         * microseconds a call, by kind (MW_UMD_* in maliwddm_abi.h). */
-        {
-            static const PCWSTR names[MW_UMD_KINDS] = {
-                L"CopyGpu", L"CopyCpu", L"CopyCpuBuffer", L"Upload", L"MapRead", L"MapWrite",
-                L"PresentReadback", L"PresentDirect", L"GpuWait", L"Blt", L"Resolve", L"Submit",
-            };
-            MW_UMD_COUNT c[MW_UMD_KINDS];
-            ExAcquireFastMutex(&a->UmdLock);
-            RtlCopyMemory(c, a->Umd, sizeof(c));
-            ExReleaseFastMutex(&a->UmdLock);
-            MwLog(a, L"T_UmdReports", a->UmdReports);
-            MwLog(a, L"T_UmdFlags", UmdFlags(a));
-            for (ULONG k = 0; k < MW_UMD_KINDS; k++) {
-                WCHAR n[48];
-                UNICODE_STRING us;
-                RtlInitEmptyUnicodeString(&us, n, sizeof(n));
-                if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"T_Umd%wsCalls", names[k])))
-                    MwLog(a, n, (ULONG)c[k].Calls);
-                RtlInitEmptyUnicodeString(&us, n, sizeof(n));
-                if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"T_Umd%wsMB", names[k])))
-                    MwLog(a, n, (ULONG)(c[k].Bytes >> 20));
-                RtlInitEmptyUnicodeString(&us, n, sizeof(n));
-                if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"T_Umd%wsUsAvg", names[k])))
-                    MwLog(a, n, c[k].Calls ? TicksToUs(a, c[k].Ticks / c[k].Calls) : 0);
-            }
-        }
+        batch = MwLogBegin();
+        StatsTrace(a);
+        MwLogEnd(a, batch, TRUE);
         return STATUS_SUCCESS;
     default:
         MwLog(a, L"EscapeUnknownCode", code);
         MwLog(a, L"EscapeUnknownSize", Esc->PrivateDriverDataSize);
         return STATUS_NOT_SUPPORTED;
+    }
+}
+
+/* The T_* values of a full MW_ESCAPE_STATS reading. */
+static void StatsTrace(MW_ADAPTER *a)
+{
+    MwLog(a, L"T_CommitsPinned", a->CommitsPinned);
+    MwLog(a, L"T_CommitsUnpinned", a->CommitsUnpinned);
+    MwLog(a, L"T_CommitsNoPath", a->CommitsNoPath);
+    MwLog(a, L"T_CommitsNotOurs", a->CommitsNotOurs);
+    MwLog(a, L"T_VisibleOn", a->VisibleOn);
+    MwLog(a, L"T_VisibleOff", a->VisibleOff);
+    MwLog(a, L"T_SourceVisible", a->SourceVisible);
+    MwLog(a, L"T_PathActive", a->PathActive);
+    MwLog(a, L"T_Flips", a->Flips);
+    MwLog(a, L"T_FlipsNullAlloc", a->FlipsNullAlloc);
+    MwLog(a, L"T_FlipsInvisible", a->FlipsInvisible);
+    MwLog(a, L"T_LastFlipFlags", a->LastFlipFlags);
+    MwLog(a, L"T_LastFlipContexts", a->LastFlipContexts);
+    MwLog(a, L"T_ScanAllocSet", a->ScanAlloc != NULL);
+    MwLog(a, L"T_ShownAllocSet", a->ShownAlloc != NULL);
+    MwLog(a, L"T_ScanAddrLow", a->ScanAddr.LowPart);
+    MwLog(a, L"T_FlipCopies", a->FlipCopies);
+    MwLog(a, L"T_FlipCopySkips", a->FlipCopySkips);
+    MwLog(a, L"T_PresentFlips", a->PresentFlips);
+    MwLog(a, L"T_PresentGone", a->PresentGone);
+    MwLog(a, L"T_Presents", a->Presents);
+    /* Rotation (display.c): the path's degrees, and how many flips and
+     * presents the driver itself turned on the CPU. At 90 or 270 with
+     * T_RotFlipCopies 0, DWM did the turning. */
+    MwLog(a, L"T_Rotation", a->RotDeg);
+    MwLog(a, L"T_RotFlipCopies", a->RotFlipCopies);
+    MwLog(a, L"T_RotPresents", a->RotPresents);
+    /* The DSI panel's backlight (backlight.c): Windows' level, the
+     * DUTY written last, and how many levels and ramps there were. */
+    MwLog(a, L"T_BacklightLevel", a->BlVa != NULL ? a->BlLevel : 0);
+    MwLog(a, L"T_BacklightDuty", a->BlDuty);
+    MwLog(a, L"T_BacklightSets", a->BlSets);
+    MwLog(a, L"T_BacklightRamps", a->BlRamps);
+    MwLog(a, L"T_BacklightOff", a->BlOff);
+    /* Averages since the driver started, in microseconds; m5test perf
+     * gives them for an interval. */
+    MwLog(a, L"T_FlipCopyUsAvg", TicksEachUs(a, a->FlipCopyTicks, a->FlipCopies));
+    MwLog(a, L"T_FlipCopyUsMax", TicksToUs(a, a->FlipCopyMaxTicks));
+    MwLog(a, L"T_FlipWaitUsAvg", TicksEachUs(a, a->FlipWaitTicks, a->FlipCopies));
+    MwLog(a, L"T_FlipWaitUsMax", TicksToUs(a, a->FlipWaitMaxTicks));
+    MwLog(a, L"T_JobUsAvg", TicksEachUs(a, a->JobTicks, a->JobsDone + a->JobsFailed));
+    MwLog(a, L"T_JobUsMax", TicksToUs(a, a->JobMaxTicks));
+    MwLog(a, L"T_VsyncGapUsAvg", TicksEachUs(a, a->VsyncTicks, a->Vsyncs));
+    MwLog(a, L"T_VsyncGapUsMax", TicksToUs(a, a->VsyncGapMaxTicks));
+    MwLog(a, L"T_PresentBltUsAvg",
+          TicksEachUs(a, a->PresentBltTicks, a->PresentBlts + a->PresentFills));
+    MwLog(a, L"T_FlipsWhileBusy", a->FlipsWhileBusy);
+    MwLog(a, L"T_CopyThread", a->CopyThread != NULL);
+    MwLog(a, L"T_CopyDeferred", a->CopyDeferred);
+    MwLog(a, L"T_TimeSlice", a->Slice);
+    MwLog(a, L"T_PreemptRequests", a->PreemptRequests);
+    MwLog(a, L"T_PreemptIdle", a->PreemptIdle);
+    MwLog(a, L"T_PreemptOverlap", a->PreemptOverlap);
+    MwLog(a, L"T_PreemptDropped", a->PreemptDropped);
+    MwLog(a, L"T_PreemptUsAvg", TicksEachUs(a, a->PreemptTicks, a->PreemptRequests));
+    MwLog(a, L"T_PreemptUsMax", TicksToUs(a, a->PreemptMaxTicks));
+    MwLog(a, L"T_PreemptCalls", (ULONG)a->PreemptCalls);
+    MwLog(a, L"T_PreemptAnswered", a->PreemptAnswered);
+    MwLog(a, L"T_SoftStops", a->SoftStops);
+    MwLog(a, L"T_StopsTaken", a->StopsTaken);
+    MwLog(a, L"T_StopsRacedDone", a->StopsRacedDone);
+    MwLog(a, L"T_StopsAtBoundary", a->StopsAtBoundary);
+    MwLog(a, L"T_StopSlow", a->StopSlow);
+    MwLog(a, L"T_Resumes", a->Resumes);
+    MwLog(a, L"T_ResumeMismatch", a->ResumeMismatch);
+    MwLog(a, L"T_ResumeLost", a->ResumeLost);
+    MwLog(a, L"T_StopBadTail", a->StopBadTail);
+    MwLog(a, L"T_StopUnasked", a->StopUnasked);
+    MwLog(a, L"T_WaitUsAvg", TicksEachUs(a, a->WaitTicks, a->WaitCount));
+    MwLog(a, L"T_WaitUsMax", TicksToUs(a, a->WaitMaxTicks));
+    MwLog(a, L"T_WaitOtherUsMax", TicksToUs(a, a->WaitOtherMaxTicks));
+    /* How flips reach the screen (scanout.c, display.c). T_PresentPath
+     * is the last flip shown: 1 scanned out by the VOP2, 2 copied, 3
+     * copied and turned. T_FlipsScanned are the copies avoided; each
+     * T_CopyWhy* counts flips that were left to the copy, by reason.
+     * T_ScanState: 1 on, 2 translating, 4 a primary shown, 8 set up,
+     * 16 the ScanOut setting on. */
+    MwLog(a, L"T_PresentPath", a->LastPath);
+    MwLog(a, L"T_ScanState", ScanState(a));
+    MwLog(a, L"T_FlipsScanned", a->FlipsScanned);
+    MwLog(a, L"T_CopiesAvoided", a->FlipsScanned);
+    MwLog(a, L"T_CopyMBAvoided", (ULONG)(a->CopyBytesAvoided >> 20));
+    MwLog(a, L"T_CopyWhyScanOff", a->WhyScanOff);
+    MwLog(a, L"T_CopyWhyNotMapped", a->WhyNotMapped);
+    MwLog(a, L"T_CopyWhyRotated", a->WhyRotated);
+    MwLog(a, L"T_CopyWhyInvisible", a->WhyInvisible);
+    MwLog(a, L"T_ScanFlips", a->ScanFlips);
+    MwLog(a, L"T_ScanMaps", a->ScanMaps);
+    MwLog(a, L"T_ScanMismatch", a->ScanMismatch);
+    MwLog(a, L"T_ScanNoSlot", a->ScanNoSlot);
+    MwLog(a, L"T_ScanToFbs", a->ScanToFbs);
+    MwLog(a, L"T_ScanFaults", a->ScanFaults);
+    MwLog(a, L"T_ScanFaultAddr", a->ScanFaultAddr);
+    MwLog(a, L"T_ScanAutoOff", a->ScanAutoOff);
+    MwLog(a, L"T_ScanLastRefusedW", a->ScanLastW);
+    MwLog(a, L"T_ScanLastRefusedH", a->ScanLastH);
+    MwLog(a, L"T_ScanLastRefusedPitch", a->ScanLastPitch);
+    MwLog(a, L"T_FbWidth", a->Fb.Width);
+    MwLog(a, L"T_FbHeight", a->Fb.Height);
+    MwLog(a, L"T_FbPitch", a->Fb.Pitch);
+    /* Smaller source modes (scanout.c MwScanScale): the size the window
+     * reads now (0 when it is the firmware's window) and how many flips
+     * of such a primary were scanned out. */
+    MwLog(a, L"T_SclSrc", a->Scaled ? (a->ScrW << 16 | (a->ScrH & 0xFFFF)) : 0);
+    MwLog(a, L"T_SclFlips", a->SclFlips);
+    /* Per flip: the time between flips (1000000 / it is the flip rate),
+     * flip to the vsync that reported it shown, and the driver's own
+     * time in SetVidPnSourceAddress; T_FlipCopyMsTotal is all the CPU
+     * time the copies took since the start. */
+    MwLog(a, L"T_FlipIntervalUsAvg", TicksEachUs(a, a->FlipIntervalTicks, a->FlipIntervals));
+    MwLog(a, L"T_FlipIntervalUsMax", TicksToUs(a, a->FlipIntervalMaxTicks));
+    MwLog(a, L"T_FlipShowUsAvg", TicksEachUs(a, a->FlipShowTicks, a->FlipShows));
+    MwLog(a, L"T_FlipShowUsMax", TicksToUs(a, a->FlipShowMaxTicks));
+    MwLog(a, L"T_FlipCallUsAvg", TicksEachUs(a, a->FlipCallTicks, a->Flips));
+    MwLog(a, L"T_FlipCallUsMax", TicksToUs(a, a->FlipCallMaxTicks));
+    MwLog(a, L"T_FlipCopyMsTotal", TicksToUs(a, a->FlipCopyTicks) / 1000);
+    MwLog(a, L"T_PresentBltMB", (ULONG)(a->PresentBltBytes >> 20));
+    /* The UMDs' counts since the start, all processes: calls, MB and
+     * microseconds a call, by kind (MW_UMD_* in maliwddm_abi.h). */
+    {
+        static const PCWSTR names[MW_UMD_KINDS] = {
+            L"CopyGpu", L"CopyCpu", L"CopyCpuBuffer", L"Upload", L"MapRead", L"MapWrite",
+            L"PresentReadback", L"PresentDirect", L"GpuWait", L"Blt", L"Resolve", L"Submit",
+        };
+        MW_UMD_COUNT c[MW_UMD_KINDS];
+        ExAcquireFastMutex(&a->UmdLock);
+        RtlCopyMemory(c, a->Umd, sizeof(c));
+        ExReleaseFastMutex(&a->UmdLock);
+        MwLog(a, L"T_UmdReports", a->UmdReports);
+        MwLog(a, L"T_UmdFlags", UmdFlags(a));
+        for (ULONG k = 0; k < MW_UMD_KINDS; k++) {
+            WCHAR n[48];
+            UNICODE_STRING us;
+            RtlInitEmptyUnicodeString(&us, n, sizeof(n));
+            if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"T_Umd%wsCalls", names[k])))
+                MwLog(a, n, (ULONG)c[k].Calls);
+            RtlInitEmptyUnicodeString(&us, n, sizeof(n));
+            if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"T_Umd%wsMB", names[k])))
+                MwLog(a, n, (ULONG)(c[k].Bytes >> 20));
+            RtlInitEmptyUnicodeString(&us, n, sizeof(n));
+            if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"T_Umd%wsUsAvg", names[k])))
+                MwLog(a, n, c[k].Calls ? TicksToUs(a, c[k].Ticks / c[k].Calls) : 0);
+        }
     }
 }
 
@@ -2669,6 +2826,7 @@ static NTSTATUS APIENTRY MwSetPointerShape(IN_CONST_HANDLE hAdapter, const DXGKA
         MwEnter(a_, L"Enter_" MW_W(#Name));                                    \
         st_ = Mw##Name Args;                                                   \
         MwProfEnd(&a_->Prof[Slot], t0_);                                       \
+        MwHitchDdi(Slot, t0_);                                                 \
         return MwDdiExit(&S_##Name, MwRet(a_, L"Fail_" MW_W(#Name), st_));     \
     }
 #define TRACE_ADAPTER_P(Name, Proto, Args, Slot) TRACE_PROF(Name, Proto, Args, (MW_ADAPTER *)hAdapter, Slot)

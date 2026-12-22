@@ -16,6 +16,7 @@
 #include "../common/maligpu.h"
 #include "maliwddm_abi.h"
 #include "csfgpu.h"
+#include "hitch.h"
 #include "rotate.h"
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
@@ -486,6 +487,7 @@ typedef struct _MW_DEVICE {
     /* Made by dwm.exe: on a CSF Mali with G610Csg 1 or 2 its contexts'
      * work goes to the high-priority group (csfgpu.h, docs/G610-M4.md). */
     BOOLEAN HighPriority;
+    ULONG Pid;                  /* the process that made it, for the hitch recorder */
     /* The video decoder's session for this device (vdecproxy.c), opened at
      * its first MW_ESCAPE_VDEC_CALL; under the adapter's VdecSessGate.
      * Vdec981: the RK3588 AV1 decoder's (VDEC_KMD_VERSION_VPU981). */
@@ -538,6 +540,7 @@ typedef struct _MW_DMA_PRIVATE {
 /* A submission the hardware works through, one job chain at a time. */
 typedef struct _MW_SUBMISSION {
     ULONG FenceId;
+    ULONG Node;                 /* 0, or MW_DESKTOP_NODE (G610Csg 3) */
     ULONG Count, Next;          /* commands, and the next one to start */
     MW_COMMAND Commands[MW_MAX_COMMANDS];
     /* TimeSlice (command.c): the context it came from (NULL for paging),
@@ -768,6 +771,7 @@ struct _MW_ADAPTER {
     volatile LONG VsyncInCb;    /* ExTimer callbacks running, for the stop */
     volatile LONG VsyncRearms;
     LONGLONG VsyncBase, VsyncN; /* interrupt time of tick 0, ticks since */
+    LONGLONG VsyncPeriod;       /* the period last armed, for the trace */
     ULONG VsyncLate;            /* ticks found already due, skipped */
     PHYSICAL_ADDRESS ScanAddr;
     struct _MW_ALLOCATION *volatile ScanAlloc;
@@ -911,6 +915,11 @@ struct _MW_ADAPTER {
     ULONG64 RestoreHoldMs;
     PIO_WORKITEM ClkLogItem;
     volatile LONG ClkLogQueued;
+    volatile LONG DeferWhy;     /* what the work item is to do (adapter.c, DWORK_*) */
+    volatile LONG UmdFlagsNow;  /* the UMD's switches as last read, 0 not yet */
+    ULONG64 UmdFlagsAt;
+    PCWSTR LastFailName;        /* the last DDI failure traced (MwRet) */
+    NTSTATUS LastFailStatus;
     /* dxgkrnl's performance queries, QAI 24 to 27 (adapter.c,
      * perfdata_calc.h): PerfData the setting (default 1, read at start),
      * PerfSeen one bit per type answered once (24 and 25 are journaled and
@@ -1139,6 +1148,10 @@ static __inline void MwTickAdd(ULONG64 *Sum, ULONG64 *Max, ULONG64 Since)
 
 /* ---- trace: Seen_<ddi>, Fail_<ddi> in the device's registry key ---- */
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value);
+/* Values between the two are flushed to disk once, not one by one. */
+extern ULONG MwTraceFlush;     /* the setting TraceFlush (adapter.c) */
+LONG MwLogBegin(void);
+void MwLogEnd(MW_ADAPTER *A, LONG Token, BOOLEAN Flush);
 void MwLogHook(void *Owner, PCWSTR Name, ULONG Value);
 void MwPtPublish(MW_ADAPTER *A);
 void MwVopPeek(MW_ADAPTER *A);
@@ -1237,6 +1250,7 @@ void MwGpuClkFallback(MW_ADAPTER *A);
 void MwGpuClkBetweenChains(MW_ADAPTER *A);
 void MwGpuClkResetFault(MW_ADAPTER *A);
 void MwTdrLogQueue(MW_ADAPTER *A);
+void MwVsyncLogQueue(MW_ADAPTER *A);
 #define MW_CLK_PENDING 0x80000000u
 extern PDRIVER_OBJECT MwDriverObject;
 void MwSetSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Value);

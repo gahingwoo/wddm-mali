@@ -189,6 +189,7 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
      * dxgkrnl (WDDM 2.0) tells the KMD no context priority; the process
      * that makes the device is the caller (CreateDevice runs in it). */
     dev->HighPriority = IsDwm();
+    dev->Pid = MW_HX_PID();
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -1051,6 +1052,12 @@ static void NotifyCompleted(MW_ADAPTER *A, ULONG Fence)
     n.DmaCompleted.NodeOrdinal = 0;
     n.DmaCompleted.EngineOrdinal = 0;
     MwRing(MW_RING_DMA_DONE, 0, Fence);
+    /* G610Csg 3: dwm's buffers are on the desktop node, whose DONEs end
+     * their waits; node 0's is only an event. */
+    if (A->DeskNode)
+        MwHx(MW_HX_DONE, 0, Fence, 0);
+    else
+        MwHitchDone(Fence);
     A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
     A->LastNotifiedFence = Fence;
     A->LastNotifiedNode = 0;
@@ -1107,6 +1114,8 @@ static void FinishPreempt(MW_ADAPTER *A)
     n.DmaPreempted.EngineOrdinal = 0;
     MwRing(MW_RING_PREEMPTED, 0, A->PreemptFence);
     A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+    MwHx(MW_HX_PREEMPTED, 0, A->PreemptFence, A->LastCompletedFence);
+    MwHitchForget();
     A->PreemptAnswered++;
     A->PreemptPending = FALSE;
     MwTickAdd(&A->PreemptTicks, &A->PreemptMaxTicks, A->PreemptTick);
@@ -1162,6 +1171,7 @@ static void Kick(MW_ADAPTER *A)
         A->Running = TRUE;
         A->JobStart = KeQueryInterruptTime();
         A->JobStartTick = MwTick();
+        MwHx(MW_HX_START, 0, s->FenceId, 0);
         /* A bubble: this chain could have started when the last one ended. */
         if (A->LastJobEndTick != 0 && s->SubmitTick != 0 && s->SubmitTick <= A->LastJobEndTick)
             Sample(A, A->JobStartTick - A->LastJobEndTick, &A->GapCount, &A->GapTicks, &A->GapMaxTicks,
@@ -1302,6 +1312,17 @@ typedef struct {
     NTSTATUS Status;
 } MW_SYNC;
 
+static void HitchSubmitted(const MW_SUBMISSION *S, BOOLEAN Done)
+{
+    const MW_DEVICE *d = S->Ctx != NULL ? S->Ctx->Device : NULL;
+    BOOLEAN desk = S->Ctx != NULL && S->Ctx->Device->Adapter->DeskNode && S->Node == MW_DESKTOP_NODE;
+
+    MwHitchSubmitted(desk ? S->FenceId | MW_HX_DESKTOP_FENCE : S->FenceId, S->Info, d != NULL ? d->Pid : 0,
+                     /* with the desktop node, dwm's waits are its buffers there */
+                     (BOOLEAN)(d != NULL && d->HighPriority && (desk || !d->Adapter->DeskNode)), Done,
+                     S->SubmitTick);
+}
+
 static BOOLEAN SyncSubmit(PVOID Context)
 {
     MW_SYNC *s = (MW_SYNC *)Context;
@@ -1349,6 +1370,7 @@ static BOOLEAN SyncSubmit(PVOID Context)
         r->SubmitTick = a->LastSubmitTick;
         r->DoneTick = 0;
     }
+    HitchSubmitted(s->New, FALSE);
     Kick(a);
     if (a->NeedDpc) {
         a->NeedDpc = FALSE;
@@ -1593,6 +1615,14 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
      * there can be. */
     if (a->LastVsyncTick != 0)
         MwTickAdd(&a->VsyncTicks, &a->VsyncGapMaxTicks, a->LastVsyncTick);
+    if (MwHitchOn != NULL) {
+        ULONG64 now = MwTick(), last = a->LastVsyncTick;
+
+        MwHx(MW_HX_VSYNC, 0, last != 0 ? MwHxUs(now - last, a->PerfHz) : 0, (ULONG)a->FlipSeq);
+        if (last != 0)
+            MwHitchWait(MW_HITCH_VSYNC, 0, last, now);
+        MwHitchService();
+    }
     a->LastVsyncTick = MwTick();
     p = a->ScanAlloc;
     /* Compare flips, not allocations. On the TaishanPi 3M the compositor
@@ -1636,6 +1666,7 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
             a->ReportedSeq = shown;
             if (ft != 0) {
                 MwTickAdd(&a->FlipShowTicks, &a->FlipShowMaxTicks, ft);
+                MwHitchWait(MW_HITCH_FLIP, 0, ft, MwTick());
                 a->FlipShows++;
             }
         }
@@ -1712,7 +1743,7 @@ static BOOLEAN VsyncExArm(MW_ADAPTER *A)
     A->VsyncN = 0;
     InterlockedExchange64(&A->VsyncArmed, p);
     InterlockedIncrement(&A->VsyncRearms);
-    MwLog(A, L"VsyncPeriod100ns", (ULONG)p);
+    A->VsyncPeriod = p;         /* traced by the work item (MwVsyncLogQueue) */
     VsyncExNext(A);
     return TRUE;
 }
@@ -1909,6 +1940,7 @@ static BOOLEAN SyncCsfSubmitted(PVOID Context)
     r->Info = s->New->Info;
     r->SubmitTick = a->LastSubmitTick;
     r->DoneTick = 0;
+    HitchSubmitted(s->New, (BOOLEAN)(a->Node0Notifies != 0 && !FenceBefore(a->LastCompletedFence, s->New->FenceId)));
     return TRUE;
 }
 
@@ -1918,6 +1950,7 @@ static BOOLEAN SyncDeskSubmitted(PVOID Context)
 
     s->A->DeskSubmitted = s->New->FenceId;
     s->A->DeskSubmits++;
+    HitchSubmitted(s->New, FALSE);
     return TRUE;
 }
 
@@ -1955,6 +1988,7 @@ static void NotifyDeskCompleted(MW_ADAPTER *A, ULONG Fence)
     A->LastNotifiedFence = Fence;
     A->LastNotifiedNode = MW_DESKTOP_NODE;
     A->DeskCompleted = Fence;
+    MwHitchDone(Fence | MW_HX_DESKTOP_FENCE);
     A->DeskNotifies++;
     A->NeedDpc = TRUE;
 }
@@ -2125,6 +2159,11 @@ static void CsfIdle(void *Owner)
         (void)Synchronize(a, SyncCsfIdle, a);
 }
 
+static void CsfLogEnd(void *Owner, LONG Token)
+{
+    MwLogEnd((MW_ADAPTER *)Owner, Token, TRUE);
+}
+
 void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
 {
     RtlZeroMemory(H, sizeof(*H));
@@ -2134,6 +2173,8 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->Idle = CsfIdle;
     H->Preempted = CsfPreempted;
     H->Publish = MwPtPublishHook;
+    H->LogBegin = MwLogBegin;
+    H->LogEnd = CsfLogEnd;
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
@@ -2143,6 +2184,11 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     MwCommandSettings(A);
     H->Csg = A->CsfCsg;
     H->DesktopNode = A->DeskNode && MwNodeCount() > MW_DESKTOP_NODE;
+    /* CsfWorkerPrio (default 16, the lowest real-time priority): a value
+     * that is not 1 to 31 means the default. */
+    H->WorkerPrio = MwSetting(A, L"CsfWorkerPrio", LOW_REALTIME_PRIORITY);
+    if (H->WorkerPrio < 1 || H->WorkerPrio > HIGH_PRIORITY)
+        H->WorkerPrio = LOW_REALTIME_PRIORITY;
     /* The RK3588's clock governor, idle until GpuDvfs turns it on. */
     if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
         H->Tick = MwR88DvfsTick;
@@ -2194,8 +2240,9 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
     /* A CSF Mali: the worker puts the jobs on the group's queue
      * (csfgpu.c); its fence comes back through CsfCompleted. With the
      * GPU off, the G52 queue below completes everything at once. */
+    sub.Node = Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode ? MW_DESKTOP_NODE : 0;
     if (a->Csf != NULL)
-        return CsfSubmit(a, &sub, Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode ? MW_DESKTOP_NODE : 0);
+        return CsfSubmit(a, &sub, sub.Node);
     if (Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode)
         return DeskSubmitNow(a, sub.FenceId);
 
@@ -2222,6 +2269,7 @@ static BOOLEAN SyncPreempt(PVOID Context)
     MW_ADAPTER *a = p->A;
 
     a->PreemptRequests++;
+    MwHx(MW_HX_PREEMPT, 0, p->Fence, 0);
     if (a->PreemptPending)
         a->PreemptOverlap++;            /* answered once, with the newer fence */
     else
@@ -2246,6 +2294,7 @@ static BOOLEAN SyncCsfPreempt(PVOID Context)
     MW_ADAPTER *a = p->A;
 
     a->PreemptRequests++;
+    MwHx(MW_HX_PREEMPT, 0, p->Fence, 0);
     if (a->PreemptPending)
         a->PreemptOverlap++;
     else
@@ -2455,6 +2504,7 @@ static BOOLEAN SyncReset(PVOID Context)
      * point saved in a context refers to GPU state the reset discards. */
     a->PreemptPending = FALSE;
     a->StopAsked = FALSE;
+    MwHitchForget();
     a->ResetGen++;
     if (a->Gpu.Regs != NULL) {
         a->Gpu.Resets++;
@@ -2475,6 +2525,7 @@ static BOOLEAN SyncCsfReset(PVOID Context)
     a->NeedDpc = FALSE;
     a->PreemptPending = FALSE;
     a->DeskPreemptPending = FALSE;
+    MwHitchForget();
     a->ResetGen++;
     return TRUE;
 }
@@ -2487,6 +2538,7 @@ static BOOLEAN SyncDeskReset(PVOID Context)
 
     a->DeskPreemptPending = FALSE;
     a->DeskResets++;
+    MwHitchForget();
     return TRUE;
 }
 
@@ -2497,6 +2549,7 @@ static BOOLEAN SyncNode0Reset(PVOID Context)
 
     TdrSnap(a);
     a->PreemptPending = FALSE;
+    MwHitchForget();
     a->ResetGen++;
     return TRUE;
 }
@@ -2544,10 +2597,15 @@ static NTSTATUS CsfResetEngineNode(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg, ULON
     ULONG aborted = 0, done, sub;
     NTSTATUS st;
 
-    if (Node == MW_DESKTOP_NODE)
+    if (Node == MW_DESKTOP_NODE) {
         (void)Synchronize(A, SyncDeskReset, A);
-    else
+        /* Node 0's resets have their snapshot (Tdr*_); this one is counted. */
+        MwLog(A, L"TdrDesktopResets", A->DeskResets);
+        MwLog(A, L"TdrDesktopSubmitted", A->DeskSubmitted);
+        MwLog(A, L"TdrDesktopCompleted", A->DeskCompleted);
+    } else {
         (void)Synchronize(A, SyncNode0Reset, A);
+    }
     A->Gpu.Resets++;
     st = MwCsfResetEngineNode(A->Csf, Node, &aborted);
     if (!NT_SUCCESS(st)) {
@@ -2761,6 +2819,8 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
 
+    ULONG64 t0 = MwTick();
+
     if (Type != DXGK_INTERRUPT_CRTC_VSYNC)
         return STATUS_SUCCESS;
     if (a->Hdmi.Switch)
@@ -2778,7 +2838,11 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
         KeCancelTimer(&a->VsyncTimer);
         VsyncExCancel(a);
     }
-    MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
+    /* Not written here: dxgkrnl waits for this DDI, and with it whoever
+     * needs the vsync back (the period was even written, and the hive
+     * flushed, before the timer was armed). */
+    MwVsyncLogQueue(a);
+    MwHxSince(MW_HX_VSYNCCTL, MW_HX_PID(), t0, 0, Enable ? 1 : 0);
     return STATUS_SUCCESS;
 }
 

@@ -498,7 +498,7 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         }
     if (lane == CSF_WDDM_LANE_CLIENT) {
         e->seqno = 0;
-        e->pin = w->pin;
+        e->pin = e->node == 0 ? w->pin : 0;
         if (client_run(w, e, n))
             w->client_dropped++;
         return;
@@ -540,7 +540,12 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         }
     }
     e->seqno = seq;
-    e->pin = w->pin;
+    /* The pin (the TDR test's or the probe's job, on the normal lane) holds
+     * node 0's later buffers only: with G610Csg 3 dwm's node has an order
+     * of its own, and pinned to a job that never ends its presents waited
+     * until dxgkrnl reset that node too (the board, 2026-12-22: two engine
+     * resets for every hang on node 0). */
+    e->pin = e->node == 0 ? w->pin : 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -821,6 +826,7 @@ int csf_wddm_submit_node(struct csf_wddm *w, u32 fence, u32 node, u32 prio, cons
     e->sig = sig;
     e->ncmds = n;
     w->node_submitted[node] = fence;
+    e->finished = 0;
     if (n)
         memcpy(e->cmds, cmds, (usize)n * sizeof(*cmds));
     /* Submitted again after a preemption: its jobs are in the lane's ring
@@ -947,6 +953,16 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     clients_check(w);
     w->cs_faults_seen = w->d->cs_faults;
     w->mmu_faults_seen = w->d->mmu_faults;
+    /* The hitch recorder: a buffer's work done on the GPU, whether or not
+     * it may be reported yet. */
+    for (l = 0; w->finished && l < w->count; l++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + l) % CSF_WDDM_DEPTH];
+
+        if (!e->finished && !e->reported && sub_done(w, e)) {
+            e->finished = 1;
+            w->finished(e->fence, e->lane, e->node);
+        }
+    }
     w->done_mask = 0;
     any = pop_done(w);
     if (any)
