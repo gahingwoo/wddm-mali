@@ -990,6 +990,60 @@ jobs:
             if ($e -notmatch '(?s)load_pixel_coord.{0,2000}0x3f000000|0x3f000000.{0,2000}load_pixel_coord') { throw "cstest ${k}: SV_Position without its 0.5" }
           }
 
+      - name: The device lost at each request to the kernel driver (MALIKM_FAKE_LOST)
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          # 0126, 0127: whatever a program is doing when the display adapter
+          # is stopped, the UMD neither crashes nor hangs, and the program
+          # sees a removed device. On the emulated G52 and G610.
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          $loop = '.\tests\umd-lost\loop.ps1'
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          $fail = @()
+          foreach ($g in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $g
+            foreach ($t in @('tri', 'out\triangle.exe', "`"$dll`"", 120), @('present', 'out\present.exe', "`"$dll`"", 30),
+                           @('copy', 'out\copytest.exe', "`"$dll`" nocheck", 40)) {
+              try { & $loop -Tag "$($t[0])-$g" -Exe $t[1] -Argl $t[2] -Runs $t[3] } catch { $fail += "$_"; Write-Host $_ }
+            }
+            $env:D3D10UMD_UMDDDI = '101'
+            $env:D3D10UMD_KMT_WDDM = '1300'
+            $env:D3D10UMD_UMDCOMPUTE = '1'
+            try { & $loop -Tag "cs-$g" -Exe cst\cstest.exe -Argl "`"$dll`" nocheck" -Runs 24 -Seconds 240 } catch { $fail += "$_"; Write-Host $_ }
+            Remove-Item Env:D3D10UMD_UMDDDI, Env:D3D10UMD_KMT_WDDM, Env:D3D10UMD_UMDCOMPUTE
+          }
+          # The program is told: triangle.exe's Map of a lost device fails.
+          $env:MALIKM_FAKE_LOST = '40'
+          $o = (& .\out\triangle.exe $dll 2>&1 | Out-String)
+          Remove-Item Env:MALIKM_FAKE_LOST
+          Write-Host $o
+          if ($o -notmatch '(?i)887A000[57]') { $fail += 'triangle.exe on a lost device did not see DXGI_ERROR_DEVICE_REMOVED' }
+          if ($fail) { throw ($fail -join '; ') }
+
+      - name: Each request to the kernel driver failing (MALIKM_FAKE_FAIL)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          # Mesa's own error paths: one request out of memory (N-), or every
+          # one from the Nth on.
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          $loop = '.\tests\umd-lost\loop.ps1'
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          foreach ($g in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $g
+            & $loop -Var MALIKM_FAKE_FAIL -Tag "failone-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Suffix '-' -Runs 100 -Report
+            & $loop -Var MALIKM_FAKE_FAIL -Tag "failall-$g" -Exe out\triangle.exe -Argl "`"$dll`"" -Runs 60 -Report
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: umd-lost-arm64
+          path: lost-*
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1585,6 +1639,19 @@ jobs:
           if ($kerr -notmatch 'malikm-fake: submit') { throw 'Panfrost submitted no job' }
           if ($kout -notmatch '(?m)^presents: ') { throw 'gltri on Panfrost did not get through its presents' }
 
+      - name: OpenGL with the device lost at each request (MALIKM_FAKE_LOST)
+        if: matrix.arch == 'arm64'
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $o32 = (Resolve-Path out\opengl32.dll).Path
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          foreach ($g in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $g
+            .\tests\umd-lost\loop.ps1 -Tag "gl-$g" -Exe out\gltri.exe -Argl "`"$o32`" --expect Panfrost" -Runs 50
+          }
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1593,6 +1660,7 @@ jobs:
             soft.*
             fallback.*
             fake.*
+            lost-*
             *-hang.txt
             *-crash.txt
             build.log
@@ -1779,6 +1847,18 @@ jobs:
           if ($gerr -match 'malikm-fake: g610: (map|stream|waits on)') { throw 'the emulated G610 complained (stderr above)' }
           if ($gout -notmatch 'window: \d+ frames') { throw 'no frames were presented on the emulated G610' }
 
+      - name: Vulkan with the device lost at each request (MALIKM_FAKE_LOST)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path out\malivk_arm64.dll).Path
+          $env:PAN_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+          $env:MALIKM_FAKE = '1'
+          foreach ($g in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $g
+            .\tests\umd-lost\loop.ps1 -Tag "vk-$g" -Exe out\vkprobe.exe -Argl "`"$dll`" --emulated --window 1" -Runs 50 -Seconds 90
+          }
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1787,6 +1867,7 @@ jobs:
             nodev.*
             fake.*
             fakeg610.*
+            lost-*
             *-hang.txt
             *-crash.txt
             build.log

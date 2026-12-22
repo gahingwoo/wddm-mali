@@ -2532,3 +2532,12 @@ dmabuf_ioctl(int fd, unsigned long request, void *arg)
    a->fd = sfd;
    return 0;
 }
+
+/* What the emulated G610 says of a group once its device is lost. */
+static void
+pt_fake_group_lost(uint8_t *b)
+{
+   struct drm_panthor_group_get_state *a = (void *)b;
+
+   a->state = DRM_PANTHOR_GROUP_STATE_TIMEDOUT | DRM_PANTHOR_GROUP_STATE_INNOCENT;
+}

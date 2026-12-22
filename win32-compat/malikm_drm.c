@@ -3078,11 +3078,15 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
 
 /* Is this runtime device lost? For d3d10umd, which tells the runtime. No
  * lock and no question to the kernel while no device of the process is. */
+static int flost;               /* MALIKM_FAKE_LOST, reached */
+
 int
 malikm_device_lost(void *hRTDevice)
 {
    int lost = 0;
 
+   if (flost)
+      return 1;
    if (!wlost_count && !wsuspect_count)
       return 0;
    wlock(__func__);
@@ -4370,6 +4374,7 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
 static int pt_fake_g610(void);
 static int pt_fake_drm(uint32_t nr, uint8_t *b, uint32_t size);
 static int pt_fake_map(MALIKM_MAP *m);
+static void pt_fake_group_lost(uint8_t *b);
 
 /*
  * MALIKM_FAKE_FAIL=N: the Nth request fails, and every one after it, as on a
@@ -4379,8 +4384,11 @@ static int pt_fake_map(MALIKM_MAP *m);
  * count at the end goes to stderr, for the loop that raises N. This tests
  * Mesa's own error paths: on maliwddm a device that is gone does not get
  * there (w_probe_lost).
+ *
+ * MALIKM_FAKE_LOST=N: from the Nth request on the device is lost, with the
+ * answers maliwddm's shim gives then (wddm_lost_drm, ptw_lost).
  */
-static uint32_t ffail_at, ffail_n;
+static uint32_t ffail_at, ffail_n, flost_at;
 static int ffail_one;
 
 static void
@@ -4403,8 +4411,17 @@ fake_fails(DWORD code, const MALIKM_DRM_HEADER *h)
          ffail_one = end && *end == '-';
          atexit(fake_fail_report);
       }
+      e = getenv("MALIKM_FAKE_LOST");
+      if (e && *e) {
+         flost_at = (uint32_t)strtoul(e, NULL, 10);
+         atexit(fake_fail_report);
+      }
    }
    ffail_n++;
+   if (flost_at && ffail_n == flost_at) {
+      flost = 1;
+      fprintf(stderr, "malikm-fake: the device is lost from request %u on\n", ffail_n);
+   }
    if (!ffail_at || ffail_n < ffail_at || (ffail_one && ffail_n > ffail_at) || code == IOCTL_MALIKM_UNMAP)
       return 0;
    if (code != IOCTL_MALIKM_DRM)
@@ -4414,6 +4431,32 @@ fake_fails(DWORD code, const MALIKM_DRM_HEADER *h)
    return !pt_fake_g610() || (h->Nr != MALIKM_NR_PANTHOR_VM_DESTROY &&
                               h->Nr != MALIKM_NR_PANTHOR_GROUP_DESTROY &&
                               h->Nr != MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY);
+}
+
+/* A DRM call of the emulated driver with its device lost: 1 if it is
+ * answered here. The rest changes nothing outside this process there either. */
+static int
+fake_lost_drm(MALIKM_DRM_HEADER *h)
+{
+   h->Result = 0;
+   if (!pt_fake_g610()) {
+      if (h->Nr != MALIKM_NR_PANFROST_SUBMIT)
+         return 0;
+      h->Result = sstate ? -MK_ENODEV : 0;
+      return 1;
+   }
+   switch (h->Nr) {
+   case MALIKM_NR_PANTHOR_DEV_QUERY:
+      h->Result = -MK_ENODEV;
+      return 1;
+   case MALIKM_NR_PANTHOR_GROUP_CREATE:
+   case MALIKM_NR_PANTHOR_GROUP_SUBMIT:
+      /* Vulkan's; Gallium's go on into the void. */
+      h->Result = sstate ? -MK_ENODEV : 0;
+      return sstate;
+   default:
+      return 0;
+   }
 }
 
 static void
@@ -4467,6 +4510,8 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
       h->Result = 0;
       break;
    case IOCTL_MALIKM_DRM:
+      if (flost && fake_lost_drm(h))
+         break;
       if (pt_fake_g610())
          h->Result = pt_fake_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
       else
@@ -4477,6 +4522,9 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
       h->Result = -MK_ENOSYS;
       break;
    }
+   if (flost && code == IOCTL_MALIKM_DRM && pt_fake_g610() &&
+       h->Nr == MALIKM_NR_PANTHOR_GROUP_GET_STATE && h->Result == 0)
+      pt_fake_group_lost((uint8_t *)(h + 1));
    if (fake_trace() && code != IOCTL_MALIKM_VERSION)
       fprintf(stderr, "malikm-fake:   -> %d\n", h->Result);
    ReleaseSRWLockExclusive(&fake_lock);
