@@ -1662,6 +1662,15 @@ static void csg_process(struct sim *s, u32 g)
         nack = (nack & ~7u) | st;
         cg->state = st;
     }
+    /* ENDPOINT_CONFIG: the request again, for a group that runs. Two groups
+     * of one priority: neither gives way when both want the same endpoints
+     * (panthor and Arm's driver never do that). */
+    if ((nack ^ req) & 0x10u)
+        mcu_rd(s, CSG_IN_VA(g) + (s->cfg.glb_version >= 0x04000000u ? O_CSG_EP_REQ2 : O_CSG_EP_REQ),
+               &cg->ep_req);
+    for (c = 0; started && c < SIM_GROUPS; c++)
+        if (c != g && s->csg[c].running && s->csg[c].ep_req >> 28 == cg->ep_req >> 28)
+            sim_errf(s, "two groups with one CSG priority", c, g);
     /* ENDPOINT_CONFIG and STATUS_UPDATE: acknowledged by copying. */
     nack = (nack & ~0x30u) | (req & 0x30u);
     mcu_wr(s, CSG_OUT_VA(g) + O_CSGO_ACK, nack);

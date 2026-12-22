@@ -198,3 +198,4 @@ void MwCsfOwnerGone(MW_CSF *C, const void *Owner);
 void MwCsfPublish(MW_CSF *C);
 /* For DxgkDdiCollectDbgInfo. */
 void MwCsfDescribe(MW_CSF *C, PCHAR Buf, SIZE_T Size);
+void MwCsfDescribeGroups(MW_CSF *C, PCHAR Buf, SIZE_T Size);     /* appends */

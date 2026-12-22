@@ -1766,6 +1766,7 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfWakeMaxUs", c->WakeMaxUs);
     Log(c, L"CsfTraceDropped", c->TraceDropped);
     Log(c, L"CsfLanes", w->lanes);
+    Log(c, L"CsfPrioRotations", d->prio_rotations);
     if (w->nodes > 1) {
         Log(c, L"CsfNodes", w->nodes);
         Log(c, L"CsfDesktopSubmitted", w->node_submitted[1]);
@@ -1795,6 +1796,47 @@ static void PublishNow(MW_CSF *c)
         Log(c, L"CsfPreemptResubmitMaxUs", w->preempt_resubmit_max_us);
         Log(c, L"CsfPreemptParked", w->npre);
     }
+}
+
+/* The groups with work, for the same text: g slot:priority:state, then for
+ * each queue done/submitted, what the stream waits for (CS_STATUS_WAIT),
+ * its scoreboards, why it is blocked and where it stands. That status is
+ * the firmware's of when it was last asked: after CSF_SLOW_JOB_US, so
+ * before dxgkrnl's two seconds. Not if somebody has the lock: this may be
+ * the way to a bugcheck. */
+void MwCsfDescribeGroups(MW_CSF *c, PCHAR Buf, SIZE_T Size)
+{
+    size_t used = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !c->LockReady)
+        return;
+    KeEnterCriticalRegion();
+    if (ExAcquireResourceExclusiveLite(&c->Lock, FALSE)) {
+        for (u32 i = 0; i < c->Dev.csg_count; i++) {
+            const struct csf_slot *s = &c->Dev.slots[i];
+            const struct csf_group *g = s->g;
+
+            if (g == NULL || (g->state == 0 && !csf_group_busy(g)))
+                continue;
+            if (!NT_SUCCESS(RtlStringCbLengthA(Buf, Size, &used)) || used + 1 >= Size)
+                break;
+            (void)RtlStringCbPrintfA(Buf + used, Size - used, " | g%u:%u:%x", i, s->prio, g->state);
+            for (u32 q = 0; q < g->nqueues; q++) {
+                const struct csf_queue *qu = g->queues[q];
+                volatile const u32 *out = s->cs_out[q];
+
+                if (!NT_SUCCESS(RtlStringCbLengthA(Buf, Size, &used)) || used + 1 >= Size)
+                    break;
+                (void)RtlStringCbPrintfA(Buf + used, Size - used, " q%u %llu/%llu w%x sb%x b%x @%x%08x", q,
+                                         (ULONG64)qu->completed, (ULONG64)qu->submitted,
+                                         out[CS_OUT_STATUS_WAIT], out[CS_OUT_STATUS_SCOREBOARDS],
+                                         out[CS_OUT_STATUS_BLOCKED_REASON], out[CS_OUT_STATUS_CMD_PTR + 1],
+                                         out[CS_OUT_STATUS_CMD_PTR]);
+            }
+        }
+        ExReleaseResourceLite(&c->Lock);
+    }
+    KeLeaveCriticalRegion();
 }
 
 void MwCsfDescribe(MW_CSF *c, PCHAR Buf, SIZE_T Size)

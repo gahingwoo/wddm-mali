@@ -700,7 +700,7 @@ static void test_submit(void)
     CHECK_EQ(grp(&t, g)->slot, 0);
     CHECK_EQ(t.h.sim.csg[0].starts, 1);
     CHECK_EQ(t.h.sim.csg[0].as, 1);
-    CHECK_EQ(t.h.sim.csg[0].ep_req, 0x70010404);    /* 4+4 cores, 1 tiler, MEDIUM */
+    CHECK_EQ(t.h.sim.csg[0].ep_req, 0xf0010404);    /* 4+4 cores, 1 tiler, the first of all */
     CHECK_EQ(t.h.sim.csg[0].cs[0].doorbell, 1);
     CHECK_EQ(t.h.sim.csg[0].cs[1].doorbell, 1);
     CHECK_EQ(t.h.sim.csg[0].cs[0].ring_size, 0x10000);

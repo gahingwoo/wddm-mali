@@ -1117,6 +1117,67 @@ static void test_client_groups(void)
 
 /* Client groups beside G610Csg 1's two lanes, with CsfIsolate: who loses
  * what when a group ends, and what goes on. */
+/* The firmware's order of the groups: each has a place of its own, the
+ * high lane the first, and those with work take turns (panthor's tick). */
+static void test_priorities(void)
+{
+    struct wctx t;
+    struct alloc cs, data;
+    struct strm s;
+    struct csf_wddm_cmd c;
+    int owner;
+    u32 vk = 0, i, lane_first = 0, client_first = 0, turns;
+    volatile u32 *word;
+
+    puts("== csf_wddm: no two groups at one CSG priority; the busy ones of one kind take turns");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    t.w.isolate = 1;
+    t.w.client_max = CSF_WDDM_CLIENTS;
+    CHECK_EQ(csf_wddm_set_lanes(&t.w, 2), 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x1000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    word = data.mem.kva;
+    CHECK_EQ(client_make(&t, &owner, 3, &vk), 0);
+    turns = t.h.dev.prio_rotations;
+    (void)poll_for(&t, 8, 6000);
+    CHECK_EQ(t.h.dev.prio_rotations, turns);            /* nobody has work */
+    s = strm_at(&cs, 0);
+    emit_wait(&s, data.va, 0);
+    emit_store(&s, data.va + 0x10, 1);
+    c = strm_cmd(&s, 0, 0, 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 1, &owner, &c, 1), 0);
+    s = strm_at(&cs, 0x200);
+    emit_wait(&s, data.va, 0);
+    emit_store(&s, data.va + 0x14, 2);
+    c = strm_cmd(&s, vk, 0, 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 2, &owner, &c, 1), 0);
+    for (i = 0; i < 20; i++) {
+        const struct csf_group *l = t.w.f.groups[t.w.group - 1], *h = t.w.f.groups[t.w.high_group - 1];
+        const struct csf_group *g = t.w.f.groups[t.w.clients[0].group - 1];
+        u32 lp, hp, gp;
+
+        (void)poll_for(&t, 1, 6000);
+        CHECK(l->slot >= 0 && h->slot >= 0 && g->slot >= 0);
+        if (l->slot < 0 || h->slot < 0 || g->slot < 0)
+            break;
+        lp = t.h.sim.csg[l->slot].ep_req >> 28;
+        hp = t.h.sim.csg[h->slot].ep_req >> 28;
+        gp = t.h.sim.csg[g->slot].ep_req >> 28;
+        CHECK_EQ(hp, 15);
+        CHECK(lp != gp && lp >= 13 && gp >= 13 && lp < 15 && gp < 15);
+        lane_first += lp > gp;
+        client_first += gp > lp;
+    }
+    CHECK(lane_first >= 5 && client_first >= 5);
+    word[0] = 1;
+    CHECK_EQ(poll_for(&t, 6, 100), 2);
+    CHECK_EQ(word[4], 1);
+    CHECK_EQ(word[5], 2);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
 static void test_client_isolate(void)
 {
     struct wctx t;
@@ -2289,6 +2350,7 @@ int main(int argc, char **argv)
     test_isolate();
     test_escape();
     test_client_groups();
+    test_priorities();
     test_client_isolate();
     test_after_fini();
     test_process_isolation();

@@ -290,6 +290,10 @@ struct csf_slot {
     volatile u32 *cs_in[CSF_MAX_QUEUES];
     volatile const u32 *cs_out[CSF_MAX_QUEUES];
     struct csf_group *g;
+    /* Its CSG priority (prio_assign): no two groups have the same one. */
+    u64 turn;                   /* the lower, the higher among groups of one GROUP_PRIORITY */
+    u8 prio;
+    u8 started;                 /* prio is the firmware's too */
 };
 
 #define CSF_EXPORTS             4096
@@ -336,6 +340,8 @@ struct csf_dev {
      * dump (maliwddm csfgpu.c MwCsfDescribe); 0 none yet. */
     u32 last_cs_fault, last_cs_fatal;
     u64 last_cs_fault_info, last_cs_fatal_info;
+    u64 prio_turn, prio_at;     /* the slots' turns, and when they last changed */
+    u32 prio_dirty, prio_rotations;
     u32 last_mmu_status;        /* the same for the last MMU fault, and its VM's tag */
     u64 last_mmu_addr, last_mmu_tag;
     u32 slow_jobs;              /* jobs still running after CSF_SLOW_JOB_US */

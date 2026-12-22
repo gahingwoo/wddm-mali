@@ -143,7 +143,7 @@ static int slot_of(struct wctx *t, u32 h)
     return g ? g->slot : -1;
 }
 
-/* CSG_EP_REQ priority, bits 31:28, as the slot was started with. */
+/* CSG_EP_REQ priority, bits 31:28, as the firmware last took it. */
 static u32 ep_prio(struct wctx *t, u32 h)
 {
     int s = slot_of(t, h);
@@ -189,8 +189,8 @@ static void test_lanes(void)
     CHECK(slot_of(&t, t.w.group) >= 0);
     CHECK(slot_of(&t, t.w.high_group) >= 0);
     CHECK(slot_of(&t, t.w.group) != slot_of(&t, t.w.high_group));
-    CHECK_EQ(ep_prio(&t, t.w.group), 7);                /* MEDIUM: 1 * 4 + 3 */
-    CHECK_EQ(ep_prio(&t, t.w.high_group), 11);          /* HIGH */
+    CHECK_EQ(ep_prio(&t, t.w.group), 14);               /* made room for the other */
+    CHECK_EQ(ep_prio(&t, t.w.high_group), 15);
     CHECK_EQ(grp(&t, t.w.high_group)->vm == grp(&t, t.w.group)->vm, 1);    /* the one VM */
 
     puts("== csf_sched: the high lane runs while the normal lane's job waits; fences stay in order");
@@ -233,7 +233,8 @@ static void test_lanes(void)
     }
     CHECK_EQ(t.w.lanes, 2);
     CHECK(t.w.high_group != 0);
-    CHECK_EQ(ep_prio(&t, t.w.high_group), 11);
+    CHECK_EQ(ep_prio(&t, t.w.high_group), 15);
+    CHECK_EQ(ep_prio(&t, t.w.group), 14);
     b = cmd(VA_STREAM + 0x200, stream_store(&cs, 0x200, VA_DATA + 8, 4));
     CHECK_EQ(csf_wddm_submit_prio(&t.w, 6, 1, &b, 1), 0);
     CHECK_EQ(poll_for(&t, 4, 100), 6);

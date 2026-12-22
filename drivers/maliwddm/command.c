@@ -2920,8 +2920,9 @@ NTSTATUS APIENTRY MwCollectDbgInfo(IN_CONST_HANDLE hAdapter, const DXGKARG_COLLE
 
     if (c != NULL && Arg->pBuffer != NULL && Arg->BufferSize > 0) {
         MwCsfDescribe(c, (PCHAR)Arg->pBuffer, Arg->BufferSize);
-        MwCsfPut(a, c);
         DescribeDisplay(a, Arg);
+        MwCsfDescribeGroups(c, (PCHAR)Arg->pBuffer, Arg->BufferSize);
+        MwCsfPut(a, c);
         return STATUS_SUCCESS;
     }
     MwCsfPut(a, c);

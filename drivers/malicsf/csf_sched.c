@@ -625,13 +625,106 @@ static u32 popcount64(u64 x)
     return n;
 }
 
+/*
+ * The CSG priorities, as tick_ctx_apply() gives them (Arm's own driver too,
+ * get_slot_priority()): 15 down, by GROUP_PRIORITY and then by turn, and
+ * never the same one twice. Until 2026-12-23 every MEDIUM group had 7. As
+ * long as everybody shared one group that was one group; a Vulkan program's
+ * own group beside the lane's was the first pair, and both could want the
+ * tiler and the shader cores at once with neither to give way (vkcube
+ * presenting through Direct3D 11 on the board: engine timeouts, 0x141).
+ */
+#define CSG_PRIO_MAX            15u
+#define CSG_PRIORITIES          4u              /* PANTHOR_CSG_PRIORITY_COUNT */
+#define CSG_ROTATE_US           10000ull        /* sched->tick_period */
+
+static void endpoint_req(struct csf_dev *d, struct csf_slot *s, const struct csf_group *g)
+{
+    u32 ep = CSG_EP_REQ_COMPUTE(g->max_compute) | CSG_EP_REQ_FRAGMENT(g->max_fragment) |
+             CSG_EP_REQ_TILER(g->max_tiler) | CSG_EP_REQ_PRIORITY(s->prio);
+
+    if (d->g.glb.version >= CSF_IFACE_VERSION(4, 0, 0))
+        set64(s->csg_in, CSG_IN_ENDPOINT_REQ2, ep);
+    else
+        s->csg_in[CSG_IN_ENDPOINT_REQ] = ep;
+}
+
+static void prio_set(struct csf_dev *d, u32 slot, u32 prio)
+{
+    struct csf_slot *s = &d->slots[slot];
+
+    if (s->prio == prio)
+        return;
+    if (s->started) {
+        if ((s->csg_in[CSG_IN_REQ] ^ s->csg_out[CSG_OUT_ACK]) & CSG_ENDPOINT_CONFIG) {
+            d->prio_dirty = 1;  /* the last change is not taken yet: again later */
+            return;
+        }
+        s->prio = (u8)prio;
+        endpoint_req(d, s, s->g);
+        d->os->p.barrier(CTX(d));
+        update(s->csg_in, CSG_IN_REQ, s->csg_out[CSG_OUT_ACK] ^ CSG_ENDPOINT_CONFIG, CSG_ENDPOINT_CONFIG);
+        ring_csg_doorbell(d, slot);
+    }
+    s->prio = (u8)prio;
+}
+
+static void prio_assign(struct csf_dev *d)
+{
+    u32 next = CSG_PRIO_MAX, done = 0, class, slot;
+
+    d->prio_dirty = 0;
+    for (class = CSG_PRIORITIES; class-- > 0;)
+        for (;;) {
+            u32 best = d->csg_count;
+
+            for (slot = 0; slot < d->csg_count; slot++)
+                if (d->slots[slot].g && !(done & (1u << slot)) && d->slots[slot].g->priority == class &&
+                    (best == d->csg_count || d->slots[slot].turn < d->slots[best].turn))
+                    best = slot;
+            if (best == d->csg_count)
+                break;
+            done |= 1u << best;
+            prio_set(d, best, next--);
+        }
+}
+
+/* Groups of one GROUP_PRIORITY with work take turns at being first. */
+static void prio_rotate(struct csf_dev *d, u64 now)
+{
+    u32 class, slot;
+
+    if (now - d->prio_at >= CSG_ROTATE_US) {
+        d->prio_at = now;
+        for (class = 0; class < CSG_PRIORITIES; class++) {
+            u32 busy = 0, first = 0;
+
+            for (slot = 0; slot < d->csg_count; slot++) {
+                const struct csf_group *g = d->slots[slot].g;
+
+                if (!g || g->priority != class || g->state || !csf_group_busy(g))
+                    continue;
+                if (!busy++ || d->slots[slot].turn < d->slots[first].turn)
+                    first = slot;
+            }
+            if (busy > 1) {
+                d->slots[first].turn = ++d->prio_turn;
+                d->prio_dirty = 1;
+                d->prio_rotations++;
+            }
+        }
+    }
+    if (d->prio_dirty)
+        prio_assign(d);
+}
+
 /* cs_slot_prog_locked() and csg_slot_prog_locked(), then START, or RESUME
  * for a group that was suspended (its streams go on from the suspend
  * buffer). */
 static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot, u32 state)
 {
     struct csf_slot *s = &d->slots[slot];
-    u32 prio = (u32)g->priority * 4 + 3, ep, q, cs_mask = 0;
+    u32 q, cs_mask = 0;
     u64 end;
 
     for (q = 0; q < g->nqueues; q++) {
@@ -654,15 +747,14 @@ static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot, u32 sta
                CS_IDLE_SYNC_WAIT | CS_IDLE_EMPTY | CS_STATE_MASK);
         cs_mask |= 1u << q;
     }
-    ep = CSG_EP_REQ_COMPUTE(g->max_compute) | CSG_EP_REQ_FRAGMENT(g->max_fragment) |
-         CSG_EP_REQ_TILER(g->max_tiler) | CSG_EP_REQ_PRIORITY(prio);
+    /* After those of its kind; the others make room for it now. */
+    s->started = 0;
+    s->turn = ++d->prio_turn;
+    prio_assign(d);
     set64(s->csg_in, CSG_IN_ALLOW_COMPUTE, g->compute_mask);
     set64(s->csg_in, CSG_IN_ALLOW_FRAGMENT, g->fragment_mask);
     s->csg_in[CSG_IN_ALLOW_OTHER] = (u32)g->tiler_mask;
-    if (d->g.glb.version >= CSF_IFACE_VERSION(4, 0, 0))
-        set64(s->csg_in, CSG_IN_ENDPOINT_REQ2, ep);
-    else
-        s->csg_in[CSG_IN_ENDPOINT_REQ] = ep;
+    endpoint_req(d, s, g);
     s->csg_in[CSG_IN_CONFIG] = (u32)g->vm->as;
     set64(s->csg_in, CSG_IN_SUSPEND_BUF, g->suspend_mcu_va);
     set64(s->csg_in, CSG_IN_PROTM_SUSPEND_BUF, g->protm.size ? g->protm_mcu_va : 0);
@@ -670,6 +762,7 @@ static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot, u32 sta
     toggle(s->csg_in, CSG_IN_DOORBELL_REQ, s->csg_out, CSG_OUT_DOORBELL_ACK, cs_mask);
     if (csg_request(d, slot, state, 1))
         return -1;
+    s->started = 1;
 
     /* Each stream's START is acknowledged with the group's doorbell. */
     end = csf_now_us(d) + CSG_ACK_TIMEOUT_US;
@@ -857,7 +950,7 @@ s32 csf_group_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         !csf_in_buf(len, a->queues.array, a->queues.count, a->queues.stride))
         return -MK_EINVAL;
     /* LOW and MEDIUM, as GROUP_PRIORITIES_INFO says; HIGH for the kernel's
-     * own client (CSG_EP_REQ priority 11 against MEDIUM's 7). */
+     * own client. */
     if (a->priority > (f->kernel ? CSF_GROUP_PRIORITY_HIGH : 1u))
         return -MK_EINVAL;
     if ((a->compute_core_mask & ~d->info.shader_present) || (a->fragment_core_mask & ~d->info.shader_present) ||
@@ -1780,6 +1873,7 @@ void csf_service(struct csf_dev *d)
                 }
             }
         }
+    prio_rotate(d, now);
     csf_sched_kick(d);
     if (d->progress != progress)
         d->os->wake(CTX(d));
