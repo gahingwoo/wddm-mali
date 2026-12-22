@@ -22,6 +22,10 @@
  *    group of its own through the escape. It sits beside the lanes' groups,
  *    in the same VM. Its DMA buffers take their place in the same fence
  *    order.
+ *  - An address space per process (csf_wddm_set_process_as, G610ProcessAs,
+ *    docs/GPU-PROCESS-AS.md): instead of the one VM and the lanes' groups,
+ *    each process has a VM with the allocations it opened and a group per
+ *    lane of its own.
  *  - TDR: csf_wddm_reset ends the group and makes a new one in the same VM;
  *    if the firmware does not acknowledge the TERMINATE, or the new group
  *    does not start, the MCU is rebooted (csf_fini, csf_init) and the VM
@@ -87,6 +91,8 @@ struct csf_wddm_sub {
     u64 cseq[CSF_WDDM_CLIENT_QUEUES];   /* each queue's seqno of its last job; 0: none */
     const void *owner;          /* the WDDM device it came from; NULL: none (paging) */
     const void *ctx;            /* the WDDM context (NULL: paging), for a resubmission */
+    struct csf_wddm_space *space;   /* process_as: its owner's; NULL: none */
+    u8 waiting;                 /* process_as: its jobs are not on a queue yet (pump) */
     u32 sig;                    /* its commands, hashed */
     u32 ncmds;                  /* its commands, kept for csf_wddm_recover's isolation */
     struct csf_wddm_cmd cmds[CSF_WDDM_MAX_CMDS];
@@ -100,6 +106,8 @@ struct csf_wddm_client {
     u32 nqueues;
     u32 ended;                  /* it ended by itself: nobody else's reset is to blame */
     const void *owner;          /* the WDDM device */
+    struct csf_wddm_space *space;   /* process_as: its owner's */
+    u64 used;                   /* use_clock when it last got work */
     u32 sync[CSF_WDDM_CLIENT_QUEUES];   /* a timeline syncobj per queue: its jobs' seqnos */
     u32 ran, dropped;           /* streams put on its queues, and not (MW_CSF_OP_GROUP) */
     u32 rendered;               /* what the caller counted (csf_wddm_client_rendered) */
@@ -143,6 +151,29 @@ struct csf_wddm_map {
     u64 va, pages;
     u32 flags;
     u64 *pa;
+};
+
+/* One process's view of the GPU (process_as, docs/GPU-PROCESS-AS.md): page
+ * tables that hold the allocations its devices opened, each at the address
+ * it has for everyone, and a group per lane, made when first needed. */
+struct csf_wddm_view {
+    u64 va;                     /* csf_wddm_map's */
+    u32 refs;                   /* devices of the process that opened it */
+};
+struct csf_wddm_space {
+    struct csf_wddm_space *next;
+    const void *key;            /* the process */
+    u32 users;                  /* its devices; 0: only waits for a full reset */
+    u32 vm_id;                  /* 0: nothing of it has needed the GPU yet */
+    u32 group[CSF_WDDM_LANES];
+    u64 used[CSF_WDDM_LANES];   /* use_clock when it last got work */
+    struct csf_wddm_view *views;    /* sorted by va */
+    u32 nviews, cap;
+};
+struct csf_wddm_owner {
+    struct csf_wddm_owner *next;
+    const void *owner;          /* the WDDM device */
+    struct csf_wddm_space *space;
 };
 
 struct csf_wddm_heap {
@@ -191,6 +222,16 @@ struct csf_wddm {
     struct csf_mem probe;       /* csf_wddm_probe's stream and control word */
     u64 probe_va, probe_seqno;
     u32 probe_value;
+    struct csf_wddm_space *probe_space;     /* whose VM probe_va is in; NULL: the shared one */
+
+    /* csf_wddm_set_process_as: an address space per process. A lane's group
+     * is then lane_space's (NULL: the shared VM's), and changes hands only
+     * when everything started on the lane is done. */
+    u32 process_as;
+    struct csf_wddm_space *spaces;
+    struct csf_wddm_owner *owners;
+    struct csf_wddm_space *lane_space[CSF_WDDM_LANES];
+    u64 use_clock;
 
     /* Counters. */
     u32 reset_gen, resets_group, resets_full, reset_failures;
@@ -231,6 +272,11 @@ struct csf_wddm {
     u32 preempt_jobless;        /* handed back with no jobs: not parked */
     u32 preempt_resubmit_max_us;    /* the longest from hand-back to its resubmission */
     u32 lane_end;               /* lanes a give-up marked, for lanes_end */
+    u32 space_switches;         /* a lane went from one process to another */
+    u32 space_evicts;           /* idle groups suspended for another's slot or AS */
+    u32 space_no_owner;         /* DMA buffers of a device nobody announced: not run */
+    u32 space_refused;          /* DMA buffers not run: no memory or page tables for the process */
+    u32 nspaces;
     u64 resume_busy_since[CSF_WDDM_LANES];  /* a resume found no free slot since then */
 };
 
@@ -257,7 +303,21 @@ void csf_wddm_fini(struct csf_wddm *w);
  * backend stays at one lane. */
 int csf_wddm_set_lanes(struct csf_wddm *w, u32 n);
 
-/* The VM the allocations go into, for its user range. */
+/* An address space per process, for good: after csf_wddm_init, before any
+ * device, and not with preempt. Sets isolate. 0 or a negative errno. */
+int csf_wddm_set_process_as(struct csf_wddm *w);
+/* With process_as (without it these do nothing and return 0): the WDDM
+ * device owner is a device of the process key, until csf_wddm_owner_gone.
+ * Then which allocations (by csf_wddm_map's va, mapped now or not) its
+ * process may reach: opens and closes count per process. forget: the
+ * allocation is gone, whatever is still open. */
+int csf_wddm_join(struct csf_wddm *w, const void *owner, const void *key);
+int csf_wddm_open(struct csf_wddm *w, const void *owner, u64 va);
+void csf_wddm_close(struct csf_wddm *w, const void *owner, u64 va);
+void csf_wddm_forget(struct csf_wddm *w, u64 va);
+
+/* The VM the allocations go into, for its user range (with process_as the
+ * shared VM, which holds none). */
 struct csf_vm *csf_wddm_vm(struct csf_wddm *w);
 
 /* An allocation's pages at va (in the user range). A mapping already at va

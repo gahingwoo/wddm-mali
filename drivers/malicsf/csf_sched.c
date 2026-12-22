@@ -774,7 +774,9 @@ void csf_group_kill(struct csf_dev *d, struct csf_group *g, u32 state, s32 error
     if (g->suspended) {
         /* Off its slot already: nothing runs, the AS goes back. */
         g->suspended = 0;
-        csf_vm_as_put(d, g->vm);
+        if (!g->no_as)
+            csf_vm_as_put(d, g->vm);
+        g->no_as = 0;
     }
     d->progress++;
     d->os->wake(CTX(d));
@@ -1035,6 +1037,22 @@ int csf_group_suspend(struct csf_dev *d, struct csf_group *g)
     return 0;
 }
 
+int csf_group_evict(struct csf_dev *d, struct csf_group *g)
+{
+    int r;
+
+    if (csf_group_busy(g))
+        return -MK_EBUSY;
+    r = csf_group_suspend(d, g);
+    if (r)
+        return r;
+    if (g->suspended && !g->no_as) {
+        g->no_as = 1;
+        csf_vm_as_put(d, g->vm);
+    }
+    return 0;
+}
+
 /* group_bind_locked() on a free slot, csg_slot_prog_locked() and
  * CSG_STATE_RESUME; then the jobs that came while it was off go in. */
 int csf_group_resume(struct csf_dev *d, struct csf_group *g)
@@ -1048,6 +1066,17 @@ int csf_group_resume(struct csf_dev *d, struct csf_group *g)
         ;
     if (slot == d->csg_count)
         return -MK_EBUSY;
+    if (g->no_as) {
+        int r = csf_vm_as_get(d, g->vm);
+
+        if (r == -MK_EBUSY)
+            return r;
+        if (r) {
+            csf_group_kill(d, g, CSF_GROUP_STATE_FATAL_FAULT, -MK_EIO);
+            return -MK_EIO;
+        }
+        g->no_as = 0;
+    }
     d->slots[slot].g = g;
     g->slot = (int)slot;
     g->suspended = 0;
@@ -1686,7 +1715,8 @@ void csf_service(struct csf_dev *d)
     if (!d->up)
         return;
     (void)d->os->p.wait_job_irq(CTX(d), 0, 0);  /* what the ISR saw; the interfaces say more */
-    bits = d->os->take_mmu_irq(CTX(d), &status, &addr) & MMU_IRQ_FAULTS;
+    bits = (d->os->take_mmu_irq(CTX(d), &status, &addr) | d->mmu_bits) & MMU_IRQ_FAULTS;
+    d->mmu_bits = 0;
     for (i = 1; bits && i < 8; i++)
         if ((bits & MMU_AS_FAULT(i)) && d->as_owner[i]) {
             d->mmu_faults++;

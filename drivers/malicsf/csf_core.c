@@ -469,6 +469,15 @@ int csf_vm_as_get(struct csf_dev *d, struct csf_vm *vm)
             break;
     if (as == 8)
         return -MK_EBUSY;
+    /* A fault the VM before this one raised here and nobody has looked at
+     * is not this one's: the others' are kept for csf_service. */
+    {
+        u64 addr = 0;
+        u32 st = 0;
+
+        d->mmu_bits |= d->os->take_mmu_irq(CTX(d), &st, &addr);
+        d->mmu_bits &= ~MMU_AS_FAULT(as);
+    }
     if (as_enable(d, as, vm)) {
         (void)as_disable(d, as);
         return -MK_EIO;
@@ -522,7 +531,7 @@ s32 csf_vm_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         return -MK_EINVAL;
     for (i = 0; i < CSF_FILE_VMS && f->vms[i]; i++)
         ;
-    if (i == CSF_FILE_VMS)
+    if (i >= (u32)(f->kernel ? CSF_FILE_VMS : CSF_FILE_VMS_USER))
         return -MK_ENOSPC;
     user = a->user_va_range ? a->user_va_range : (full > (1ull << 32) ? full / 2 : full - (256ull << 20));
     if (user > full - (256ull << 20)) {

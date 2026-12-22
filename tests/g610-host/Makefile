@@ -33,6 +33,11 @@ run: all
 	./g610-host $(FW)
 	./malicsf-host $(FW)
 	./csf-wddm-host $(FW)
+	@# The address space per process: its tests must fail without the setting.
+	@for t in 0 1 2 3; do \
+	    ./csf-wddm-host $(FW) shared $$t >/dev/null 2>&1; \
+	    test $$? = 1 || { echo "process test $$t passes on the shared layout"; exit 1; }; done
+	@echo "the four process tests fail on the shared layout, as they should"
 	./csf-sched-host $(FW)
 
 clean:

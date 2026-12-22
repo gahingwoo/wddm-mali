@@ -889,9 +889,17 @@ void MwCsfProbe(MW_CSF *c, ULONG64 Va, ULONG Value, MW_CSF_PROBE_OUT *Out)
     LARGE_INTEGER ms;
 
     RtlZeroMemory(Out, sizeof(*Out));
-    OsLock(c);
-    Out->Result = csf_wddm_probe(&c->W, Va, Value, &p);
-    OsUnlock(c);
+    /* G610ProcessAs: the group may have to come from another process first,
+     * once its work is done (-MK_EBUSY). */
+    for (ULONG i = 0;; i++) {
+        OsLock(c);
+        Out->Result = csf_wddm_probe(&c->W, Va, Value, &p);
+        OsUnlock(c);
+        if (!c->W.process_as || Out->Result != -MK_EBUSY || i == 500)
+            break;
+        ms.QuadPart = -10LL * 1000;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &ms);
+    }
     Out->Pte = p.pte;
     Out->RecPa = p.rec_pa;
     Log(c, L"CsfProbeResult", (ULONG)Out->Result);
@@ -1182,7 +1190,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     OBJECT_ATTRIBUTES oa;
     HANDLE h;
     NTSTATUS st;
-    int r;
+    int r, pr = 0;
 
     st = ReadFile(L"\\SystemRoot\\System32\\drivers\\mali_csffw.bin", &c->Fw, &c->FwSize);
     Log(c, L"CsfFirmwareOpen", (ULONG)st);
@@ -1209,11 +1217,18 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     /* G610Vulkan. Not with G610Csg 2: its preemption hands back what is
      * not done, and a Vulkan group's work cannot be taken up again. */
     c->W.client_max = c->Hooks.ClientGroups && !c->W.preempt ? CSF_WDDM_CLIENTS : 0;
+    /* G610ProcessAs: refused with G610Csg 2. Before the first device. */
+    if (!r && c->Hooks.ProcessAs)
+        pr = csf_wddm_set_process_as(&c->W);
     OsUnlock(c);
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);
     Log(c, L"CsfIsolate", c->W.isolate);
     Log(c, L"G610Csg", c->Hooks.Csg);
     Log(c, L"G610Vulkan", c->W.client_max != 0 ? 1 : 0);        /* in effect */
+    if (c->Hooks.ProcessAs) {
+        Log(c, L"G610ProcessAs", c->W.process_as);      /* in effect */
+        Log(c, L"CsfProcessAsResult", (ULONG)pr);
+    }
     if (c->Hooks.Csg >= 1)
         Log(c, L"CsfLanesResult", (ULONG)c->LanesResult);
     if (c->Hooks.Csg == 3) {
@@ -1427,6 +1442,60 @@ void MwCsfUnmap(MW_CSF *c, ULONG64 Va)
     csf_wddm_unmap(&c->W, Va);
     if (c->Hooks.FlushMode & 4)
         (void)csf_gpu_flush(&c->Dev);
+    OsUnlock(c);
+}
+
+static NTSTATUS SpaceStatus(int r)
+{
+    if (r == 0)
+        return STATUS_SUCCESS;
+    return r == -MK_ENOMEM ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+}
+
+BOOLEAN MwCsfProcessAs(const MW_CSF *c)
+{
+    return (BOOLEAN)(c != NULL && c->W.process_as);
+}
+
+NTSTATUS MwCsfJoin(MW_CSF *c, const void *Owner, ULONG Pid)
+{
+    int r;
+
+    if (c == NULL || !c->W.process_as)
+        return STATUS_SUCCESS;
+    OsLock(c);
+    r = csf_wddm_join(&c->W, Owner, (const void *)(ULONG_PTR)Pid);
+    OsUnlock(c);
+    return SpaceStatus(r);
+}
+
+NTSTATUS MwCsfOpen(MW_CSF *c, const void *Owner, ULONG64 Va)
+{
+    int r;
+
+    if (c == NULL || !c->W.process_as)
+        return STATUS_SUCCESS;
+    OsLock(c);
+    r = csf_wddm_open(&c->W, Owner, Va);
+    OsUnlock(c);
+    return SpaceStatus(r);
+}
+
+void MwCsfClose(MW_CSF *c, const void *Owner, ULONG64 Va)
+{
+    if (c == NULL || !c->W.process_as)
+        return;
+    OsLock(c);
+    csf_wddm_close(&c->W, Owner, Va);
+    OsUnlock(c);
+}
+
+void MwCsfForget(MW_CSF *c, ULONG64 Va)
+{
+    if (c == NULL || !c->W.process_as)
+        return;
+    OsLock(c);
+    csf_wddm_forget(&c->W, Va);
     OsUnlock(c);
 }
 
@@ -1653,6 +1722,13 @@ static void PublishNow(MW_CSF *c)
         Log(c, L"CsfClientJobs", w->client_jobs);
         Log(c, L"CsfClientDropped", w->client_dropped);
         Log(c, L"CsfClientsLost", w->clients_lost);
+    }
+    if (w->process_as) {
+        Log(c, L"CsfSpaces", w->nspaces);
+        Log(c, L"CsfSpaceSwitches", w->space_switches);
+        Log(c, L"CsfSpaceEvicts", w->space_evicts);
+        Log(c, L"CsfSpaceNoOwner", w->space_no_owner);
+        Log(c, L"CsfSpaceRefused", w->space_refused);
     }
     Log(c, L"CsfOomGrown", d->oom_grown);
     Log(c, L"CsfOomRefused", d->oom_refused);
