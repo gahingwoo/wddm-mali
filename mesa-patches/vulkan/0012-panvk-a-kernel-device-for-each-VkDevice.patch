@@ -1,0 +1,104 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panvk: a kernel device for each VkDevice on Windows
+
+All VkDevices of a process shared the kernel device its first VkInstance
+opened. dxgkrnl takes no more work from a device it has reset, nor from any
+after the display adapter restarted or its driver was updated, so the
+VkDevice an application makes after VK_ERROR_DEVICE_LOST was as dead as the
+one before it, until the process was started again. Open one for each
+VkDevice, and close it with the VkDevice. The clock is asked for on it too.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index c81d537..82f5f1a 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -64,6 +64,10 @@ struct panvk_device {
+       struct pan_kmod_vm *vm;
+       struct pan_kmod_dev *dev;
+       struct pan_kmod_allocator allocator;
++#ifdef _WIN32
++      /* The kernel device kmod.dev is on (malikm_open_device). */
++      void *win32_token;
++#endif
+    } kmod;
+ 
+    struct panvk_priv_bo *tiler_heap;
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 09f0e8e..5fba055 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -11,6 +11,8 @@
+  */
+ 
+ #ifdef _WIN32
++#include <io.h>
++#include <xf86drm.h>
+ struct util_sync_provider *panvk_win32_sync_provider(int drm_fd);
+ #endif
+ #include "drm-uapi/panthor_drm.h"
+@@ -289,10 +291,11 @@ panvk_device_check_status(struct vk_device *vk_dev)
+ static VkResult
+ panvk_device_get_timestamp(struct vk_device *vk_dev, uint64_t *timestamp)
+ {
+-   struct panvk_physical_device *pdev =
+-      to_panvk_physical_device(vk_dev->physical);
++   /* The device's own: on Windows the physical device's stops answering when
++    * the display adapter restarts. */
++   struct panvk_device *dev = to_panvk_device(vk_dev);
+ 
+-   *timestamp = pan_kmod_query_timestamp(pdev->kmod.dev);
++   *timestamp = pan_kmod_query_timestamp(dev->kmod.dev);
+ 
+    return VK_SUCCESS;
+ }
+@@ -396,11 +399,26 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       .free = panvk_kmod_free,
+       .priv = &device->vk.alloc,
+    };
++#ifdef _WIN32
++   /* A kernel device for each VkDevice. A lost one stays lost: the VkDevice
++    * the application makes after VK_ERROR_DEVICE_LOST has to be on another. */
++   const int kmod_fd = malikm_open_device(&device->kmod.win32_token);
++   if (kmod_fd < 0) {
++      result = panvk_errorf(instance, VK_ERROR_DEVICE_LOST,
++                            "the kernel driver gives no device");
++      goto err_finish_dev;
++   }
++#else
++   const int kmod_fd = os_dupfd_cloexec(physical_device->kmod.dev->fd);
++#endif
+    device->kmod.dev = pan_kmod_dev_create(
+-      os_dupfd_cloexec(physical_device->kmod.dev->fd),
+-      physical_device->kmod.dev->flags, &device->kmod.allocator);
++      kmod_fd, physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
++#ifdef _WIN32
++      close(kmod_fd);
++      malikm_close_device(device->kmod.win32_token);
++#endif
+       result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                             "cannot create device");
+       goto err_finish_dev;
+@@ -654,6 +672,9 @@ err_destroy_kdev:
+       pandecode_destroy_context(device->debug.decode_ctx);
+ 
+    pan_kmod_dev_destroy(device->kmod.dev);
++#ifdef _WIN32
++   malikm_close_device(device->kmod.win32_token);
++#endif
+ 
+ err_finish_dev:
+    vk_device_finish(&device->vk);
+@@ -705,6 +726,9 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+       pandecode_destroy_context(device->debug.decode_ctx);
+ 
+    pan_kmod_dev_destroy(device->kmod.dev);
++#ifdef _WIN32
++   malikm_close_device(device->kmod.win32_token);
++#endif
+    vk_device_finish(&device->vk);
+    vk_free(&device->vk.alloc, device);
+ }

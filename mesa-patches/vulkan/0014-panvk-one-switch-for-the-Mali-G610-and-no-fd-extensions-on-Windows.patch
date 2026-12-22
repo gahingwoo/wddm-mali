@@ -1,0 +1,135 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panvk: one switch for the Mali-G610, and no fd extensions on Windows
+
+The G610 needed both maliwddm's G610Vulkan and an environment variable that
+Mesa asks for on v10 nowhere else. G610Vulkan alone decides now; it is still
+0 by default.
+
+External memory, semaphores and fences by file descriptor, dma-bufs and DRM
+nodes were announced on Windows, where none of them works. The warning that
+the driver is not conformant is printed there for v10 too.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 64c2a8b..e04230d 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -452,15 +452,12 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    case 12:
+    case 13:
+ #ifdef _WIN32
+-      /* Conformant on Linux's panthor, new on maliwddm: opt-in, as v7. */
+-      if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+-         result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+-                               "WARNING: panvk is not well-tested on Windows, "
+-                               "pass PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
+-                               "if you know what you're doing.");
+-         goto fail;
+-      }
+-      /* Vertex/tiler, fragment and compute streams wait for each other: they
++      /* One switch, and it is the kernel driver's: with G610Vulkan 0 it makes
++       * no such group and there is no Vulkan device. PAN_I_WANT_A_BROKEN_
++       * VULKAN_DRIVER, which Mesa asks for on v7 on every system, says
++       * nothing more here.
++       *
++       * Vertex/tiler, fragment and compute streams wait for each other: they
+        * need a group with a queue each. */
+       {
+          uint64_t queues = 0;
+@@ -513,7 +510,9 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       device->csf.tiler.max_chunks = 64;
+    }
+ 
++#ifndef _WIN32   /* conformant on Linux only */
+    if (arch != 10)
++#endif
+       vk_warn_non_conformant_implementation("panvk");
+ 
+    struct vk_device_extension_table supported_extensions;
+@@ -1410,6 +1409,14 @@ unsupported:
+    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ }
+ 
++#ifdef _WIN32   /* no file descriptors to share memory by */
++#define PANVK_FD_MEMORY_HANDLE_TYPES 0
++#else
++#define PANVK_FD_MEMORY_HANDLE_TYPES                                           \
++   (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |                             \
++    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
++#endif
++
+ static VkResult
+ panvk_get_external_image_format_properties(
+    const struct panvk_physical_device *physical_device,
+@@ -1418,8 +1425,7 @@ panvk_get_external_image_format_properties(
+    VkExternalMemoryProperties *external_properties)
+ {
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      PANVK_FD_MEMORY_HANDLE_TYPES;
+ 
+    if (!(handleType & supported_handle_types)) {
+       return panvk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+@@ -1710,8 +1716,7 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+    }
+ 
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      PANVK_FD_MEMORY_HANDLE_TYPES;
+ 
+    /* From the Vulkan 1.3.298 spec:
+     *
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index d665c47..c973ec1 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -42,6 +42,13 @@ panvk_per_arch(get_physical_device_extensions)(
+    bool has_vk1_1 = PAN_ARCH >= 10;
+    bool has_vk1_2 = PAN_ARCH >= 10;
+    bool has_gralloc = vk_android_get_ugralloc() != NULL;
++#ifdef _WIN32
++   /* No file descriptor of ours names memory, a semaphore or a fence outside
++    * this library, and there are no DRM device nodes. */
++   const bool has_fds = false;
++#else
++   const bool has_fds = true;
++#endif
+ 
+    *ext = (struct vk_device_extension_table){
+       .KHR_8bit_storage = true,
+@@ -64,11 +71,11 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      .KHR_external_fence_fd = has_fds,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = has_fds,
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = has_fds,
+       .KHR_format_feature_flags2 = true,
+       .KHR_get_memory_requirements2 = true,
+       .KHR_global_priority = true,
+@@ -166,7 +173,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_acquire_unmodified = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = has_fds,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -189,7 +196,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_non_seamless_cube_map = true,
+       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
+       .EXT_multisampled_render_to_single_sampled = true,
+-      .EXT_physical_device_drm = true,
++      .EXT_physical_device_drm = has_fds,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+       .EXT_pipeline_robustness = true,

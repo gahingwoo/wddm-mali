@@ -102,6 +102,7 @@ DuplicateHandle(HANDLE sp, HANDLE h, HANDLE dp, HANDLE *out, DWORD a, BOOL i, DW
 }
 
 static void k_run(void);
+static int waited_locked;               /* a wait for the GPU kept every other thread out */
 
 DWORD
 WaitForSingleObject(HANDLE h, DWORD ms)
@@ -111,8 +112,12 @@ WaitForSingleObject(HANDLE h, DWORD ms)
       k_run();
    if (e->set)
       return WAIT_OBJECT_0;
+   if (ms)
+      waited_locked |= wddm_lock.held;
    now_ms += ms;
-   return WAIT_TIMEOUT;
+   if (ms)
+      k_run();
+   return e->set ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
 }
 
 /* ---- the kernel ---- */
@@ -167,9 +172,13 @@ k_call(const char *name, int close)
 }
 
 /* What was submitted runs, unless the adapter is gone. */
+static int k_state = 1;                 /* D3DKMTGetDeviceState: 1 active, 2 reset */
+static ULONGLONG k_busy_until;          /* the GPU is on something long */
 static void
 k_run(void)
 {
+   if (now_ms < k_busy_until || k_state != 1)
+      return;
    for (unsigned i = 0; i < k.nq; i++) {
       if (!k.dead)
          k.q[i]->set = 1;
@@ -508,7 +517,73 @@ kmt_context(void *p)
    return 0;
 }
 static NTSTATUS kmt_alloc(void *p) { D3DKMT_CREATEALLOCATION *a = p; return k_alloc(a->pAllocationInfo, a->NumAllocations); }
-static NTSTATUS kmt_unalloc(void *p) { D3DKMT_DESTROYALLOCATION *a = p; return k_free(a->phAllocationList, a->AllocationCount); }
+static unsigned kmt_opened;            /* resources open */
+static NTSTATUS
+kmt_unalloc(void *p)
+{
+   D3DKMT_DESTROYALLOCATION *a = p;
+   if (a->hResource) {
+      CHECK(a->hResource == 0x70000 && kmt_opened && !a->AllocationCount);
+      kmt_opened--;
+      return k_call("Destroy", 1);
+   }
+   return k_free(a->phAllocationList, a->AllocationCount);
+}
+
+/* The Direct3D texture behind the global handle 0x7777: 64 by 48. */
+static uint32_t kmt_tex;
+static uint32_t tex_desc[16] = {0x494c414d, 0x31524853, 64, 2, 1, 64, 48, 1, 1, 0, 0, 0, 0, 0, 87, 1};
+static NTSTATUS
+kmt_query_res(void *p)
+{
+   D3DKMT_QUERYRESOURCEINFO *q = p;
+   int32_t st = k_call("QueryResourceInfo", 0);
+   if (st < 0)
+      return st;
+   if (q->hGlobalShare != 0x7777)
+      return (NTSTATUS)0xC000000D;
+   q->PrivateRuntimeDataSize = 20;
+   q->ResourcePrivateDriverDataSize = sizeof(tex_desc);
+   q->TotalPrivateDriverDataSize = 40 + sizeof(tex_desc);
+   q->NumAllocations = 1;
+   return 0;
+}
+static NTSTATUS
+kmt_open_res(void *p)
+{
+   D3DKMT_OPENRESOURCE *o = p;
+   int32_t st = k_call("OpenResource", 0);
+   if (st < 0)
+      return st;
+   CHECK(o->hGlobalShare == 0x7777 && o->NumAllocations == 1 && o->PrivateRuntimeDataSize == 20 &&
+         o->ResourcePrivateDriverDataSize == sizeof(tex_desc) &&
+         o->TotalPrivateDriverDataBufferSize == 40 + sizeof(tex_desc));
+   memset(o->pPrivateRuntimeData, 0xee, 20);
+   memcpy(o->pResourcePrivateDriverData, tex_desc, sizeof(tex_desc));
+   memset(o->pTotalPrivateDriverDataBuffer, 0xee, 40 + sizeof(tex_desc));
+   o->pOpenAllocationInfo[0].hAllocation = kmt_tex;
+   o->hResource = 0x70000;
+   kmt_opened++;
+   return 0;
+}
+static NTSTATUS
+kmt_video(void *p)
+{
+   D3DKMT_QUERYVIDEOMEMORYINFO *q = p;
+   int32_t st = k_call("QueryVideoMemoryInfo", 0);
+   if (st < 0)
+      return st;
+   CHECK(q->hAdapter == 0x40000 + k.ours);
+   q->Budget = q->MemorySegmentGroup == D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL ? 0 : 900 << 20;
+   q->CurrentUsage = q->MemorySegmentGroup == D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL ? 0 : 100 << 20;
+   return 0;
+}
+static NTSTATUS
+kmt_state(void *p)
+{
+   ((D3DKMT_GETDEVICESTATE *)p)->ExecutionState = k_state;
+   return 0;
+}
 static NTSTATUS kmt_lock(void *p) { D3DKMT_LOCK *l = p; return k_lock(l->hAllocation, &l->pData); }
 static NTSTATUS kmt_unlock(void *p) { (void)p; return k_call("Unlock", 1); }
 static NTSTATUS
@@ -558,7 +633,8 @@ GetProcAddress(HMODULE m, const char *name)
       {"CreateAllocation", kmt_alloc}, {"DestroyAllocation", kmt_unalloc}, {"Lock", kmt_lock},
       {"Unlock", kmt_unlock}, {"Render", kmt_render}, {"WaitForIdle", kmt_idle},
       {"SignalSynchronizationObject2", kmt_signal}, {"CreatePagingQueue", kmt_paging},
-      {"MakeResident", kmt_resident},
+      {"MakeResident", kmt_resident}, {"QueryResourceInfo", kmt_query_res}, {"OpenResource", kmt_open_res},
+      {"QueryVideoMemoryInfo", kmt_video}, {"GetDeviceState", kmt_state},
    };
    if (m != (HMODULE)1 || strncmp(name, "NtGdiDdDDI", 10) || kmt_missing)
       return NULL;
@@ -724,15 +800,11 @@ context_down(struct dev *d)
 
 /* The screen: 0, or -1 for "no device" (Panfrost then has no screen). */
 static int
-screen_up(struct dev *d)
+screen_on(struct dev *d)
 {
    drmVersionPtr v;
    int g610;
 
-   d->fd = malikm_open();
-   CHECK(!wddm_lock.held);
-   if (d->fd < 0)
-      return -1;
    v = drmGetVersion(d->fd);
    if (!v)
       return -1;
@@ -751,6 +823,14 @@ screen_up(struct dev *d)
       CHECK(p.value == 0x7402);
    }
    return drmSyncobjCreate(d->fd, 0, &d->sync);
+}
+
+static int
+screen_up(struct dev *d)
+{
+   d->fd = malikm_open();
+   CHECK(!wddm_lock.held);
+   return d->fd < 0 ? -1 : screen_on(d);
 }
 
 /* What a program draws with the device it has. Each failure is Mesa's to
@@ -973,7 +1053,169 @@ s_vk(void)
    screen_down(&d);
 }
 
+/* A VkDevice: a kernel device of its own (malikm_open_device). -1: none. */
+static int
+vk_device(void)
+{
+   struct dev d = {.fd = -1};
+   void *token = NULL;
+   int ret = -1;
+
+   d.fd = malikm_open_device(&token);
+   CHECK(!wddm_lock.held && !wddm_held);
+   CHECK((d.fd >= 0) == (token != NULL));
+   if (d.fd < 0)
+      return -1;
+   if (screen_on(&d) == 0) {
+      CHECK(wactive == token);
+      frames(&d, NULL);
+      ret = 0;
+   }
+   screen_down(&d);
+   malikm_close_device(token);
+   CHECK(!wddm_lock.held && !wddm_held);
+   return ret;
+}
+
+/* Vulkan: whatever call the VkDevice is lost at, the program destroys it and
+ * makes another on the same VkInstance, and that one works. It did not: all
+ * of a process were on one kernel device. */
+static void
+s_vkdev(void)
+{
+   ULONGLONG t0 = now_ms;
+   unsigned base;
+   int fd, r = -1;
+
+   malikm_syncobj_state(1);
+   fd = malikm_open();
+   if (fd >= 0) {
+      base = kmt_devices;
+      CHECK(base == 1);
+      r = vk_device();
+      CHECK(kmt_devices == base);
+   }
+   CHECK(r == 0 || k.hit);
+   CHECK(now_ms - t0 < 5000 + 2 * WRESTART_MS);
+   made.n = k.n;                        /* from here on all is to work */
+   k_restart();
+   k.hit = 0;
+   if (fd < 0)
+      fd = malikm_open();
+   CHECK(fd >= 0);
+   for (int i = 0; i < 3; i++)
+      CHECK(vk_device() == 0);
+   CHECK(kmt_devices == 1);
+   CHECK(!wdevs[0].lost);
+   CHECK(!waited_locked);
+}
+
 /* Not failure by number: what happened on the board, step by step. */
+
+/* A vkWaitForFences with a timeout, and a device dxgkrnl has reset. */
+static void
+t_vk_wait(void)
+{
+   struct dev d = {.fd = -1}, p = {.fd = -1};
+   void *token = NULL;
+   ULONGLONG t0;
+
+   malikm_syncobj_state(1);
+   p.fd = malikm_open();
+   d.fd = malikm_open_device(&token);
+   CHECK(p.fd >= 0 && d.fd >= 0 && screen_on(&d) == 0 && context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   t0 = now_ms;
+   k_busy_until = now_ms + 1700;
+   CHECK(draw(&d) == 0);
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, os_time_get_nano() + 20000000, 0, NULL) == -ETIME || errno == ETIME);
+   CHECK(now_ms - t0 >= 20 && now_ms - t0 < 60);
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, INT64_MAX, 0, NULL) == 0);
+   CHECK(now_ms >= k_busy_until && now_ms < k_busy_until + 600);
+   CHECK(!waited_locked);
+   /* A TDR: what was queued never signals, and the wait ends all the same. */
+   CHECK(draw(&d) == 0);
+   k_state = 2;
+   t0 = now_ms;
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, INT64_MAX, 0, NULL) == 0);
+   CHECK(now_ms - t0 <= 1000);
+   k_state = 1;
+   screen_down(&d);
+   malikm_close_device(token);
+   CHECK(kmt_devices == 1);
+}
+
+/* The VkInstance's own device is lost too, and made again. */
+static void
+t_vk_instance(void)
+{
+   struct dev p = {.fd = -1};
+   MW_ESCAPE_GPU_INFO_DATA g = {.Code = MW_ESCAPE_GPU_INFO};
+   uint64_t budget, used;
+
+   malikm_syncobj_state(1);
+   CHECK(screen_up(&p) == 0);
+   CHECK(malikm_memory_info(&budget, &used) == 1 && budget == 900 << 20 && used == 100 << 20);
+   k.mode = LOST;
+   k.dead = 1;
+   CHECK(malikm_memory_info(&budget, &used) == 0);
+   wlock("test");
+   (void)w_escape(&g, sizeof(g));
+   CHECK(w_probe_lost("the test"));
+   wunlock();
+   CHECK(vk_device() != 0);             /* the adapter is still away */
+   k_restart();
+   CHECK(vk_device() == 0);
+   CHECK(!wdevs[0].lost && wlost_count == 0 && kmt_devices == 1);
+   CHECK(malikm_memory_info(&budget, &used) == 1);
+}
+
+/* A Direct3D texture as a Vulkan device's buffer (malikm_shared_open). */
+static void
+s_vk_shared(void)
+{
+   struct dev d = {.fd = -1}, p = {.fd = -1};
+   MW_ALLOCATION_INFO pi = {.Size = 65536};
+   D3DDDI_ALLOCATIONINFO ai = {.pPrivateDriverData = &pi, .PrivateDriverDataSize = sizeof(pi)};
+   void *token = NULL;
+   unsigned pitch, at = k.fail_at;
+   uint64_t size;
+   int r;
+
+   malikm_syncobj_state(1);
+   k.fail_at = 0;
+   CHECK(k_alloc(&ai, 1) == 0);
+   kmt_tex = ai.hAllocation;
+   p.fd = malikm_open();
+   d.fd = malikm_open_device(&token);
+   CHECK(p.fd >= 0 && d.fd >= 0 && screen_on(&d) == 0);
+   k.n = 0;
+   k.fail_at = at;
+   if (k.mode == NONE) {
+      CHECK(malikm_shared_open(d.fd, (void *)0x7778, 64, 48, &pitch, &size) != 0);
+      CHECK(malikm_shared_open(d.fd, (void *)0x7777, 64, 49, &pitch, &size) != 0);
+      CHECK(kmt_opened == 0);
+      CHECK(malikm_shared_open(d.fd, (void *)0x7777, 64, 48, &pitch, &size) == 0);
+      CHECK(kmt_opened == 1 && malikm_shared_taken(d.fd) == 0 && kmt_opened == 0);
+   }
+   r = malikm_shared_open(d.fd, (void *)0x7777, 64, 48, &pitch, &size);
+   CHECK(pitch == 256 && size == 256 * 48);
+   if (r == 0) {
+      int b = buf_new(&d, &d.b[0], size);
+      if (malikm_shared_taken(d.fd)) {
+         CHECK(kmt_opened == 1);
+         if (b == 0)
+            CHECK(d.b[0].va == k.a[kmt_tex].va);
+      }
+      buf_free(&d, &d.b[0]);
+   }
+   CHECK(r == 0 || k.hit);
+   CHECK(k.a[kmt_tex].used);            /* the Direct3D device's, still */
+   CHECK(kmt_opened == 0 || k.hit);
+   screen_down(&d);
+   malikm_close_device(token);
+   CHECK(!wddm_lock.held && !wddm_held);
+}
 
 /* dwm.exe jumped to address 0. A device of the process is on maliwddm; the
  * adapter stops; the next device does not bind, and its screen is made all
@@ -1164,6 +1406,7 @@ main(int argc, char **argv)
 {
    static const struct { const char *name; void (*f)(void); int each; } s[] = {
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"vk", s_vk, 1},
+      {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},
    };

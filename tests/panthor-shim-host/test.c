@@ -96,10 +96,21 @@ static int w_device_state(void) { return -1; }
 
 static int s_done(int w, uint64_t seq) { return kmd_done() >= seq; }
 
+/* What another thread does while the lock is free (once). */
+static void (*meanwhile)(void);
+static void other_thread(void)
+{
+   void (*f)(void) = meanwhile;
+   meanwhile = NULL;
+   if (f)
+      f();
+}
+
 static void s_pause(int w)
 {
    test_ticks++;
    kmd_run();
+   other_thread();
 }
 
 /* D3DKMTWaitForIdle: a render that never ends would be dxgkrnl's TDR. */
@@ -109,6 +120,23 @@ static int s_idle(int w, unsigned dev)
    for (int i = 0; i < 20000 && kmd_done() < wseq; i++)
       kmd_run();
    if (kmd_done() < wseq) {
+      hung = 1;
+      return -MK_EIO;
+   }
+   return 0;
+}
+
+/* The submission's own event, and no longer than asked. */
+static int s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite)
+{
+   other_thread();
+   for (int i = 0; i < 20000 && kmd_done() < seq; i++) {
+      if (!infinite && test_ticks >= end)
+         return -MK_ETIME;
+      test_ticks++;
+      kmd_run();
+   }
+   if (kmd_done() < seq) {
       hung = 1;
       return -MK_EIO;
    }
@@ -433,6 +461,33 @@ static void test_syncobj(void)
    CHECK_EQ(so_wait_point(t, 5, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT), ETIME);
 }
 
+/* Another thread's vkCreateSemaphore moves the table while one waits. */
+static uint32_t late;
+static void grow(void)
+{
+   for (int i = 0; i < 300; i++)
+      (void)so_new(0);
+}
+static void grow_and_signal(void)
+{
+   struct drm_syncobj_array s = {.handles = (uintptr_t)&late, .count_handles = 1};
+   grow();
+   CHECK_EQ(pt_ioctl(FD, DRM_IOCTL_SYNCOBJ_SIGNAL, &s), 0);
+}
+
+static void test_moved(void)
+{
+   uint32_t dst = so_new(0);
+   struct drm_syncobj_transfer t = {.dst_handle = dst, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT};
+
+   puts("== a wait for something not submitted yet, and three hundred new syncobjs meanwhile");
+   late = so_new(0);
+   t.src_handle = late;
+   meanwhile = grow_and_signal;
+   CHECK_EQ(pt_ioctl(FD, DRM_IOCTL_SYNCOBJ_TRANSFER, &t), 0);
+   CHECK_EQ(so_wait(dst, 0, 0), 0);
+}
+
 static void test_panvk(void)
 {
    struct drm_panthor_queue_submit q[64];
@@ -513,6 +568,19 @@ static void test_panvk(void)
       kmd_run();
    CHECK_EQ(d[3], 0);
    CHECK_EQ(so_wait_point(tl, 2, 0, 0), ETIME);
+   /* vkWaitForFences for 5 ms comes back, and says so. */
+   {
+      ULONGLONG t0 = test_ticks;
+      uint32_t two[2] = {bin, fence}, first = 9;
+      struct drm_syncobj_wait any = {.handles = (uintptr_t)two, .timeout_nsec = 5000000, .count_handles = 2};
+      meanwhile = grow;
+      CHECK_EQ(so_wait(fence, 5000000, 0), ETIME);
+      CHECK_EQ(so_wait_point(tl, 2, 5000000, 0), ETIME);
+      any.first_signaled = first;
+      CHECK(pt_ioctl(FD, DRM_IOCTL_SYNCOBJ_WAIT, &any) && errno == ETIME);
+      CHECK(test_ticks - t0 >= 15 && test_ticks - t0 < 30);
+      CHECK_EQ(hung, 0);
+   }
    /* The GPU lets the first go: a gallium context's stream in the shared
     * group, dxgkrnl permitting (kmd_depth). */
    kmd_depth = 8;
@@ -715,6 +783,7 @@ int main(int argc, char **argv)
    test_refused(argv[1]);
    CHECK_EQ(kmd_start(argv[1], 1), 0);
    test_syncobj();
+   test_moved();
    test_panvk();
    test_small();
    test_lost();

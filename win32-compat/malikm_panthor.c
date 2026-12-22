@@ -1364,21 +1364,23 @@ ptw_attach(struct ptw_so *o, uint64_t point, uint64_t seq)
    return 0;
 }
 
-/* Wait until (o, point) is submitted (only if wait_submit) and signalled. */
+/* Wait until point of syncobj h is submitted (only if wait_submit) and
+ * signalled; -MK_ETIME at end. The lock is free while it waits, and the
+ * table may move under a pointer into it (another thread's
+ * vkCreateSemaphore): the callers too look their syncobjs up again. */
 static int
-ptw_wait_one(struct ptw_so *o, uint64_t point, int wait_submit, ULONGLONG end, int infinite)
+ptw_wait_one(uint32_t h, uint64_t point, int wait_submit, ULONGLONG end, int infinite)
 {
    for (;;) {
+      struct ptw_so *o = ptw_so(h);
+      if (!o)
+         return -MK_EINVAL;
       if (ptw_ready(o, point))
          return 0;
       if (ptw_submitted(o, point)) {
-         /* Its device's renders are in order: all of them done is enough. */
-         int r = s_idle(1, o->dev);
+         int r = s_wait_seq(1, o->dev, ptw_seq_of(o, point), end, infinite);
          if (r < 0)
             return r;
-         ptw_refresh(o);
-         if (ptw_ready(o, point))
-            return 0;
          continue;
       }
       if (!wait_submit)
@@ -1423,19 +1425,35 @@ ptw_wait(const uint32_t *hs, const uint64_t *pts, uint32_t n, int64_t timeout, u
       }
       if (timeout == 0)
          return -MK_ETIME;
-      /* Submitted points: wait for their devices; then look again. */
+      /* Submitted points: wait for them (for any of them, the oldest);
+       * then look again. */
       int waited = 0;
-      for (uint32_t i = 0; i < n; i++) {
+      uint32_t oldest = UINT32_MAX;
+      uint64_t oldest_seq = 0;
+      for (uint32_t i = 0; i < n && !avail; i++) {
          struct ptw_so *o = ptw_so(hs[i]);
          uint64_t p = pts ? pts[i] : 0;
-         if (!avail && ptw_submitted(o, p) && !ptw_ready(o, p)) {
-            int r = ptw_wait_one(o, p, 0, end, infinite);
-            if (r < 0)
-               return r;
-            waited = 1;
-            if (!all)
-               break;
+         if (!o)
+            return -MK_EINVAL;
+         if (!ptw_submitted(o, p) || ptw_ready(o, p))
+            continue;
+         if (!all) {
+            if (oldest == UINT32_MAX || ptw_seq_of(o, p) < oldest_seq) {
+               oldest = i;
+               oldest_seq = ptw_seq_of(o, p);
+            }
+            continue;
          }
+         int r = ptw_wait_one(hs[i], p, 0, end, infinite);
+         if (r < 0)
+            return r;
+         waited = 1;
+      }
+      if (oldest != UINT32_MAX) {
+         int r = ptw_wait_one(hs[oldest], pts ? pts[oldest] : 0, 0, end, infinite);
+         if (r < 0)
+            return r;
+         waited = 1;
       }
       if (waited)
          continue;
@@ -1521,7 +1539,7 @@ ptw_wait_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a, in
       p = (s->flags & DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK) ==
           DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ ? s->timeline_value : 0;
       if (o->dev != dev && ptw_submitted(o, p) && !ptw_ready(o, p)) {
-         int r = ptw_wait_one(o, p, 0, 0, 1);
+         int r = ptw_wait_one(s->handle, p, 0, 0, 1);
          if (r < 0)
             return r;
       } else if (same_dev) {
@@ -2225,7 +2243,8 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          } else {
             a->state = gs.state;
             a->fatal_queues = gs.fatal_queues;
-            if (!a->state && ptw_group_lost(a->group_handle - 1))
+            /* A device dxgkrnl has reset takes no more renders. */
+            if (!a->state && (w_device_state() > 1 || ptw_group_lost(a->group_handle - 1)))
                a->state = DRM_PANTHOR_GROUP_STATE_TIMEDOUT;
          }
       }
@@ -2417,19 +2436,22 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          seq = ptw_seq_of(src, a->src_point);
          if (src->dev != (unsigned)(wactive - wdevs)) {
             /* Kept in the other device's count: wait for it instead. */
-            int r = ptw_wait_one(src, a->src_point, 0, 0, 1);
+            int r = ptw_wait_one(a->src_handle, a->src_point, 0, 0, 1);
             if (r < 0)
                return r;
             seq = 0;
          }
       } else if (a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) {
-         int r = ptw_wait_one(src, a->src_point, 1, 0, 1);
+         int r = ptw_wait_one(a->src_handle, a->src_point, 1, 0, 1);
          if (r < 0)
             return r;
          seq = 0;
       } else {
          return -MK_EINVAL;
       }
+      dst = ptw_so(a->dst_handle);      /* it may have moved */
+      if (!dst)
+         return -MK_EINVAL;
       return ptw_attach(dst, a->dst_point, seq);
    }
    case MALIKM_NR_SYNCOBJ_EXPORT_SEQ: {

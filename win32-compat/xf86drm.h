@@ -101,6 +101,17 @@ void malikm_syncobj_state(int on);
 /* Not libdrm: the LUID of the maliwddm adapter the shim opened, 8 bytes.
  * 0 if it has none (MALIKM_FAKE, or malikm). */
 int malikm_adapter_luid(void *luid);
+/* Not libdrm, for Vulkan: an fd on a kernel device of its own, which goes
+ * with malikm_close_device(token) after the fd is closed. */
+int malikm_open_device(void **token);
+void malikm_close_device(void *token);
+/* Not libdrm: VidMm's budget for this process and its use of it, in bytes.
+ * 0 if it does not say. */
+int malikm_memory_info(uint64_t *budget, uint64_t *used);
+/* Not libdrm: a shared Direct3D 11 texture of our UMD for the next buffer
+ * this thread makes on fd (malikm_drm.c). */
+int malikm_shared_open(int fd, void *share, unsigned w, unsigned h, unsigned *pitch, uint64_t *size);
+int malikm_shared_taken(int fd);
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);
