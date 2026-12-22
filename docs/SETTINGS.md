@@ -79,7 +79,8 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 |---|---|---|
 | `ScanOut` | 1 | The VOP2 reads primaries directly. 0: every frame is copied into the firmware framebuffer. |
 | `Rk356xDisplay` | 1 | RK3566 only: the driver drives the VOP2 and HDMI. 0: the desktop is copied into the firmware framebuffer ([RK3566.md](RK3566.md)). |
-| `Rk356xIommu` | 0 | RK3566 only: 1, the VOP2 reads primaries directly on both displays. 0: every frame is copied. Not board-tested. |
+| `Rk356xIommu` | 0 | RK3566 only: 1, the VOP2 reads primaries directly on both displays. 0: every frame is copied. 2: as 1 without the guard below, for tests. Not board-tested. |
+| `Rk356xIommuGuard` | 0 | Written by the driver with `Rk356xIommu` 1. 1: a start has not yet run two minutes without trouble; 2: scan-out failed. Not 0 at a start: frames are copied. Delete it to try again. |
 | `Rk356xVopIrq` | 0 | RK3566 only: 1, vsync from the VOP2's interrupt when the firmware lists it as GPU0's fourth, else the timer. Not board-tested. |
 | `ScaledModes` | 1 | Below `HdmiHpd` 3: smaller source modes, upscaled by the VOP2. 0: the firmware's size only. |
 | `RotateFlips` | 0 | At 180 degrees, the driver also rotates flips of the screen's own size. |

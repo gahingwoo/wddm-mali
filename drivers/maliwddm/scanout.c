@@ -227,6 +227,20 @@ static BOOLEAN R88Window(MW_ADAPTER *A)
     return TRUE;
 }
 
+/* RK3566, before translation goes on at a start: the guard on disk
+ * (rk3568_scan.h). FALSE when it did not get there: then no scan-out. */
+static BOOLEAN R68GuardSet(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    if (!H->R68 || !H->R68Guarded)
+        return TRUE;
+    MwSetSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_TRYING);
+    H->R68Guard = MwSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_CLEAR);
+    MwLog(A, L"R68_Guard", H->R68Guard);
+    return H->R68Guard == MW_R68_GUARD_TRYING;
+}
+
 /* Tables only; no register is touched. PASSIVE_LEVEL, after the
  * framebuffer is known. */
 void MwScanStart(MW_ADAPTER *A)
@@ -436,7 +450,7 @@ void MwScanStart(MW_ADAPTER *A)
      * with it for every start of 2026-12-17. */
     A->ScanSetting = MwSetting(A, L"ScanOut", 1) != 0;
     MwLog(A, L"ScanOutSetting", A->ScanSetting);
-    if (A->ScanSetting) {
+    if (A->ScanSetting && R68GuardSet(A)) {
         MW_ESCAPE_SCANOUT_DATA d = {0};
         d.Mode = 1;
         MwScanSet(A, &d);
@@ -561,7 +575,32 @@ static ULONG PteOf(MW_ADAPTER *A, ULONG Iova)
                      (SIZE_T)(((ULONG64)(dt[d] & 0xFFFFF000u) - (ULONG64)A->ScanTablesPa.QuadPart))))[(Iova >> 12) & 0x3FF];
 }
 
-/* RK3566: a page fault of either instance stops the fetch of both ports.
+/* The current primaries into the framebuffers, by the copy thread: those
+ * hold what was copied last, or nothing. Not from the next flip, which an
+ * idle desktop does not make, nor from the next vsync, which it turns off.
+ * Any IRQL <= DISPATCH_LEVEL. */
+static void R68AskCopy(MW_ADAPTER *A)
+{
+    InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
+    if (MwDualOn(A))
+        InterlockedExchange(&A->Hdmi.S2.ShownSeq, A->Hdmi.S2.FlipSeq - 1);
+    if (A->CopyThread == NULL)
+        return;
+    if (MwDualOn(A) && A->Hdmi.S2.Active)
+        InterlockedExchange(&A->Hdmi.S2.CopyBusy, 1);
+    InterlockedExchange(&A->CopyBusy, 1);
+    KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* The ports whose window is on a primary now. */
+static ULONG R68ScanVps(const MW_ADAPTER *A)
+{
+    return (A->ScanShowing ? A->Win0Cfg & 7u : 0) |
+           (A->Hdmi.Extend && A->Hdmi.S2.Showing ? A->Hdmi.S2.WinCfg & 7u : 0);
+}
+
+/* RK3566: a page fault of either instance stops the fetch of both ports,
+ * and the other troubles of MwR68ScanBad and MwR68Dry are taken the same.
  * The windows back on the framebuffers, and both instances reset, which
  * ends the fault and the translation: the VOP2 reads the framebuffers at
  * their physical addresses from the next frame, and flips are copied until
@@ -571,12 +610,33 @@ static ULONG PteOf(MW_ADAPTER *A, ULONG Iova)
 static void R68FaultOff(MW_ADAPTER *A)
 {
     MW_R68_IO io;
+    ULONG bad, dry;
 
-    if (!A->ScanReady || A->VopVa == NULL)
+    if (!A->ScanReady || A->VopVa == NULL || A->Hdmi.R68MmuBusy)
         return;
+    /* Translation off and a window still on a slot's IO address: a mode
+     * set (Hold, Busy) kept MwScanToFb from moving it. Until it is moved. */
+    if (!A->ScanPaging && (A->ScanShowing || (MwDualOn(A) && A->Hdmi.S2.Showing))) {
+        A->Hdmi.ToFbFrom = 7;
+        MwScanToFb(A);
+        MwScan2ToFb(A);
+    }
     io = MwR68Io(A->VopVa);
-    if (!MwR68MmuFaulted(&io))
+    bad = MwR68MmuFaulted(&io) ? MW_R68_BAD_FAULT : 0;
+    if (A->ScanPaging) {
+        bad |= MwR68ScanBad(&io, Entry((ULONG64)A->ScanTablesPa.QuadPart, 1));
+        dry = MwR68Dry(&io, R68ScanVps(A), &A->Hdmi.R68Dry);
+        /* Rk356xIommu 2: a port running dry is only traced. */
+        if (A->Hdmi.R68Guarded)
+            bad |= dry;
+        else if (dry != 0)
+            InterlockedOr(&A->Hdmi.R68Bad, (LONG)dry);
+    }
+    /* An IOMMU that will not be reset is left alone after a few tries:
+     * each one stalls this processor for up to 20 ms, at every vsync. */
+    if (bad == 0 || A->Hdmi.R68ResetFails >= 5)
         return;
+    InterlockedOr(&A->Hdmi.R68Bad, (LONG)bad);
     for (ULONG i = 0; i < 2; i++) {
         ULONG st = R(A, MwR68Mmu(i) + VMMU_STATUS), addr;
         if (!(st & VMMU_STATUS_FAULT))
@@ -596,7 +656,66 @@ static void R68FaultOff(MW_ADAPTER *A)
     MwScanToFb(A);
     MwScan2ToFb(A);
     A->ScanPaging = !MwR68MmuReset(&io);
+    if (A->ScanPaging)
+        A->Hdmi.R68ResetFails++;
     A->ScanPagingOffs++;
+    /* A few times (MwScanPoll): the first may meet a copy that began
+     * before this, or a mode set. */
+    InterlockedExchange(&A->Hdmi.R68Recopy, 5);
+    R68AskCopy(A);
+}
+
+/* RK3566, from the hot-plug thread at every poll (200 ms): the check of
+ * the vsync tick for when there is none, the copies a fallback still owes,
+ * and the guard: cleared when proven, FAILED on disk when scan-out ended
+ * itself, so that the next start copies from the beginning. Trace, when it
+ * changes: R68_ScanBad (MW_R68_BAD_*), R68_Guard. PASSIVE_LEVEL. */
+void MwScanPoll(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    KIRQL irql;
+    LONG bad;
+
+    if (!H->R68 || !H->R68Iommu || !A->ScanReady || A->Stopping || !MwR68Powered(A))
+        return;
+    KeAcquireSpinLock(&H->R68VsLock, &irql);
+    R68FaultOff(A);
+    KeReleaseSpinLock(&H->R68VsLock, irql);
+    if (H->R68Recopy > 0 && !A->ScanOn) {
+        InterlockedDecrement(&H->R68Recopy);
+        R68AskCopy(A);
+    }
+    bad = H->R68Bad;
+    if (bad != 0 && H->R68Guard != MW_R68_GUARD_FAILED) {
+        H->R68Guard = MW_R68_GUARD_FAILED;
+        MwLog(A, L"R68_ScanBad", (ULONG)bad);
+        if (H->R68Guarded)
+            MwSetSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_FAILED);
+        MwLog(A, L"R68_Guard", H->R68Guard);
+    }
+    if (H->R68Guard == MW_R68_GUARD_TRYING &&
+        MwR68Proven(KeQueryInterruptTime() / 10000, A->ScanOn && A->ScanPaging && A->ScanFlips + H->S2.ScanFlips != 0,
+                    &H->R68GoodSince)) {
+        H->R68Guard = MW_R68_GUARD_CLEAR;
+        MwSetSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_CLEAR);
+        MwLog(A, L"R68_Guard", H->R68Guard);
+    }
+}
+
+/* RK3566: MwScanSet is about to switch translation (On), or has. A check
+ * that is running ends first: half way through it would find an instance
+ * off and take that for a failure. */
+static void R68MmuHold(MW_ADAPTER *A, BOOLEAN On)
+{
+    KIRQL irql;
+
+    if (!A->Hdmi.R68)
+        return;
+    KeAcquireSpinLock(&A->Hdmi.R68VsLock, &irql);
+    InterlockedExchange(&A->Hdmi.R68MmuBusy, On);
+    if (!On)
+        R68FaultOff(A);
+    KeReleaseSpinLock(&A->Hdmi.R68VsLock, irql);
 }
 
 /* RK3588: a page fault of either instance, from the vsync DPC, whether or
@@ -1063,13 +1182,17 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
         D->Mode = D->Mode == 5 ? 1 : 0;
     }
     ExAcquireFastMutex(&A->MmuLock);
+    R68MmuHold(A, TRUE);
     if (D->Mode == 1) {
         if (!A->ScanPaging) {
             ULONG dte = Entry((ULONG64)A->ScanTablesPa.QuadPart, 1);
             if (A->Hdmi.R68) {
                 MW_R68_IO io = MwR68Io(A->VopVa);
+                A->Hdmi.R68Dry = A->Hdmi.R68ResetFails = 0;
                 KeMemoryBarrier();
                 A->ScanPaging = MwR68MmuOn(&io, dte, A->Hdmi.R68IrqOn != 0) != 0;
+                if (!A->ScanPaging)
+                    InterlockedOr(&A->Hdmi.R68Bad, MW_R68_BAD_OFF);
             } else {
                 for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0) {
                     W(A, m + VMMU_DTE_ADDR, dte);
@@ -1116,12 +1239,14 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
             }
         }
     }
+    R68MmuHold(A, FALSE);
     D->Status = (A->ScanOn ? 1u : 0) | (A->ScanPaging ? 2u : 0) | (A->ScanShowing ? 4u : 0);
     D->Mmu0Status = R(A, VOP_MMU0 + VMMU_STATUS);
     D->Mmu1Status = R(A, VOP_MMU1 + VMMU_STATUS);
     /* A fault is reported once, with its address, and then cleared so
-     * translation goes on. */
-    for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0)
+     * translation goes on. (RK3566: R68FaultOff has reset it above;
+     * completing one there leaves the instance stuck.) */
+    for (ULONG m = VOP_MMU0; !A->Hdmi.R68 && m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0)
         if (R(A, m + VMMU_STATUS) & VMMU_STATUS_FAULT) {
             A->ScanFaults++;
             A->ScanFaultAddr = R(A, m + VMMU_PAGE_FAULT_ADDR);

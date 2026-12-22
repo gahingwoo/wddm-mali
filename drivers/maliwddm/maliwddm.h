@@ -465,6 +465,15 @@ typedef struct _MW_HDMI {
      * R68_ESMART index: Esmart0 on an HDMI boot, Smart0 next to a panel). */
     BOOLEAN R68, R68Dsi;
     BOOLEAN R68Iommu;           /* Rk356xIommu (default 0): scan-out through the VOP2 IOMMU */
+    /* Its guard (rk3568_scan.h). R68Guard: Rk356xIommuGuard as this start
+     * keeps it. R68MmuBusy: MwScanSet is switching translation, no check.
+     * R68Bad: MW_R68_BAD_* that ended scan-out. R68ResetFails: resets that
+     * did not end (each up to 20 ms at DISPATCH_LEVEL). R68Recopy: how many more
+     * times to ask for a copy of what is shown. */
+    BOOLEAN R68Guarded;
+    ULONG R68Guard, R68Dry, R68ResetFails;
+    ULONG64 R68GoodSince;
+    volatile LONG R68MmuBusy, R68Bad, R68Recopy;
     ULONG R68PanelVp, R68HdmiEsmart, R68Mix, R68Version, R68PhyType;
     PUCHAR R68Vop, R68Hdmi, R68Cru, R68PmuCru, R68Grf;
     /* What the firmware's enabled windows read when the driver starts
@@ -1391,6 +1400,7 @@ BOOLEAN MwHpdFbEnter(MW_ADAPTER *A);
 void MwHpdFbLeave(MW_ADAPTER *A);
 ULONG MwScanWhy(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanCheck(MW_ADAPTER *A);
+void MwScanPoll(MW_ADAPTER *A);
 void MwScanPower(MW_ADAPTER *A, BOOLEAN On);
 ULONG MwScanMmuStatus(MW_ADAPTER *A, ULONG Which, ULONG *FaultAddr);
 ULONG MwScanDiag(MW_ADAPTER *A, ULONG Iova, ULONG *Dte0, ULONG *Dte1);

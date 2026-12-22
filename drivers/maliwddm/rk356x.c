@@ -816,6 +816,11 @@ void MwR68Readback(MW_ADAPTER *A, PCWSTR Prefix)
     }
     Rb(A, Prefix, L"Esm1Ctrl", Rd(H->R68Vop, R68_ESMART(1) + R68_WIN_REGION0_CTRL));
     Rb(A, Prefix, L"CfgDone", Rd(H->R68Vop, R68_CFG_DONE));
+    /* Bit 4: the port ran dry since it was last cleared (MwR68Dry). */
+    Rb(A, Prefix, L"Vp0Raw", Rd(H->R68Vop, R68_VP_INT_RAW(0)));
+    if (H->R68Dsi)
+        Rb(A, Prefix, L"PanelVpRaw", Rd(H->R68Vop, R68_VP_INT_RAW(H->R68PanelVp)));
+    Rb(A, Prefix, L"ScanBad", (ULONG)H->R68Bad);
     /* The VOP2's interrupt: taken, frame starts by source, IOMMU faults,
      * interrupts that were nobody's in a row, and the vsyncs the timer
      * raised in its place. */
