@@ -58,7 +58,7 @@ typedef struct _MW_DDI_SLOT {
 void MwDdiEnter(MW_DDI_SLOT *S);
 NTSTATUS MwDdiExit(MW_DDI_SLOT *S, NTSTATUS St);
 void MwProbePagingOp(ULONG Op, BOOLEAN Refused);
-void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value);
+void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value, BOOLEAN Flush);
 void MwProbeStart(MW_ADAPTER *A);
 void MwProbeStop(MW_ADAPTER *A);
 

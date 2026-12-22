@@ -78,6 +78,7 @@ struct csf_wddm_sub {
     u8 lane;
     u8 node;                    /* 0, or 1 with two nodes (csf_wddm_set_nodes) */
     u8 reported;                /* done and reported, waiting for the ones before it to go */
+    u8 finished;                /* w->finished was told */
     u64 seqno;                  /* the lane queue's seqno of its last job; 0: needs nothing */
     u64 first;                  /* the seqno of its first job; 0: it has none */
     u64 pin;                    /* the normal lane's seqno it also waits for (hang test, probe); 0: none */
@@ -158,6 +159,9 @@ struct csf_wddm {
     u32 lanes;                  /* 1 or 2: csf_wddm_set_lanes */
     u32 nodes;                  /* 1 or 2: csf_wddm_set_nodes */
     u32 state;
+    /* Set by the caller after csf_wddm_init, or NULL: a DMA buffer's work
+     * is done; its fence waits for the ones before it. From csf_wddm_poll. */
+    void (*finished)(u32 fence, u32 lane, u32 node);
 
     struct csf_wddm_sub q[CSF_WDDM_DEPTH];
     u32 head, count;

@@ -221,6 +221,7 @@ static BOOLEAN DvSwitch(MW_ADAPTER *A, ULONG Next)
     D->Switches++;
     D->Cur = Next;
     D->CurHz = (ULONG)D->Steps[Next].Hz;
+    MwHx(MW_HX_CLOCK, 0, (D->CurHz + 500000u) / 1000000u, 0);
     return TRUE;
 }
 

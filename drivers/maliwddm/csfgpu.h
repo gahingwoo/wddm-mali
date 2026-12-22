@@ -27,6 +27,9 @@ typedef struct _MW_CSF_HOOKS {
     void *Owner;
     /* A value for the device's registry trace. */
     void (*Log)(void *Owner, PCWSTR Name, ULONG Value);
+    /* Around many Log calls of one thread: one hive flush for all. */
+    LONG (*LogBegin)(void);
+    void (*LogEnd)(void *Owner, LONG Token);
     /* Every submission of node Node (0, or MW_CSF_DESKTOP_NODE with G610Csg 3)
      * up to Fence is done (in order). */
     void (*Completed)(void *Owner, ULONG Node, ULONG Fence);
@@ -66,6 +69,8 @@ typedef struct _MW_CSF_HOOKS {
     /* G610Csg 3 and dxgkrnl was told of the desktop node (MwNodeCount 3):
      * node 2's submissions complete on their own, the high group's. */
     ULONG DesktopNode;
+    /* The setting CsfWorkerPrio: the worker thread's priority. */
+    ULONG WorkerPrio;
     /* Every round of the worker, under the core's lock (never during a
      * reset, the MCU's boot, or a CSG suspend or resume: those are made
      * under the same lock and wait for their ack inside it), PASSIVE_LEVEL;

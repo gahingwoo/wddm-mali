@@ -783,7 +783,11 @@ static VOID HpdThread(PVOID Context)
         KeWaitForSingleObject(&H->Wake, Executive, KernelMode, FALSE, &t);
         if (H->Stop)
             break;
-        Periodic(a);
+        {
+            LONG batch = MwLogBegin();
+            Periodic(a);
+            MwLogEnd(a, batch, TRUE);
+        }
         if (H->Scrambling && H->Connected)
             ScrambleCheck(a);
         if (H->Dp.On)
@@ -2970,6 +2974,7 @@ NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Ar
     MW_ALLOCATION *p = (MW_ALLOCATION *)Arg->hAllocation;
     LONG seq;
 
+    MwHx(MW_HX_FLIP, 0, Arg->VidPnSourceId, Arg->PrimaryAddress.QuadPart);
     s->ScanAddr = Arg->PrimaryAddress;
     s->ScanAlloc = p;
     s->Flips++;

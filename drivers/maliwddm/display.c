@@ -1202,6 +1202,7 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
             dev->FlipIntervalMaxTicks = gap;
         dev->FlipIntervals++;
     }
+    MwHx(MW_HX_FLIP, 0, 0, Arg->PrimaryAddress.QuadPart);
     dev->ScanAddr = Arg->PrimaryAddress;
     dev->ScanAlloc = p;
     dev->Flips++;
