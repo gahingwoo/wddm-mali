@@ -1131,6 +1131,28 @@ static void test_nodes(void)
     CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
     CHECK_EQ(fence[1], 332);
 
+    /* The board (2026-12-22, 2038fcb): still a reset of node 2 for two of
+     * three hangs, with CsfInRefused 3. Node 2's buffers done behind node
+     * 0's hung one stayed in the ring (reported, waiting for the ones
+     * before them to go) and filled it: the 65th was refused and its
+     * fence never completed. Reported ones leave the ring at once now. */
+    puts("== csf_sched nodes: a hang on node 0 for a long time: dwm's node does not fill the ring");
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    sd.gen = sa.gen = 0;
+    CHECK_EQ(csf_wddm_hang(&t.w), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 240, 0, 0, &dev_b, NULL, &sa, 1), 0);
+    for (u32 k = 0; k < 3 * CSF_WDDM_DEPTH; k++) {
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 400 + k, 1, 0, &dev_d, NULL, (k & 1) ? NULL : &sd, (k & 1) ? 0 : 1), 0);
+        if ((k & 7) == 7) {
+            fence[1] = 0;
+            CHECK_EQ(nodes_for(&t, 2, 100, fence), 2);
+            CHECK_EQ(fence[1], 400 + k);
+        }
+    }
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 0);
+    CHECK(t.w.count <= 2);
+    CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 0, &aborted), 0);
+
     puts("== csf_sched nodes: stopping with both nodes' work outstanding");
     word[8] = word[10] = 0;
     gated.gen = gated2.gen = 0;

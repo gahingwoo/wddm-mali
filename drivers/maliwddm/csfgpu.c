@@ -110,6 +110,7 @@ struct _MW_CSF {
     ULONG WorkMaxMs;                    /* the longest Work() round */
     int LanesResult;                    /* csf_wddm_set_lanes at boot (G610Csg) */
     int NodesResult;                    /* csf_wddm_set_nodes at boot (G610Csg 3) */
+    ULONG InRefusedDesktop;             /* of InRefused, the desktop node's */
     ULONG HighSubmits;                  /* DMA buffers from high-priority contexts */
     ULONG PublishRounds;                /* of the 5 s trace */
 
@@ -706,8 +707,13 @@ static void Work(MW_CSF *c)
             r = csf_wddm_submit_node(&c->W, in->Fence, in->Node, in->Prio, in->Owner, in->Ctx, NULL, 0);
         }
         if (r) {
-            /* Cannot happen: Busy keeps the total under the depth. */
+            /* Should not happen: Busy keeps what is not done under the
+             * depth, and done ones leave the ring at once (pop_done). A
+             * buffer refused here never completes, and dxgkrnl will time
+             * its node out: counted, by node. */
             c->InRefused++;
+            if (in->Node)
+                c->InRefusedDesktop++;
         }
     }
     before = csf_wddm_busy(&c->W);
@@ -1400,6 +1406,12 @@ NTSTATUS MwCsfResetEngineNode(MW_CSF *c, ULONG Node, ULONG *AbortedFence)
     c->InTaken += dropped;
     KeReleaseSpinLock(&c->InLock, irql);
     before = csf_wddm_busy_node(&c->W, node);
+    /* Where that node's unfinished buffers were (G610Csg 3, the board's
+     * resets of the desktop node with nothing of it on the GPU): not yet
+     * taken by the worker, on the groups' queues, or refused. */
+    Log(c, node ? L"CsfResetInQueuedDesktop" : L"CsfResetInQueued", dropped);
+    Log(c, node ? L"CsfResetQueuedDesktop" : L"CsfResetQueued", before);
+    Log(c, L"CsfInRefusedDesktop", c->InRefusedDesktop);
     r = csf_wddm_reset_engine_node(&c->W, node, &aborted);
     if (r == 0) {
         dropped += before - csf_wddm_busy_node(&c->W, node);
@@ -1506,6 +1518,8 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfIrqs", (ULONG)c->Irqs);
     Log(c, L"CsfBadCommands", c->BadCommands);
     Log(c, L"CsfInRefused", c->InRefused);
+    if (w->nodes > 1)
+        Log(c, L"CsfInRefusedDesktop", c->InRefusedDesktop);
     Log(c, L"CsfStale", w->stale);
     Log(c, L"CsfRecoveries", w->recoveries);
     Log(c, L"CsfResetsEngine", w->resets_engine);
