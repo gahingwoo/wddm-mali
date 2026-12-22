@@ -1775,9 +1775,31 @@ ptw_group_free(uint32_t g)
 /* csf_wddm.h CSF_WDDM_CLIENT_QUEUES */
 #define PTW_KMD_QUEUES 4
 
+/* MALIKM_INFLIGHT=n (1 to 32, off by default): a render waits until fewer
+ * than n of its device are not done. A test of whether the number of
+ * renders dxgkrnl holds decides if they are lost. */
+static void
+ptw_inflight(void)
+{
+   static int max = -1;
+
+   if (max < 0) {
+      const char *e = getenv("MALIKM_INFLIGHT");
+      max = e ? atoi(e) : 0;
+      max = max < 0 ? 0 : max > 32 ? 32 : max;
+   }
+   if (!max || wseq < (uint64_t)max)
+      return;
+   const uint64_t seq = wseq - (uint64_t)max + 1;
+   const ULONGLONG end = GetTickCount64() + 10000;
+   while (!s_done(1, seq) && GetTickCount64() < end)
+      s_pause(1);
+}
+
 static int
 ptw_render_own(uint32_t g, const MW_CSF_COMMAND *cmds, uint32_t n)
 {
+   ptw_inflight();
    int r = ptw_render(cmds, n);
 
    if (!r) {

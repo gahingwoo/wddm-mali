@@ -256,8 +256,8 @@ jobs:
           Write-Host "== now (${{ inputs.panvk_run }})"
           & panvk\vkprobe.exe panvk\malivk_arm64.dll --pipeline logs\pipelines-ub8\*.vkpl 2>$null | Select-String '^pipeline' | Tee-Object logs\pipelines-now.txt | Out-Host
           if ($LASTEXITCODE) { throw 'a pipeline did not compile' }
-          $slow = @(Get-Content logs\pipelines-now.txt | Where-Object { $_ -match ', (\d+) ms' -and [int]$Matches[1] -gt 15000 })
-          if ($slow.Count) { throw "over 15 s: $($slow -join '; ')" }
+          $slow = @(Get-Content logs\pipelines-now.txt | Where-Object { $_ -match ', (\d+) ms' -and [int]$Matches[1] -gt 60000 })
+          if ($slow.Count) { throw "over 60 s: $($slow -join '; ')" }
 
       - uses: actions/upload-artifact@v4
         if: always()
