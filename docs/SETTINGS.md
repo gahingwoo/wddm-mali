@@ -108,6 +108,7 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `GpuRailUv` | 0 | The rail in microvolts, measured another way (550000 to 900000). With a firmware reading too, the lower wins. It never turns `GpuClkHigh` on. |
 | `GpuClk` | 0 | The stored start clock, `(parent << 8) \| divider`, written by `m5test clk <p> <d> keep`. 0: 702 MHz with `GpuClkHigh` on, else 594 MHz. |
 | `GpuClkRestoreHoldSec` | 0 (90 s) | Seconds below 75 C before the clock comes back after a thermal drop, at most 3600. |
+| `GpuDvfs` | 0 | RK3576: 1 moves the G52's clock with the load (`GpuDvfsPreset`, the RK3588's governor) over 198/297/396/500/594 MHz, and 702 only where `GpuClkHigh` allows it. The driver never changes the voltage: only clocks the firmware's rail covers. The temperature guard and the fault policy cap it at 594. A stored `GpuClk` keeps it off. Not on the RK3566, whose clock is the firmware's. |
 | `PerfTemp` | 0 | 1: `m5test prof` reads the temperature sensors even when the guard has not mapped them. |
 | `PerfData` | 1 | 0: do not answer Task Manager's temperature and clock queries (WDDM 2.x). |
 | `TimeSlice` | 0 | Time slice in ms with soft-stop preemption, at most 1000. 0: preempt only between DMA buffers. |
@@ -132,6 +133,7 @@ Read at adapter start. Details in [G610-M4.md](G610-M4.md).
 | `CsfWorkerPrio` | 16 | The priority of the thread that hands work to the GPU and reports it done. 8: an ordinary program's, as before 2026-12-22, to compare. |
 | `GpuClkR88` | 750 | The GPU clock in MHz set before the MCU boots, at most 750 (CPLL / 2); up to 600 a GPLL division. 0 leaves the firmware's clock (and `GpuDvfs` off). With `GpuDvfs` it is the top step. Not set and no GPU temperature readable (the firmware did not start the TSADC): the firmware's clock stays (`GpuClkR88NoTemp` 1). A value set here applies even then. If the temperature stops reading later, the clock drops to 198 MHz (`GpuClkR88SensorLost` 1). |
 | `GpuDvfs` | 0 | 0: the clock stays at `GpuClkR88` (one drop to 594 MHz at 85 C). 1: load governor, steps 198/297/396/594/750 MHz up to `GpuClkR88`, under the temperature cap (one step down a second at 85 C, up below 83 C) and Windows' passive cooling. 2: the same caps, no load governor. Without a GPU temperature both stay off (`GpuDvfsOff` 10); a sensor that stops reading drops the clock to 198 MHz. [G610-M4.md](G610-M4.md#clock-at-run-time-gpudvfs) |
+| `GpuDvfsPreset` | 0 | With `GpuDvfs` 1, how the governor follows the load (RK3588 and RK3576). 0: as `GpuDvfs` 1 has been (simple_ondemand every 50 ms). 1 performance: up within a frame, the top step at the start of a burst, down only after 300 ms. 2 balanced: up within two frames, at least 594 MHz at the start of a burst, down after 150 ms. 3 quiet: at most 594 MHz, up later. Compare them with `tools/windows/gpu-presets.ps1`. |
 
 ## Parameters (service key)
 
@@ -139,9 +141,8 @@ Read once per boot. Details in [WDDM2.md](WDDM2.md).
 
 | Name | Default | Meaning |
 |---|---|---|
-| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (0x2400 is the Task Manager probe; on the RK3588 it is what shows the GPU temperature in Task Manager on 26100 and later). The driver deletes it when a probe falls back; the next boot is 1.3, or 2.0 on the RK3588. |
+| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (on the RK3588 every version above 2.0 is torn down by dxgkrnl: stay at 2.0). The driver deletes it when a probe falls back; the next boot is 1.3, or 2.0 on the RK3588. |
 | `WddmProbeKeep` | 0 | 1: no fallback for a probe. |
-| `WddmProbeCaps` | 0 | With an explicit `WddmProbe`: the WDDM version in DRIVERCAPS (0x2100 to 0x2500, above the probe's), over the probe's DDI interface. `wddm-probe set 2000 caps2400` sets it. Removed with the probe when it falls back. |
 | `Wddm2Shape` | 0 | 0: physical mode with a copy paging node. 1: also GpuMmu caps and DDIs. |
 | `Wddm2Budget` | 1 | 0: no segment budget group or application-target flags. |
 | `Wddm2LocalBudget` | 1 | 0: the segment goes in the non-local budget group (bugcheck 0x7E). |

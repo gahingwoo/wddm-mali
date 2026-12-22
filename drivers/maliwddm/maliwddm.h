@@ -22,6 +22,7 @@
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
 #include "r88dvfs_calc.h"
+#include "gpugov_calc.h"
 #include "rk_usbc_port.h"
 #include "perfdata_calc.h"
 #include "scale.h"
@@ -129,6 +130,9 @@ typedef struct _MW_R88DVFS {
     volatile ULONG CurHz;       /* read by the performance queries */
     ULONG64 LastTick, LastBusy, LastTherm, LastTrace;
     ULONG Governor;             /* the load's step at the last sample */
+    ULONG Preset;               /* GpuDvfsPreset (gpugov_calc.h) */
+    MW_DV_PARAMS Params;
+    MW_DV_GOV Gov;
     ULONG BusyPct;              /* busy share of the last sample */
     MW_DV_THERM Therm;
     BOOLEAN Guarded;            /* the TSADC runs */
@@ -142,6 +146,23 @@ typedef struct _MW_R88DVFS {
     volatile LONG Stable;       /* DxgkDdiSetStablePowerState */
     volatile LONG NotD0;        /* the adapter is leaving D0: no switch */
 } MW_R88DVFS;
+
+/* GpuDvfs 1 on the RK3576 (adapter.c, G52 governor): the same governor
+ * (gpugov_calc.h) on a timer, the clock asked through ClkRequest (written
+ * between job chains). All under ClkLock but On and the counters. */
+typedef struct _MW_G52DVFS {
+    volatile LONG On;
+    ULONG OffReason;
+    ULONG Preset;
+    MW_DV_PARAMS Params;
+    MW_DV_GOV Gov;
+    MW_DV_STEP Steps[MW_DV_MAX_STEPS];
+    ULONG N, Cur;
+    ULONG64 LastBusyTicks;
+    ULONG Switches, Capped;
+    KTIMER Timer;
+    KDPC Dpc;
+} MW_G52DVFS;
 
 /* A DDI's CPU time (MW_ESCAPE_PERF): updated with interlocked operations,
  * since several DDIs, and the same one on several contexts, run at once. */
@@ -881,6 +902,7 @@ struct _MW_ADAPTER {
     MW_DV_SENSOR R88Sensor;     /* the GPU's TSADC reading at run time (ThermMonDpc) */
     volatile LONG R88SensorLost; /* it stopped: the clock went to the lowest step */
     MW_R88DVFS Dvfs;            /* GpuDvfs, the clock at run time (r88dvfs.c) */
+    MW_G52DVFS G52Dvfs;         /* GpuDvfs on the RK3576 (adapter.c) */
     /* RK3588 thermal monitor (ThermMonDpc): no clock to step, only state. */
     volatile BOOLEAN ThermMonOn;
     volatile LONG ThermMonMilliC, ThermMonMaxMilliC;

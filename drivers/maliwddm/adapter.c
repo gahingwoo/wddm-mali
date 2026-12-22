@@ -588,6 +588,14 @@ static VOID ThermDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         changed = TRUE;
     }
     act = MwThermalStep(&a->Therm, valid, mc, now, a->RestoreHoldMs);
+    /* GpuDvfs 1: the governor reads the guard's state as a cap (G52
+     * governor below); no write here would last past its next tick. */
+    if (a->G52Dvfs.On && act != MW_THERMAL_NONE) {
+        if (act == MW_THERMAL_DROP)
+            InterlockedIncrement((volatile LONG *)&a->GpuClkThermalDrops);
+        act = MW_THERMAL_NONE;
+        changed = TRUE;
+    }
     if (act == MW_THERMAL_DROP) {
         InterlockedIncrement((volatile LONG *)&a->GpuClkThermalDrops);
         (void)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncThermDrop, a, 0, &ret);
@@ -1020,6 +1028,170 @@ static BOOLEAN SyncThermDrop(PVOID Context)
     return GpuClkSafe((MW_ADAPTER *)Context);
 }
 
+/* ---- GpuDvfs 1 on the RK3576: the G52's clock by load ----
+ * The governor of the RK3588 (gpugov_calc.h, GpuDvfsPreset) every 8 ms
+ * from a timer, on the busy time of the job slots (SlotTicks, and the
+ * chain running now). The steps are the CRU divisions the rail the
+ * firmware set covers (MwDvBuildStepsRk3576 under GpuAllowedHz): this
+ * driver never changes the voltage, so above 600 MHz only with GpuClkHigh
+ * and its temperature guard, as GpuClkWrite. The guard and the fault
+ * policy become a cap at 594 MHz. The write is ClkRequest's: at once with
+ * no chain running, else between two chains (gpuclk_calc.h). A stored
+ * GpuClk (m5test clk ... keep) keeps the governor off. */
+#define MW_G52DV_PERIOD_MS      8
+#define MW_G52DV_OFF_SETTING    1u
+#define MW_G52DV_OFF_NO_GPU     2u
+#define MW_G52DV_OFF_STORED     3u
+#define MW_G52DV_OFF_NO_STEPS   4u
+#define MW_G52DV_OFF_START_SEL  5u
+
+static BOOLEAN SyncG52Request(PVOID Context)
+{
+    MW_CLK_REQ *r = (MW_CLK_REQ *)Context;
+
+    (void)ClkRequest(r->A, r->Val);
+    return TRUE;
+}
+
+static VOID G52DvfsDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    MW_G52DVFS *g = &a->G52Dvfs;
+    ULONG64 now, busy, us, busyUs;
+    ULONG cur, want, cap;
+    KIRQL old;
+    int hw;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    if (!g->On || a->CruClkVa == NULL || a->PerfHz == 0)
+        return;
+    now = MwTick();
+    busy = a->SlotTicks[0] + a->SlotTicks[1];
+    if (a->Running && now > a->JobStartTick)
+        busy += now - a->JobStartTick;
+    if (busy < g->LastBusyTicks)
+        busy = g->LastBusyTicks;        /* the running chain was counted */
+    g->LastBusyTicks = busy;
+    us = (now / a->PerfHz) * 1000000ull + (now % a->PerfHz) * 1000000ull / a->PerfHz;
+    busyUs = (busy / a->PerfHz) * 1000000ull + (busy % a->PerfHz) * 1000000ull / a->PerfHz;
+
+    KeAcquireSpinLock(&a->ClkLock, &old);
+    if (a->ClkPending != 0) {
+        KeReleaseSpinLock(&a->ClkLock, old);
+        return;                         /* the last ask is not written yet */
+    }
+    cur = READ_REGISTER_ULONG((PULONG)(a->CruClkVa + (MW_CRU_CLKSEL165 & 0xFFFu)));
+    hw = (cur & 0x100u) ? -1 : MwDvFindSel(g->Steps, g->N, cur & 0xFFu);
+    if (hw < 0) {
+        /* m5test clk, or the PVTPLL: taken as it is, not followed. */
+        KeReleaseSpinLock(&a->ClkLock, old);
+        return;
+    }
+    g->Cur = (ULONG)hw;
+    want = MwDvGovStep(&g->Gov, &g->Params, g->Steps, g->N, g->Cur, us, busyUs);
+    cap = g->N - 1;
+    if (MwThrottleReason(&a->Therm) != MW_THROTTLE_NONE || a->Therm.FaultDropped)
+        cap = MwDvFloor(g->Steps, g->N, MW_GPU_MAX_HZ);
+    if (want > cap) {
+        want = cap;
+        g->Capped++;
+    }
+    if (want != g->Cur) {
+        MW_CLK_REQ req;
+        BOOLEAN ret = FALSE;
+
+        req.A = a;
+        req.Val = g->Steps[want].Sel;
+        (void)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncG52Request, &req, 0, &ret);
+        g->Switches++;
+    }
+    KeReleaseSpinLock(&a->ClkLock, old);
+}
+
+static void G52DvfsStart(MW_ADAPTER *A)
+{
+    MW_G52DVFS *g = &A->G52Dvfs;
+    ULONG mode, cur;
+    int hw;
+    unsigned long allowed;
+
+    g->On = 0;
+    g->N = 0;
+    g->Switches = g->Capped = 0;
+    if (!MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
+        return;
+    mode = MwSetting(A, L"GpuDvfs", 0);
+    g->Preset = MwSetting(A, L"GpuDvfsPreset", MW_DV_PRESET_LEGACY);
+    if (g->Preset > MW_DV_PRESET_QUIET)
+        g->Preset = MW_DV_PRESET_LEGACY;
+    MwDvPreset(g->Preset, &g->Params);
+    MwLog(A, L"GpuDvfs", mode);
+    if (mode != MW_DV_MODE_ONDEMAND) {
+        g->OffReason = MW_G52DV_OFF_SETTING;
+        goto off;
+    }
+    MwLog(A, L"GpuDvfsPreset", g->Preset);
+    if (!A->GpuUp || A->CruClkVa == NULL || A->PerfHz == 0) {
+        g->OffReason = MW_G52DV_OFF_NO_GPU;
+        goto off;
+    }
+    if (MwSetting(A, L"GpuClk", 0) != 0) {
+        g->OffReason = MW_G52DV_OFF_STORED;
+        goto off;
+    }
+    /* Above 600 MHz only what GpuClkWrite would allow now. */
+    allowed = A->ThermOn ? GpuAllowedHz(A) : MW_GPU_MAX_HZ;
+    g->N = MwDvBuildStepsRk3576((const unsigned long *)MwGpuPll, allowed, g->Steps);
+    /* And nothing the firmware's rail does not cover by the table in use. */
+    while (g->N != 0 && A->RailUv != 0 && GpuRequiredUv(A, (ULONG)g->Steps[g->N - 1].Hz) > A->RailUv)
+        g->N--;
+    MwLog(A, L"GpuDvfsSteps", g->N);
+    if (g->N != 0)
+        MwLog(A, L"GpuDvfsTopMHz", (ULONG)((g->Steps[g->N - 1].Hz + 500000u) / 1000000u));
+    if (g->N == 0) {
+        g->OffReason = MW_G52DV_OFF_NO_STEPS;
+        goto off;
+    }
+    cur = READ_REGISTER_ULONG((PULONG)(A->CruClkVa + (MW_CRU_CLKSEL165 & 0xFFFu)));
+    hw = (cur & 0x100u) ? -1 : MwDvFindSel(g->Steps, g->N, cur & 0xFFu);
+    if (hw < 0) {
+        g->OffReason = MW_G52DV_OFF_START_SEL;
+        goto off;
+    }
+    g->Cur = (ULONG)hw;
+    MwDvGovInit(&g->Gov, g->Cur);
+    g->LastBusyTicks = 0;
+    g->OffReason = 0;
+    {
+        LARGE_INTEGER due;
+
+        KeInitializeTimer(&g->Timer);
+        KeInitializeDpc(&g->Dpc, G52DvfsDpc, A);
+        due.QuadPart = -10000LL * MW_G52DV_PERIOD_MS;
+        InterlockedExchange(&g->On, 1);
+        KeSetTimerEx(&g->Timer, due, MW_G52DV_PERIOD_MS, &g->Dpc);
+    }
+    MwLog(A, L"GpuDvfsOff", 0);
+    return;
+off:
+    MwLog(A, L"GpuDvfsOff", g->OffReason);
+}
+
+static void G52DvfsStop(MW_ADAPTER *A)
+{
+    MW_G52DVFS *g = &A->G52Dvfs;
+
+    if (g->On) {
+        InterlockedExchange(&g->On, 0);
+        KeCancelTimer(&g->Timer);
+        KeFlushQueuedDpcs();
+        MwLog(A, L"GpuDvfsSwitches", g->Switches);
+        MwLog(A, L"GpuDvfsCapped", g->Capped);
+    }
+}
+
 static BOOLEAN SyncThermRestore(PVOID Context)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
@@ -1411,7 +1583,6 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwLog(a, L"WddmProbe", MwWddmProbe);
     MwLog(a, L"WddmRk3588", MwWddmRk3588 ? 1 : 0);
     MwLog(a, L"WddmFellToDefault", MwWddmFellToDefault ? 1 : 0);
-    MwLog(a, L"WddmCapsOverride", MwWddmCapsOverride);
     MwLog(a, L"WddmProbeResult", MwWddmProbeResult);
     MwLog(a, L"WddmFallbackReason", MwWddmFallbackReason);
     MwLog(a, L"Wddm2Shape", MwWddmProbe != 0 ? MwWddm2Shape : 0xFFFFFFFF);
@@ -1478,6 +1649,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
             (void)GpuClkWrite(a, clk >> 8, clk & 0xFF);
         }
     }
+    /* GpuDvfs 1 on the RK3576: after the start clock (G52 governor). */
+    G52DvfsStart(a);
 
     /* Render-only: no sources and no children, and the firmware framebuffer
      * stays with Basic Display, which keeps the desktop up. */
@@ -1494,6 +1667,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 
 static void StopGpu(MW_ADAPTER *A)
 {
+    /* The RK3576's governor first: nothing may ask for a clock after this. */
+    G52DvfsStop(A);
     /* Before the registers are unmapped: the worker and the MCU stop. */
     CsfDetach(A);
     MwR88DvfsStop(A);
@@ -1608,6 +1783,7 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
     MwBc("RemoveDevice: %hs", a->Stopped ? "already stopped" : "not stopped, stopping the threads and timers first");
     if (!a->Stopped) {
         MwVdecStop(a);
+        G52DvfsStop(a);
         CsfDetach(a);
         MwR88DvfsStop(a);
         MwCommandStop(a);

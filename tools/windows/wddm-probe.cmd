@@ -40,9 +40,6 @@ rem                           DxgkCbGetHandleData (Wddm2AcquireHandle 0), which
 rem                           resolves nothing at 2.0: black panel, as build 330
 rem   wddm-probe set 2000 norotoffset  paths without Offset0 (Wddm2RotOffset
 rem                           0): dxgkrnl bugchecks 0x113/0x1C, as build 325
-rem   wddm-probe set 2000 caps2400  2.0's DDI interface, DRIVERCAPS WDDM 2.4
-rem                           (WddmProbeCaps): the GPU temperature caps without
-rem                           2.4's DDI table (docs/PERFDATA.md section 3)
 rem   wddm-probe keep 2000    the same, without the one-shot fallback (only
 rem                           for a version already seen to start)
 rem   wddm-probe watch        on a forced 1.3: run the driver's watchdog anyway
@@ -94,7 +91,7 @@ if /i "%~1"=="check" goto check
 if /i "%~1"=="watch" goto watch
 if /i "%~1"=="off" goto off
 if /i "%~1"=="default" goto default
-echo usage: wddm-probe set ^<1300^|2000^|2100^|...^|3100^> [phys^|gpummu] [uart] [nobudget] [nonlocalbudget] [nopowerddi] [norotoffset] [gethandledata] [caps2400] ^| keep ^<v^> [...] ^| watch ^| check ^| off ^| default
+echo usage: wddm-probe set ^<1300^|2000^|2100^|...^|3100^> [phys^|gpummu] [uart] [nobudget] [nonlocalbudget] [nopowerddi] [norotoffset] [gethandledata] ^| keep ^<v^> [...] ^| watch ^| check ^| off ^| default
 exit /b 1
 
 :set
@@ -111,7 +108,6 @@ for %%a in (%3 %4 %5 %6 %7 %8) do (
   if /i "%%a"=="nopowerddi" reg add %PARAMS% /v Wddm2PowerDdis /t REG_DWORD /d 0 /f >nul
   if /i "%%a"=="norotoffset" reg add %PARAMS% /v Wddm2RotOffset /t REG_DWORD /d 0 /f >nul
   if /i "%%a"=="gethandledata" reg add %PARAMS% /v Wddm2AcquireHandle /t REG_DWORD /d 0 /f >nul
-  if /i "%%a"=="caps2400" reg add %PARAMS% /v WddmProbeCaps /t REG_DWORD /d 0x2400 /f >nul
 )
 reg add %PARAMS% /v Wddm2Shape /t REG_DWORD /d %SHAPE% /f >nul
 rem The previous run's trace values, so that this run's are its own. The

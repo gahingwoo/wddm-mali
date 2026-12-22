@@ -54,7 +54,7 @@
 #define MW_DV_INLINE static inline
 #endif
 
-#define MW_DV_MAX_STEPS         5u
+#define MW_DV_MAX_STEPS         8u
 #define MW_DV_PERIOD_MS         50u         /* panthor_devfreq.c polling_ms */
 #define MW_DV_THERM_PERIOD_MS   1000u
 #define MW_DV_UPTHRESHOLD       45u         /* panthor_devfreq.c */
