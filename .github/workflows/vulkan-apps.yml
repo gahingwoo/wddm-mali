@@ -162,11 +162,11 @@ jobs:
           '@ | Set-Content run.ps1
           . .\run.ps1
           $q = '"The capital of France is Paris. The capital of Germany is"'
-          Run 'cpu-completion' 'llama-completion.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 48 --temp 0 --seed 1 -no-cnv -p $q
+          Run 'cpu-completion' 'llama-completion.exe' 600 -m model.gguf -dev none -t 4 -c 512 -b 2 -ub 2 -n 48 --temp 0 --seed 1 -no-cnv -p $q
           if ($code -ne 0) { throw 'a CPU run failed' }
-          Run 'cpu-cli' 'llama-cli.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 96 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
+          Run 'cpu-cli' 'llama-cli.exe' 600 -m model.gguf -dev none -t 4 -c 512 -b 2 -ub 2 -n 96 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
           if ($code -ne 0) { throw 'a CPU run failed' }
-          Run 'cpu-bench' 'llama-bench.exe' 600 -m model.gguf -dev none -b 128 -ub 128 -p 128 -n 16 -r 1
+          Run 'cpu-bench' 'llama-bench.exe' 600 -m model.gguf -dev none -t 4 -b 2 -ub 2 -p 32 -n 32
           if ($code -ne 0) { throw 'a CPU run failed' }
           if ((Get-Content logs\cpu-completion.out -Raw) -notmatch 'Berlin') { throw 'the CPU answer is wrong' }
 
@@ -191,22 +191,28 @@ jobs:
           Run 'fake-vulkaninfo' 'vulkaninfo.exe' 120
           Run 'fake-vkcube' 'vkcube.exe' 120 --c 120 --suppress_popups
           Run 'fake-devices' 'llama-bench.exe' 120 --list-devices
-          Run 'fake-completion' 'llama-completion.exe' 600 -m model.gguf -ngl 99 -fit off -c 1024 -b 128 -ub 128 -n 4 --temp 0 --seed 1 -no-cnv -v -p '"The capital of France is Paris. The capital of Germany is"'
           # panvk allocates a shader's shared memory again for every dispatch,
-          # so a prompt batch can need more than the 1 GB the board has.
-          foreach ($ub in 1, 2, 4, 8, 16, 32, 64, 128) {
-            Run "fake-ub$ub" 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b $ub -ub $ub -p $ub -n 0 -r 1 --no-warmup
+          # so a prompt batch can need more than the 1 GB the board has
+          # (docs/VULKAN.md, "Programs that are not ours"): -ub 2 on the board.
+          $gpu = '-m', 'model.gguf', '-ngl', '99'
+          Run 'fake-completion' 'llama-completion.exe' 600 @gpu -fit off -c 512 -b 2 -ub 2 -n 48 --temp 0 --seed 1 -no-cnv -p '"The capital of France is Paris. The capital of Germany is"'
+          Run 'fake-cli' 'llama-cli.exe' 600 @gpu -fit off -c 512 -b 2 -ub 2 -n 16 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
+          Run 'fake-bench' 'llama-bench.exe' 300 @gpu -b 2 -ub 2 -p 32 -n 32
+          foreach ($ub in 1, 2, 4, 16, 32, 64, 128) {
+            Run "fake-ub$ub" 'llama-bench.exe' 180 @gpu -b $ub -ub $ub -p $ub -n 0 -r 1 --no-warmup
           }
-          Run 'fake-ub32-nofa' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 32 -ub 32 -p 32 -n 0 -r 1 --no-warmup -fa off
-          Run 'fake-ub8-nofa' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 8 -ub 8 -p 8 -n 0 -r 1 --no-warmup -fa off
-          $env:GGML_VK_DISABLE_INTEGER_DOT_PRODUCT = '1'
-          Run 'fake-ub8-nodot' 'llama-bench.exe' 180 -m model.gguf -ngl 99 -b 8 -ub 8 -p 8 -n 0 -r 1 --no-warmup
-          Remove-Item Env:GGML_VK_DISABLE_INTEGER_DOT_PRODUCT
-          Run 'fake-ub1-long' 'llama-bench.exe' 300 -m model.gguf -ngl 99 -b 1 -ub 1 -p 32 -n 32 -r 1 --no-warmup
-          Run 'fake-bench' 'llama-bench.exe' 300 -m model.gguf -ngl 99 -b 16 -ub 16 -p 128 -n 16 -r 1
+          # A batch of 8 did not end: where is it?
+          $cdb = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue |
+                    Where-Object { $_.FullName -match '\\arm64\\' } | Select-Object -First 1).FullName
+          $p = Start-Process out\llama-bench.exe -ArgumentList ($gpu + '-b', '8', '-ub', '8', '-p', '8', '-n', '0', '-r', '1', '--no-warmup') -NoNewWindow -PassThru `
+                 -RedirectStandardOutput logs\hang.out -RedirectStandardError logs\hang.err -RedirectStandardInput empty.txt
+          if (-not $p.WaitForExit(90000)) {
+            if ($cdb) { foreach ($n in 1, 2) { & $cdb -pv -p $p.Id -y "$pwd\panvk" -c '!runaway; ~*kn 30; q' 2>&1 | Out-File "logs\hang-$n.txt"; Start-Sleep 5 } }
+            $p.Kill()
+          }
           # Not a check: nothing is computed here, and reading back zeros on
           # both sides counts as OK in this tool. Only its options are tried.
-          Run 'fake-ops' 'test-backend-ops.exe' 300 test -b Vulkan0 -o ADD
+          Run 'fake-ops' 'test-backend-ops.exe' 600 test -b Vulkan0 -o 'MUL_MAT,ADD,MUL,RMS_NORM,ROPE,FLASH_ATTN_EXT,GET_ROWS,SWIGLU' -p '^type(_a)?=(q4_0|f32),'
           exit 0
 
       - uses: actions/upload-artifact@v4
