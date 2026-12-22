@@ -8,6 +8,10 @@
 # Run it in the desktop's session, screen on, elevated or not. From SSH use
 # a scheduled task with /it. The recorder needs no setting: m5test turns it
 # on, and this script turns it off again unless it was on before.
+#
+# -Open watches from before FurMark starts, through its window's opening,
+# which the runs without it leave out (their first 8 s). -Slow turns the
+# driver's slow-operation log on for the runs and prints dwm.exe's lines.
 param(
     [int]$Runs = 5,                 # FurMark runs, 40 s each
     [int]$Ms = 60,                  # a wait of this many ms is a hitch
@@ -15,6 +19,8 @@ param(
     [string]$GpuTest = '',          # GpuTest.exe; empty: looked for
     [string]$Out = "C:\mali\hitch-$(Get-Date -f yyyyMMdd-HHmmss).txt",
     [switch]$NoLoad,                # the desktop at rest only
+    [switch]$Open,                  # watch FurMark start as well, 75 s a run
+    [switch]$Slow,                  # and what dwm.exe did in every long frame
     [switch]$All                    # every timeline, not only the longest
 )
 $ErrorActionPreference = 'Stop'
@@ -42,23 +48,66 @@ if (Test-Path $key) {
 }
 Say (M5 hitch on $Ms)
 Say (M5 hitch clear)
+$slowDir = 'C:\mali\slow'
+$slowWas = (Test-Path $slowDir) -and -not (Test-Path "$slowDir\off")
+$slowFrom = [Environment]::TickCount
+$dwm = (Get-Process dwm | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId | Select-Object -First 1).Id
 try {
+    if ($Slow) {
+        New-Item -ItemType Directory -Force $slowDir | Out-Null
+        Remove-Item "$slowDir\off" -ErrorAction SilentlyContinue
+        # Read again within 10 s, by any call of dwm's.
+        if (-not (Test-Path C:\mali\slow-ms)) { Set-Content -Encoding ascii C:\mali\slow-ms 5; $slowMs = $true }
+        Start-Sleep 11
+    }
     Say '== at rest'
     Say (M5 hitch watch 10 $Ms)
     if (-not $NoLoad) {
         for ($i = 1; $i -le $Runs; $i++) {
             Say "== FurMark 1024x640, run $i of $Runs, $(Get-Date -f HH:mm:ss)"
+            if ($Open) {
+                $log = Join-Path $env:TEMP "hitch-watch-$PID.txt"
+                $w = Start-Process $M5Test -ArgumentList "hitch watch 75 $Ms" -PassThru -WindowStyle Hidden -RedirectStandardOutput $log
+                Start-Sleep 3
+            }
             $f = Start-Process $GpuTest -WorkingDirectory (Split-Path $GpuTest) -PassThru `
                 -ArgumentList '/test=fur /width=1024 /height=640 /benchmark /benchmark_duration_ms=40000 /no_scorebox'
-            Start-Sleep 8
-            Say (M5 hitch watch 25 $Ms)
+            if ($Open) {
+                # When its window came and went, beside the times of the waits.
+                $seen = $false
+                while (-not $w.HasExited) {
+                    if ($f.HasExited) {
+                        if ($seen) { Say "  $(Get-Date -f HH:mm:ss.fff)  FurMark has ended"; $seen = $false }
+                    } elseif (-not $seen) {
+                        $f.Refresh()
+                        if ($f.MainWindowHandle -ne [IntPtr]::Zero) {
+                            Say "  $(Get-Date -f HH:mm:ss.fff)  FurMark's window is there"
+                            $seen = $true
+                        }
+                    }
+                    Start-Sleep -Milliseconds 50
+                }
+                Say (Get-Content $log | Where-Object { $_ -notmatch '^adapter ' })
+                Remove-Item $log -ErrorAction SilentlyContinue
+            } else {
+                Start-Sleep 8
+                Say (M5 hitch watch 25 $Ms)
+            }
             if (-not $f.WaitForExit(40000)) { $f | Stop-Process -Force }
             Start-Sleep 3
         }
     }
     Say '== what was recorded'
     if ($All) { Say (M5 hitch all) } else { Say (M5 hitch) }
+    if ($Slow) {
+        Say "== dwm.exe's slow operations (first number: ms since boot)"
+        $s = Get-Content "$slowDir\dwm.exe-$dwm.txt" -ErrorAction SilentlyContinue |
+            Where-Object { $_ -match '^\s*(\d+) ' -and [uint32]$Matches[1] -ge [uint32]($slowFrom -band 0x7fffffff) }
+        if ($s) { Say $s } else { Say "none: no $slowDir\dwm.exe-$dwm.txt, or nothing was slow" }
+    }
 } finally {
+    if ($Slow -and -not $slowWas) { New-Item -ItemType File -Force "$slowDir\off" | Out-Null }
+    if ($slowMs) { Remove-Item C:\mali\slow-ms -ErrorAction SilentlyContinue }
     if (-not $was) { M5 hitch off | Out-Null }
 }
 # Written by the driver every 30 s: the longest since it started.

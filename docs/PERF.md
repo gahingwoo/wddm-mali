@@ -356,6 +356,7 @@ same to `C:\mali\hitch-<date>.txt`. By hand:
 
 | Command | What it does |
 |---|---|
+| `hitch.ps1 -Runs 2 -Open -Slow` | also watches FurMark's window open, and prints what dwm.exe did in each long frame |
 | `m5test hitch on [ms]`, `off`, `clear` | record waits of `ms` (60) and more until the next start; the setting `HitchMs` does it from every start |
 | `m5test hitch watch [s [ms [nowindow]]]` | times DwmFlush with a small window moving, and has the driver keep every gap of `ms` or more |
 | `m5test hitch` | a summary of each of the eight longest, and the timeline of the longest; `sum`: no timeline, `all`: every one, a number: that one |
@@ -393,11 +394,25 @@ A line is GetTickCount, thread, operation, duration and a detail:
 
     1234567  4321 shader-compile     31.402 ms fragment, 1184 bytes, binary hash 0x1c2d3e4f, key hash 0x9a8b7c6d, variant 1, shader 000001F2A3B4C5D0
 
+A `frame` line is written when a thread took more than 60 ms (or the number
+in `C:\mali\slow-frame-ms`) from one Present to its next:
+
+    1234567  4321 frame             312.400 ms driver 240.1 in 61 calls, thread cpu 266, other threads in the driver 0.0, 812 page faults; longest outside 20.5, Flush to CreatePixelShader; most: CreatePixelShader 6x 180.2, Draw 30x 41.7
+
+| It says | The time went to |
+|---|---|
+| most of it in the driver, `Create...Shader` first | compiling shaders: see the `shader-compile` lines before it |
+| most of it in the driver, `Draw...` first | `blend-compile`, `preload-compile`, `batch-submit` lines before it |
+| `longest outside` is most of it, `thread cpu` about the same | the program's or the runtime's own work, such as D3DCompile |
+| `longest outside` is most of it, little `thread cpu` | a wait: the disk, a lock, or nothing to draw when it is from `PresentImpl` |
+| much under `other threads in the driver` | another thread, perhaps holding the runtime's lock |
+
 Operations nest (a `present` line follows the `flush-all`, `submit` and
 `gpu-idle` lines inside it). Frontend: `dxbc-to-tgsi`, `create-resource`,
 `destroy-resource`, `map`, `unmap`, `copy-resource`, `copy-region`,
 `update-subres`, `present`, `rotate`. Panfrost: `tgsi-to-nir`,
 `shader-create`, `shader-compile` (variant 0 is the default),
+`blend-compile`, `preload-compile` (both at the first use),
 `transfer-map`, `transfer-unmap`, `pan-bo-create`, `bo-wait` (`timeout 0`
 is a busy check), `bo-cache-evict`, `batch-submit`, `flush-all`,
 `flush-writer`, `flush-users`. Shim: `bo-create`, `bo-map`, `bo-unmap`,

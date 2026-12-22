@@ -1,0 +1,388 @@
+diff --git a/src/gallium/drivers/panfrost/pan_blend_cso.c b/src/gallium/drivers/panfrost/pan_blend_cso.c
+index 673cdb9..2fed9c8 100644
+--- a/src/gallium/drivers/panfrost/pan_blend_cso.c
++++ b/src/gallium/drivers/panfrost/pan_blend_cso.c
+@@ -12,6 +12,8 @@
+ #include "panfrost/compiler/pan_compiler.h"
+ #include "panfrost/compiler/pan_nir.h"
+ #include "pan_context.h"
++#include "util/mali_slow.h"
++#include "util/format/u_format.h"
+ 
+ #ifndef PAN_ARCH
+ 
+@@ -84,6 +86,9 @@ GENX(pan_blend_get_shader_locked)(struct pan_blend_shader_cache *cache,
+    if (shader)
+       return shader;
+ 
++   /* Compiled at the first draw that needs it, for the slow-operation log. */
++   uint64_t slow_t0 = mali_slow_now();
++
+    shader = rzalloc(cache->shaders, struct pan_blend_shader);
+    shader->key = key;
+    _mesa_hash_table_insert(cache->shaders, &shader->key, shader);
+@@ -119,6 +124,9 @@ GENX(pan_blend_get_shader_locked)(struct pan_blend_shader_cache *cache,
+    struct util_dynarray binary;
+    binary = UTIL_DYNARRAY_INIT;
+    pan_shader_compile(nir, &inputs, &binary, &info);
++   MALI_SLOW(slow_t0, "blend-compile", "%s, target %u, %u samples, %u bytes",
++             util_format_short_name(key.format), rt, key.nr_samples,
++             (unsigned)binary.size);
+ 
+    struct pan_ptr bin =
+       pan_pool_alloc_aligned(cache->bin_pool, binary.size, 64);
+diff --git a/src/gallium/drivers/panfrost/pan_fb_preload.c b/src/gallium/drivers/panfrost/pan_fb_preload.c
+index 5c03301..61df5cc 100644
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -7,6 +7,7 @@
+ #include <stdio.h>
+ #include "compiler/nir/nir_builder.h"
+ #include "util/u_math.h"
++#include "util/mali_slow.h"
+ #include "pan_afbc.h"
+ #include "pan_blend_cso.h"
+ #include "pan_desc.h"
+@@ -384,6 +385,10 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
+    if (shader)
+       goto out;
+ 
++   /* Compiled at the first submission that needs it, for the
++    * slow-operation log. */
++   uint64_t slow_t0 = mali_slow_now();
++
+    unsigned coord_comps = 0;
+    unsigned sig_offset = 0;
+    char sig[256];
+@@ -550,6 +555,7 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
+    }
+ 
+    pan_shader_compile(b.shader, &inputs, &binary, &shader->info);
++   MALI_SLOW(slow_t0, "preload-compile", "%s, %u bytes", sig, (unsigned)binary.size);
+ 
+    shader->key = *key;
+    shader->address =
+diff --git a/src/gallium/frontends/d3d10umd/Debug.cpp b/src/gallium/frontends/d3d10umd/Debug.cpp
+index 256f55f..5d74756 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.cpp
++++ b/src/gallium/frontends/d3d10umd/Debug.cpp
+@@ -6,6 +6,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdint.h>
++#include <stdlib.h>
++#include <psapi.h>
+ 
+ 
+ #if MESA_DEBUG
+@@ -267,9 +269,11 @@ DebugPrintf(const char *format, ...)
+  * QueryPerformanceCounter at its end.
+  */
+ #define SLOW_DEFAULT_MS 20
++#define SLOW_DEFAULT_FRAME_MS 60
+ #define SLOW_RECHECK_MS 10000
+ 
+ static volatile LONG64 slow_limit = -1;       /* ticks; -1 unread, 0 off */
++static volatile LONG64 slow_frame_limit;      /* ticks, for the "frame" lines */
+ static volatile LONG64 slow_checked;          /* GetTickCount64 of the last look */
+ static volatile LONG slow_checking;
+ static LONG64 slow_hz;
+@@ -277,9 +281,9 @@ static HANDLE slow_file = INVALID_HANDLE_VALUE;
+ static volatile LONG slow_open_tries;
+ 
+ static unsigned
+-SlowReadMs(void)
++SlowReadMs(const char *path, unsigned otherwise)
+ {
+-   HANDLE f = CreateFileA("C:\\mali\\slow-ms", GENERIC_READ,
++   HANDLE f = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    char buf[32];
+@@ -287,14 +291,14 @@ SlowReadMs(void)
+    unsigned ms = 0;
+ 
+    if (f == INVALID_HANDLE_VALUE)
+-      return SLOW_DEFAULT_MS;
++      return otherwise;
+    if (!ReadFile(f, buf, sizeof buf - 1, &got, NULL))
+       got = 0;
+    CloseHandle(f);
+    buf[got] = 0;
+    for (const char *c = buf; *c >= '0' && *c <= '9' && ms < 100000; c++)
+       ms = ms * 10 + (unsigned)(*c - '0');
+-   return ms ? ms : SLOW_DEFAULT_MS;
++   return ms ? ms : otherwise;
+ }
+ 
+ static void
+@@ -310,7 +314,11 @@ SlowCheck(ULONGLONG now_ms)
+    LONG64 limit = 0;
+    if (GetFileAttributesA("C:\\mali\\slow") != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesA("C:\\mali\\slow\\off") == INVALID_FILE_ATTRIBUTES)
+-      limit = (LONG64)SlowReadMs() * slow_hz / 1000;
++      limit = (LONG64)SlowReadMs("C:\\mali\\slow-ms", SLOW_DEFAULT_MS) * slow_hz / 1000;
++   if (limit)
++      InterlockedExchange64(&slow_frame_limit,
++                            (LONG64)SlowReadMs("C:\\mali\\slow-frame-ms",
++                                               SLOW_DEFAULT_FRAME_MS) * slow_hz / 1000);
+    InterlockedExchange64(&slow_limit, limit);
+    InterlockedExchange64(&slow_checked, (LONG64)now_ms);
+    InterlockedExchange(&slow_checking, 0);
+@@ -414,6 +422,190 @@ mali_slow_log(uint64_t ticks, const char *op, const char *fmt, ...)
+ }
+ 
+ 
++/*
++ * The "frame" lines of the slow-operation log: a thread took more than
++ * C:\mali\slow-frame-ms (60) from one Present to its next, and where that
++ * time went. The other lines of the log show one slow operation each. They
++ * cannot show many short ones, nor that the time was not spent in this
++ * driver at all, which is the first question when dwm.exe submits nothing
++ * for a while (docs/PERF.md, "Hitches").
++ *
++ * Every entry point is timed (LOG_ENTRYPOINT), the outermost one only. What
++ * is between two of them is the caller's: the D3D runtime, dwm's own work,
++ * D3DCompile, a wait. The thread's processor time says whether it was
++ * working or waiting. Nothing is allocated or timed while the log is off.
++ */
++struct FrameCall {
++   const char *name;
++   uint64_t ticks;
++   unsigned calls;
++};
++
++struct FrameClock {
++   unsigned depth;               /* entry points this thread is in */
++   const char *name;             /* the outermost of them */
++   uint64_t enter;               /* and when it was entered */
++   const char *left;             /* the last one that returned */
++   uint64_t leave;               /* and when */
++   uint64_t start;               /* the last Present's return; 0: none yet */
++   uint64_t inside;              /* in entry points since then */
++   uint64_t gap;                 /* the longest time outside them, */
++   const char *gap_after, *gap_before; /* between which two */
++   unsigned calls;
++   unsigned kinds;
++   FrameCall call[48];
++   uint64_t cpu;                 /* at start: the thread's time, 100 ns */
++   unsigned long faults;         /* the process's page faults */
++   LONG64 all;                   /* frame_all */
++};
++
++/* One for each thread that called the driver while the log was on; never
++ * freed: the log is a diagnostic, and those threads are few. */
++static thread_local FrameClock *frame_clock;
++
++/* Ticks in entry points, of all threads. */
++static volatile LONG64 frame_all;
++
++extern "C" unsigned long long
++DebugFrameEnter(const char *function)
++{
++   uint64_t now = mali_slow_now();
++   FrameClock *c = frame_clock;
++
++   if (!now)
++      return 0;
++   if (!c) {
++      c = (FrameClock *)calloc(1, sizeof *c);
++      if (!c)
++         return 0;
++      frame_clock = c;
++   }
++   if (c->depth++ == 0) {
++      if (c->start && now - c->leave > c->gap) {
++         c->gap = now - c->leave;
++         c->gap_after = c->left;
++         c->gap_before = function;
++      }
++      c->name = function;
++      c->enter = now;
++   }
++   return now;
++}
++
++extern "C" void
++DebugFrameLeave(void)
++{
++   FrameClock *c = frame_clock;
++   LARGE_INTEGER t;
++   unsigned i;
++
++   if (--c->depth)
++      return;
++   QueryPerformanceCounter(&t);
++   uint64_t d = (uint64_t)t.QuadPart - c->enter;
++
++   c->leave = (uint64_t)t.QuadPart;
++   c->left = c->name;
++   InterlockedExchangeAdd64(&frame_all, (LONG64)d);
++   if (!c->start)
++      return;
++   c->inside += d;
++   c->calls++;
++   for (i = 0; i < c->kinds && c->call[i].name != c->name; i++)
++      ;
++   if (i == ARRAYSIZE(c->call))
++      return;                    /* counted above, only not by name */
++   if (i == c->kinds) {
++      c->kinds++;
++      c->call[i].name = c->name;
++      c->call[i].ticks = 0;
++      c->call[i].calls = 0;
++   }
++   c->call[i].ticks += d;
++   c->call[i].calls++;
++}
++
++static uint64_t
++FrameThreadCpu(void)
++{
++   FILETIME made, gone, kernel, user;
++
++   if (!GetThreadTimes(GetCurrentThread(), &made, &gone, &kernel, &user))
++      return 0;
++   return (((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
++          (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime);
++}
++
++static unsigned long
++FramePageFaults(void)
++{
++   PROCESS_MEMORY_COUNTERS m;
++
++   m.cb = sizeof m;
++   return K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m) ? m.PageFaultCount : 0;
++}
++
++static double
++FrameMs(uint64_t ticks)
++{
++   return (double)ticks * 1000.0 / (double)slow_hz;
++}
++
++static void
++FrameReport(FrameClock *c, uint64_t wall)
++{
++   char top[256] = "";
++   int off = 0;
++   LONG64 others = frame_all - c->all - (LONG64)c->inside;
++
++   /* The five entry points that took the most. */
++   for (int n = 0; n < 5; n++) {
++      FrameCall *most = NULL;
++      for (unsigned i = 0; i < c->kinds; i++)
++         if (c->call[i].calls && (!most || c->call[i].ticks > most->ticks))
++            most = &c->call[i];
++      if (!most)
++         break;
++      int len = snprintf(top + off, sizeof top - off, "%s%s %ux %.1f", n ? ", " : "",
++                         most->name, most->calls, FrameMs(most->ticks));
++      if (len < 0 || len >= (int)sizeof top - off)
++         break;
++      off += len;
++      most->calls = 0;
++   }
++   mali_slow_log(wall, "frame",
++                 "driver %.1f in %u calls, thread cpu %.0f, other threads in the driver %.1f, "
++                 "%lu page faults; longest outside %.1f, %s to %s; most: %s",
++                 FrameMs(c->inside), c->calls, (double)(FrameThreadCpu() - c->cpu) / 10000.0,
++                 FrameMs(others > 0 ? (uint64_t)others : 0), FramePageFaults() - c->faults,
++                 FrameMs(c->gap), c->gap_after ? c->gap_after : "none",
++                 c->gap_before ? c->gap_before : "none", top);
++}
++
++extern "C" void
++DebugFrameEnd(void)
++{
++   FrameClock *c = frame_clock;
++   uint64_t now = mali_slow_now();
++
++   if (!c || c->depth)
++      return;
++   if (now && c->start && now - c->start >= (uint64_t)slow_frame_limit)
++      FrameReport(c, now - c->start);
++   /* The next frame; none while the log is off. */
++   c->start = now;
++   if (!now)
++      return;
++   c->leave = now;
++   c->inside = c->gap = 0;
++   c->gap_after = c->gap_before = NULL;
++   c->calls = c->kinds = 0;
++   c->cpu = FrameThreadCpu();
++   c->faults = FramePageFaults();
++   c->all = frame_all;
++}
++
++
+ /*
+  * The entry-point trace. A compositor calls these thousands of times a
+  * second, so it stops after the first DEBUG_TRACE_MAX lines of a process:
+diff --git a/src/gallium/frontends/d3d10umd/Debug.h b/src/gallium/frontends/d3d10umd/Debug.h
+index 245db8a..e28533f 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.h
++++ b/src/gallium/frontends/d3d10umd/Debug.h
+@@ -65,7 +65,19 @@ AssertFail(const char *expr, const char *file, unsigned line, const char *functi
+ void
+ DebugTraceEntry(const char *function);
+ 
+-#define LOG_ENTRYPOINT() DebugTraceEntry(__func__)
++/* An entry point's time, for the "frame" lines of the slow-operation log
++ * (FrameClock in Debug.cpp). DebugFrameEnter returns 0 while it is off. */
++unsigned long long
++DebugFrameEnter(const char *function);
++
++void
++DebugFrameLeave(void);
++
++/* A Present has returned: the end of the thread's frame. */
++void
++DebugFrameEnd(void);
++
++#define LOG_ENTRYPOINT() DebugEntryScope debug_entry_scope(__func__)
+ 
+ /* The last entry points of the process, to the log (RelocateDeviceFuncs). */
+ void
+@@ -79,5 +91,23 @@ DebugRecentEntries(void);
+ 
+ #ifdef __cplusplus
+ }
+-#endif
+ 
++/* From an entry point's first line to its return, whichever that is. The
++ * clock starts first, so that what DebugTraceEntry waits for counts. */
++struct DebugEntryScope {
++   unsigned long long timed;
++
++   explicit DebugEntryScope(const char *function)
++      : timed(DebugFrameEnter(function))
++   {
++      DebugTraceEntry(function);
++   }
++   ~DebugEntryScope()
++   {
++      if (timed)
++         DebugFrameLeave();
++   }
++   DebugEntryScope(const DebugEntryScope &) = delete;
++   DebugEntryScope &operator=(const DebugEntryScope &) = delete;
++};
++#endif
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index bc1bcea..9503e43 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -689,7 +689,10 @@ DxgiResult(const char *ddi, HRESULT hr)
+ HRESULT APIENTRY
+ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
+ {
+-   return DxgiResult("Present", PresentImpl(pPresentData));
++   HRESULT hr = PresentImpl(pPresentData);
++
++   DebugFrameEnd();
++   return DxgiResult("Present", hr);
+ }
+ 
+ HRESULT APIENTRY
