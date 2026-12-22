@@ -441,6 +441,8 @@ s32 csf_syncobj_ioctl(struct csf_dev *d, struct csf_file *f, u32 nr, u8 *b, usiz
         for (i = 0; i < a->count_handles; i++) {
             struct csf_syncobj *so = csf_so_get(f, hs[i]);
 
+            if (!so)
+                return -MK_EINVAL;      /* the points written over the handles */
             if (nr == MALIKM_NR_SYNCOBJ_QUERY) {
                 so_gc(d, so);
                 if ((a->flags & CSF_QUERY_LAST_SUBMITTED) && so->npoints)
@@ -1303,8 +1305,10 @@ void csf_sched_kick(struct csf_dev *d)
                 queue_kick(d, f->groups[i]->queues[q]);
 }
 
-/* The sync object the ring's SYNC_ADD64 counts in. */
-static void queue_complete(struct csf_dev *d, struct csf_queue *q)
+/* The sync object the ring's SYNC_ADD64 counts in. It is in the VM the
+ * streams run in, so a stream can write it: 1, and nothing done, for more
+ * jobs than the queue was ever given (every later job would look done). */
+static int queue_complete(struct csf_dev *d, struct csf_queue *q)
 {
     volatile u64 *so = (volatile u64 *)((u8 *)q->g->syncobjs.kva + (usize)q->index * 16);
     volatile u32 *status = (volatile u32 *)(so + 1);
@@ -1312,7 +1316,11 @@ static void queue_complete(struct csf_dev *d, struct csf_queue *q)
     s32 err = 0;
 
     if (seq <= q->completed)
-        return;
+        return 0;
+    if (seq > q->submitted) {
+        csf_log(d, "CsfBadSeqno", q->index);
+        return 1;
+    }
     if (*status) {
         /* The stream faulted; SYNC_ADD64 propagated it (CS_FAULT, ERROR_BARRIER). */
         err = -MK_EIO;
@@ -1336,6 +1344,7 @@ static void queue_complete(struct csf_dev *d, struct csf_queue *q)
         if (q->running)
             q->running->start_us = csf_now_us(d);
     }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1694,17 +1703,17 @@ void csf_service(struct csf_dev *d)
     for (f = d->files; f; f = f->next)
         for (i = 0; i < CSF_FILE_GROUPS; i++) {
             struct csf_group *g = f->groups[i];
+            int bad = 0;
 
-            if (g && g->suspended) {
-                /* What finished before the SUSPEND; no timeouts off a slot. */
-                for (q = 0; q < g->nqueues; q++)
-                    queue_complete(d, g->queues[q]);
-                continue;
-            }
-            if (!g || !group_alive(g))
+            if (!g || (!g->suspended && !group_alive(g)))
                 continue;
             for (q = 0; q < g->nqueues; q++)
-                queue_complete(d, g->queues[q]);
+                bad |= queue_complete(d, g->queues[q]);
+            if (bad)
+                csf_group_kill(d, g, CSF_GROUP_STATE_FATAL_FAULT, -MK_EIO);
+            /* Suspended: what finished before it, no timeouts off a slot. */
+            if (bad || g->suspended)
+                continue;
             for (q = 0; q < g->nqueues; q++) {
                 struct csf_job *j = g->queues[q]->running;
 

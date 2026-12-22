@@ -3095,7 +3095,7 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
             ULONG w = min(p->Width ? p->Width : s->FbW, s->FbW);
             ULONG h = min(p->Height ? p->Height : s->FbH, s->FbH);
             ULONG pitch = p->Pitch ? p->Pitch : w * 4;
-            if ((SIZE_T)pitch * h <= p->Size) {
+            if (MwPixelsFit(w, h, pitch, MwAllocKvaBytes(p))) {
                 for (ULONG y = 0; y < h; y++)
                     RtlCopyMemory(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
                 s->Copies++;
@@ -3389,7 +3389,7 @@ void MwHpdCloneCopy(MW_ADAPTER *A, struct _MW_ALLOCATION *P, const UCHAR *Src)
     pw = P->Width;
     ph = P->Height;
     pitch = P->Pitch ? P->Pitch : pw * 4;
-    if (pw == 0 || ph == 0 || pitch < pw * 4 || (SIZE_T)pitch * ph > P->Size) {
+    if (!MwPixelsFit(pw, ph, pitch, MwAllocKvaBytes(P))) {
         InterlockedIncrement(&H->CloneSkips);
         return;
     }

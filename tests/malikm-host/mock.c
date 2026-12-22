@@ -141,10 +141,17 @@ PVOID ExAllocatePool2(ULONG flags, SIZE_T size, ULONG tag)
 void ExFreePoolWithTag(PVOID p, ULONG tag) { (void)tag; free(p); }
 void ExFreePool(PVOID p) { free(p); }
 
+/* This many contiguous allocations work, then one fails; -1: none fails. */
+int mock_contig_left = -1;
+
 PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T n, PHYSICAL_ADDRESS lo, PHYSICAL_ADDRESS hi,
                                              PHYSICAL_ADDRESS b, MEMORY_CACHING_TYPE c)
 {
     (void)lo; (void)hi; (void)b; (void)c;
+    if (mock_contig_left >= 0 && mock_contig_left-- == 0) {
+        mock_contig_left = -1;
+        return NULL;
+    }
     void *p = aligned_alloc(PAGE_SIZE, ROUND_TO_PAGES(n));
     if (p)
         memset(p, 0xA5, n);   /* not zeroed, like the real one */

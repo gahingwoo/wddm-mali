@@ -556,8 +556,10 @@ NTSTATUS APIENTRY MwGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapter,
  * WDDM 2.0 pair DxgkCbAcquireHandleData/DxgkCbReleaseHandleData is used, as
  * Microsoft's compute-only sample (CosKmDevice::OpenAllocation) does.
  * The allocation itself lives until DestroyAllocation, which comes after
- * every CloseAllocation, so the reference is released at once. */
-MW_ALLOCATION *MwAllocFromHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
+ * every CloseAllocation, so the reference is released at once. That holds
+ * while dxgkrnl opens it; an escape, which can run beside the destruction
+ * of the allocation it names, asks for it pinned (MwAllocPinHandle). */
+static MW_ALLOCATION *FromHandle(MW_ADAPTER *A, D3DKMT_HANDLE H, BOOLEAN Pin)
 {
     DXGKARGCB_GETHANDLEDATA get = {0};
 
@@ -572,13 +574,32 @@ MW_ALLOCATION *MwAllocFromHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
         get.Flags.DeviceSpecific = 0;
         p = A->Dxgk.DxgkCbAcquireHandleData(&get, &release);
         if (p != NULL) {
+            BOOLEAN ok = !Pin || MwAllocPinLive(A, (MW_ALLOCATION *)p);
+
             rel.ReleaseHandle = release;
             rel.Type = DXGK_HANDLE_ALLOCATION;
             A->Dxgk.DxgkCbReleaseHandleData(rel);
+            if (!ok)
+                p = NULL;
         }
         return (MW_ALLOCATION *)p;
     }
-    return (MW_ALLOCATION *)A->Dxgk.DxgkCbGetHandleData(&get);
+    {
+        MW_ALLOCATION *p = (MW_ALLOCATION *)A->Dxgk.DxgkCbGetHandleData(&get);
+
+        return p != NULL && Pin && !MwAllocPinLive(A, p) ? NULL : p;
+    }
+}
+
+MW_ALLOCATION *MwAllocFromHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
+{
+    return FromHandle(A, H, FALSE);
+}
+
+/* Undo with MwAllocUnpin. */
+MW_ALLOCATION *MwAllocPinHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
+{
+    return FromHandle(A, H, TRUE);
 }
 
 NTSTATUS APIENTRY MwOpenAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_OPENALLOCATION *Arg)
@@ -607,6 +628,32 @@ NTSTATUS APIENTRY MwCloseAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_CLOSE
 
 /* ---- residency ---- */
 
+/* VidMm takes the pages back: nothing of the driver's may reach them after
+ * this returns, the GPU's page tables (with the GPU stopped there are none),
+ * the display's, the video decoder and the CPU's copies. */
+static void PagesGone(MW_ADAPTER *a, MW_ALLOCATION *alloc)
+{
+    ExAcquireFastMutex(&a->MmuLock);
+    MwScanUnmap(a, alloc);
+    if (alloc->Mapped && a->GpuUp) {
+        if (MwSocHas(a, MK_SOC_CAP_CSF)) {
+            MW_CSF *c = MwCsfGet(a);
+            if (c != NULL)
+                MwCsfUnmap(c, alloc->GpuVa);
+            MwCsfPut(a, c);
+        } else
+            MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
+    }
+    alloc->Mapped = FALSE;
+    alloc->MdlPages = 0;
+    MemResident(a, alloc, FALSE);
+    ExReleaseFastMutex(&a->MmuLock);
+    /* VidMm keeps the pages until this returns: the video decoder lets
+     * go of them now (vdecexport.c) */
+    MwVdecGone(a, alloc, MW_VDEC_GONE_UNMAP);
+    MwCopyForget(a, alloc, FALSE);
+}
+
 /* Map and unmap happen here, on the CPU, as viogpu3d does: the paging
  * buffer itself stays empty. Everything else VidMm may ask (transfers,
  * fills) is not supported, as in viogpu3d; with one aperture segment it
@@ -620,8 +667,13 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     switch (Arg->Operation) {
     case DXGK_OPERATION_MAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->MapApertureSegment.hAllocation;
-        if (alloc == NULL || !a->GpuUp)
+        if (alloc == NULL)
             return STATUS_SUCCESS;
+        if (!a->GpuUp || alloc->GpuVa == 0) {
+            /* Not mapped, and the pages it had are not its own any more. */
+            PagesGone(a, alloc);
+            return STATUS_SUCCESS;
+        }
         ULONG pages = (ULONG)Arg->MapApertureSegment.NumberOfPages;
         if (pages > alloc->Pages)
             pages = alloc->Pages;
@@ -651,8 +703,11 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         ExReleaseFastMutex(&a->MmuLock);
         /* Cached pages: VidMm filled them through the CPU's caches, and a
          * dirty line written back later would land on what the GPU has
-         * drawn since. To memory now, and out of the caches. */
-        if (alloc->Mapped && (alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED) {
+         * drawn since. To memory now, and out of the caches. Whatever
+         * MW_ALLOC_CPU says (it is the UMD's word that the GPU does not
+         * read it): until the zeros VidMm wrote are in memory, the GPU
+         * would find there what the pages held before. */
+        if (alloc->Mapped && (alloc->Flags & MW_ALLOC_CACHED)) {
             PUCHAR va = MwAllocKva(alloc, Arg->MapApertureSegment.pMdl);
             if (va != NULL)
                 MwDcCleanInvalidate(va, (SIZE_T)pages << PAGE_SHIFT);
@@ -670,28 +725,10 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     }
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
-        if (alloc == NULL || !a->GpuUp)
+        if (alloc == NULL)
             return STATUS_SUCCESS;
         a->Unmaps++;
-        ExAcquireFastMutex(&a->MmuLock);
-        MwScanUnmap(a, alloc);
-        if (alloc->Mapped) {
-            if (MwSocHas(a, MK_SOC_CAP_CSF)) {
-                MW_CSF *c = MwCsfGet(a);
-                if (c != NULL)
-                    MwCsfUnmap(c, alloc->GpuVa);
-                MwCsfPut(a, c);
-            } else
-                MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
-        }
-        alloc->Mapped = FALSE;
-        alloc->MdlPages = 0;
-        MemResident(a, alloc, FALSE);
-        ExReleaseFastMutex(&a->MmuLock);
-        /* VidMm keeps the pages until this returns: the video decoder lets
-         * go of them now (vdecexport.c) */
-        MwVdecGone(a, alloc, MW_VDEC_GONE_UNMAP);
-        MwCopyForget(a, alloc, FALSE);
+        PagesGone(a, alloc);
         return STATUS_SUCCESS;
     }
     default:
@@ -741,10 +778,11 @@ NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_A
 
     if (Esc->hDevice == NULL)
         return STATUS_INVALID_PARAMETER;
-    alloc = MwAllocFromHandle(A, (D3DKMT_HANDLE)D->hAllocation);
+    alloc = MwAllocPinHandle(A, (D3DKMT_HANDLE)D->hAllocation);
     if (alloc == NULL)
         return STATUS_INVALID_HANDLE;
     D->GpuVa = alloc->GpuVa;
     D->Size = alloc->Size;
+    MwAllocUnpin(alloc);
     return STATUS_SUCCESS;
 }

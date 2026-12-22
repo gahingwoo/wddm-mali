@@ -325,11 +325,10 @@ NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pag
         ULONG64 va = Va + ((ULONG64)i << PAGE_SHIFT);
         PULONG64 l3 = L3For(Gpu, va);
         if (l3 == NULL) {
-            /* Undo what was written; the tables themselves stay. */
-            for (ULONG j = 0; j < i; j++) {
-                ULONG64 v = Va + ((ULONG64)j << PAGE_SHIFT);
-                L3For(Gpu, v)[(v >> 12) & 511] = 0;
-            }
+            /* Nothing of the range stays, not the pages an earlier map
+             * left beyond this one either, nor in the GPU's TLB; the
+             * tables themselves stay. */
+            MkMmuUnmapPages(Gpu, Va, Pages);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         l3[(va >> 12) & 511] = ((ULONG64)Pfn[i] << PAGE_SHIFT) | attr;

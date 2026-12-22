@@ -15,6 +15,7 @@
 #include <ntstrsafe.h>
 #include "../common/maligpu.h"
 #include "maliwddm_abi.h"
+#include "bounds.h"
 #include "csfgpu.h"
 #include "hitch.h"
 #include "stage.h"
@@ -1363,6 +1364,12 @@ void MwAllocLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocDead(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocNoPages(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 PUCHAR MwAllocKva(struct _MW_ALLOCATION *Alloc, PMDL Mdl);
+/* The bytes MwAllocKva's view reaches; the caller got that view and still holds it. */
+SIZE_T MwAllocKvaBytes(const struct _MW_ALLOCATION *Alloc);
+/* A pointer dxgkrnl gave for a handle, pinned if it is still a live
+ * allocation: destroying it waits for MwAllocUnpin. */
+BOOLEAN MwAllocPinLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
+void MwAllocUnpin(struct _MW_ALLOCATION *Alloc);
 void MwAllocKvaRelease(struct _MW_ALLOCATION *Alloc);
 void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */
 void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);

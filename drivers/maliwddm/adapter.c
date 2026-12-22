@@ -2746,8 +2746,31 @@ static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
 
 static void StatsTrace(MW_ADAPTER *a);
 
+/* ntifs.h's, which this driver does not include. */
+NTKERNELAPI BOOLEAN SeTokenIsAdmin(PACCESS_TOKEN Token);
+
+/* Is the calling thread an administrator's (elevated)? PASSIVE_LEVEL, in
+ * the caller's context. */
+static BOOLEAN CallerIsAdmin(void)
+{
+    SECURITY_SUBJECT_CONTEXT s;
+    BOOLEAN ok;
+
+    SeCaptureSubjectContext(&s);
+    SeLockSubjectContext(&s);
+    /* A token held only to identify its owner grants nothing. */
+    if (s.ClientToken != NULL)
+        ok = (BOOLEAN)(s.ImpersonationLevel >= SecurityImpersonation && SeTokenIsAdmin(s.ClientToken));
+    else
+        ok = SeTokenIsAdmin(s.PrimaryToken);
+    SeUnlockSubjectContext(&s);
+    SeReleaseSubjectContext(&s);
+    return ok;
+}
+
 static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE *Esc)
 {
+    static volatile LONG unknown;
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     mw_u32 code;
     LONG batch;
@@ -2755,11 +2778,22 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
     if (Esc->PrivateDriverDataSize < sizeof(code)) {
         /* Run 6: an escape we do not know (DWM's, by the timing) failed
          * here and its device was destroyed next. Record what it was. */
-        MwLog(a, L"EscapeSmallSize", Esc->PrivateDriverDataSize);
-        MwLog(a, L"EscapeSmallFlags", Esc->Flags.Value);
+        if (InterlockedIncrement(&unknown) <= 64) {
+            MwLog(a, L"EscapeSmallSize", Esc->PrivateDriverDataSize);
+            MwLog(a, L"EscapeSmallFlags", Esc->Flags.Value);
+        }
         return STATUS_INVALID_PARAMETER;
     }
     code = *(const mw_u32 *)Esc->pPrivateDriverData;
+    /* Mode or Op is the second word of every escape MwEscapeNeedsAdmin
+     * knows (checked below). A short one is refused further down. */
+    C_ASSERT(FIELD_OFFSET(MW_ESCAPE_GPUCLK_DATA, Mode) == 4);
+    C_ASSERT(FIELD_OFFSET(MW_ESCAPE_SCANOUT_DATA, Mode) == 4);
+    C_ASSERT(FIELD_OFFSET(MW_ESCAPE_HITCH_DATA, Op) == 4);
+    C_ASSERT(FIELD_OFFSET(MW_ESCAPE_CSF_DATA, Op) == 4);
+    if (Esc->PrivateDriverDataSize >= 2 * sizeof(mw_u32) &&
+        MwEscapeNeedsAdmin(code, ((const mw_u32 *)Esc->pPrivateDriverData)[1]) && !CallerIsAdmin())
+        return STATUS_ACCESS_DENIED;
     switch (code) {
     case MW_ESCAPE_ALLOC_INFO:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_ALLOC_INFO_DATA))
@@ -2832,10 +2866,17 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             return STATUS_INVALID_PARAMETER;
         MwEscapeMemory(a, (MW_ESCAPE_MEMORY_DATA *)Esc->pPrivateDriverData);
         return STATUS_SUCCESS;
-    case MW_ESCAPE_SCANOUT:
-        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_SCANOUT_DATA))
+    case MW_ESCAPE_SCANOUT: {
+        MW_ESCAPE_SCANOUT_DATA *d = (MW_ESCAPE_SCANOUT_DATA *)Esc->pPrivateDriverData;
+        NTSTATUS sst;
+
+        if (Esc->PrivateDriverDataSize < sizeof(*d))
             return STATUS_INVALID_PARAMETER;
-        return MwScanSet(a, (MW_ESCAPE_SCANOUT_DATA *)Esc->pPrivateDriverData);
+        sst = MwScanSet(a, d);
+        if (!CallerIsAdmin())
+            d->FbPa = 0;        /* a physical address */
+        return sst;
+    }
     case MW_ESCAPE_PERF:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_PERF_DATA))
             return STATUS_INVALID_PARAMETER;
@@ -2854,16 +2895,19 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         Stats(a, (MW_ESCAPE_STATS_DATA *)Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
         /* The registry trace only for a full reading (m5test), not for the
          * UMD's idle poll, which asks for the fences alone every
-         * millisecond. */
-        if (Esc->PrivateDriverDataSize <= (UINT)FIELD_OFFSET(MW_ESCAPE_STATS_DATA, Vsyncs))
+         * millisecond, and only an administrator's: it writes some hundred
+         * values and flushes the hive. */
+        if (Esc->PrivateDriverDataSize <= (UINT)FIELD_OFFSET(MW_ESCAPE_STATS_DATA, Vsyncs) || !CallerIsAdmin())
             return STATUS_SUCCESS;
         batch = MwLogBegin();
         StatsTrace(a);
         MwLogEnd(a, batch, TRUE);
         return STATUS_SUCCESS;
     default:
-        MwLog(a, L"EscapeUnknownCode", code);
-        MwLog(a, L"EscapeUnknownSize", Esc->PrivateDriverDataSize);
+        if (InterlockedIncrement(&unknown) <= 64) {
+            MwLog(a, L"EscapeUnknownCode", code);
+            MwLog(a, L"EscapeUnknownSize", Esc->PrivateDriverDataSize);
+        }
         return STATUS_NOT_SUPPORTED;
     }
 }

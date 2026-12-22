@@ -373,7 +373,8 @@ NTSTATUS MwEscapeVdecExport(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_
     }
     if (Esc->hDevice == NULL)
         return STATUS_INVALID_PARAMETER;
-    alloc = MwAllocFromHandle(A, (D3DKMT_HANDLE)D->hAllocation);
+    /* pinned until the end: another thread may destroy it meanwhile */
+    alloc = MwAllocPinHandle(A, (D3DKMT_HANDLE)D->hAllocation);
     if (alloc == NULL) {
         InterlockedIncrement((volatile LONG *)&A->VdecRefused);
         VdecNote(A, MW_VDEC_WHY_HANDLE, STATUS_INVALID_HANDLE, (ULONG)(ULONG_PTR)pid, 0, 0, 0);
@@ -393,6 +394,7 @@ NTSTATUS MwEscapeVdecExport(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_
     if (n == NULL) {
         InterlockedIncrement((volatile LONG *)&A->VdecRefused);
         VdecNote(A, MW_VDEC_WHY_NOMEM, STATUS_NO_MEMORY, (ULONG)(ULONG_PTR)pid, 0, alloc->Pages, 0);
+        MwAllocUnpin(alloc);
         return STATUS_NO_MEMORY;
     }
 
@@ -424,9 +426,9 @@ NTSTATUS MwEscapeVdecExport(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_
         n->Alloc = alloc;
         n->Pid = pid;
         n->Pages = alloc->Pages;
-        /* unique by the sequence, not guessable from it */
+        /* unique by the sequence; good for this process only (Pid) */
         n->Token = (((ULONG64)InterlockedIncrement64(&A->VdecSeq) << 24) ^
-                    ((ULONG64)t.QuadPart & 0xFFFFFFull) ^ ((ULONG64)(ULONG_PTR)n << 40)) | 1;
+                    ((ULONG64)t.QuadPart & 0xFFFFFFull)) | 1;
         InsertTailList(&A->VdecExports, &n->Link);
         alloc->Vdec = n;
         e = n;
@@ -451,5 +453,6 @@ out:
         MwLog(A, L"VdecExportPid", (ULONG)(ULONG_PTR)pid);
         MwLog(A, L"VdecExportPages", D->Pages);
     }
+    MwAllocUnpin(alloc);
     return st;
 }

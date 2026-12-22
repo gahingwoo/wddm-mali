@@ -864,6 +864,12 @@ void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
 
     if (!A->ScanReady || !(P->Flags & MW_ALLOC_PRIMARY) || Pages > SCAN_SLOT_PAGES)
         return;
+    /* The window reads all of the picture: a primary with fewer pages than
+     * its own size says would show whatever the slot held before. */
+    if (!MwPixelsFit(P->Width, P->Height, P->Pitch, (ULONG64)Pages << PAGE_SHIFT)) {
+        A->ScanMismatch++;
+        return;
+    }
     /* Only what the window is already set up for. At HdmiHpd 3 the mode can
      * change under a primary: dxgkrnl creates and maps the primary of the
      * new mode before CommitVidPn, while A->Fb is still the old one (board,
