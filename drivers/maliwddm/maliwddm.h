@@ -914,8 +914,8 @@ struct _MW_ADAPTER {
     LONG HighFaultsSeen;
     ULONG64 RestoreHoldMs;
     PIO_WORKITEM ClkLogItem;
-    volatile LONG ClkLogQueued;
-    volatile LONG DeferWhy;     /* what the work item is to do (adapter.c, DWORK_*) */
+    volatile LONG DeferWhy;     /* what the work item is to do (adapter.c, DWORK_*), and
+                                 * whether it is taken (deferwork.h) */
     volatile LONG UmdFlagsNow;  /* the UMD's switches as last read, 0 not yet */
     ULONG64 UmdFlagsAt;
     PCWSTR LastFailName;        /* the last DDI failure traced (MwRet) */

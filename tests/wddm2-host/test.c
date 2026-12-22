@@ -11,7 +11,16 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 #include "../../drivers/maliwddm/wddm2plan.h"
+#include "../../include/maliwddm_abi.h"
+
+typedef int LONG;       /* the WDK's is 32 bits */
+#define InterlockedOr(P, V)                     __atomic_fetch_or(P, (LONG)(V), __ATOMIC_SEQ_CST)
+#define InterlockedAnd(P, V)                    __atomic_fetch_and(P, (LONG)(V), __ATOMIC_SEQ_CST)
+#define InterlockedExchange(P, V)               __atomic_exchange_n(P, (LONG)(V), __ATOMIC_SEQ_CST)
+#define InterlockedCompareExchange(P, V, C)     __sync_val_compare_and_swap(P, (LONG)(C), (LONG)(V))
+#include "../../drivers/maliwddm/deferwork.h"
 
 static int fails, checks;
 
@@ -478,6 +487,84 @@ static void check_desktop_node(void)
     }
 }
 
+/* ---- the node of the UMD's contexts (MW_ESCAPE_GPU_INFO) ---- */
+
+static void check_node(void)
+{
+    MW_ESCAPE_GPU_INFO_DATA d;
+
+    /* The RK3576's G52 as adapter.c GpuInfo answers: entry 3 is
+     * TILER_PRESENT and every entry is valid. Node 1 is the copy node. */
+    memset(&d, 0, sizeof(d));
+    d.Value[0] = 0x7402;
+    d.Value[MW_GPU_INFO_CSF_NODE] = 1;
+    d.Valid = (1ull << 41) - 1;
+    CHECK(MwGpuInfoNode(&d) == 0, "G52: contexts on node 0, got %u", MwGpuInfoNode(&d));
+    d.Value[0] = 0xa867;
+    d.Value[MW_GPU_INFO_CSF_NODE] = 0;
+    d.Valid = 0x7;
+    CHECK(MwGpuInfoNode(&d) == 0, "G610 without a desktop node: node 0");
+    d.Value[MW_GPU_INFO_CSF_NODE] = 2;
+    CHECK(MwGpuInfoNode(&d) == 0, "G610, entry 3 not valid: node 0");
+    d.Valid |= 1ull << MW_GPU_INFO_CSF_NODE;
+    CHECK(MwGpuInfoNode(&d) == 2, "G610Csg 3, dwm: node 2");
+    d.Valid = 0;
+    CHECK(MwGpuInfoNode(&d) == 0, "GPU off: node 0");
+}
+
+/* ---- the deferred work item against a stop (deferwork.h) ---- */
+
+static volatile LONG word, freed, late, did;
+static volatile int posted;
+
+static void *worker(void *p)
+{
+    (void)p;
+    for (;;) {
+        while (!__atomic_load_n(&posted, __ATOMIC_SEQ_CST))
+            if (__atomic_load_n(&freed, __ATOMIC_SEQ_CST))
+                return NULL;
+        __atomic_store_n(&posted, 0, __ATOMIC_SEQ_CST);
+        do {
+            LONG why = MwDeferTake(&word);
+            if (__atomic_load_n(&freed, __ATOMIC_SEQ_CST))
+                __atomic_fetch_add(&late, 1, __ATOMIC_SEQ_CST);
+            __atomic_fetch_or(&did, why, __ATOMIC_SEQ_CST);
+        } while (!MwDeferEnd(&word));
+    }
+}
+
+static void check_defer(void)
+{
+    pthread_t t;
+
+    word = 0;
+    CHECK(MwDeferAsk(&word, 1), "the first asks: the item is queued");
+    CHECK(!MwDeferAsk(&word, 2), "the second: it is queued already");
+    CHECK(!MwDeferClose(&word), "taken: not to be freed");
+    CHECK(MwDeferTake(&word) == 0, "a stop drops what was not begun");
+    CHECK(!MwDeferAsk(&word, 4), "asked for while it runs: not queued twice");
+    CHECK(!MwDeferEnd(&word), "and the worker goes round again");
+    CHECK(MwDeferTake(&word) == 4, "with what was asked for");
+    CHECK(MwDeferEnd(&word), "then it is done");
+    CHECK(MwDeferClose(&word), "idle: may be freed");
+    CHECK(!MwDeferAsk(&word, 1), "nobody queues a closed item");
+
+    for (int round = 0; round < 2000; round++) {
+        word = freed = did = 0;
+        posted = 0;
+        pthread_create(&t, NULL, worker, NULL);
+        for (int i = 0; i < 20; i++)
+            if (MwDeferAsk(&word, 1 << (i % 3)))
+                __atomic_store_n(&posted, 1, __ATOMIC_SEQ_CST);
+        while (!MwDeferClose(&word))
+            ;
+        __atomic_store_n(&freed, 1, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+    }
+    CHECK(late == 0, "the worker ran %d times after the item was freed", late);
+}
+
 int main(void)
 {
     check_stage_confirm();
@@ -547,6 +634,8 @@ int main(void)
     CHECK(Mw2DefaultFor(0) == MW2_WDDM_DEFAULT, "not an RK3588: the common default");
     CHECK(Mw2DefaultFor(1) == MW2_WDDM_2_0 || Mw2DefaultFor(1) == MW2_WDDM_2_4, "the RK3588: 2.0 or 2.4");
     CHECK(Mw2DefaultFor(1) == MW2_WDDM_2_0, "the RK3588 stays at 2.0 until a board run of WddmProbe 0x2400");
+    check_node();
+    check_defer();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
