@@ -10,6 +10,8 @@
 # same every time: any growth is a FAIL. Handles of the System process are
 # other drivers' too, so there one more in every round is a FAIL, and a few
 # more or fewer are not. What grew elsewhere in the kernel is a note.
+# With somebody logged on, the screens and their sizes must be the same
+# after the last round as before the first.
 #
 # Needs board-test.ps1 next to it (the same functions turn the adapter off
 # and on, with the same task that turns it on again if this one dies), an
@@ -83,13 +85,22 @@ public static class MaliPool {
 function Read-Pool { [MaliPool]::Read() }
 function Read-SystemHandles { [long](Get-Process -Id 4).HandleCount }
 
-# One look: { ours = "tag" -> live, bytes; other = tag -> live; handles; pages; maps }.
+# One look: { ours = "tag" -> live, bytes; other = tag -> live; handles; pages; maps;
+# kept, lost: framebuffers left for the next start, and left for good (fbkeep.c) }.
 function Get-Look([string]$DevId) {
     $p = Read-Pool; $ours = [ordered]@{}; $other = @{}
     foreach ($t in $script:OurTags) { $v = @(0, 0, 0, 0); if ($p.ContainsKey($t)) { $v = $p[$t] }; $ours[$t] = @([long]($v[0] + $v[2]), [long]($v[1] + $v[3])) }
     foreach ($t in $p.Keys) { if ($script:OurTags -notcontains $t) { $other[$t] = [long]($p[$t][0] + $p[$t][2]) } }
     $x = Read-Trace $DevId
-    [pscustomobject]@{ ours = $ours; other = $other; handles = (Read-SystemHandles); pages = $x['LeftPages']; maps = $x['LeftMaps'] }
+    [pscustomobject]@{ ours = $ours; other = $other; handles = (Read-SystemHandles); pages = $x['LeftPages']; maps = $x['LeftMaps']; kept = $x['Fb_Kept']; lost = $x['Fb_Lost'] }
+}
+
+# The screens that are on and their sizes; nothing when nobody is logged on.
+function Get-Shown {
+    if (-not $script:User) { return '' }
+    $r = Get-Screens
+    if (-not $r -or $r.error) { return '' }
+    @($r.screens | ForEach-Object { "$($_.width)x$($_.height)" } | Sort-Object) -join ', '
 }
 
 # Something to draw between two restarts: a window that moves for a while.
@@ -118,6 +129,10 @@ function Get-Verdict($Looks, [int]$Skip) {
         if ((($v | Measure-Object -Maximum).Maximum) -gt $v[0]) { $bad += "$($w[1]): $($v[0]) -> $($v[-1])" }
         elseif ($v[-1]) { $note += "$($w[1]): $($v[-1]) stay, no more each time" }
     }
+    $f = @($after | ForEach-Object { $_.kept } | Where-Object { $null -ne $_ })
+    if ($f.Count) { $rows += "framebuffers kept for the next start  $($f -join ' ')" }
+    $f = @($l | ForEach-Object { $_.lost } | Where-Object { $_ })
+    if ($f.Count) { $bad += "framebuffers left for good (Fb_Lost): $($f -join ' ')" }
     # Handles: the middle of the first third against the middle of the last.
     $h = @($after | ForEach-Object { $_.handles }); $k = [math]::Max(1, [int][math]::Floor($h.Count / 3))
     $grow = (Get-Median $h[($h.Count - $k)..($h.Count - 1)]) - (Get-Median $h[0..($k - 1)]); $over = [math]::Max(1, $h.Count - $k)
@@ -146,7 +161,7 @@ function Invoke-Rounds {
     $say = { param($t) Write-Host $t; [IO.File]::AppendAllText($log, "$t`r`n") }
     $drv = Get-DriverInfo $dev.id
     & $say "restart-leak: $($dev.chip), driver $($drv.version), Windows $(Get-WindowsInfo), $($leak.Rounds) rounds"
-    $script:User = $null; if ($leak.Load) { New-RunDirectory $leak.Out; $script:User = Get-DesktopUser }
+    New-RunDirectory $leak.Out; $script:User = Get-DesktopUser; $shown = Get-Shown
     $looks = @(); $stop = ''; $dwm = @(Get-DwmIds); $boot = Get-BootId
     for ($i = 1; $i -le $leak.Rounds -and -not $stop; $i++) {
         if ($leak.Load) { Start-Work }
@@ -156,7 +171,7 @@ function Invoke-Rounds {
         else {
             Pause-Sec $leak.Settle
             $x = Get-Look $dev.id; $looks += $x
-            & $say ("  {0,3}  ours {1,4} live  {2,9} bytes   pages {3,6}  maps {4,3}  handles {5}" -f $i, (@($x.ours.Values | ForEach-Object { $_[0] }) | Measure-Object -Sum).Sum, (@($x.ours.Values | ForEach-Object { $_[1] }) | Measure-Object -Sum).Sum, $x.pages, $x.maps, $x.handles)
+            & $say ("  {0,3}  ours {1,4} live  {2,9} bytes   pages {3,6}  maps {4,3}  kept {6}  handles {5}" -f $i, (@($x.ours.Values | ForEach-Object { $_[0] }) | Measure-Object -Sum).Sum, (@($x.ours.Values | ForEach-Object { $_[1] }) | Measure-Object -Sum).Sum, $x.pages, $x.maps, $x.handles, $x.kept)
         }
         $r = Set-AdapterState $dev.id $true
         if ($r -and -not $stop) { $stop = "round ${i}: the adapter did not start: $r" }
@@ -164,9 +179,12 @@ function Invoke-Rounds {
         if (-not $stop -and -not (Wait-For { (Read-Trace $dev.id)['GpuUp'] -eq 1 } 15)) { $stop = "round ${i}: the GPU did not come up" }
         Pause-Sec $leak.Settle
     }
-    $v = Get-Verdict $looks $leak.Warm
+    $v = Get-Verdict $looks $leak.Warm; $end = Get-Shown
     $bad = @($v.bad); if ($stop) { $bad = @($stop) + $bad }
     if ((Get-BootId) -ne $boot) { $bad += 'Windows restarted in between' }
+    if ($shown -and $end -ne $shown) { $bad += "screens: $shown before, $(if ($end) { $end } else { 'none' }) now" }
+    elseif ($shown) { $v.rows += "screens  $shown, before and after" }
+    else { $v.note += 'the screens were not compared (nobody is logged on)' }
     $now = @(Get-DwmIds); $gone = @($dwm | Where-Object { $now -notcontains $_ })
     if ($gone.Count) { $v.note += "dwm.exe was replaced (board-test.ps1 looks into that)" }
     & $say ''

@@ -14,6 +14,8 @@ function Check($Ok, [string]$What) { if ($Ok) { Write-Host "    ok    $What" } e
 
 $cases = @(
     @('flat', 0, 'PASS: nothing grew'), @('constant', 0, 'Mwhx: 1 allocations stay'), @('warm', 0, '16200 stay, no more each time'),
+    @('kept', 0, 'kept for the next start  2 2 2'), @('lost', 1, 'left for good \(Fb_Lost\): 1'),
+    @('flat', 0, 'screens  1920x1080, 3840x2160, before and after'), @('dark', 1, 'screens: 1920x1080, 3840x2160 before, 1024x1080, 3840x2160 now'),
     @('theirs', 0, 'pool DxgK \(not ours\) grew in every round'), @('pool', 1, 'pool Mlwd: 4 -> 12 allocations'),
     @('pages', 1, 'still holds: 32400 -> 97200'), @('maps', 1, 'mappings the driver still has: 4 -> 12'),
     @('handles', 1, 'handles of the System process: \+'), @('old', 1, 'older driver'), @('stuck', 1, 'round 6: the adapter did not stop'),

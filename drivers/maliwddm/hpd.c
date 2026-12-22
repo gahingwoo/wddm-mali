@@ -204,13 +204,14 @@ void MwHpdSettings(MW_ADAPTER *A)
 }
 
 /* Level 3: the framebuffer of the driver's own mode sets, allocated now,
- * while memory is not yet fragmented, and entered in the VOP2 IOMMU by
- * MwScanStart at its own address as the firmware's is. Trace: Hpd_Reserve
+ * while memory is not yet fragmented, or one an earlier start left
+ * (fbkeep.c), and entered in the VOP2 IOMMU by MwScanStart at its own
+ * address as the firmware's is. Trace: Hpd_Reserve
  * (its size, 0 if it could not be had), Hpd_ReservePa. */
 NTSTATUS MwHpdReserve(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
-    PHYSICAL_ADDRESS lo, hi, none;
+    PHYSICAL_ADDRESS lo, hi;
     SIZE_T n = (SIZE_T)H->ResMaxPixels * 4;
 
     H->FwFb = A->Fb;
@@ -221,17 +222,18 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
      * RK3566's starts at 0, and scanout.c puts the IO addresses around it. */
     lo.QuadPart = (H->R68 || H->R88) ? 0 : 0x40000000ll;
     hi.QuadPart = 0xFFFFFFFFll;
-    none.QuadPart = 0;
-    H->ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(n, lo, hi, none, MmWriteCombined);
+    MwFbKeepStart(A);
+    H->ResBytes = 0;
+    H->Dp.ResVa = NULL;
+    H->ResVa = MwFbKeepAlloc(A, n, lo, hi, &H->ResPa);
     if (H->ResVa == NULL && H->ResMaxPixels > 2560 * 1600) {
         /* What it always was before 3840x2160 became the default. */
         H->ResMaxPixels = 2560 * 1600;
         n = ((SIZE_T)H->ResMaxPixels * 4 + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
-        H->ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(n, lo, hi, none, MmWriteCombined);
+        H->ResVa = MwFbKeepAlloc(A, n, lo, hi, &H->ResPa);
         MwLog(A, L"Hpd_ReserveFellBack", 1);
     }
     if (H->ResVa != NULL) {
-        H->ResPa = MmGetPhysicalAddress(H->ResVa);
         H->ResBytes = n;
         RtlZeroMemory(H->ResVa, n);
     }
@@ -244,19 +246,19 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
          * 2560x1600 when that much is not there. */
         SIZE_T d = H->R88 ? (SIZE_T)3840 * 2160 * 4 : (SIZE_T)MW_VP1_MAX_W * MW_VP1_MAX_H * 4;
         d = (d + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
-        H->Dp.ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(d, lo, hi, none, MmWriteCombined);
+        H->Dp.ResVa = MwFbKeepAlloc(A, d, lo, hi, &H->Dp.ResPa);
         if (H->Dp.ResVa == NULL && H->R88) {
             d = (SIZE_T)2560 * 1600 * 4;
-            H->Dp.ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(d, lo, hi, none, MmWriteCombined);
+            H->Dp.ResVa = MwFbKeepAlloc(A, d, lo, hi, &H->Dp.ResPa);
         }
         if (H->Dp.ResVa != NULL) {
-            H->Dp.ResPa = MmGetPhysicalAddress(H->Dp.ResVa);
             H->Dp.ResBytes = d;
             RtlZeroMemory(H->Dp.ResVa, d);
         }
         MwLog(A, L"Dp_Reserve", (ULONG)H->Dp.ResBytes);
         MwLog(A, L"Dp_ReservePa", H->Dp.ResPa.LowPart);
     }
+    MwFbKeepTrim(A);
     return H->ResVa != NULL ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
@@ -1060,10 +1062,11 @@ void MwHpdStop(MW_ADAPTER *A)
 }
 
 /* From MwDisplayStop, after MwScanStop has put the window on A->Fb and
- * turned translation off. The firmware's framebuffer is unmapped. Ours is
- * freed unless it is the one on the screen: a hand-back gives it to the
- * next driver (MwStopDeviceAndReleasePostDisplayOwnership), which then
- * draws in it, so it is left allocated. */
+ * turned translation off. The firmware's framebuffer is unmapped. Ours are
+ * freed unless one is on the screen: a hand-back gives it to the next
+ * driver (MwStopDeviceAndReleasePostDisplayOwnership), which then draws in
+ * it. That one is left allocated, and the next start takes it over
+ * (fbkeep.c). */
 void MwHpdDisplayStop(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -1074,16 +1077,10 @@ void MwHpdDisplayStop(MW_ADAPTER *A)
         MmUnmapIoSpace(H->FwFbVa, H->FwFbSize);
         H->FwFbVa = NULL;
     }
-    if (H->ResVa != NULL && !H->OnRes && !H->S2.OnRes && !H->S3.OnRes && !A->ScanPaging &&
-        !(H->Clone && H->CloneTgt == MW_DUAL_HDMI)) {   /* HdmiDuplicate: HDMI still reads it */
-        MmFreeContiguousMemorySpecifyCache(H->ResVa, H->ResBytes, MmWriteCombined);
-        H->ResVa = NULL;
-    }
-    if (H->Dp.ResVa != NULL && !H->Dp.OnRes0 && !H->S2.OnDpRes && !H->S3.OnDpRes && !A->ScanPaging &&
-        !(H->Clone && H->CloneTgt != MW_DUAL_HDMI)) {
-        MmFreeContiguousMemorySpecifyCache(H->Dp.ResVa, H->Dp.ResBytes, MmWriteCombined);
-        H->Dp.ResVa = NULL;
-    }
+    /* HdmiDuplicate: the second display still reads its buffer. */
+    MwFbKeepStop(A,
+                 H->OnRes || H->S2.OnRes || H->S3.OnRes || (H->Clone && H->CloneTgt == MW_DUAL_HDMI),
+                 H->Dp.OnRes0 || H->S2.OnDpRes || H->S3.OnDpRes || (H->Clone && H->CloneTgt != MW_DUAL_HDMI));
     MwDpUnmap(A);
     A->FbVa = NULL;
     MwHdmiUnmap(A);

@@ -38,6 +38,7 @@
 #include "rk3588_hdmi_calc.h"
 #include "rk3588_dp_calc.h"
 #include "vop2x_calc.h"
+#include "fbkeep_calc.h"
 #ifndef MW_NO_MEMCOUNT                  /* tests/kmd-fuzz has a WDK of its own */
 #include "../common/memcount.h"
 #endif
@@ -414,6 +415,10 @@ typedef struct _MW_HDMI {
     SIZE_T ResBytes;
     ULONG ResMaxPixels;
     BOOLEAN OnRes;
+    /* Framebuffers of earlier starts, ours since MwFbKeepStart (fbkeep.c).
+     * Why: MW_KEEP_SCREEN, HOLD or SPARE. */
+    struct { MW_KEEP_BUF B; ULONG Why; } Keep[MW_KEEP_MAX];
+    ULONG Keeps, KeepReused;
 
     ULONG ModeSets, ModeSetFails, Restores, RestoreOks;
 
@@ -1438,6 +1443,14 @@ NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; th
 NTSTATUS MwHdmiMap(MW_ADAPTER *A);
 void MwHdmiUnmap(MW_ADAPTER *A);
 BOOLEAN MwHdmiPowered(MW_ADAPTER *A);
+BOOLEAN MwHdmiVopReadable(MW_ADAPTER *A);
+/* fbkeep.c: the driver's own framebuffers across a restart */
+void MwFbKeepStart(MW_ADAPTER *A);
+PUCHAR MwFbKeepAlloc(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS Hi, PHYSICAL_ADDRESS *Pa);
+void MwFbKeepTrim(MW_ADAPTER *A);
+void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed);
+void MwLeftLoad(MW_ADAPTER *A);
+void MwLeftSave(MW_ADAPTER *A);
 BOOLEAN MwHdmiReadHpd(MW_ADAPTER *A, ULONG *Raw);
 NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
 ULONG MwHdmiScrambleCheck(MW_ADAPTER *A);  /* hdmi.c: 0 fine, 1 lost, 2 lost and written again */
@@ -1504,6 +1517,7 @@ void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix);
 NTSTATUS MwR68Map(MW_ADAPTER *A);
 void MwR68Unmap(MW_ADAPTER *A);
 BOOLEAN MwR68Powered(MW_ADAPTER *A);
+BOOLEAN MwR68VopReadable(MW_ADAPTER *A);
 BOOLEAN MwR68ReadHpd(MW_ADAPTER *A, ULONG *Raw);
 NTSTATUS MwR68ReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
 NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);

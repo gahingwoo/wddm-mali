@@ -13,6 +13,8 @@ function Remove-EnableTask { }
 function New-RunDirectory { }
 function Get-DesktopUser { 'PC\u' }
 function Invoke-Desk { }
+function Get-Screens { $w = 1920; if ($env:LEAK_CASE -eq 'dark' -and $script:m.rounds) { $w = 1024 }
+    [pscustomobject]@{ error = $null; screens = @([pscustomobject]@{ width = 3840; height = 2160 }, [pscustomobject]@{ width = $w; height = 1080 }) } }
 function Set-AdapterState([string]$DevId, [bool]$On) {
     $script:m.off = -not $On
     if (-not $On) { $script:m.rounds++; if ($env:LEAK_CASE -eq 'stuck' -and $script:m.rounds -eq 6) { return 'the device is stuck' } }
@@ -22,6 +24,8 @@ function Read-Trace { $r = $script:m.rounds; $c = $env:LEAK_CASE
     $h = @{ GpuUp = 1; LeftPages = 0; LeftMaps = 0 }
     if ($c -eq 'pages') { $h.LeftPages = 8100 * $r }
     if ($c -eq 'warm') { $h.LeftPages = 8100 * [math]::Min($r, 2) }
+    if ($c -eq 'kept') { $h.Fb_Kept = [math]::Min($r, 2); $h.Fb_Lost = 0; $h.LeftPages = 8101 * $h.Fb_Kept }
+    if ($c -eq 'lost') { $h.Fb_Kept = 0; $h.Fb_Lost = [int]($r -eq 2) }
     if ($c -eq 'maps') { $h.LeftMaps = $r }
     if ($c -eq 'old') { $h.Remove('LeftPages'); $h.Remove('LeftMaps') }
     $h }

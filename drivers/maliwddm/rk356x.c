@@ -160,6 +160,13 @@ BOOLEAN MwR68Powered(MW_ADAPTER *A)
     return (Rd(H->R68Cru, CRU_GATE(20)) & 0x300u) == 0 && (Rd(H->R68Cru, CRU_GATE(21)) & 0x18u) == 0;
 }
 
+BOOLEAN MwR68VopReadable(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    return H->R68Vop != NULL && H->R68Cru != NULL && (Rd(H->R68Cru, CRU_GATE(20)) & 0x300u) == 0;
+}
+
 /* Every window the firmware left enabled, and what it reads: the address,
  * the stride and the height (cluster windows: CTRL0 bit 0, MST 0x10, VIR
  * 0x18, ACT_INFO 0x20; Esmart and Smart: REGION0_CTRL 0x10 bit 0, MST

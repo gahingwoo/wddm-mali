@@ -287,6 +287,7 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
         ExFreePoolWithTag(a, MW_TAG);
         return STATUS_NOT_SUPPORTED;
     }
+    MwLeftLoad(a);
     ExInitializeFastMutex(&a->MmuLock);
     ExInitializeFastMutex(&a->UmdLock);
     ExInitializeRundownProtection(&a->CsfRun);
@@ -1844,8 +1845,7 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
     MwProbeStop(a);
     /* What stays behind when the adapter is gone: the same every time, or
      * a restart leaks (tools/windows/restart-leak.ps1). */
-    MwLog(a, L"LeftPages", (ULONG)MkPagesLive);
-    MwLog(a, L"LeftMaps", (ULONG)MkMapsLive);
+    MwLeftSave(a);
     ExFreePoolWithTag(a, MW_TAG);
     MwStepNote(MW_STEP_REMOVED);
     return STATUS_SUCCESS;

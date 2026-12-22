@@ -341,8 +341,15 @@ void MwScanStart(MW_ADAPTER *A)
     /* RK3566: also every buffer the firmware's windows read, and a guard
      * of 64 KB after each framebuffer (rk356x.c WindowsAtStart). */
     {
-        ULONG64 idPa[2 + MW_R68_WINS], idEnd[2 + MW_R68_WINS];
+        ULONG64 idPa[2 + MW_R68_WINS + MW_KEEP_MAX], idEnd[2 + MW_R68_WINS + MW_KEEP_MAX];
         ULONG ids = 0;
+        /* A framebuffer an earlier start left that a window still reads
+         * (fbkeep.c): HDMI's, while the panel is source 0. */
+        for (ULONG i = 0; i < A->Hdmi.Keeps; i++)
+            if (A->Hdmi.Keep[i].Why == MW_KEEP_HOLD && A->Hdmi.Level >= 3) {
+                idPa[ids] = A->Hdmi.Keep[i].B.Pa;
+                idEnd[ids++] = A->Hdmi.Keep[i].B.Pa + A->Hdmi.Keep[i].B.Bytes;
+            }
         if (A->Hdmi.R68 || A->ScanR88) {
             idPa[ids] = fb & ~0xFFFull;
             idEnd[ids++] = fb + A->FbSize + 0x10000;
