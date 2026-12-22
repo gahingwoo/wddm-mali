@@ -4386,10 +4386,12 @@ static void pt_fake_group_lost(uint8_t *b);
  * there (w_probe_lost).
  *
  * MALIKM_FAKE_LOST=N: from the Nth request on the device is lost, with the
- * answers maliwddm's shim gives then (wddm_lost_drm, ptw_lost).
+ * answers maliwddm's shim gives then (wddm_lost_drm, ptw_lost). N-: it also
+ * refuses every submission and new group, as the shim did when dwm.exe
+ * crashed: Panfrost then tries to make its queue again, and cannot.
  */
 static uint32_t ffail_at, ffail_n, flost_at;
-static int ffail_one;
+static int ffail_one, flost_refuse;
 
 static void
 fake_fail_report(void)
@@ -4413,7 +4415,9 @@ fake_fails(DWORD code, const MALIKM_DRM_HEADER *h)
       }
       e = getenv("MALIKM_FAKE_LOST");
       if (e && *e) {
-         flost_at = (uint32_t)strtoul(e, NULL, 10);
+         char *end = NULL;
+         flost_at = (uint32_t)strtoul(e, &end, 10);
+         flost_refuse = end && *end == '-';
          atexit(fake_fail_report);
       }
    }
@@ -4438,11 +4442,13 @@ fake_fails(DWORD code, const MALIKM_DRM_HEADER *h)
 static int
 fake_lost_drm(MALIKM_DRM_HEADER *h)
 {
+   const int refuse = sstate || flost_refuse;
+
    h->Result = 0;
    if (!pt_fake_g610()) {
       if (h->Nr != MALIKM_NR_PANFROST_SUBMIT)
          return 0;
-      h->Result = sstate ? -MK_ENODEV : 0;
+      h->Result = refuse ? -MK_ENODEV : 0;
       return 1;
    }
    switch (h->Nr) {
@@ -4452,8 +4458,8 @@ fake_lost_drm(MALIKM_DRM_HEADER *h)
    case MALIKM_NR_PANTHOR_GROUP_CREATE:
    case MALIKM_NR_PANTHOR_GROUP_SUBMIT:
       /* Vulkan's; Gallium's go on into the void. */
-      h->Result = sstate ? -MK_ENODEV : 0;
-      return sstate;
+      h->Result = refuse ? -MK_ENODEV : 0;
+      return refuse;
    default:
       return 0;
    }

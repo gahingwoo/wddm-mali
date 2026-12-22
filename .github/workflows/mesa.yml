@@ -1007,6 +1007,7 @@ jobs:
             foreach ($t in @('tri', 'out\triangle.exe', "`"$dll`"", 120), @('present', 'out\present.exe', "`"$dll`"", 30),
                            @('copy', 'out\copytest.exe', "`"$dll`" nocheck", 40)) {
               try { & $loop -Tag "$($t[0])-$g" -Exe $t[1] -Argl $t[2] -Runs $t[3] } catch { $fail += "$_"; Write-Host $_ }
+              try { & $loop -Tag "$($t[0])-refuse-$g" -Exe $t[1] -Argl $t[2] -Runs $t[3] -Suffix '-' } catch { $fail += "$_"; Write-Host $_ }
             }
             $env:D3D10UMD_UMDDDI = '101'
             $env:D3D10UMD_KMT_WDDM = '1300'
@@ -1014,24 +1015,27 @@ jobs:
             try { & $loop -Tag "cs-$g" -Exe cst\cstest.exe -Argl "`"$dll`" nocheck" -Runs 24 -Seconds 240 } catch { $fail += "$_"; Write-Host $_ }
             Remove-Item Env:D3D10UMD_UMDDDI, Env:D3D10UMD_KMT_WDDM, Env:D3D10UMD_UMDCOMPUTE
           }
-          # The program is told, in CreateDevice (40) and later. Between two
-          # draws on the G610 the queue cannot be made again: dwm.exe crashed
-          # in the draw after that.
+          # The program is told, in CreateDevice (40) and later. With its
+          # submissions refused (N-) the queue cannot be made again: dwm.exe
+          # crashed in the draw after that.
           $env:MALIKM_FAKE_GPU = 'g610'
           $again = 0
-          foreach ($n in 40, 100, 110, 120, 130, 140) {
+          foreach ($n in @('40', '100', '120', '140') + (60..170 | Where-Object { $_ % 5 -eq 0 } | ForEach-Object { "$_-" })) {
             $env:MALIKM_FAKE_LOST = "$n"
             $o = (& .\out\triangle.exe $dll 2>&1 | Out-String)
             Write-Host "== lost at $n, exit ${LASTEXITCODE}: $(($o -split "`n" | Select-String -Pattern 'FAIL|set up again|re-init') -join ' / ')"
-            if ($o -notmatch '(?i)887A000[57]') { $fail += "triangle.exe, device lost at request ${n}: no DXGI_ERROR_DEVICE_REMOVED" }
+            if ($n -notmatch '-' -and $o -notmatch '(?i)887A000[57]') { $fail += "triangle.exe, device lost at request ${n}: no DXGI_ERROR_DEVICE_REMOVED" }
+            if ($LASTEXITCODE -lt 0) { $fail += "triangle.exe, device lost at request ${n}: exit $LASTEXITCODE" }
             if ($o -match 'could not be set up again') { $again++ }
           }
           Remove-Item Env:MALIKM_FAKE_LOST
+          Write-Host "== $again runs with a queue that could not be made again"
           if (-not $again) { $fail += 'no run got to a queue that could not be made again' }
           if ($fail) { throw ($fail -join '; ') }
           exit 0 # not the last program's
 
       - name: Each request to the kernel driver failing (MALIKM_FAKE_FAIL)
+        if: ${{ !cancelled() && hashFiles('out/triangle.exe') != '' }}
         timeout-minutes: 15
         shell: pwsh
         run: |
