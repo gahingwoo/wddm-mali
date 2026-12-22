@@ -8,14 +8,16 @@
  *   3  malicsf's requests, as its device receives them
  *   4  maliwddm's CSF backend: allocations, submissions, escapes, resets
  * 3 and 4 take a list of steps: a byte for the kind, two for the length,
- * the bytes. A step can also run while another one waits, as a second
- * thread's would. Anything but a clean return is a bug: the sanitizers', a
+ * the bytes; or a request built from those bytes by shape.h. A step can
+ * also run while another one waits, as a second thread's would, the last
+ * close of the file among them. Anything but a clean return is a bug: the sanitizers', a
  * rule of stub.c broken, or memory left at the end.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "stub.h"
+#include "shape_csf.h"
 #ifndef FILE_READ_ACCESS
 #define FILE_READ_ACCESS 1
 #define FILE_WRITE_ACCESS 2
@@ -27,27 +29,6 @@
 #include "../../video/vdec_kmd.h"
 
 #define NEED(c) do { if (!(c)) { fprintf(stderr, "fuzz: %s:%d: %s\n", __FILE__, __LINE__, #c); abort(); } } while (0)
-
-struct in {
-    const u8 *p;
-    usize n;
-};
-
-static void get(struct in *i, void *to, usize n)
-{
-    usize k = n < i->n ? n : i->n;
-
-    memset(to, 0, n);
-    if (k)
-        memcpy(to, i->p, k);
-    i->p += k;
-    i->n -= k;
-}
-
-static u8 get8(struct in *i) { u8 v; get(i, &v, 1); return v; }
-static u16 get16(struct in *i) { u16 v; get(i, &v, 2); return v; }
-static u32 get32(struct in *i) { u32 v; get(i, &v, 4); return v; }
-static u64 get64v(struct in *i) { u64 v; get(i, &v, 8); return v; }
 
 /* ---- 0: pixels ---- */
 
@@ -203,7 +184,22 @@ static void finish(void)
     stub_drain(&st);
 }
 
-static struct csf_file file;
+/* Two programs with the device open. */
+static struct csf_file files[2];
+static int closed[2];
+
+/* No answer names the driver's own memory. */
+static NO_COVERAGE void no_pointers(const u8 *b, u8 *was, usize len)
+{
+    size_t i = 0;
+    uint64_t v;
+    u32 k;
+
+    while (shape_word(b, was, len, &i, &v))
+        for (k = 0; k < st.nlive; k++)
+            NEED(v != (uint64_t)(uintptr_t)st.live[k]);
+    free(was);
+}
 
 static const u32 nrs[] = {
     MALIKM_NR_GET_CAP, MALIKM_NR_PANTHOR_DEV_QUERY, MALIKM_NR_PANTHOR_VM_CREATE, MALIKM_NR_PANTHOR_VM_DESTROY,
@@ -262,6 +258,7 @@ static int transport_step(void)
     u8 kind, *b;
     usize len, info = 0, room = sizeof(MALIKM_DRM_HEADER);
     int raw;
+    u32 i;
 
     if (steps.n && *steps.p == 0xf0)
         room = 0;               /* a whole request, header and all */
@@ -269,22 +266,63 @@ static int transport_step(void)
     if (!b)
         return 0;
     raw = kind == 0xf0;
+    for (i = 0; i < 2 && !waiting; i++)
+        if (closed[i]) {
+            csf_file_open(&st.dev, &files[i]);
+            closed[i] = 0;
+        }
     if (kind >= 0xf8) {
         struct in in = { b + room, len };
 
         st.os.lock(&st);
-        hardware(kind, in, &file);
+        hardware(kind, in, &files[0]);
         st.os.unlock(&st);
-    } else {
+    } else if (kind == 0xf4) {
+        /* The last handle closes, whether or not a request still waits. */
+        i = len ? b[room] & 1 : 0;
+        if (!closed[i]) {
+            st.os.lock(&st);
+            csf_file_close(&st.dev, &files[i]);
+            st.os.unlock(&st);
+            closed[i] = 1;
+        }
+    } else if (kind >= 0xd0 && kind <= 0xef) {
+        struct in in = { b + room, len };
+        const struct shape *s = &csf_shapes[get8(&in) % NSHAPES];
+        usize n = shape_len(&in, s), tail = s->size;
+        u8 *m = malloc(room + n);
+
+        NEED(m);
+        memset(m, 0, room + n);
+        ((MALIKM_DRM_HEADER *)(void *)m)->Nr = s->nr;
+        ((MALIKM_DRM_HEADER *)(void *)m)->Size = (u32)n;
+        shape_fill(&in, m + room, n, 0, s, &tail, 0);
+        i = kind < 0xe0;        /* the second program */
+        if (!closed[i]) {
+            u8 *was = shape_copy(m, room + n);
+
+            NEED(csf_transport(&st.dev, &files[i], IOCTL_MALIKM_DRM, m, room + n, room + n, &info) == 0);
+            NEED(info == room + n);
+            no_pointers(m, was, room + n);
+        }
+        free(m);
+    } else if (!closed[0]) {
         u32 code = kind == 0xf1 ? IOCTL_MALIKM_MAP : kind == 0xf2 ? IOCTL_MALIKM_UNMAP :
                    kind == 0xf3 ? IOCTL_MALIKM_VERSION : IOCTL_MALIKM_DRM;
+        u8 *was;
 
         if (!raw) {
             ((MALIKM_DRM_HEADER *)(void *)b)->Nr = nrs[kind % NNR];
             ((MALIKM_DRM_HEADER *)(void *)b)->Size = (u32)len;
         }
-        (void)csf_transport(&st.dev, &file, code, b, room + len, room + len, &info);
+        was = shape_copy(b, room + len);
+        (void)csf_transport(&st.dev, &files[0], code, b, room + len, room + len, &info);
         NEED(info <= room + len);
+        /* a mapping's address is the program's own */
+        if (code == IOCTL_MALIKM_DRM)
+            no_pointers(b, was, room + len);
+        else
+            free(was);
     }
     free(b);
     rules();
@@ -298,14 +336,15 @@ static void transport_wait(struct stub *s)
     /* A wait without a timeout ends when its syncobj goes, here at the
      * latest. */
     if (++waits > 80) {
-        u32 h;
+        u32 h, i;
 
         s->os.lock(s);
-        for (h = 1; h <= file.nsos; h++) {
-            struct csf_syncobj_destroy a = { h, 0 };
+        for (i = 0; i < 2; i++)
+            for (h = 1; h <= files[i].nsos; h++) {
+                struct csf_syncobj_destroy a = { h, 0 };
 
-            (void)csf_ioctl(&s->dev, &file, MALIKM_NR_SYNCOBJ_DESTROY, (u8 *)&a, sizeof(a));
-        }
+                (void)csf_ioctl(&s->dev, &files[i], MALIKM_NR_SYNCOBJ_DESTROY, (u8 *)&a, sizeof(a));
+            }
         s->os.unlock(s);
         return;
     }
@@ -321,13 +360,18 @@ static void transport(struct in in)
     if (stub_up(&st))
         return;
     st.in_wait = transport_wait;
-    csf_file_open(&st.dev, &file);
+    csf_file_open(&st.dev, &files[0]);
+    csf_file_open(&st.dev, &files[1]);
+    closed[0] = closed[1] = 0;
     waits = 0;
     while (transport_step())
         waits = 0;
     st.in_wait = NULL;
     st.os.lock(&st);
-    csf_file_close(&st.dev, &file);
+    if (!closed[0])
+        csf_file_close(&st.dev, &files[0]);
+    if (!closed[1])
+        csf_file_close(&st.dev, &files[1]);
     st.os.unlock(&st);
     csf_fini(&st.dev);
     finish();
@@ -345,7 +389,22 @@ static void wddm_step(u8 kind, u8 *b, usize len, u32 *fence)
     u32 f = 0;
 
     switch (kind & 15) {
-    case 0: case 1: case 2: {
+    case 1: {
+        const struct shape *s = &csf_shapes[get8(&in) % NSHAPES];
+        usize n = shape_len(&in, s), tail = s->size;
+        u8 *was;
+
+        b = malloc(n + !n);
+        NEED(b);
+        memset(b, 0, n);
+        shape_fill(&in, b, n, 0, s, &tail, 0);
+        was = shape_copy(b, n);
+        (void)csf_wddm_drm(&wd, owner, s->nr, b, n);
+        no_pointers(b, was, n);
+        free(b);
+        break;
+    }
+    case 0: case 2: {
         u32 nr = nrs[get8(&in) % NNR];
 
         /* its own memory: the call may use all of it */

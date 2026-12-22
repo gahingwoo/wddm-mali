@@ -39,6 +39,9 @@
 #include "rk3588_dp_calc.h"
 #include "vop2x_calc.h"
 #include "afbc_calc.h"
+#ifndef MW_NO_MEMCOUNT                  /* tests/kmd-fuzz has a WDK of its own */
+#include "../common/memcount.h"
+#endif
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID

@@ -4,6 +4,10 @@
  * unchanged in behaviour, so the WDDM driver can share it.
  */
 #include "maligpu.h"
+#include "memcount.h"
+
+volatile LONG64 MkPagesLive;
+volatile LONG MkMapsLive;
 
 /* Poll (reg & mask) == want, 10 us apart, for up to Us microseconds. */
 static BOOLEAN Poll(MK_GPU *Gpu, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)

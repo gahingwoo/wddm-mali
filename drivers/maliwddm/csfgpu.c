@@ -28,6 +28,7 @@
 #include "csfgpu.h"
 #include "hitch.h"
 #include "stage.h"
+#include "../common/memcount.h"
 
 #define CSF_TAG         'fcwM'
 #define FW_MAX          (4u * 1024 * 1024)
