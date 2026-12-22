@@ -4,6 +4,38 @@
 
 写给手上有 RK3588 或 RK3588S 板子（Orange Pi 5、ROCK 5B、NanoPC-T6 等）、会编译 EDK2 的人。RK3588 支持仍在开发中。我们只在 TaishanPi 4M（Windows 11 26H2）上测试；Orange Pi 5 Pro 的固件由一位贡献者加入，他反馈在 Windows 11 25H2 上能正常使用。动手前先备份，并确认自己能重新刷固件。
 
+## 你的板子上大概能用什么
+
+这些是从固件源码和驱动推出来的，没有实测：只有 TaishanPi 4M 完整跑过。如果你在别的板子上试了，不管能不能用，都请填一份简短的[板子报告](https://github.com/gahingwoo/wddm-mali/issues/new?template=board_report.yml)。
+
+edk2-rk3588 能编译的板子都一样的部分：
+
+| 部件 | 驱动 |
+|---|---|
+| NVMe、SATA、USB 3 | Windows 自带 |
+| USB 2.0 口 | 第 3 步，Windows 11 24H2 起；更早的版本用 worproject 的 |
+| SD、eMMC、GPIO、I2C | [worproject 的驱动](https://github.com/worproject/Rockchip-Windows-Drivers) |
+| GPU | 第 3 步，仍在开发中 |
+| 视频解码、NPU | 第 3 步，仍在开发中，要先改固件（第 2 步） |
+| HDMI 声音 | 固件只在 Orange Pi 5 Pro 和 TaishanPi 4M 上提供 |
+| Wi-Fi、蓝牙 | 网卡厂商的 ARM64 驱动（如果有） |
+| 风扇、按键、LED | 没有驱动：固件没有描述它们 |
+
+不一样的部分。"worproject" 表示用它的驱动；"PCIe 芯片" 在 Windows 没有自带驱动时要装芯片厂商的 ARM64 驱动：
+
+| 板子 | 以太网 | 模拟音频 |
+|---|---|---|
+| AIO-3588Q、H88K、Orange Pi 5、R58X、ROC-RK3588S-PC、Station M3 | worproject | worproject |
+| ITX-3588J、NanoPi M6、R6C 和 R6S、PowerStation 6、R58 Mini | worproject | 无 |
+| ROCK 5A | worproject | 没有驱动（ES8316） |
+| ROCK 5B、5B+、5 ITX | PCIe 芯片 | 没有驱动（ES8316） |
+| Orange Pi 5 Plus、Indiedroid Nova | PCIe 芯片 | worproject |
+| Orange Pi 5 Pro、NanoPC-T6、CM3588 NAS、Blade 3 | PCIe 芯片 | 无 |
+| Edge2 | 无 | 没有驱动（ES8316） |
+| Fydetab Duo | 无 | worproject |
+
+Fydetab Duo 的屏幕是压缩（DSC）屏，这个驱动从没在这种屏上跑过。在它上面安装之前，先准备好退路（第 6 步）。
+
 ## 1. 固件要提供什么
 
 | 用途 | 需要 | 没有的话 |
@@ -81,7 +113,7 @@ install.cmd /online rk3588
 shutdown /r /t 0
 ```
 
-它先检查 Windows 和固件。缺什么（例如测试签名）就告诉你怎么做，并且不做任何改动；照做后再运行一次。它安装 GPU、视频解码和 NPU 驱动，不动 worproject 的驱动。固件选项没打开的驱动会先等着，打开后自动装上。
+它先检查 Windows 和固件。缺什么（例如测试签名）就告诉你怎么做，并且不做任何改动；照做后再运行一次。它安装 GPU、视频解码、NPU 和 USB 2.0 口的驱动（USB 2.0 口从 24H2 起；更早的版本上这些口只能接 USB 1.1 设备），不动 worproject 的驱动。固件选项没打开的驱动会先等着，打开后自动装上。
 
 不要用 `tspi4m` 这个板子 ID：那份列表是给 4M 自己的硬件用的。[装了什么、为什么](https://github.com/gahingwoo/woa-rockchip/blob/main/tools/rk3576-drivers/README.zh-CN.md)。
 
