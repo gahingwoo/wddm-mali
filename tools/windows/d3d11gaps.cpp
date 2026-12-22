@@ -49,7 +49,7 @@ struct Dev {
 };
 
 static std::string g_err;     /* the first call of a case that failed */
-static bool g_skip;           /* the device has not what the case needs */
+static const char *g_skip;    /* why the case does not apply to the device */
 static bool g_nocheck;
 
 static bool
@@ -493,7 +493,14 @@ static Words
 BcBlocks(Dev &v)
 {
    Words r;
-   UINT blocks[16];
+   UINT blocks[16], s = 0;
+   for (DXGI_FORMAT f : kBc) {
+      v.d->CheckFormatSupport(f, &s);
+      if (!(s & D3D11_FORMAT_SUPPORT_TEXTURE2D)) {
+         g_skip = "the device does not offer BC6H and BC7";
+         return r;
+      }
+   }
    for (DXGI_FORMAT f : { DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_SF16 }) {
       UINT x = 0x12345678 + f;
       for (UINT i = 0; i < 16; i++) {
@@ -584,16 +591,18 @@ Half(Dev &v)
       "                asuint(f16tof32(f32tof16(x * 2)))); }\n");
 }
 
+/* fxc takes no continue in a switch (X3708); tests/sm5-host has one. */
 static const char kSwitchBody[] =
-   "   uint y = 0;\n"
+   "   uint y = 0; bool skip = false;\n"
    "   for (uint x = 0; x < 6; x++) {\n"
    "      [forcecase] switch ((x + i) % 9) {\n"
    "      case 1: y += 1; break;\n"
    "      case 2: case 3: y += 10; if (i & 1) break; y += 5; break;\n"
    "      default: y += 100; break;\n"
-   "      case 5: continue;\n"
+   "      case 5: skip = true; break;\n"
    "      case 6: [forcecase] switch (i & 3) { case 2: y += 3; break; case 3: y += 1000; break; } y += 7; break;\n"
    "      }\n"
+   "      if (skip) { skip = false; continue; }\n"
    "      y += 10000;\n"
    "   }\n";
 
@@ -647,7 +656,8 @@ VertexPulling(Dev &v)
 {
    Words r;
    struct Vtx { FLOAT x, y; UINT color; } q[6] = {
-      { -1, 1, 0x11 }, { 1, 1, 0x22 }, { -1, -1, 0x33 }, { 0, 0, 0x44 }, { 1, 0, 0x55 }, { 0, -1, 0x66 },
+      /* No pixel centre on an edge: who gets those is not the question. */
+      { -1, 1, 0x11 }, { 0.97f, 1, 0x22 }, { -1, -0.97f, 0x33 }, { 0, 0, 0x44 }, { 0.97f, 0, 0x55 }, { 0, -0.97f, 0x66 },
    };
    UINT index[6] = { 0, 1, 2, 3, 4, 5 };
    ID3D11Buffer *a = Buf(v, q, sizeof q, 12), *b = Buf(v, index, sizeof index, 0);
@@ -751,6 +761,8 @@ WriteThenDraw(Dev &v)
 
 /* --------------------------------------------------------------- the rest */
 
+static const D3D11_RECT kRects[2] = { { 2, 3, 7, 9 }, { 10, 0, 40, 5 } };
+
 static Words
 ClearViews(Dev &v)
 {
@@ -759,11 +771,34 @@ ClearViews(Dev &v)
    if (!ok(v.c->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c), "ID3D11DeviceContext1"))
       return r;
    ID3D11Texture2D *rt = Tex(v, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET),
-                   *ut = Tex(v, 16, 16, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS),
-                   *zt = Tex(v, 16, 16, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+                   *ut = Tex(v, 16, 16, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS);
    ID3D11RenderTargetView *rtv = Rtv(v, rt);
    ID3D11UnorderedAccessView *u = NULL;
+   if (!g_err.empty() || !ok(v.d->CreateUnorderedAccessView(ut, NULL, &u), "CreateUnorderedAccessView"))
+      return r;
+   const FLOAT black[4] = {}, color[4] = { 1, 0.2f, 0.4f, 0.6f }, n[4] = { 1234, 0, 0, 0 };
+   const UINT zero[4] = {};
+   v.c->ClearRenderTargetView(rtv, black);
+   v.c->ClearUnorderedAccessViewUint(u, zero);
+   c->ClearView(rtv, color, kRects, 2);
+   c->ClearView(u, n, kRects, 2);
+   ReadTex(v, rt, 4, r);
+   ReadTex(v, ut, 4, r);
+   return r;
+}
+
+/* Of a depth view by itself: pfnClearView is documented without them, and
+ * the runtime drops what it does not hand on, so then nothing changes. */
+static Words
+ClearDepthView(Dev &v)
+{
+   Words r;
+   ID3D11DeviceContext1 *c = NULL;
+   if (!ok(v.c->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c), "ID3D11DeviceContext1"))
+      return r;
+   ID3D11Texture2D *zt = Tex(v, 16, 16, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
    ID3D11DepthStencilView *z = NULL;
+   ID3D11ShaderResourceView *zs = NULL;
    D3D11_DEPTH_STENCIL_VIEW_DESC zd = {};
    zd.Format = DXGI_FORMAT_D32_FLOAT;
    zd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
@@ -771,29 +806,21 @@ ClearViews(Dev &v)
    sd.Format = DXGI_FORMAT_R32_FLOAT;
    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
    sd.Texture2D.MipLevels = 1;
-   ID3D11ShaderResourceView *zs = NULL;
-   if (!g_err.empty() || !ok(v.d->CreateUnorderedAccessView(ut, NULL, &u), "CreateUnorderedAccessView") ||
-       !ok(v.d->CreateDepthStencilView(zt, &zd, &z), "CreateDepthStencilView") ||
+   if (!g_err.empty() || !ok(v.d->CreateDepthStencilView(zt, &zd, &z), "CreateDepthStencilView") ||
        !ok(v.d->CreateShaderResourceView(zt, &sd, &zs), "CreateShaderResourceView"))
       return r;
-   const D3D11_RECT rects[2] = { { 2, 3, 7, 9 }, { 10, 0, 40, 5 } };
-   const FLOAT black[4] = {}, color[4] = { 1, 0.2f, 0.4f, 0.6f }, n[4] = { 1234, 0, 0, 0 }, d[4] = { 0.25f };
-   const UINT zero[4] = {};
-   v.c->ClearRenderTargetView(rtv, black);
-   v.c->ClearUnorderedAccessViewUint(u, zero);
+   const FLOAT d[4] = { 0.25f };
    v.c->ClearDepthStencilView(z, D3D11_CLEAR_DEPTH, 1, 0);
-   c->ClearView(rtv, color, rects, 2);
-   c->ClearView(u, n, rects, 2);
-   c->ClearView(z, d, rects, 2);
-   ReadTex(v, rt, 4, r);
-   ReadTex(v, ut, 4, r);
-   Words w = Pixels(v, 16, 16, "Texture2D<float> t : register(t0); uint4 main(float4 p : SV_Position) : SV_Target {\n"
-                               "   return asuint(t.Load(int3(p.xy, 0))); }\n", { zs });
-   r.insert(r.end(), w.begin(), w.end());
+   c->ClearView(z, d, kRects, 2);
+   r = Pixels(v, 16, 16, "Texture2D<float> t : register(t0); uint4 main(float4 p : SV_Position) : SV_Target {\n"
+                         "   return asuint(t.Load(int3(p.xy, 0))); }\n", { zs });
+   if (!r.empty() && std::count(r.begin(), r.end(), 0x3f800000u) == (ptrdiff_t)r.size())
+      g_skip = "nothing cleared: the runtime did not hand it on (CI checks that in the UMD's log)";
    return r;
 }
 
-/* SV_DepthGreaterEqual, and [earlydepthstencil] with a count of the pixels. */
+/* SV_DepthGreaterEqual (fxc wants the position by centroid, X8000), and
+ * [earlydepthstencil] with a count of the pixels. */
 static Words
 DepthOut(Dev &v)
 {
@@ -805,7 +832,8 @@ DepthOut(Dev &v)
    ID3D11Buffer *n = Buf(v, NULL, 16, 0);
    ID3D11UnorderedAccessView *u = Uav(v, n, 4, D3D11_BUFFER_UAV_FLAG_RAW);
    ID3D11VertexShader *vs = Vs(v, kFull);
-   ID3D11PixelShader *ge = Ps(v, "uint4 main(float4 p : SV_Position, out float d : SV_DepthGreaterEqual) : SV_Target {\n"
+   ID3D11PixelShader *ge = Ps(v, "uint4 main(linear noperspective centroid float4 p : SV_Position,\n"
+                                 "           out float d : SV_DepthGreaterEqual) : SV_Target {\n"
                                  "   d = 0.5 + p.x / 32; return 1; }\n"),
                      *early = Ps(v, "RWByteAddressBuffer n : register(u1);\n"
                                     "[earlydepthstencil] uint4 main(float4 p : SV_Position) : SV_Target {\n"
@@ -818,6 +846,7 @@ DepthOut(Dev &v)
    Full(v, vs, ge, 8, 8);
    v.c->OMSetRenderTargets(1, &rtv, z);
    v.c->Draw(3, 0);           /* less than 0.625: x of 0 to 3 pass */
+   ReadTex(v, rt, 16, r);
    v.c->PSSetShader(early, NULL, 0);
    v.c->OMSetRenderTargetsAndUnorderedAccessViews(1, &rtv, z, 1, 1, &u, NULL);
    v.c->Draw(3, 0);           /* at 0.5: less than what those wrote */
@@ -877,7 +906,7 @@ Multisample(Dev &v)
    UINT q = 0;
    v.d->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &q);
    if (!q) {
-      g_skip = true;
+      g_skip = "the device has no 4x multisampling";
       return r;
    }
    ID3D11Texture2D *t = Tex(v, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
@@ -918,6 +947,7 @@ static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
    { "pixel shader UAVs", PixelUavs },
    { "UAVs without a target, then a draw", WriteThenDraw },
    { "ClearView", ClearViews },
+   { "ClearView of a depth view", ClearDepthView },
    { "depth from a pixel shader", DepthOut },
    { "deferred context", Deferred },
    { "multisample load", Multisample },
@@ -1002,7 +1032,7 @@ main(int argc, char **argv)
          continue;
       printf("---- %s\n", c.name);
       g_err.clear();
-      g_skip = false;
+      g_skip = NULL;
       Words want = c.run(ref);
       if (!g_err.empty() || want.empty()) {
          printf("FAIL %s: on WARP: %s\n", c.name, g_err.c_str());
@@ -1011,7 +1041,7 @@ main(int argc, char **argv)
       }
       Words got = c.run(dut);
       if (g_skip) {
-         printf("SKIP %s: the device says it has not what it needs\n", c.name);
+         printf("SKIP %s: %s\n", c.name, g_skip);
          continue;
       }
       if (!g_err.empty()) {

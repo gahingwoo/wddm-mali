@@ -13,6 +13,7 @@ on:
       - 'tools/windows/copytest.cpp'
       - 'tools/windows/emucheck.cpp'
       - 'tools/windows/d3d11diff.cpp'
+      - 'tools/windows/d3d11gaps.cpp'
       - 'tools/windows/d2ddiff.cpp'
       - 'tools/windows/scrcap.c'
       - 'tools/windows/abicheck.py'
@@ -130,6 +131,12 @@ jobs:
             if ($LASTEXITCODE) { throw "failed ($arch): $cmd" }
           }
           New-Item -ItemType Directory -Force out, gen | Out-Null
+          # d3d11gaps, WARP against WARP: every shader compiles and every
+          # case runs. It goes on after a failure, so one run lists them all.
+          # First, and here: mesa.yml needs an hour to get to it.
+          VC x64 'cl /nologo /W3 /EHsc /O2 /MT tools\windows\d3d11gaps.cpp /Fo:gen\d3d11gaps.obj /Fe:gen\d3d11gaps.exe'
+          .\gen\d3d11gaps.exe warp
+          if ($LASTEXITCODE) { throw "d3d11gaps, WARP against WARP: $LASTEXITCODE" }
           python tools\windows\abicheck.py . gen\abicheck.c
           if ($LASTEXITCODE) { throw 'abicheck.py failed' }
           # The shaders as bytecode, so the program needs no d3dcompiler_47.dll
