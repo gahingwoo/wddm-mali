@@ -137,6 +137,15 @@ def tool(name):
 MODES = ['v', 'k', 'u', 'h', 'w']
 
 
+def tsv(path):
+    """A baseline's lines. Only LF ends one: with Python's own newlines a stray
+    CR in the middle of a line made two of it. CRs are dropped."""
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding='utf-8', newline='\n') as h:
+        return [ln.replace('\r', '').rstrip('\n') for ln in h]
+
+
 def inf():
     exe = tool('infverif.exe')
     infs = built('.inf')
@@ -147,12 +156,10 @@ def inf():
             infs[n] = os.path.join(REPO, f)
     want = {}
     p = os.path.join(HERE, 'infverif.tsv')
-    if os.path.exists(p):
-        with open(p, encoding='utf-8') as h:
-            for ln in h:
-                if ln.strip() and not ln.startswith('#'):
-                    n, m = ln.split('\t')[:2]
-                    want[n.lower()] = m.split()
+    for ln in tsv(p):
+        if ln.strip() and not ln.startswith('#'):
+            n, m = ln.split('\t')[:2]
+            want[n.lower()] = m.split()
     bad = 0
     lines = []
     for n, path in sorted(infs.items()):
@@ -179,7 +186,7 @@ def inf():
     for n in sorted(set(want) - set(infs)):
         print('in infverif.tsv, not in the build:', n)
         bad += 1
-    with open(os.path.join(OUT, 'infverif.tsv'), 'w', encoding='utf-8') as h:
+    with open(os.path.join(OUT, 'infverif.tsv'), 'w', encoding='utf-8', newline='\n') as h:
         h.writelines(lines)
     return bad
 
@@ -231,27 +238,25 @@ def check(name, finds):
                 bad += 1
     base = {}
     p = os.path.join(HERE, 'baseline.tsv')
-    if os.path.exists(p):
-        with open(p, encoding='utf-8') as h:
-            for i, ln in enumerate(h, 1):
-                if not ln.strip() or ln.startswith('#'):
-                    continue
-                c = ln.rstrip('\r\n').split('\t')
-                if len(c) != 7 or c[4] not in ('annotation', 'noise', 'accepted') or not c[5]:
-                    sys.exit(f'baseline.tsv:{i}: want 7 columns, a class and a reason')
-                if c[0] == name:
-                    base[(c[1], c[3], c[6])] = [int(c[2]), c[4], c[5]]
+    for i, ln in enumerate(tsv(p), 1):
+        if not ln.strip() or ln.startswith('#'):
+            continue
+        c = ln.split('\t')
+        if len(c) != 7 or c[4] not in ('annotation', 'noise', 'accepted') or not c[5]:
+            sys.exit(f'baseline.tsv:{i}: want 7 columns, a class and a reason')
+        if c[0] == name:
+            base[(c[1], c[3], c[6])] = [int(c[2]), c[4], c[5]]
     groups = collections.defaultdict(list)
     for f in sorted(finds, key=lambda f: (f.file, f.line, f.rule)):
         groups[(f.rule, f.file, f.text)].append(f)
     new = []
-    with open(os.path.join(OUT, name + '.tsv'), 'w', encoding='utf-8') as h:
+    with open(os.path.join(OUT, name + '.tsv'), 'w', encoding='utf-8', newline='\n') as h:
         for (rule, file, text), v in groups.items():
             n, cls, why = base.get((rule, file, text), [0, '', ''])
             h.write('\t'.join([name, rule, str(len(v)), file, cls, why, text]) + '\n')
             if len(v) > n:
                 new += v if not n else v[n:]
-    with open(os.path.join(OUT, name + '.txt'), 'w', encoding='utf-8') as h:
+    with open(os.path.join(OUT, name + '.txt'), 'w', encoding='utf-8', newline='\n') as h:
         for f in sorted(finds, key=lambda f: (f.rule, f.file, f.line)):
             h.write(f'{f.file}:{f.line}: {f.rule}: {f.func}: {f.msg}\n    {f.text}\n')
     rules = collections.Counter(f.rule for f in finds)
@@ -265,7 +270,7 @@ def check(name, finds):
         print(f'::error file={f.file},line={max(f.line, 1)}::{f.rule}: {f.msg}'.replace('\n', ' '))
     s = os.environ.get('GITHUB_STEP_SUMMARY')
     if s:
-        with open(s, 'a', encoding='utf-8') as h:
+        with open(s, 'a', encoding='utf-8', newline='\n') as h:
             h.write(f'### {name}: {len(finds)} findings, {len(new)} new\n\n')
             h.writelines(f'- `{f.file}:{f.line}` {f.rule}: {f.msg}\n' for f in new[:200])
     return bad + len(new)
