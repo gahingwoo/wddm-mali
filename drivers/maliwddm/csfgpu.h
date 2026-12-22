@@ -56,6 +56,10 @@ typedef struct _MW_CSF_HOOKS {
      * several queues (MW_CSF_STATE_GROUPS, docs/VULKAN.md). Not in effect
      * with Csg 2. */
     ULONG ClientGroups;
+    /* The setting G610ProcessAs (docs/GPU-PROCESS-AS.md): 1, an address
+     * space per process, holding only the allocations it opened (MwCsfJoin,
+     * MwCsfOpen). Implies Isolate; not in effect with Csg 2. */
+    ULONG ProcessAs;
     /* The setting CsfIsolate (docs/SETTINGS.md): 1, a fault or a hang ends
      * the group, and only the device whose job was running starts its
      * contexts again (its own ResetGen); ResetEngine keeps the firmware
@@ -154,6 +158,18 @@ ULONG MwCsfGroupQueues(const MW_CSF *C, const void *Owner, ULONG Handle);
  * (MW_ALLOC_GPU_UNCACHED). */
 NTSTATUS MwCsfMap(MW_CSF *C, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN Uncached);
 void MwCsfUnmap(MW_CSF *C, ULONG64 Va);
+
+/* G610ProcessAs (without it these do nothing and succeed; C may be NULL).
+ * The WDDM device Owner belongs to the process Pid, until MwCsfOwnerGone;
+ * the allocation at Va, resident or not, is open in that device's process
+ * from MwCsfOpen to MwCsfClose; it is gone for everyone (MwCsfForget,
+ * before its address is given out again). PASSIVE_LEVEL; MwCsfForget also
+ * at APC_LEVEL. */
+BOOLEAN MwCsfProcessAs(const MW_CSF *C);     /* in effect */
+NTSTATUS MwCsfJoin(MW_CSF *C, const void *Owner, ULONG Pid);
+NTSTATUS MwCsfOpen(MW_CSF *C, const void *Owner, ULONG64 Va);
+void MwCsfClose(MW_CSF *C, const void *Owner, ULONG64 Va);
+void MwCsfForget(MW_CSF *C, ULONG64 Va);
 
 /* A TDR: what is queued and running is dropped, the GPU brought back
  * (group, or MCU). Returns the reset generation. */

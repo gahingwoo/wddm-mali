@@ -248,6 +248,7 @@ struct csf_group {
      * rings, new ones wait in pending, and its VM keeps the address space
      * until csf_group_resume binds a slot again. */
     u8 suspended;
+    u8 no_as;                   /* suspended by csf_group_evict: the address space went back too */
 };
 
 struct csf_umap {
@@ -257,7 +258,8 @@ struct csf_umap {
     void *cookie;
 };
 
-#define CSF_FILE_VMS            32
+#define CSF_FILE_VMS            128
+#define CSF_FILE_VMS_USER       32      /* a process's own file; the rest is for maliwddm's G610ProcessAs */
 #define CSF_FILE_GROUPS         64
 
 struct csf_file {
@@ -305,6 +307,7 @@ struct csf_dev {
     u32 suspend_size, protm_size;
     struct csf_slot slots[MAX_CSGS];
     struct csf_vm *as_owner[8];
+    u32 mmu_bits;               /* faults taken from the ISR and not looked at yet (csf_service) */
     u32 mcu_va_start, mcu_va_end;
     struct csf_vma *mcu_maps;   /* kernel objects in the MCU VM, sorted */
     u32 nmcu, mcu_cap;
@@ -419,6 +422,10 @@ void csf_sched_kick(struct csf_dev *d);
  * group already in that state. */
 int csf_group_suspend(struct csf_dev *d, struct csf_group *g);
 int csf_group_resume(struct csf_dev *d, struct csf_group *g);
+/* Suspend for a group with nothing to do, and its VM's address space goes
+ * back too if no other group holds it; csf_group_resume then needs a free
+ * one (-MK_EBUSY without). -MK_EBUSY also while the group has jobs. */
+int csf_group_evict(struct csf_dev *d, struct csf_group *g);
 /* Jobs of g not completed yet (in the rings or waiting). */
 int csf_group_busy(const struct csf_group *g);
 

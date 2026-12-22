@@ -190,6 +190,16 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
      * that makes the device is the caller (CreateDevice runs in it). */
     dev->HighPriority = IsDwm();
     dev->Pid = MW_HX_PID();
+    /* G610ProcessAs: the address space of that process. */
+    {
+        MW_CSF *c = MwCsfGet(dev->Adapter);
+        NTSTATUS st = MwCsfJoin(c, dev, dev->Pid);
+        MwCsfPut(dev->Adapter, c);
+        if (!NT_SUCCESS(st)) {
+            ExFreePoolWithTag(dev, MW_TAG);
+            return st;
+        }
+    }
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -2277,6 +2287,8 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
         H->Tick = MwR88DvfsTick;
     H->ClientGroups = MwSetting(A, L"G610Vulkan", 0) != 0;
+    /* G610ProcessAs (default 0): docs/GPU-PROCESS-AS.md. */
+    H->ProcessAs = MwSetting(A, L"G610ProcessAs", 0) != 0;
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)
