@@ -8,29 +8,31 @@ Everything else about the primary stays: its size, the pitch told, the
 exchange of buffers at a rotation.
 
 A resource the driver will not make that way becomes a linear one.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
-index e428165..87e7e5a 100644
+index 0e85475..c9a57cb 100644
 --- a/src/gallium/frontends/d3d10umd/Resource.cpp
 +++ b/src/gallium/frontends/d3d10umd/Resource.cpp
-@@ -712,6 +712,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
-     */
+@@ -716,6 +716,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+                         CastDevice(hDevice)->primary10;
     bool direct = false;
     unsigned direct_pitch = 0;
 +   struct pipe_resource *compressed = NULL;
     if (pCreateResource->pPrimaryDesc && !shared && templat.target == PIPE_TEXTURE_2D &&
         templat.last_level == 0 && templat.array_size == 1 && templat.nr_samples <= 1 &&
         (templat.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-@@ -725,9 +726,25 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+@@ -729,9 +730,25 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
        d3d10_primary_begin_create(CastDevice(hDevice)->hDevice, hRTResource.handle,
                                   templat.width0, templat.height0, direct_pitch,
-                                  pCreateResource->pPrimaryDesc->VidPnSourceId);
+                                  pCreateResource->pPrimaryDesc->VidPnSourceId, ten_bit);
 +
 +      /* Compressed, when the kernel driver can show it that way (off by
-+       * default, docs/SCANOUT.md of wddm-mali). A driver that will not
-+       * make it so gets the linear one, on a fresh begin: the first one
-+       * told the kernel driver "compressed". */
-+      uint64_t modifier = screen->resource_create_with_modifiers ? d3d10_primary_afbc() : 0;
++       * default, docs/SCANOUT.md of wddm-mali; 8 bits only). A driver that
++       * will not make it so gets the linear one, on a fresh begin: the
++       * first one told the kernel driver "compressed". */
++      uint64_t modifier = screen->resource_create_with_modifiers && !ten_bit ? d3d10_primary_afbc() : 0;
 +      if (modifier) {
 +         compressed = screen->resource_create_with_modifiers(screen, &templat, &modifier, 1);
 +         if (!compressed) {
@@ -38,7 +40,7 @@ index e428165..87e7e5a 100644
 +            d3d10_shared_end();
 +            d3d10_primary_begin_create(CastDevice(hDevice)->hDevice, hRTResource.handle,
 +                                       templat.width0, templat.height0, direct_pitch,
-+                                       pCreateResource->pPrimaryDesc->VidPnSourceId);
++                                       pCreateResource->pPrimaryDesc->VidPnSourceId, ten_bit);
 +         }
 +      }
     }
@@ -49,25 +51,25 @@ index e428165..87e7e5a 100644
     if (direct) {
        Device *pDevice = CastDevice(hDevice);
 diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
-index f7f3664..3ed7f74 100644
+index 12b02f8..3628f6b 100644
 --- a/src/gallium/frontends/d3d10umd/State.h
 +++ b/src/gallium/frontends/d3d10umd/State.h
-@@ -373,6 +373,7 @@ enum {
+@@ -376,6 +376,7 @@ enum {
  /* Primaries the driver renders into; see Resource.cpp. */
  void d3d10_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
-                                 unsigned pitch, unsigned vidpn_source);
+                                 unsigned pitch, unsigned vidpn_source, int ten_bit);
 +unsigned long long d3d10_primary_afbc(void);
  void d3d10_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource);
  /* The surface a windowed present is blted from by the kernel driver: the
   * buffer the driver creates between this and d3d10_shared_end. */
 diff --git a/src/gallium/targets/d3d10umd/d3d10_gdi.c b/src/gallium/targets/d3d10umd/d3d10_gdi.c
-index b56774b..f60707a 100644
+index 1e34d61..eb21c6b 100644
 --- a/src/gallium/targets/d3d10umd/d3d10_gdi.c
 +++ b/src/gallium/targets/d3d10umd/d3d10_gdi.c
 @@ -241,6 +241,7 @@ long malikm_present_allocation(void *hRTDevice, unsigned src_allocation, unsigne
                                 void *dxgi_context);
  void malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
-                                  unsigned pitch, unsigned vidpn_source);
+                                  unsigned pitch, unsigned vidpn_source, int ten_bit);
 +unsigned long long malikm_primary_afbc(void);
  void malikm_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource);
  void malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
