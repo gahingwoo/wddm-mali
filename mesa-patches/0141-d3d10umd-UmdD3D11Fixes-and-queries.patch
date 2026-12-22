@@ -25,10 +25,10 @@ Any bit gives d3d11gaps.exe, the test, 11_0 when UmdCompute is 1.
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
-index 0187fea..a758cd3 100644
+index 959a310..45fe4fe 100644
 --- a/src/gallium/frontends/d3d10umd/Adapter.cpp
 +++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
-@@ -87,24 +87,40 @@ struct MaliUmdInfo {
+@@ -88,24 +88,41 @@ struct MaliUmdInfo {
   * the reserved ones before it are still taken from the front. 0 from a KMD
   * that had a reserved word here. */
  #define MALI_UMD_INFO_COMPUTE 15
@@ -57,8 +57,9 @@ index 0187fea..a758cd3 100644
  static unsigned
  QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
              unsigned *pRedirect = NULL, unsigned *pVideo = NULL, bool *pFl11 = NULL,
--            bool *pKmd = NULL, bool *pCompute = NULL)
-+            bool *pKmd = NULL, bool *pCompute = NULL, unsigned *pFixes = NULL)
+-            bool *pKmd = NULL, bool *pCompute = NULL, bool *pPrimary10 = NULL)
++            bool *pKmd = NULL, bool *pCompute = NULL, bool *pPrimary10 = NULL,
++            unsigned *pFixes = NULL)
  {
     MaliUmdInfo info = {};
     D3DDDICB_QUERYADAPTERINFO q = {};
@@ -71,7 +72,7 @@ index 0187fea..a758cd3 100644
     if (pMsaa)
        *pMsaa = 0;
     if (pRedirect)
-@@ -139,12 +155,17 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -147,12 +164,17 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
        if (pFl11 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
            info.Size >= offsetof(MaliUmdInfo, ReportFl11) + sizeof(UINT))
           *pFl11 = EffectiveFl11(info.ReportFl11);
@@ -90,7 +91,7 @@ index 0187fea..a758cd3 100644
           *pCompute = *pFl11;
           DebugPrintf("OpenAdapter: UmdCompute 1, here %u\n", *pCompute ? 1u : 0u);
        }
-@@ -155,6 +176,15 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -163,6 +185,15 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
        if (pVideo && pFl11 && *pFl11 && *pVideo == 0 &&
            ((info.Video & 0xFF) == 1 || (info.Video & 0xFF) == 2))
           *pVideo = info.Video & 0xFF;
@@ -106,7 +107,7 @@ index 0187fea..a758cd3 100644
        if (pVideo)
           DebugPrintf("OpenAdapter: UmdVideo %u, here %u\n", info.Video, *pVideo);
        if (pFl11)
-@@ -181,8 +211,12 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -189,8 +220,12 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
           *pVideo = VideoEffective((unsigned)debug_get_num_option("D3D10UMD_UMDVIDEO", 0));
        if (pFl11)
           *pFl11 = EffectiveFl11((unsigned)debug_get_num_option("D3D10UMD_UMDFL11", 0));
@@ -120,7 +121,7 @@ index 0187fea..a758cd3 100644
           *pCompute = *pFl11;
        }
        if (pVideo && pFl11 && *pFl11 && *pVideo == 0) {
-@@ -190,6 +224,10 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -198,6 +233,10 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
           if ((v & 0xFF) == 1 || (v & 0xFF) == 2)
              *pVideo = v & 0xFF;
        }
@@ -131,7 +132,7 @@ index 0187fea..a758cd3 100644
     }
     if (pKmd)
        *pKmd = kmd;
-@@ -291,10 +329,11 @@ EffectiveFl11(unsigned setting)
+@@ -299,10 +338,11 @@ EffectiveFl11(unsigned setting)
   *      which is Chromium's GPU process (UmdReportFL11). No other
   *      application is given 11_0 for it: hull and domain shaders and
   *      unordered access from pixel shaders are missing. The one exception
@@ -145,7 +146,7 @@ index 0187fea..a758cd3 100644
  {
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
-@@ -305,7 +344,38 @@ IsComputeTest(void)
+@@ -313,7 +353,38 @@ IsComputeTest(void)
     for (const char *c = path; *c; c++)
        if (*c == '\\' || *c == '/')
           base = c + 1;
@@ -185,16 +186,16 @@ index 0187fea..a758cd3 100644
  }
  
  static bool
-@@ -334,7 +404,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
+@@ -342,7 +413,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
     pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
     pAdaptor->ddi = QueryUmdDdi(pOpenData, &pAdaptor->msaa, &pAdaptor->redirect,
                                 &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
--                               &pAdaptor->compute);
-+                               &pAdaptor->compute, &pAdaptor->fixes);
+-                               &pAdaptor->compute, &pAdaptor->primary10);
++                               &pAdaptor->compute, &pAdaptor->primary10, &pAdaptor->fixes);
     pOpenData->hAdapter.pDrvPrivate = pAdaptor;
  
     pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
-@@ -507,6 +577,9 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
+@@ -515,6 +586,9 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
         * (mesa.yml runs 45537590835 and on). So the GPU process is told
         * D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X,
         * which says something only below 11_0, where the device is not.
@@ -205,10 +206,10 @@ index 0187fea..a758cd3 100644
         *
         * On the software driver path only (no KMD: a CI runner),
 diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
-index 2dcd296..93690a7 100644
+index 3443ff5..86da988 100644
 --- a/src/gallium/frontends/d3d10umd/Device.cpp
 +++ b/src/gallium/frontends/d3d10umd/Device.cpp
-@@ -285,6 +285,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+@@ -286,6 +286,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
     pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
  
     pDevice->draw_so_target = NULL;
@@ -216,7 +217,7 @@ index 2dcd296..93690a7 100644
  
     if (0) {
        DebugPrintf("pDevice = %p\n", pDevice);
-@@ -665,6 +666,7 @@ void APIENTRY
+@@ -666,6 +667,7 @@ void APIENTRY
  Flush(D3D10DDI_HDEVICE hDevice)  // IN
  {
     LOG_ENTRYPOINT();
@@ -560,7 +561,7 @@ index d71c130..7eab1b0 100644
 +
  #endif   /* QUERY_H */
 diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
-index 5675679..b0fb2db 100644
+index 7622789..47bfaca 100644
 --- a/src/gallium/frontends/d3d10umd/State.h
 +++ b/src/gallium/frontends/d3d10umd/State.h
 @@ -46,6 +46,18 @@
@@ -589,8 +590,8 @@ index 5675679..b0fb2db 100644
 +   unsigned fixes;               /* D3D11_FIX_* */
     /* maliwddm answered the adapter query (false: the software driver path). */
     bool kmd;
- };
-@@ -110,6 +123,7 @@ struct Device
+    /* maliwddm scans out R10G10B10A2 primaries (its Hdmi10Bit). */
+@@ -113,6 +126,7 @@ struct Device
     bool ddi11_1;                /* created on the D3D11.1 interface */
     bool fl11;                   /* the adapter's (Adapter::fl11) */
     bool compute;                /* the adapter's (Adapter::compute) */
@@ -598,7 +599,7 @@ index 5675679..b0fb2db 100644
     unsigned caps_logged;        /* format answers logged so far (Device.cpp, LogCaps) */
     unsigned errors_logged;      /* errors reported to the runtime so far (SetError) */
     unsigned stilldrawing_logged; /* of them DXGI_DDI_ERR_WASSTILLDRAWING, an answer */
-@@ -169,6 +183,10 @@ struct Device
+@@ -172,6 +186,10 @@ struct Device
  
     INT LastEmittedQuerySeqNo;
     INT LastFinishedQuerySeqNo;
@@ -609,7 +610,7 @@ index 5675679..b0fb2db 100644
  
     Query *pPredicate;
     BOOL PredicateValue;
-@@ -690,6 +708,14 @@ struct Query
+@@ -693,6 +711,14 @@ struct Query
     INT SeqNo;
     UINT GetDataCount;
  

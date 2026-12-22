@@ -117,6 +117,54 @@ output, 4 its window; `Hpd_LevelFrom 5`), `R88_IfEn`, `R88_IfCtrl`,
 status bits in 4:0 (bit 0 LEVEL_INT, 2 IHPD, 3 PORT_LEVEL), HDMI1's in
 12:8, the port in bit 16, SOC_CON2 bits 15:12 in 23:20.
 
+## HDMI audio jack and monitor name
+
+With `HdmiAudioJack` 1 (off by default) the driver sends the HDMI port's state
+to the audio driver through the callback object `\Callback\RkHdmiSink0`
+(`drivers/maliwddm/rk_hdmi_sink.h`, the same file in woa-rockchip): plugged
+or not (the debounced HPD), whether the monitor takes audio (an HDMI VSDB
+with basic audio or an audio descriptor), and the monitor's name, IDs and
+ELD (built like mainline `drm_edid_to_eld`, `sink_calc.h`, host test
+`tests/sink-host`). csaudiork3x then shows the HDMI endpoint as unplugged
+when nothing is connected or the monitor has no speakers, and names it after
+the monitor. If the EDID could not be read, the endpoint stays connected.
+Code: `hdmisink.c`. RK3576 audio only for now: on the RK3588 the HDMI audio
+driver is worproject's, which does not listen. Not run on a board yet.
+
+To turn it on, set both sides from an elevated PowerShell and restart:
+
+```powershell
+$gpu = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters'
+Set-ItemProperty $gpu HdmiAudioJack 1 -Type DWord        # maliwddm
+$snd = 'HKLM:\SYSTEM\CurrentControlSet\Enum\CSAUDIO\RK&CLTR\27D50000\Device Parameters'
+Set-ItemProperty $snd HdmiJack 1 -Type DWord             # csaudiork3x on SAI6
+```
+
+Either one at 0 (or removed) keeps the endpoint connected all the time.
+
+Trace: `Sink_On`, `Sink_Open`, `Sink_State` (port, connected bit 4, audio
+bit 5, EDID bit 6, audio descriptors 11:8, ELD bytes 31:16), `Sink_Id`
+(manufacturer << 16 | product), `Sink_Notifies`, `Sink_Queries`.
+
+## DDC/CI (monitor brightness)
+
+With `DdcCi` 1 the driver offers the WDDM I2C interface
+(`DxgkDdiI2CTransmitDataToDisplay`, `DxgkDdiI2CReceiveDataFromDisplay`)
+on the HDMI target, so `SetMonitorBrightness` and other dxva2 monitor
+calls work on a monitor that supports DDC/CI. Only address 0x37
+(0x6E/0x6F) is accepted. The controller's I2C master always sends a register
+byte first (mainline `dw-hdmi-qp.c`), which DDC/CI does not allow, so for
+each transfer `ddcci.c` switches the DDC pins to GPIO, runs I2C at about 100
+kHz with clock stretching, switches them back and resets the controller's
+I2C master. It holds the lock the EDID reads use. The pins are found by
+reading the mux: RK3576 GPIO4_C2/C3; RK3588 HDMI0 GPIO4_B7/C0 or
+GPIO3_C7/D0, HDMI1 GPIO3_C6/C5, GPIO2_B5/B4 or GPIO1_A4/A3. If no
+mux matches, the call fails and nothing changes. Not run on a board yet.
+
+Trace: `Ddc_On`, `Ddc_Interface`, `Ddc_Pins` (candidate | port << 8,
+0xFF none found), `Ddc_Xfers`, `Ddc_Fails`, `Ddc_Last` (NTSTATUS),
+`Ddc_StretchMaxUs`.
+
 ## Trace values
 
 Under `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters\maliwddm`,

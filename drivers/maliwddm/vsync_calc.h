@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * The emulated vsync's period, the arithmetic only (command.c arms the
- * timer). The VOP2 raises no interrupt Windows gets, so a timer stands in
- * for the vertical sync, and DWM paces every frame on it.
+ * timer). The VOP2 raises no interrupt Windows gets (but on the RK3566 with
+ * Rk356xVopIrq, rk356x.c), so a timer stands in for the vertical sync, and
+ * DWM paces every frame on it.
  *
  * Until 2026-11-28 that timer was KeSetTimerEx with a 16 ms period: 62.5
  * ticks a second against a monitor at 59.95 or 60 Hz, and at the default

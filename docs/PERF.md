@@ -51,7 +51,8 @@ user's session while a script drags an Explorer window in a circle.
 - Primaries are linear (no AFBC, no tiling). The memory segment is
   `CacheCoherent = FALSE`, so user-mode views are write-combined and CPU
   reads of them are slow.
-- The vsync is a timer, not the VOP2's interrupt: a high-resolution timer
+- The vsync is a timer, not the VOP2's interrupt (on the RK3566
+  `Rk356xVopIrq` 1 uses it): a high-resolution timer
   at the committed mode's own period (`vsync_calc.h`; `VsyncTimer` 0 gives
   the old 16 ms timer). A flip is reported at the next tick. The timer
   keeps the rate, not the phase: nothing ties it to the VOP2's real

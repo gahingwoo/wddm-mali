@@ -62,7 +62,7 @@ prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEF
 prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	KeInitializeDpc(&A->VsyncDpc, VsyncDpc, A);
 prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, CopyThread, A))) {
 prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (Synchronize(a, SyncPoll, a)) {
-prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (Synchronize(a, SyncVsync, a))
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (V->Srcs != 0 && Synchronize(a, SyncVsync, (PVOID)V))
 prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	return Synchronize(A, SyncDeskCompleted, &d) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 prefast	C28023	1	drivers/maliwddm/csfgpu.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Tracer, c);
 prefast	C28023	1	drivers/maliwddm/csfgpu.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Worker, c);

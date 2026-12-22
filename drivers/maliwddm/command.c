@@ -217,6 +217,7 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
     if (ctx == NULL)
         return STATUS_NO_MEMORY;
     ctx->Device = (MW_DEVICE *)hDevice;
+    ctx->Node = Arg->NodeOrdinal;
     MwBc("CreateContext: node %u engine %u flags 0x%08x", Arg->NodeOrdinal, Arg->EngineAffinity, Arg->Flags.Value);
     Arg->hContext = ctx;
     Arg->ContextInfo.DmaBufferSize = MW_DMA_BUFFER_SIZE;
@@ -277,6 +278,9 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         return STATUS_INVALID_PARAMETER;
     count = Arg->CommandLength / sizeof(MW_COMMAND);
     if (count > MW_MAX_COMMANDS)
+        return STATUS_INVALID_PARAMETER;
+    /* An error the UMD sees, not a picture that is never drawn. */
+    if (!Mw2JobNodeOk(ctx->Node, MwNodeCount(), count))
         return STATUS_INVALID_PARAMETER;
 
     /* pCommand is the UMD's buffer, mapped in the caller's process, which
@@ -1031,7 +1035,9 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             ULONG *d = (ULONG *)(dst + (SIZE_T)y * dstPitch) + r.left;
             if (Op->Kind == MW_PRESENT_BLT) {
                 const ULONG *s = (const ULONG *)(src + (SIZE_T)(y + dy) * srcPitch) + r.left + dx;
-                RtlCopyMemory(d, s, (SIZE_T)(r.right - r.left) * 4);
+                /* Everything here is 8-bit, except a 10-bit primary
+                 * (Hdmi10Bit) as the source. */
+                MwCopyRow8(d, s, (ULONG)(r.right - r.left), Op->Src);
                 A->PresentBltBytes += (ULONG64)(r.right - r.left) * 4;
             } else {
                 for (LONG x = 0; x < r.right - r.left; x++)
@@ -1486,18 +1492,31 @@ void MwArmPoll(MW_ADAPTER *A)
 
 /* ---- VSync, emulated ---- */
 
+/* What one tick reports: Srcs, the sources (bits 0 to 2). Addr, for 0 and
+ * 1: the flip to report when it is not the last one shown (RK3566, the
+ * VOP2's interrupt: MwR68Latch); 0 the last one shown. */
+#define MW_VSYNC_ALL 7u
+typedef struct {
+    MW_ADAPTER *A;
+    ULONG Srcs;
+    LONG64 Addr[2];
+} MW_VSYNC;
+
 static BOOLEAN SyncVsync(PVOID Context)
 {
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    const MW_VSYNC *v = (const MW_VSYNC *)Context;
+    MW_ADAPTER *a = v->A;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
     ULONG tgt;
 
     /* HdmiExtend: source 0's target only while source 0 has a path. */
-    if (!MwDualOn(a) || a->PathActive) {
+    if ((v->Srcs & 1u) && (!MwDualOn(a) || a->PathActive)) {
         n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
         n.CrtcVsync.VidPnTargetId = a->Hdmi.ActiveTarget;     /* 0 unless HdmiHpd moved VP0 to HDMI */
         /* The flip this vsync completes: the one whose pixels are shown. */
         n.CrtcVsync.PhysicalAddress = a->CopyThread != NULL ? a->ShownAddr : a->ScanAddr;
+        if (v->Addr[0] != 0)
+            n.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[0];
         MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
         /* HdmiDuplicate: the same vsync, the same flip, on the clone's
@@ -1515,17 +1534,21 @@ static BOOLEAN SyncVsync(PVOID Context)
     /* And source 1's target, from the same emulated tick (hpd.c). */
     /* Target read once, then checked (dual_calc.h MwDualVsyncTarget):
      * DualBind may be unbinding the source on another processor. */
-    tgt = MwDualOn(a) ? MwDualVsyncTarget(a->Hdmi.S2.Active, a->Hdmi.S2.Target, a->Hdmi.Children) : MW_DUAL_NONE;
+    tgt = MwDualOn(a) && (v->Srcs & 2u)
+              ? MwDualVsyncTarget(a->Hdmi.S2.Active, a->Hdmi.S2.Target, a->Hdmi.Children)
+              : MW_DUAL_NONE;
     if (tgt != MW_DUAL_NONE) {
         DXGKARGCB_NOTIFY_INTERRUPT_DATA n2 = {0};
         n2.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
         n2.CrtcVsync.VidPnTargetId = tgt;
         n2.CrtcVsync.PhysicalAddress = a->Hdmi.S2.ShownAddr;
+        if (v->Addr[1] != 0)
+            n2.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[1];
         MwRing(MW_RING_VSYNC, n2.CrtcVsync.VidPnTargetId, (ULONG64)n2.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n2);
     }
     /* RK3588 UsbcDp next to HdmiExtend: source 2's target too. */
-    tgt = MwDualOn(a) && a->Hdmi.Sources3
+    tgt = MwDualOn(a) && a->Hdmi.Sources3 && (v->Srcs & 4u)
               ? MwDualVsyncTarget(a->Hdmi.S3.Active, a->Hdmi.S3.Target, a->Hdmi.Children)
               : MW_DUAL_NONE;
     if (tgt != MW_DUAL_NONE) {
@@ -1654,7 +1677,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
                 A->Pt.FlushLit++;
         }
         for (ULONG y = 0; y < h; y++)
-            RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+            MwCopyRow8(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, w, P);
         PtAfter(A, A->FbVa, (LONG)A->Fb.Pitch, &r);
     }
     MwHpdCloneCopy(A, P, src);              /* HdmiDuplicate's second display */
@@ -1663,16 +1686,14 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     MwTickAdd(&A->FlipCopyTicks, &A->FlipCopyMaxTicks, t0);
 }
 
-static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+/* One vsync of the sources in V->Srcs. DISPATCH_LEVEL, one at a time. */
+static void VsyncTick(const MW_VSYNC *V)
 {
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    MW_ADAPTER *a = V->A;
     MW_ALLOCATION *p;
-    UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(Arg1);
-    UNREFERENCED_PARAMETER(Arg2);
 
-    if (a->Stopping || !a->VsyncOn)
-        return;
+    if (!(V->Srcs & 1u))
+        goto extra;
     /* The period the timer really keeps, which is the most flips a second
      * there can be. */
     if (a->LastVsyncTick != 0)
@@ -1737,10 +1758,11 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
      * the copy thread; without a primary, or invisible, it is done as it is.
      * Without the copy thread it is shown as it stands (a copy takes
      * CopyLock, which a DPC cannot). */
+extra:
     for (ULONG x = 1; MwDualOn(a) && x <= (a->Hdmi.Sources3 ? 2u : 1u); x++) {
         MW_SRC2 *s2 = x == 1 ? &a->Hdmi.S2 : &a->Hdmi.S3;
         LONG seq = s2->FlipSeq;
-        if (!s2->Active)
+        if (!s2->Active || !(V->Srcs & (1u << x)))
             continue;
         if (seq != s2->ShownSeq) {
             if (s2->ScanAlloc != NULL && s2->Visible && a->CopyThread != NULL) {
@@ -1753,12 +1775,76 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         }
         s2->Vsyncs++;
     }
-    /* An IOMMU fault turns scan-out off (scanout.c); look every 8th tick. */
-    if ((a->Vsyncs & 7) == 0)
+    /* An IOMMU fault turns scan-out off (scanout.c); look every 8th tick,
+     * on the RK3566 at every one (it stops both screens). */
+    if ((a->Vsyncs & 7) == 0 || a->Hdmi.R68)
         MwScanCheck(a);
-    a->Vsyncs++;
-    if (Synchronize(a, SyncVsync, a))
+    if (V->Srcs & 1u)
+        a->Vsyncs++;
+    if (V->Srcs != 0 && Synchronize(a, SyncVsync, (PVOID)V))
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+}
+
+static LONGLONG VsyncWant(const MW_ADAPTER *A);
+
+/* The timer's tick: every source, but for those whose port raises its own
+ * frame starts (RK3566, Rk356xVopIrq). */
+static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    MW_VSYNC v = { a, MW_VSYNC_ALL, { 0, 0 } };
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    if (a->Stopping || !a->VsyncOn)
+        return;
+    if (!a->Hdmi.R68) {
+        VsyncTick(&v);
+        return;
+    }
+    KeAcquireSpinLockAtDpcLevel(&a->Hdmi.R68VsLock);
+    if (a->Hdmi.R68IrqOn) {
+        long long last[2] = { a->Hdmi.R68VsLast[0], a->Hdmi.R68VsLast[1] };
+        v.Srcs = MwR68TimerSrcs(KeQueryInterruptTime(), last, 2, (ULONG64)VsyncWant(a));
+        for (ULONG i = 0; i < 2; i++)
+            if (v.Srcs & (1u << i))
+                InterlockedIncrement(&a->Hdmi.R68TimerVs[i]);
+    }
+    VsyncTick(&v);
+    KeReleaseSpinLockFromDpcLevel(&a->Hdmi.R68VsLock);
+}
+
+/* The VOP2's interrupt, from MwR68Isr: the sources whose port started a
+ * frame, and an IOMMU fault (scanout.c). */
+static KDEFERRED_ROUTINE R68VopDpc;
+
+static VOID R68VopDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    MW_VSYNC v = { a, 0, { 0, 0 } };
+    ULONG pend;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    if (a == NULL)
+        return;
+    pend = (ULONG)InterlockedExchange(&a->Hdmi.R68IrqPend, 0);
+    if (a->Stopping)
+        return;
+    KeAcquireSpinLockAtDpcLevel(&a->Hdmi.R68VsLock);
+    if (pend & MW_R68_IRQ_FAULT)
+        MwScanCheck(a);
+    v.Srcs = a->VsyncOn ? pend & 3u : 0;
+    for (ULONG i = 0; i < 2; i++)
+        if (v.Srcs & (1u << i)) {
+            a->Hdmi.R68VsLast[i] = (LONG64)KeQueryInterruptTime();
+            v.Addr[i] = a->Hdmi.R68VsAddr[i];
+        }
+    if (v.Srcs != 0)
+        VsyncTick(&v);
+    KeReleaseSpinLockFromDpcLevel(&a->Hdmi.R68VsLock);
 }
 
 /* The period the emulated vsync should keep now (vsync_calc.h). */
@@ -1949,6 +2035,7 @@ void MwCommandInit(MW_ADAPTER *A)
     KeInitializeDpc(&A->PollDpc, PollDpc, A);
     KeInitializeTimer(&A->VsyncTimer);
     KeInitializeDpc(&A->VsyncDpc, VsyncDpc, A);
+    KeInitializeDpc(&A->Hdmi.R68Dpc, R68VopDpc, A);
     /* Without it (it cannot fail but for memory) VsyncTimer 1 falls back
      * to the KTIMER. */
     A->VsyncEx = ExAllocateTimer(VsyncExCallback, A, EX_TIMER_HIGH_RESOLUTION);
@@ -1979,6 +2066,7 @@ void MwCommandStop(MW_ADAPTER *A)
      * calls this too, for a start that failed. */
     if (A->Csf != NULL && A->Dxgk.DxgkCbSynchronizeExecution != NULL)
         (void)Synchronize(A, SyncStopping, A);
+    MwR68IrqStop(A);
     KeCancelTimer(&A->PollTimer);
     InterlockedExchange(&A->VsyncOn, 0);
     KeCancelTimer(&A->VsyncTimer);
@@ -2938,6 +3026,7 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
     if (Enable) {
         if (InterlockedExchange(&a->VsyncOn, 1) == 0) {
             LARGE_INTEGER due;
+            MwR68IrqVsync(a, TRUE);
             a->LastVsyncTick = 0;       /* the gap while it was off is not a period */
             if (!VsyncExArm(a)) {
                 due.QuadPart = -166667;           /* 16.7 ms, relative */
@@ -2945,6 +3034,7 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
             }
         }
     } else if (InterlockedExchange(&a->VsyncOn, 0) != 0) {
+        MwR68IrqVsync(a, FALSE);
         KeCancelTimer(&a->VsyncTimer);
         VsyncExCancel(a);
     }

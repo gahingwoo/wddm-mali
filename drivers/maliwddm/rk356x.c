@@ -135,6 +135,7 @@ void MwR68Unmap(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
 
+    MwR68IrqStop(A);            /* its ISR reads R68Vop */
     if (H->R68Vop != NULL)
         MmUnmapIoSpace(H->R68Vop, R68_VOP_SIZE);
     if (H->R68Hdmi != NULL)
@@ -164,9 +165,8 @@ BOOLEAN MwR68Powered(MW_ADAPTER *A)
  * 0x18, ACT_INFO 0x20; Esmart and Smart: REGION0_CTRL 0x10 bit 0, MST
  * 0x14, VIR 0x1C, ACT_INFO 0x20; rk3568_vop_cluster_regs and
  * rk3568_vop_smart_regs). MwScanStart enters each at its own address, so
- * that turning the IOMMU on finds every buffer being fetched mapped: on
- * the board (2026-12-12) a fault at an address outside every entered
- * range stalled both ports, and both screens stayed black. */
+ * that turning the IOMMU on finds every buffer being fetched mapped. A
+ * window that mirrors another (rk3568_scan.h) keeps it off. */
 static void WindowsAtStart(MW_ADAPTER *A)
 {
     static const struct { ULONG Base, En, Mst, Vir; } w[MW_R68_WINS] = {
@@ -178,6 +178,7 @@ static void WindowsAtStart(MW_ADAPTER *A)
     WCHAR name[24];
 
     H->R68Wins = 0;
+    H->R68WinOn = 0;
     for (ULONG i = 0; i < MW_R68_WINS; i++) {
         ULONG en = Rd(H->R68Vop, w[i].Base + w[i].En), mst, vir, act, bytes;
         if (!(en & 1))
@@ -185,8 +186,9 @@ static void WindowsAtStart(MW_ADAPTER *A)
         mst = Rd(H->R68Vop, w[i].Base + w[i].Mst);
         vir = Rd(H->R68Vop, w[i].Base + w[i].Vir) & 0xFFFF;
         act = Rd(H->R68Vop, w[i].Base + 0x20);
-        bytes = vir * 4 * ((act >> 16) + 1);
-        if (vir == 0 || bytes == 0 || bytes > 64u * 1024 * 1024)
+        H->R68WinOn |= 1u << i;
+        bytes = MwR68WinBytes(vir, act);
+        if (bytes == 0)
             bytes = 16u * 1024 * 1024;  /* not a size to believe: enter 16 MB */
         H->R68WinPa[H->R68Wins] = mst & ~0xFFFu;
         H->R68WinBytes[H->R68Wins] = bytes + (mst & 0xFFFu);
@@ -210,6 +212,8 @@ BOOLEAN MwR68Settings(MW_ADAPTER *A)
     ULONG ifen, dsiVp, hdmiVp;
 
     H->R68 = FALSE;
+    KeInitializeSpinLock(&H->R68CfgLock);
+    KeInitializeSpinLock(&H->R68VsLock);
     if (!MwSocHas(A, MK_SOC_CAP_RK3568_DISPLAY))
         return FALSE;
     if (MwSetting(A, L"Rk356xDisplay", 1) == 0) {
@@ -500,21 +504,45 @@ static NTSTATUS Controller(MW_ADAPTER *A, const MW_TIMING *T)
 
 /* ---- the VOP2 ---- */
 
-static void CfgDone(MW_HDMI *H, ULONG Vp)
+/* A port's config done, the other ports' kept (MwR68CfgDoneVal): read and
+ * written back under a lock taken at HIGH_LEVEL, as flips of either source
+ * come at the interrupt's level. Not waited for without end: the bugcheck
+ * screen comes here with the other processors stopped. Any IRQL. */
+void MwR68CfgDone(MW_ADAPTER *A, PUCHAR Vop, ULONG Val)
 {
-    Wr(H->R68Vop, R68_CFG_DONE, MwCfgDone(Vp));
+    MW_HDMI *H = &A->Hdmi;
+    KIRQL irql;
+    BOOLEAN held = FALSE;
+
+    KeRaiseIrql(HIGH_LEVEL, &irql);
+    for (ULONG i = 0; i < 10000 && !held; i++) {
+        held = KeTryToAcquireSpinLockAtDpcLevel(&H->R68CfgLock);
+        if (!held)
+            YieldProcessor();
+    }
+    Wr(Vop, R68_CFG_DONE, MwR68CfgDoneVal(Rd(Vop, R68_CFG_DONE), Val));
+    if (held)
+        KeReleaseSpinLockFromDpcLevel(&H->R68CfgLock);
+    KeLowerIrql(irql);
+}
+
+static void CfgDone(MW_ADAPTER *A, ULONG Vp)
+{
+    MwR68CfgDone(A, A->Hdmi.R68Vop, MwCfgDone(Vp));
 }
 
 /* VP0 to standby, as vop2_crtc_atomic_disable: the whole register, and
  * DSP_HOLD_VALID at the end of the frame (50 ms at most). Nothing to wait
  * for when it is in standby already. */
-static BOOLEAN Vp0Standby(MW_HDMI *H)
+static BOOLEAN Vp0Standby(MW_ADAPTER *A)
 {
+    MW_HDMI *H = &A->Hdmi;
+
     if (Rd(H->R68Vop, R68_VP(0) + R68_VP_DSP_CTRL) & R68_DSP_CTRL_STANDBY)
         return TRUE;
     Wr(H->R68Vop, R68_VP_INT_CLR(0), R68_INT_DSP_HOLD_VALID << 16 | R68_INT_DSP_HOLD_VALID);
     Wr(H->R68Vop, R68_VP(0) + R68_VP_DSP_CTRL, R68_DSP_CTRL_STANDBY);
-    CfgDone(H, 0);
+    CfgDone(A, 0);
     for (ULONG i = 0; i < 500; i++) {
         if (Rd(H->R68Vop, R68_VP_INT_RAW(0)) & R68_INT_DSP_HOLD_VALID) {
             Wr(H->R68Vop, R68_VP_INT_CLR(0), R68_INT_DSP_HOLD_VALID << 16 | R68_INT_DSP_HOLD_VALID);
@@ -541,9 +569,9 @@ static void Overlay(MW_ADAPTER *A, ULONG Mix)
     Wr(H->R68Vop, R68_OVL_CTRL, Rd(H->R68Vop, R68_OVL_CTRL) | R68_OVL_REGDONE_IMD);
     Wr(H->R68Vop, R68_OVL_PORT_SEL, ps);
     Wr(H->R68Vop, R68_OVL_LAYER_SEL, ls);
-    CfgDone(H, 0);
+    CfgDone(A, 0);
     if (H->R68Dsi)
-        CfgDone(H, H->R68PanelVp);
+        CfgDone(A, H->R68PanelVp);
     for (i = 0; i < 500 && Rd(H->R68Vop, R68_OVL_PORT_SEL) != ps; i++)
         Us(100);
     H->R68Mix = Mix;
@@ -566,7 +594,7 @@ static void PanelWin(MW_ADAPTER *A, BOOLEAN On, ULONG Fb, ULONG Pitch)
     } else {
         Wr(H->R68Vop, R68_ESMART(0) + R68_WIN_REGION0_CTRL, 0);
     }
-    CfgDone(H, H->R68PanelVp);
+    CfgDone(A, H->R68PanelVp);
     MwLog(A, L"R68_PanelWinSet", On ? Fb : 0);
 }
 
@@ -626,7 +654,7 @@ NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pit
         return STATUS_DEVICE_NOT_READY;
     }
     MwLog(A, L"R68_Hpll", pll.Hz);
-    MwLog(A, L"R68_Hold", Vp0Standby(H));
+    MwLog(A, L"R68_Hold", Vp0Standby(A));
     PhyOff(H);
     /* Clocks: the HPLL, DCLK_VOP0 = HPLL / 1 (CLKSEL_CON39: parent 0, div
      * 0) and its gate (CLKGATE_CON20 bit 10), CLK_HDMI_REF from the HPLL
@@ -664,7 +692,7 @@ NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pit
     if (H->R68Dsi)
         Overlay(A, MW_R68_MIX_DUAL);
     Wr(H->R68Vop, b + R68_VP_DSP_CTRL, R68_DSP_CTRL_HDMI);
-    CfgDone(H, 0);
+    CfgDone(A, 0);
     Us(100);
 
     st = Controller(A, T);
@@ -690,9 +718,9 @@ NTSTATUS MwR68DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     if (!MwR68Powered(A) || !H->R68Dsi)
         return STATUS_DEVICE_NOT_READY;
     PhyOff(H);
-    MwLog(A, L"R68_Hold", Vp0Standby(H));
+    MwLog(A, L"R68_Hold", Vp0Standby(A));
     Wr(H->R68Vop, R68_ESMART(H->R68HdmiEsmart) + R68_WIN_REGION0_CTRL, 0);
-    CfgDone(H, 0);
+    CfgDone(A, 0);
     PanelWin(A, TRUE, FbAddr, Pitch);
     if (!H->Extend) {
         A->Win0Mst = R68_ESMART(0) + R68_WIN_YRGB_MST;
@@ -787,6 +815,18 @@ void MwR68Readback(MW_ADAPTER *A, PCWSTR Prefix)
         }
     }
     Rb(A, Prefix, L"Esm1Ctrl", Rd(H->R68Vop, R68_ESMART(1) + R68_WIN_REGION0_CTRL));
+    Rb(A, Prefix, L"CfgDone", Rd(H->R68Vop, R68_CFG_DONE));
+    /* The VOP2's interrupt: taken, frame starts by source, IOMMU faults,
+     * interrupts that were nobody's in a row, and the vsyncs the timer
+     * raised in its place. */
+    Rb(A, Prefix, L"IrqOn", (ULONG)H->R68IrqOn);
+    Rb(A, Prefix, L"IrqN", (ULONG)H->R68IrqN);
+    Rb(A, Prefix, L"IrqVs0", (ULONG)H->R68IrqVs[0]);
+    Rb(A, Prefix, L"IrqVs1", (ULONG)H->R68IrqVs[1]);
+    Rb(A, Prefix, L"IrqFaults", (ULONG)H->R68IrqFaults);
+    Rb(A, Prefix, L"IrqIdle", (ULONG)H->R68IrqIdle);
+    Rb(A, Prefix, L"TimerVs0", (ULONG)H->R68TimerVs[0]);
+    Rb(A, Prefix, L"TimerVs1", (ULONG)H->R68TimerVs[1]);
     Rb(A, Prefix, L"FwFbLit", Lit(H->FwFbVa, H->FwFb.Pitch * H->FwFb.Height));
     Rb(A, Prefix, L"ResLit", Lit(H->ResVa, H->ResBytes));
 }
@@ -795,4 +835,146 @@ void MwR68Readback(MW_ADAPTER *A, PCWSTR Prefix)
 BOOLEAN MwR68PanelTiming(MW_ADAPTER *A, MW_TIMING *T)
 {
     return PanelTiming(A, T);
+}
+
+/* ---- the VOP2's interrupt (Rk356xVopIrq) ----
+ *
+ * GIC SPI 148, GSIV 180, the VOP2's and its IOMMU's (vop@fe040000 and
+ * vop_mmu, rk356x-base.dtsi): the fourth interrupt of GPU0, when the
+ * firmware lists it. With it a source's vsync is its port's frame start and
+ * reports the flip that is then on the screen, and an IOMMU fault is taken
+ * at once. The emulated vsync's timer stays armed and stands in for a
+ * source whose port raises nothing (MwR68TimerSrcs). */
+
+static mwh_u32 IoRd(void *Ctx, mwh_u32 Off)
+{
+    return Rd((PUCHAR)Ctx, Off);
+}
+
+static void IoWr(void *Ctx, mwh_u32 Off, mwh_u32 Val)
+{
+    Wr((PUCHAR)Ctx, Off, Val);
+}
+
+static void IoUs(void *Ctx, mwh_u32 U)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    KeStallExecutionProcessor(U);
+}
+
+/* The VOP2 mapped at Vop, for rk3568_scan.h. */
+MW_R68_IO MwR68Io(PUCHAR Vop)
+{
+    MW_R68_IO io = { Vop, IoRd, IoWr, IoUs };
+    return io;
+}
+
+/* The ports in use: VP0 (HDMI) and the panel's. */
+static mwh_u32 Vps(const MW_HDMI *H)
+{
+    return 1u | (H->R68Dsi ? 1u << H->R68PanelVp : 0);
+}
+
+/* After MapGpu (IrqLines) and MwHpdStart. PASSIVE_LEVEL. */
+void MwR68IrqStart(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_R68_IO io;
+
+    if (!H->R68 || !H->R68IrqSetting || H->R68Vop == NULL || H->R68IrqOn)
+        return;
+    MwLog(A, L"R68_IrqLines", A->IrqLines);
+    if (A->IrqLines < 4) {
+        MwLog(A, L"R68_IrqStart", 0);           /* the firmware does not list it: the timer */
+        return;
+    }
+    RtlZeroMemory(H->R68Latch, sizeof(H->R68Latch));
+    for (ULONG i = 0; i < 2; i++)
+        H->R68VsLast[i] = H->R68VsAddr[i] = 0;
+    H->R68IrqPend = 0;
+    H->R68IrqIdle = 0;
+    io = MwR68Io(H->R68Vop);
+    MwR68IrqEnable(&io, 0);
+    InterlockedExchange(&H->R68IrqOn, 1);
+    if (A->ScanPaging)
+        for (ULONG i = 0; i < 2; i++)
+            Wr(H->R68Vop, MwR68Mmu(i) + R68_MMU_INT_MASK, R68_MMU_IRQS);
+    if (A->VsyncOn)
+        MwR68IrqEnable(&io, Vps(H));
+    MwLog(A, L"R68_IrqStart", 1);
+}
+
+/* Masked, and no ISR left in it. Safe to repeat; the DPC may still run
+ * (KeFlushQueuedDpcs, MwCommandStop). PASSIVE_LEVEL. */
+void MwR68IrqStop(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_R68_IO io;
+
+    if (InterlockedExchange(&H->R68IrqOn, 0) == 0 || H->R68Vop == NULL)
+        return;
+    io = MwR68Io(H->R68Vop);
+    MwR68IrqEnable(&io, 0);
+    for (ULONG i = 0; i < 2; i++)
+        Wr(H->R68Vop, MwR68Mmu(i) + R68_MMU_INT_MASK, 0);
+    while (H->R68InIsr != 0)
+        YieldProcessor();
+}
+
+/* From ControlInterrupt: frame starts only while Windows wants vsyncs. */
+void MwR68IrqVsync(MW_ADAPTER *A, BOOLEAN On)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_R68_IO io;
+
+    if (!H->R68IrqOn || H->R68Vop == NULL)
+        return;
+    io = MwR68Io(H->R68Vop);
+    MwR68IrqEnable(&io, On ? Vps(H) : 0);
+}
+
+/* The ISR's part: the causes taken, the flip each source's frame start
+ * completes, the rest to R68Dpc (command.c). TRUE: it was the VOP2's. */
+BOOLEAN MwR68Isr(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    BOOLEAN mine = FALSE;
+
+    InterlockedIncrement(&H->R68InIsr);
+    if (H->R68IrqOn) {
+        ULONG64 shown[2];
+        ULONG vp[2], got, cfg, pend = 0;
+        MW_R68_IO io = MwR68Io(H->R68Vop);
+        int any;
+
+        got = MwR68IrqTake(&io, &any);
+        mine = any != 0;
+        if (got & 7u) {
+            /* The addresses first, then CFG_DONE (MwR68Latch). */
+            shown[0] = (ULONG64)(A->CopyThread != NULL ? A->ShownAddr : A->ScanAddr).QuadPart;
+            shown[1] = (ULONG64)H->S2.ShownAddr.QuadPart;
+            vp[0] = A->Win0Cfg & 7u;
+            vp[1] = H->S2.Active ? H->S2.WinCfg & 7u : 0;
+            KeMemoryBarrier();
+            cfg = Rd(H->R68Vop, R68_CFG_DONE);
+            for (ULONG i = 0; i < 2; i++)
+                if (got & vp[i]) {
+                    H->R68VsAddr[i] = (LONG64)MwR68Latch(&H->R68Latch[i], shown[i], cfg, vp[i]);
+                    pend |= 1u << i;
+                    InterlockedIncrement(&H->R68IrqVs[i]);
+                }
+        }
+        if (got & MW_R68_IRQ_FAULT) {
+            pend |= MW_R68_IRQ_FAULT;
+            InterlockedIncrement(&H->R68IrqFaults);
+        }
+        if (mine)
+            InterlockedIncrement(&H->R68IrqN);
+        if (pend != 0) {
+            InterlockedOr(&H->R68IrqPend, (LONG)pend);
+            KeInsertQueueDpc(&H->R68Dpc, NULL, NULL);
+        }
+    }
+    InterlockedDecrement(&H->R68InIsr);
+    return mine;
 }

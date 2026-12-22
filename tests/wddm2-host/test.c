@@ -9,6 +9,7 @@
  * (github.com/awesomefroggy29/Panorama), used with their permission. Each
  * CHECK names the rule. docs/WDDM2.md section 15 lists them.
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
@@ -557,6 +558,15 @@ static void check_node(void)
     d.Value[MW_GPU_INFO_CSF_NODE] = 1;
     d.Valid = (1ull << 41) - 1;
     CHECK(MwGpuInfoNode(&d) == 0, "G52: contexts on node 0, got %u", MwGpuInfoNode(&d));
+    /* The RK3566 answers with the same product, some G52s with 0x7212; any
+     * TILER_PRESENT must not matter on a job-manager Mali. */
+    static const mw_u64 jm[] = { 0x7402, 0x7212, 0x7002, 0x9000 };
+    for (unsigned i = 0; i < sizeof(jm) / sizeof(jm[0]); i++)
+        for (mw_u64 tiler = 0; tiler < 4; tiler++) {
+            d.Value[0] = jm[i];
+            d.Value[MW_GPU_INFO_CSF_NODE] = tiler;
+            CHECK(MwGpuInfoNode(&d) == 0, "GPU 0x%x, TILER_PRESENT %u: node 0", (unsigned)jm[i], (unsigned)tiler);
+        }
     d.Value[0] = 0xa867;
     d.Value[MW_GPU_INFO_CSF_NODE] = 0;
     d.Valid = 0x7;
@@ -567,6 +577,18 @@ static void check_node(void)
     CHECK(MwGpuInfoNode(&d) == 2, "G610Csg 3, dwm: node 2");
     d.Valid = 0;
     CHECK(MwGpuInfoNode(&d) == 0, "GPU off: node 0");
+
+    /* The KMD's side: a job for the copy node is refused, not lost. */
+    CHECK(!Mw2JobNodeOk(MW2_NODE_COPY, 2, 1), "2.x: no job on the copy node");
+    CHECK(!Mw2JobNodeOk(MW2_NODE_COPY, 3, 2), "RK3588 with a desktop node: neither");
+    CHECK(Mw2JobNodeOk(MW2_NODE_COPY, 2, 0), "an empty render is fine there");
+    CHECK(Mw2JobNodeOk(MW2_NODE_3D, 2, 5) && Mw2JobNodeOk(MW2_NODE_DESKTOP, 3, 5), "the 3D nodes run jobs");
+    CHECK(Mw2JobNodeOk(MW2_NODE_3D, 1, 5), "1.3: one node");
+
+    /* Words the UMD reads by position (mesa-patches/0124, 0130). */
+    CHECK(offsetof(MW_UMD_ADAPTER_INFO, Primary10) == 12 * sizeof(mw_u32), "Primary10 is word 12");
+    CHECK(offsetof(MW_UMD_ADAPTER_INFO, Compute) == 15 * sizeof(mw_u32), "Compute is word 15");
+    CHECK(sizeof(MW_UMD_ADAPTER_INFO) == 16 * sizeof(mw_u32), "MW_UMD_ADAPTER_INFO is 16 words");
 }
 
 /* ---- the deferred work item against a stop (deferwork.h) ---- */

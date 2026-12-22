@@ -3275,6 +3275,7 @@ static __declspec(thread) struct {
    void *rt_resource;
    unsigned w, h;
    unsigned pitch, vidpn_source;   /* a primary's */
+   int ten_bit;                 /* a primary's: R10G10B10A2, else BGRA8 */
    unsigned char priv[SHARED_PRIV_MAX];
    unsigned priv_size;
    D3DKMT_HANDLE allocation;    /* open: in; create: out */
@@ -3323,11 +3324,13 @@ malikm_shared_begin_open(void *hRTDevice, void *hRTResource, unsigned hAllocatio
  *
  * Pitch is the row pitch Panfrost will use (the caller checks afterwards
  * that it did); maliwddm copies the primary to the framebuffer with it.
+ * Ten_bit: the buffer is R10G10B10A2, which only a maliwddm that said
+ * Primary10 is told (MW_UMD_ADAPTER_INFO).
  * The allocation goes back through malikm_shared_destroy.
  */
 void
 malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,
-                            unsigned pitch, unsigned vidpn_source)
+                            unsigned pitch, unsigned vidpn_source, int ten_bit)
 {
    memset(&shared_next, 0, sizeof(shared_next));
    shared_next.mode = SHARED_PRIMARY;
@@ -3337,6 +3340,7 @@ malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsi
    shared_next.h = h;
    shared_next.pitch = pitch;
    shared_next.vidpn_source = vidpn_source;
+   shared_next.ten_bit = ten_bit;
 }
 
 /*
@@ -3832,7 +3836,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          priv.pi.Width = shared_next.w;
          priv.pi.Height = shared_next.h;
          priv.pi.Pitch = shared_next.pitch;
-         priv.pi.Format = D3DDDIFMT_A8R8G8B8;
+         priv.pi.Format = shared_next.ten_bit ? D3DDDIFMT_A2B10G10R10 : D3DDDIFMT_A8R8G8B8;
          ai.VidPnSourceId = shared_next.vidpn_source;
          ai.Flags.Primary = 1;
          al.hResource = shared_next.rt_resource;

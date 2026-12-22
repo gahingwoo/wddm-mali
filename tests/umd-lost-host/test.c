@@ -788,7 +788,7 @@ frames(struct dev *d, void *rt)
       long hr;
       unsigned h;
 
-      malikm_primary_begin_create(rt, RT_RESOURCE, 16, 16, 64, 0);
+      malikm_primary_begin_create(rt, RT_RESOURCE, 16, 16, 64, 0, 0);
       if (buf_new(d, &d->b[2], 4096) && k.mode != ONE && k.hit)
          CHECK(is_lost());
       h = malikm_shared_end();

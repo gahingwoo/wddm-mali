@@ -1325,10 +1325,13 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
     if (!NT_SUCCESS(st))
         return st;
     PCM_RESOURCE_LIST list = info.TranslatedResourceList;
+    A->IrqLines = 0;
     for (ULONG l = 0; list && l < list->Count; l++) {
         PCM_PARTIAL_RESOURCE_LIST p = &list->List[l].PartialResourceList;
         for (ULONG i = 0; i < p->Count; i++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &p->PartialDescriptors[i];
+            if (d->Type == CmResourceTypeInterrupt)
+                A->IrqLines++;
             if (d->Type == CmResourceTypeMemory && A->Gpu.Regs == NULL) {
                 /* Only the SoC's GPU block (malisoc.c): a DSDT that says
                  * otherwise is refused rather than believed. */
@@ -1656,6 +1659,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     /* HDMI hot-plug (hpd.c): after the backlight, which says whether the
      * screen is the panel. Nothing at HdmiHpd 0. */
     MwHpdStart(a);
+    MwR68IrqStart(a);           /* Rk356xVopIrq (rk356x.c) */
 #endif
     PublishIdentity(a);
     GpuRailInit(a);
@@ -1865,13 +1869,17 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
     else if (Uid != DISPLAY_ADAPTER_HW_ID)
         MwBacklightPower(a, State == PowerDeviceD0);
     else if (a != NULL) {
-        if (State != PowerDeviceD0)
+        if (State != PowerDeviceD0) {
+            MwR68IrqStop(a);            /* RK3566: the VOP2's interrupt (rk356x.c) */
             MwVxStop(a);                /* cursor windows and LUTs off first */
+        }
         /* No clock switch while the adapter is out of D0 (r88dvfs.c). */
         MwR88DvfsPower(a, State == PowerDeviceD0);
         MwScanPower(a, State == PowerDeviceD0);
-        if (State == PowerDeviceD0)
+        if (State == PowerDeviceD0) {
+            MwR68IrqStart(a);
             MwVxCommitted(a);
+        }
         MwLog(a, L"AdapterPowerState", (ULONG)State);
     }
     return STATUS_SUCCESS;
@@ -1892,7 +1900,8 @@ static VOID APIENTRY MwUnload(VOID)
     MwStepNote(MW_STEP_UNLOADED);
 }
 
-/* The brightness interface, for an internal panel only (backlight.c). */
+/* The brightness interface, for an internal panel only (backlight.c),
+ * and the I2C interface for DDC/CI (ddcci.c). */
 static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTERFACE Qi)
 {
     NTSTATUS st = MwBacklightQueryInterface((MW_ADAPTER *)Context, Qi);
@@ -1900,6 +1909,9 @@ static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTE
     /* Windows' passive cooling of the RK3588's GPU, GpuDvfs on (r88dvfs.c). */
     if (!NT_SUCCESS(st))
         st = MwR88DvfsQueryInterface((MW_ADAPTER *)Context, Qi);
+    /* DDC/CI for the monitor configuration API, with DdcCi set (ddcci.c). */
+    if (!NT_SUCCESS(st))
+        st = MwDdcCiQueryInterface((MW_ADAPTER *)Context, Qi);
     /* Which interface was asked for and refused (P1: a 2.0 boot logged
      * Fail_QueryInterface 0xc00000bb, of an unknown interface). */
     if (!NT_SUCCESS(st) && Qi != NULL && Qi->InterfaceType != NULL) {
@@ -1934,6 +1946,19 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
         (void)MwJobInterrupt(a);
         mine = TRUE;
     }
+#if !MW_RENDER_ONLY
+    /* RK3566: the VOP2's line, if the firmware lists it. All of GPU0's
+     * lines come here; one nobody claims 1000 times in a row is not left
+     * to this path. */
+    if (a->Hdmi.R68IrqOn) {
+        if (MwR68Isr(a))
+            mine = TRUE;
+        if (mine)
+            InterlockedExchange(&a->Hdmi.R68IrqIdle, 0);
+        else if (InterlockedIncrement(&a->Hdmi.R68IrqIdle) == 1000)
+            MwR68IrqVsync(a, FALSE);
+    }
+#endif
     MwRing(MW_RING_ISR, mine, 0);
     MwProfEnd(&a->Prof[MW_DDI_ISR], t0);
     (void)MwDdiExit(&S_Interrupt, STATUS_SUCCESS);
@@ -2184,7 +2209,10 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11",
                              MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ? 1 : 0;
-    /* UmdCompute (default 0, not run on a board): D3D11 compute shaders in
+    /* Hdmi10Bit 1 on the RK3576: a full-screen R10G10B10A2 swap chain's
+     * buffers are the primaries themselves (Mesa patch 0130). */
+    u.Primary10 = A->Hdmi.Switch && A->Hdmi.TenPrimaries ? 1 : 0;
+    /* UmdCompute (default 0): D3D11 compute shaders in
      * the processes that have feature level 11_0 (docs/D3D11-FL11.md). */
     u.Compute = MwSetting(A, L"UmdCompute", 0) == 1 ? 1 : 0;
     /* UmdD3D11Fixes (default 0, not run on a board): a mask of D3D11

@@ -21,16 +21,20 @@
 #include "stage.h"
 #include "rotate.h"
 #include "hdmi_calc.h"
+#include "deep_calc.h"
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
 #include "r88dvfs_calc.h"
 #include "gpugov_calc.h"
 #include "rk_usbc_port.h"
+#include "rk_hdmi_sink.h"
+#include "sink_calc.h"
 #include "perfdata_calc.h"
 #include "scale.h"
 #include "dual_calc.h"
 #include "dp_calc.h"
 #include "rk3568_calc.h"
+#include "rk3568_scan.h"
 #include "rk3588_hdmi_calc.h"
 #include "rk3588_dp_calc.h"
 #include "vop2x_calc.h"
@@ -321,6 +325,7 @@ typedef struct _MW_HDMI {
     /* What DDC returned (StateLock). */
     UCHAR Edid[MW_EDID_MAX];
     ULONG EdidSize;
+    ULONG EdidGen;              /* +1 on every UpdateEdid (hdmisink.c) */
     MW_SINK Sink;
     UCHAR BootEdid[128];
     BOOLEAN HaveBootEdid;
@@ -433,6 +438,25 @@ typedef struct _MW_HDMI {
 
     MW_DP Dp;
 
+    /* HdmiAudioJack (hdmisink.c, rk_hdmi_sink.h): the monitor's presence
+     * and ELD for the HDMI audio driver, through \Callback\RkHdmiSink0.
+     * SinkPub is what was published per port (SinkLock, which the
+     * callback's QUERY takes); SinkConn/SinkGen/SinkPort the poll
+     * thread's last view. */
+    BOOLEAN SinkOn;
+    PCALLBACK_OBJECT SinkObj;
+    PVOID SinkReg;
+    KSPIN_LOCK SinkLock;
+    RK_HDMI_SINK_STATE SinkPub[2];
+    BOOLEAN SinkConn;
+    ULONG SinkEdidGen, SinkPort, SinkNotifies, SinkQueries;
+
+    /* DdcCi (ddcci.c): DDC/CI over the HDMI DDC pins driven as GPIOs.
+     * DdcPinIdx: the last candidate found (sink_calc.h), for the trace. */
+    BOOLEAN DdcCiOn, DdcProbed;
+    LONG DdcPinIdx;
+    ULONG DdcXfers, DdcFails, DdcLastStatus, DdcStretchMax;
+
     /* RK3566/RK3568 (rk356x.c), behind MK_SOC_CAP_RK3568_DISPLAY and the
      * Rk356xDisplay setting (on by default; 0: the firmware framebuffer
      * and CPU copies, as before). R68 says this path runs; then hdmi.c's
@@ -449,6 +473,20 @@ typedef struct _MW_HDMI {
 #define MW_R68_WINS 6
     ULONG R68WinPa[MW_R68_WINS], R68WinBytes[MW_R68_WINS];
     ULONG R68Wins;
+    ULONG R68WinOn;             /* bit n: WindowsAtStart's window n was on */
+    KSPIN_LOCK R68CfgLock;      /* REG_CFG_DONE, at HIGH_LEVEL (MwR68CfgDone) */
+    /* The VOP2's interrupt (rk356x.c, Rk356xVopIrq, default 0): needs the
+     * fourth interrupt of GPU0 (GSIV 180). R68IrqOn: the ISR takes it;
+     * R68InIsr: ISRs in it now. R68IrqPend: MwR68IrqTake's bits for
+     * R68Dpc. R68Vs*, by source: the flip the last frame start completed,
+     * and when that was (interrupt time, 0 never). */
+    BOOLEAN R68IrqSetting;
+    volatile LONG R68IrqOn, R68InIsr, R68IrqPend;
+    KDPC R68Dpc;
+    KSPIN_LOCK R68VsLock;       /* one vsync tick at a time: R68Dpc and the timer */
+    MW_R68_LATCH R68Latch[2];
+    volatile LONG64 R68VsAddr[2], R68VsLast[2];
+    volatile LONG R68IrqN, R68IrqVs[2], R68IrqFaults, R68IrqIdle, R68TimerVs[2];
 
     /* RK3588 (hdmi.c, rk3588_hdmi_calc.h, docs/HDMI-HPD.md): only with
      * HdmiHpd set to 1 or more; with it unset or 0 nothing of this runs
@@ -460,6 +498,12 @@ typedef struct _MW_HDMI {
      * what the firmware left on VP2, written back for the panel. */
     BOOLEAN R88, R88Dsi, R88Fixed;
     ULONG R88FwKind, R88FwPort, R88Port, R88Win, R88Switches;
+    /* Hdmi10Bit (deep_calc.h, docs/HDR10.md). Deep the setting (MW_DEEP_*),
+     * TenPrimaries 10-bit primaries are taken (RK3576), DeepMaxKhz this
+     * sink's TMDS limit at 10 bits (0: 8 bits only), Bpc the depth of the
+     * mode on the wire, BpcWant the one its mode set asked for first. */
+    ULONG Deep, DeepMaxKhz, Bpc, BpcWant;
+    BOOLEAN TenPrimaries;
     ULONG R88IfEn, R88IfCtrl;   /* what DSP_IF_EN and DSP_IF_CTRL hold now */
     /* HdmiExtend (DSI boot): HDMI on R88HdmiVp (VP2 without it, VP0 with
      * it) through R88ExtWin; R88MixPortSel/LayerSel the overlay that puts
@@ -520,6 +564,7 @@ typedef struct _MW_DEVICE {
 
 typedef struct _MW_CONTEXT {
     MW_DEVICE *Device;
+    ULONG Node;                 /* the node it was made on (Mw2JobNodeOk) */
     /* A submission of this context that was preempted part way (TimeSlice,
      * command.c): its commands, the one to resume at and where in it. The
      * scheduler resubmits it with a new fence; the first submission of the
@@ -705,6 +750,9 @@ struct _MW_ADAPTER {
     volatile BOOLEAN Scaled;
     volatile UINT ScrW, ScrH, ScrHow;
     ULONG WinVir;
+    /* Hdmi10Bit (scanout.c): Esmart0 reads 10-bit pixels now; flips of them. */
+    BOOLEAN WinTen;
+    ULONG TenFlips;
     ULONG SclApplied, SclFlips;
     BOOLEAN SclResume;
     /* The committed path's content rotation in degrees, counter-clockwise:
@@ -831,6 +879,7 @@ struct _MW_ADAPTER {
     ULONG Win0Vir;              /* the window's VIR register (Esmart0's but on the RK3588) */
     BOOLEAN ScanR88;            /* RK3588: the VOP2 at 0xFDD90000, the firmware's window (scanout.c) */
     BOOLEAN ScanReady, ScanPaging;
+    ULONG IrqLines;             /* interrupts in GPU0's resources (MapGpu) */
     volatile BOOLEAN ScanShowing;
     volatile LONG ScanOn;
     ULONG ScanFlips, ScanMaps, ScanToFbs, ScanMismatch, ScanNoSlot, ScanFaults, ScanFaultAddr;
@@ -840,7 +889,7 @@ struct _MW_ADAPTER {
      * its size, to compare with the framebuffer's. */
     BOOLEAN ScanSetting, ScanResume;
     ULONG ScanAutoOff;
-    /* RK3566 (scanout.c R68FaultCheck): translation turned off after
+    /* RK3566, RK3588 (scanout.c R68FaultOff, R68FaultCheck): translation turned off after
      * faults, pages entered at a fault, the first fault (address, status
      * with the instance in bit 31, our entry for it) and the last's entry. */
     ULONG ScanPagingOffs, ScanFixes;
@@ -1328,6 +1377,9 @@ BOOLEAN MwScanUsable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 #define MW_SCAN_WHY_NOT_MAPPED  2   /* the primary has no VOP2 address */
 #define MW_SCAN_WHY_ROTATED     3   /* the driver has to turn it */
 #define MW_SCAN_WHY_SIZE        4   /* HdmiHpd 3: entered, but not the size VP0 shows now */
+#define MW_SCAN_WHY_FORMAT      5   /* a 10-bit primary for a window that is 8-bit only (Hdmi10Bit) */
+void MwScanWin8(MW_ADAPTER *A);
+void MwCopyRow8(void *Dst, const void *Src, ULONG N, const struct _MW_ALLOCATION *P);
 void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why);
 void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
 /* HdmiDuplicate (hpd.c): the second display's copy of a source-0 flip
@@ -1411,6 +1463,11 @@ BOOLEAN MwDpRefreshCaps(MW_ADAPTER *A);
 void MwUsbcPortOpen(MW_ADAPTER *A);
 void MwUsbcPortClose(MW_ADAPTER *A);
 ULONG MwUsbcPortPoll(MW_ADAPTER *A);
+void MwSinkOpen(MW_ADAPTER *A);     /* hdmisink.c */
+void MwSinkClose(MW_ADAPTER *A);
+void MwSinkPoll(MW_ADAPTER *A);
+NTSTATUS MwDdcCiQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);    /* ddcci.c */
+void MwHdmiDdcReset(MW_ADAPTER *A); /* hdmi.c: the controller's I2C master, after ddcci.c used the pins */
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
 
 /* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when
@@ -1454,6 +1511,14 @@ ULONG MwR68VpRawStatus(MW_ADAPTER *A);
 int MwR68Win(MW_ADAPTER *A, ULONG Target, MW_DUAL_WIN *W);
 BOOLEAN MwR68PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
 void MwR68Readback(MW_ADAPTER *A, PCWSTR Prefix);
+void MwR68CfgDone(MW_ADAPTER *A, PUCHAR Vop, ULONG Val);
+MW_R68_IO MwR68Io(PUCHAR Vop);
+/* The VOP2's interrupt (Rk356xVopIrq): on and off with the device, its
+ * frame starts with DWM's vsync (ControlInterrupt), the ISR's part. */
+void MwR68IrqStart(MW_ADAPTER *A);
+void MwR68IrqStop(MW_ADAPTER *A);
+void MwR68IrqVsync(MW_ADAPTER *A, BOOLEAN On);
+BOOLEAN MwR68Isr(MW_ADAPTER *A);
 
 /* hpd.c: hot-plug as Windows sees it */
 void MwHpdSettings(MW_ADAPTER *A);
