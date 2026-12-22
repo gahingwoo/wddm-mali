@@ -1,0 +1,196 @@
+name: Vulkan apps
+
+# Vulkan programs that are not ours, for a board test of panvk (docs/VULKAN.md):
+# vkcube, vkcubepp and vulkaninfo (Khronos Vulkan-Tools), and llama.cpp with its
+# Vulkan backend, all for Windows ARM64. Nothing here goes into the driver.
+#
+# Started by hand: gh workflow run vulkan-apps.yml --ref <branch>
+#
+# llama.cpp's own Windows ARM64 release is built with -march=armv8.7-a. The
+# RK3588 and the RK3576 are ARMv8.2 and ARMv8.0, so it may stop with an illegal
+# instruction there. This build stays at ARMv8.0, and the CPU backend, which
+# is the reference to compare with, at ARMv8.2 with dotprod and fp16 (RK3588).
+
+on:
+  workflow_dispatch:
+    inputs:
+      panvk_run:
+        description: 'Mesa run whose panvk the programs start on (emulated G610)'
+        default: '50957256628'
+  # GitHub knows a workflow that is not on the default branch only after a
+  # push has started it once. The job itself is skipped for a push.
+  push:
+    branches: [vulkan-apps]
+    paths: ['.github/workflows/vulkan-apps.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  VULKAN_TOOLS: 286299bb6b732e4b22771cfb9d7d421542d40501   # vulkan-sdk-1.4.357.0
+  LLAMA_CPP: 3f463db4e79139350ce5ab235de63bcc4bb5efdd      # b13595
+  # Both models are Apache-2.0.
+  MODEL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf
+  MODEL_SHA256: 7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed
+
+jobs:
+  apps:
+    name: vkcube, vulkaninfo, llama.cpp (ARM64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Sources
+        run: |
+          function Get-Source($dir, $url, $sha) {
+            git init -q $dir
+            git -C $dir fetch -q --depth 1 $url $sha
+            if ($LASTEXITCODE) { throw "fetch failed: $url $sha" }
+            git -C $dir checkout -q FETCH_HEAD
+            Write-Host "$dir $(git -C $dir log -1 --format='%H %cs %s')"
+          }
+          Get-Source vt https://github.com/KhronosGroup/Vulkan-Tools.git $env:VULKAN_TOOLS
+          Get-Source llama https://github.com/ggml-org/llama.cpp.git $env:LLAMA_CPP
+
+      - name: Vulkan-Tools
+        run: |
+          # UPDATE_DEPS builds the headers and the loader that
+          # scripts/known_good.json names (v1.4.357). The loader is for the
+          # link and for the test below; the board has its own vulkan-1.dll.
+          cmake -S vt -B vt/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DUPDATE_DEPS=ON -DBUILD_ICD=OFF -DBUILD_TESTS=OFF
+          if ($LASTEXITCODE) { throw 'configure failed' }
+          cmake --build vt/build
+          if ($LASTEXITCODE) { throw 'build failed' }
+          New-Item -ItemType Directory -Force out, sdk\Include, sdk\Lib, loader | Out-Null
+          foreach ($n in 'vkcube.exe', 'vkcubepp.exe', 'vulkaninfo.exe') {
+            $f = Get-ChildItem vt\build -Recurse -Filter $n | Select-Object -First 1
+            if (-not $f) { throw "$n was not built" }
+            Copy-Item $f.FullName out\
+          }
+          # The parts of an SDK that llama.cpp's find_package(Vulkan) wants.
+          $h = Get-ChildItem vt -Recurse -Filter vulkan.hpp | Where-Object { $_.FullName -match 'install' } | Select-Object -First 1
+          Copy-Item -Recurse "$($h.Directory.Parent.FullName)\*" sdk\Include\
+          foreach ($p in @('vulkan-1.lib', 'sdk\Lib'), @('vulkan-1.dll', 'loader')) {
+            $f = Get-ChildItem vt -Recurse -Filter $p[0] | Where-Object { $_.FullName -match 'install' } | Select-Object -First 1
+            if (-not $f) { throw "$($p[0]) not found" }
+            Copy-Item $f.FullName $p[1]
+          }
+
+      - name: llama.cpp
+        run: |
+          # clang: ggml does not build for ARM with cl. Shaderc is compiled in,
+          # so the shaders are built on the board when they are first used.
+          $clang = @("$env:ProgramFiles\LLVM\bin", "$env:VCINSTALLDIR\Tools\Llvm\ARM64\bin") | Where-Object { Test-Path "$_\clang.exe" } | Select-Object -First 1
+          $clang = $clang -replace '\\', '/'
+          & "$clang/clang.exe" --version
+          $sdk = "$pwd/sdk" -replace '\\', '/'
+          $t = '--target=arm64-pc-windows-msvc'
+          cmake -S llama -B llama/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$clang/clang.exe" "-DCMAKE_CXX_COMPILER=$clang/clang++.exe" `
+            "-DCMAKE_C_FLAGS=$t" "-DCMAKE_CXX_FLAGS=$t" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_SHARED_LIBS=OFF `
+            -DGGML_NATIVE=OFF '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16' -DGGML_OPENMP=OFF `
+            -DGGML_VULKAN=ON "-DVulkan_INCLUDE_DIR=$sdk/Include" "-DVulkan_LIBRARY=$sdk/Lib/vulkan-1.lib" `
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
+          if ($LASTEXITCODE) { throw 'configure failed' }
+          $tools = 'llama-bench', 'llama-cli', 'llama-completion', 'test-backend-ops'
+          cmake --build llama/build --target @tools
+          if ($LASTEXITCODE) { throw 'build failed' }
+          foreach ($n in $tools) { Copy-Item "llama\build\bin\$n.exe" out\ }
+
+      - name: ARM64, and only what Windows has
+        run: |
+          foreach ($f in Get-ChildItem out -Filter *.exe) {
+            $m = (dumpbin /nologo /headers $f.FullName | Select-String 'machine \(' | Select-Object -First 1).Line.Trim()
+            $imp = @(dumpbin /nologo /dependents $f.FullName | Select-String '^\s+\S+\.dll\s*$' | ForEach-Object { $_.Line.Trim() })
+            Write-Host "$($f.Name): $($f.Length) bytes, $m, imports $($imp -join ', ')"
+            if ($m -notmatch 'AA64|ARM64') { throw "$($f.Name) is not ARM64" }
+            $odd = @($imp | Where-Object { $_ -match '^(msvcp|vcruntime|libomp|ucrtbased)' })
+            if ($odd.Count) { throw "$($f.Name) needs $($odd -join ', ')" }
+          }
+
+      - name: Package
+        run: |
+          Copy-Item vt\LICENSE.txt out\LICENSE-Vulkan-Tools.txt
+          Copy-Item llama\LICENSE out\LICENSE-llama.cpp.txt
+          "Vulkan-Tools $env:VULKAN_TOOLS (vulkan-sdk-1.4.357.0)", "llama.cpp $env:LLAMA_CPP (b13595)" | Set-Content -Encoding ascii out\VERSIONS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-apps-arm64
+          path: out/
+
+      - name: The CPU reference
+        timeout-minutes: 20
+        run: |
+          curl.exe -sSfL --retry 3 -o model.gguf $env:MODEL
+          if ($LASTEXITCODE) { throw 'model download failed' }
+          if ((Get-FileHash model.gguf -Algorithm SHA256).Hash -ne $env:MODEL_SHA256) { throw 'model checksum' }
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item loader\vulkan-1.dll out\   # after the upload: not shipped
+          function Run($tag, $exe, $sec) {
+            $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
+                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput NUL
+            $null = $p.Handle
+            $code = if ($p.WaitForExit($sec * 1000)) { $p.ExitCode } else { $p.Kill(); 'timeout' }
+            Write-Host "== ${tag}: exit $code"
+            Get-Content "logs\$tag.out" -TotalCount 60 | Out-Host
+            Get-Content "logs\$tag.err" -Tail 40 | ForEach-Object { "stderr: $_" } | Out-Host
+            $code
+          }
+          $q = '"The capital of France is Paris. The capital of Germany is"'
+          $a = Run 'cpu-completion' 'llama-completion.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 48 --temp 0 --seed 1 -no-cnv -p $q
+          $b = Run 'cpu-cli' 'llama-cli.exe' 600 -m model.gguf -dev none -c 1024 -b 128 -ub 128 -n 96 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
+          $c = Run 'cpu-bench' 'llama-bench.exe' 600 -m model.gguf -dev none -b 128 -ub 128 -p 128 -n 16 -r 1
+          if ($a -ne 0 -or $b -ne 0 -or $c -ne 0) { throw 'a CPU run failed' }
+          if ((Get-Content logs\cpu-completion.out -Raw) -notmatch 'Berlin') { throw 'the CPU answer is wrong' }
+
+      - name: Start on panvk, emulated G610
+        # Nothing executes a shader here. It shows whether each program accepts
+        # the device and whether panvk compiles its pipelines; results are not
+        # judged and a failure does not fail the run.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download '${{ inputs.panvk_run }}' -R $env:GITHUB_REPOSITORY -n mesa-vulkan-panvk-arm64 -D panvk
+          if ($LASTEXITCODE) { throw 'no panvk artifact' }
+          $env:VK_DRIVER_FILES = (Resolve-Path panvk\malivk.json).Path
+          $env:PAN_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g610'
+          function Run($tag, $exe, $sec) {
+            $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
+                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput NUL
+            $null = $p.Handle
+            $code = if ($p.WaitForExit($sec * 1000)) { $p.ExitCode } else { $p.Kill(); 'timeout' }
+            Write-Host "== ${tag}: exit $code"
+            Get-Content "logs\$tag.out" -TotalCount 60 | Out-Host
+            Get-Content "logs\$tag.err" | Where-Object { $_ -notmatch 'malikm-fake: (submit|bo|vm|sync)' } | Select-Object -Last 60 | ForEach-Object { "stderr: $_" } | Out-Host
+          }
+          Run 'fake-vulkaninfo-summary' 'vulkaninfo.exe' 60 --summary
+          Run 'fake-vulkaninfo' 'vulkaninfo.exe' 120
+          Run 'fake-vkcube' 'vkcube.exe' 120 --c 120 --suppress_popups
+          Run 'fake-devices' 'llama-bench.exe' 120 --list-devices
+          Run 'fake-completion' 'llama-completion.exe' 600 -m model.gguf -ngl 99 -fit off -c 1024 -b 128 -ub 128 -n 4 --temp 0 --seed 1 -no-cnv -v -p '"The capital of France is Paris. The capital of Germany is"'
+          Run 'fake-bench' 'llama-bench.exe' 600 -m model.gguf -ngl 99 -b 128 -ub 128 -p 128 -n 4 -r 1 -v
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vulkan-apps-logs
+          path: logs/
