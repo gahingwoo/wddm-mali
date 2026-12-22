@@ -42,11 +42,19 @@ at the process's first GPU use.
 - **Slots.** When a slot or an AS is needed, the group that has been idle
   longest is suspended and gives both back (Linux panthor does the same by
   LRU). A busy group is never evicted; if all are busy, the buffer waits.
+  At most six groups are busy (two lanes, four Vulkan groups), so with 7
+  address spaces and 8 slots one is always to be had.
+- **Flushes.** Pages taken out of a live space: the region is locked, the
+  caches are flushed, the unlock drops its TLB entries. An AS that changes
+  owner is unmapped first, then the caches are flushed (the order of Linux
+  7.4's panthor). If the GPU does not answer either, the MCU is rebooted
+  (`CsfSpaceReboots`, `CsfMmuCmdFailures`).
 
 ## Faults, exit, reset, sleep
 
 - **MMU fault:** the AS is disabled and the groups of that space end. The
-  others keep running. The device whose job ran is told to start again.
+  others keep running. The device whose job ran is told to start again. The
+  trace names the process: `CsfMmuFaultPid`, `CsfMmuFaultAddress`.
 - **Exit:** at the last `DestroyDevice` of a process its groups are
   terminated, its waiting buffers are dropped (their fences complete), then
   its page tables go. If the firmware does not answer, the space is kept
@@ -64,9 +72,18 @@ at the process's first GPU use.
   its device starts again (`CsfSpaceRefused`).
 - Counters in the adapter's trace: `G610ProcessAs` (1: in effect),
   `CsfSpaces`, `CsfSpaceSwitches`, `CsfSpaceEvicts`, `CsfSpaceNoOwner`
-  (should stay 0).
+  and `CsfSpaceReboots` (both should stay 0).
 - Not with `G610Csg` 2 (preemption by suspend): the setting is then off.
-- It implies `CsfIsolate` 1.
+- It implies `CsfIsolate` 1. `G610Csg` 1 (dwm on a group of its own) and 3
+  work with it.
+
+## Tests
+
+In CI, on a simulated G610 with a TLB and a write-back cache per page
+(`tests/g610-host`): more processes than address spaces, shared surfaces
+that move and close, two faults at once, an AS or a flush that hangs, engine
+and adapter resets with two lanes and two nodes, exit with work running. On a
+board: `isotest.exe` ([GPU-ISOLATION.md](GPU-ISOLATION.md)).
 
 ## Job manager (RK3566, RK3576): not implemented
 
