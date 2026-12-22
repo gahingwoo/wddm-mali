@@ -47,10 +47,16 @@ function New-Board([hashtable]$With = @{}) {
 }
 function Get-Board { for ($i = 0; ; $i++) { try { $w = ConvertFrom-Json ([IO.File]::ReadAllText("$($script:board)/world.json")); if ($w.device) { return $w } } catch { }; if ($i -gt 100) { throw 'no world' }; Start-Sleep -Milliseconds 10 } }
 function Invoke-Script([string[]]$A) {
-    # Windows PowerShell turns a program's stderr into errors.
-    $ErrorActionPreference = 'Continue'
-    $script:text = (& $shell -NoProfile -ExecutionPolicy Bypass -File "$($script:board)/board-test.ps1" @A 2>&1 | Out-String)
-    $script:code = $LASTEXITCODE
+    # To files, and waiting for this process only: with a pipe, the test
+    # that goes on after -NoWait would hold it open until its own end.
+    $o = "$($script:board)/out.txt"
+    $q = @($A | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' '
+    $p = Start-Process $shell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$($script:board)/board-test.ps1`" $q" -PassThru -RedirectStandardOutput $o -RedirectStandardError "$o.err"
+    [void]$p.Handle      # or ExitCode stays empty
+    $p.WaitForExit()
+    $f = New-Object IO.FileStream($o, 'Open', 'Read', 'ReadWrite, Delete')
+    $script:text = (New-Object IO.StreamReader $f).ReadToEnd(); $f.Close()
+    $script:code = $p.ExitCode
 }
 function Get-RunDir { (Get-ChildItem "$($script:board)/runs" -Directory | Sort-Object Name | Select-Object -Last 1).FullName }
 function Invoke-Test([string[]]$A = @()) { Invoke-Script (@('-Out', "$($script:board)/runs") + $A) }
@@ -364,8 +370,16 @@ if ($windows) {
         Check ($r.timedout) 'a program that does not end is ended'
         $e = Find-Edge
         if ($e) {
-            $r = Desk-webgl @{ exe = $e; flags = '--headless=new --enable-unsafe-swiftshader'; hold = 1 }
-            Check ($r.title -match '^OK n=\d+ bad=0 fps=[\d.]+ err=0 renderer=') "the page in Edge: $($r.title)"
+            # No GPU here, and which software renderer survives in Edge
+            # changes: one of them has to draw the page right.
+            $good = $false
+            foreach ($g in '--use-angle=swiftshader', '--use-angle=swiftshader-webgl', '--use-angle=d3d11-warp', '') {
+                $Id = "x-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+                try { $t = (Desk-webgl @{ exe = $e; flags = "--headless=new --enable-unsafe-swiftshader $g"; hold = 1 }).title } catch { $t = $_.Exception.Message }
+                Write-Host "          Edge $g`: $t"
+                if ($t -match '^OK n=\d+ bad=0 fps=[\d.]+ err=0 renderer=') { $good = $true; break }
+            }
+            Check $good 'the page draws in Edge with a software renderer'
         } else { Write-Host '          no Edge on this machine' }
     }
 }
