@@ -97,6 +97,7 @@ struct _MW_CSF {
     ULONG InRefused, BadCommands, Completions;
     volatile ULONG LastCompleted;
     ULONG64 PublishedAt;                /* interrupt time of the last live trace */
+    ULONG64 RecoverPublishedAt;         /* the same, of the last one a recovery asked for */
     ULONG PublishedJobs;
     ULONG64 OwnerPublishedAt;           /* interrupt time of the last Hooks.Publish */
 
@@ -851,8 +852,12 @@ static void Work(MW_CSF *c)
     /* After the completions: DMA_PREEMPTED names the last one. */
     if (preempt && c->Hooks.Preempted != NULL)
         c->Hooks.Preempted(c->Hooks.Owner, serial);
-    if (recovered)
-        MwCsfPublish(c);        /* by the trace writer */
+    /* By the trace writer; at most once a second, as a program that faults
+     * all the time gets as many recoveries. */
+    if (recovered && KeQueryInterruptTime() - c->RecoverPublishedAt > 10000000) {
+        c->RecoverPublishedAt = KeQueryInterruptTime();
+        MwCsfPublish(c);
+    }
     idle = c->BusyNode[0] == 0 || c->BusyNode[1] == 0;
     if (idle && c->Hooks.Idle != NULL)
         c->Hooks.Idle(c->Hooks.Owner);
@@ -1720,6 +1725,13 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfCsFaults", d->cs_faults);
     Log(c, L"CsfCsFatals", d->cs_fatals);
     Log(c, L"CsfMmuFaults", d->mmu_faults);
+    if (d->mmu_faults != 0) {
+        /* the last one: whose (0 without G610ProcessAs) and where */
+        Log(c, L"CsfMmuFaultPid", (ULONG)d->last_mmu_tag);
+        Log(c, L"CsfMmuFaultStatus", d->last_mmu_status);
+        Log(c, L"CsfMmuFaultAddress", (ULONG)d->last_mmu_addr);
+        Log(c, L"CsfMmuFaultAddressHi", (ULONG)(d->last_mmu_addr >> 32));
+    }
     Log(c, L"CsfMmuCmdFailures", d->mmu_failures);
     Log(c, L"CsfOomEvents", d->oom_events);
     Log(c, L"CsfIrqs", (ULONG)c->Irqs);

@@ -507,7 +507,8 @@ static void blame(struct csf_wddm *w, const void *owner, int hang)
     if (l) {
         l->lost++;
         w->isolated++;
-        csf_log(w->d, "CsfWddmIsolated", w->isolated);
+        if (csf_log_nth(w->isolated))
+            csf_log(w->d, "CsfWddmIsolated", w->isolated);
     } else {
         w->reset_gen++;
         csf_log(w->d, "CsfWddmIsolateFull", w->reset_gen);
@@ -1128,7 +1129,8 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
         if (g && g->state && !(w->state & CSF_WDDM_HUNG)) {
             w->state |= CSF_WDDM_HUNG;
             w->hung_seen++;
-            csf_log(w->d, l ? "CsfWddmHighHung" : "CsfWddmHung", g->state);
+            if (csf_log_nth(w->hung_seen))
+                csf_log(w->d, l ? "CsfWddmHighHung" : "CsfWddmHung", g->state);
         }
     }
     if (w->process_as)
@@ -1757,9 +1759,10 @@ static int recover_isolated(struct csf_wddm *w, u32 *fence)
     }
     w->state = CSF_WDDM_UP;
     w->resets_group++;
-    csf_log(w->d, "CsfWddmResetsGroup", w->resets_group);
+    if (csf_log_nth(w->resets_group))
+        csf_log(w->d, "CsfWddmResetsGroup", w->resets_group);
     w->replayed += keep;
-    if (keep)
+    if (keep && csf_log_nth(w->resets_group))
         csf_log(w->d, "CsfWddmReplayed", w->replayed);
     if (w->process_as)
         pump(w);

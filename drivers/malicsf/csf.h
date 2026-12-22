@@ -370,6 +370,12 @@ int csf_transport(struct csf_dev *d, struct csf_file *f, u32 code, void *buf, us
 void *csf_zalloc(struct csf_dev *d, usize n);
 void csf_free(struct csf_dev *d, void *p);
 void csf_log(struct csf_dev *d, const char *name, u64 v);
+/* The nth of something a program can cause as often as it likes: is it
+ * worth a log value? (In maliwddm each is a registry write and a flush.) */
+static inline int csf_log_nth(u32 n)
+{
+    return n <= 16 || !(n & (n - 1));
+}
 void csf_msg(struct csf_dev *d, const char *text);
 u32 csf_rd(struct csf_dev *d, u32 off);
 void csf_wr(struct csf_dev *d, u32 off, u32 v);

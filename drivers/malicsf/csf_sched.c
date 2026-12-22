@@ -764,8 +764,10 @@ void csf_group_kill(struct csf_dev *d, struct csf_group *g, u32 state, s32 error
         }
         g->state |= state;
         d->groups_killed++;
-        csf_log(d, "CsfGroupsKilled", d->groups_killed);
-        csf_log(d, "CsfLastKillState", state);
+        if (csf_log_nth(d->groups_killed)) {
+            csf_log(d, "CsfGroupsKilled", d->groups_killed);
+            csf_log(d, "CsfLastKillState", state);
+        }
     }
     for (q = 0; q < g->nqueues; q++)
         queue_fail_all(d, g->queues[q], error);
@@ -1682,8 +1684,10 @@ static void process_slot(struct csf_dev *d, u32 slot)
             d->last_cs_fault = out[CS_OUT_FAULT];
             d->last_cs_fault_info = get64(out, CS_OUT_FAULT_INFO);
             g->queues[cs]->faults++;
-            csf_log(d, "CsfCsFault", out[CS_OUT_FAULT]);
-            csf_log(d, "CsfCsFaultInfo", get64(out, CS_OUT_FAULT_INFO));
+            if (csf_log_nth(d->cs_faults)) {
+                csf_log(d, "CsfCsFault", out[CS_OUT_FAULT]);
+                csf_log(d, "CsfCsFaultInfo", get64(out, CS_OUT_FAULT_INFO));
+            }
             toggle(s->csg_in, CSG_IN_DOORBELL_REQ, s->csg_out, CSG_OUT_DOORBELL_ACK, 1u << cs);
         }
         update(in, CS_IN_REQ, cack, CS_FATAL | CS_FAULT);
@@ -1725,14 +1729,16 @@ void csf_service(struct csf_dev *d)
             d->last_mmu_status = d->mmu_status[i];
             d->last_mmu_addr = addr;
             d->last_mmu_tag = d->as_owner[i]->tag;
-            csf_log(d, "CsfMmuFaultAs", i);
-            if (d->last_mmu_tag)        /* the process, with G610ProcessAs */
-                csf_log(d, "CsfMmuFaultPid", d->last_mmu_tag);
-            csf_log(d, "CsfMmuFaultStatus", d->last_mmu_status);
-            /* A log value saturates at 32 bits (0xffffffff on the board
-             * was a kernel-range VA): both halves. */
-            csf_log(d, "CsfMmuFaultAddress", (u32)addr);
-            csf_log(d, "CsfMmuFaultAddressHi", (u32)(addr >> 32));
+            if (csf_log_nth(d->mmu_faults)) {
+                csf_log(d, "CsfMmuFaultAs", i);
+                if (d->last_mmu_tag)    /* the process, with G610ProcessAs */
+                    csf_log(d, "CsfMmuFaultPid", d->last_mmu_tag);
+                csf_log(d, "CsfMmuFaultStatus", d->last_mmu_status);
+                /* A log value saturates at 32 bits (0xffffffff on the board
+                 * was a kernel-range VA): both halves. */
+                csf_log(d, "CsfMmuFaultAddress", (u32)addr);
+                csf_log(d, "CsfMmuFaultAddressHi", (u32)(addr >> 32));
+            }
             csf_vm_fault(d, d->as_owner[i]);
         }
     process_global(d);
