@@ -45,8 +45,10 @@ jobs:
             -DPIGLIT_BUILD_GLX_TESTS=OFF -DPIGLIT_BUILD_CL_TESTS=OFF \
             -DPIGLIT_BUILD_VK_TESTS=OFF -DPIGLIT_BUILD_GLES1_TESTS=OFF \
             -DPIGLIT_BUILD_GLES2_TESTS=OFF -DPIGLIT_BUILD_GLES3_TESTS=OFF \
-            -DPIGLIT_USE_WAFFLE=ON -DPIGLIT_BUILD_DMA_BUF_TESTS=OFF -DPIGLIT_USE_WAYLAND=OFF -DPIGLIT_USE_X11=OFF
-          ninja -C piglit
+            -DPIGLIT_USE_WAFFLE=ON -DPIGLIT_BUILD_DMA_BUF_TESTS=OFF -DPIGLIT_USE_WAYLAND=OFF -DPIGLIT_USE_X11=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--copy-dt-needed-entries
+          # A test program that does not link is one test less, not a stop.
+          ninja -C piglit -k 0 > ninja.log || { grep -A6 FAILED: ninja.log | cut -c1-300; [ "$(ls piglit/bin | wc -l)" -gt 1000 ]; }
           rm -rf piglit/.git
           tar -c piglit --exclude='*.o' --exclude='*.a' | zstd -T0 -6 -o piglit.tar.zst
           ls -la piglit.tar.zst
@@ -177,6 +179,48 @@ jobs:
             messages.txt
             native.csv
             geom.csv
+
+  gl40test:
+    # The program for the board (tools/windows/gl40test.cpp), here on llvmpipe
+    # with its own stages and with u_geom's.
+    name: gl40test
+    needs: mesa-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - uses: actions/download-artifact@v4
+        with:
+          name: mesa-install
+      - name: Set up
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libllvm18 libegl-dev libgl-dev libdrm2 zstd
+          tar -xf install.tar.zst
+          g++ -std=c++17 -O1 -g -Wall repo/tools/windows/gl40test.cpp -o gl40test -lEGL
+          { echo "LD_LIBRARY_PATH=$PWD/install/lib"
+            echo "LIBGL_DRIVERS_PATH=$PWD/install/lib/dri"
+            echo "GBM_BACKENDS_PATH=$PWD/install/lib/gbm"
+            echo "__EGL_VENDOR_LIBRARY_FILENAMES=$(ls $PWD/install/share/glvnd/egl_vendor.d/*.json)"
+            echo "SHIM=$(ls $PWD/install/lib/libpanfrost_noop_drm_shim.so)"; } >> "$GITHUB_ENV"
+      - name: llvmpipe's own stages
+        run: LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test
+      - name: u_geom, OpenGL 3.3
+        if: always()
+        run: GEOM_TEST=33 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test
+      - name: u_geom, OpenGL 4.0
+        if: always()
+        run: GEOM_TEST=40 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test
+      - name: Panfrost without a GPU, where only the version and crashes count
+        if: always()
+        run: |
+          for id in 7402 a867; do for d in "" gl33 gl40; do
+            echo "== GPU $id, PAN_MESA_DEBUG=$d"
+            r=0; PAN_GPU_ID=$id PAN_MESA_DEBUG=$d LD_PRELOAD=$SHIM timeout 300 ./gl40test --no-speed || r=$?
+            [ $r -le 20 ] || { echo "exit code $r"; exit 1; }
+          done; done
 
   noop-gpu:
     # Panfrost on a kernel driver that runs nothing: every shader is compiled

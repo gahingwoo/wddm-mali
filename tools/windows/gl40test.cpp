@@ -1,0 +1,1020 @@
+// SPDX-License-Identifier: GPL-2.0
+//
+// gl40test: draws with each feature of OpenGL 3.2 to 4.0 and checks the
+// result. The expected values are computed here, not taken from a picture.
+//
+//   Windows: gl40test.exe [system | <path to an opengl32.dll>] [--no-speed]
+//   Linux:   gl40test [--no-speed]        (EGL, no window; CI runs this)
+//
+// One line for each test: PASS, FAIL with what was found, or SKIP when the
+// context is too old. Then a few timings, in milliseconds a frame. Exit
+// code: the number of failures, 100 without a context.
+//
+// Built with Mesa's include directory for GL/glcorearb.h.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <time.h>
+#endif
+#include <GL/glcorearb.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <initializer_list>
+
+#define FUNCS(X)                                                               \
+    X(GETSTRING, GetString) X(GETINTEGERV, GetIntegerv) X(GETERROR, GetError)  \
+    X(FINISH, Finish) X(CLEARCOLOR, ClearColor) X(CLEAR, Clear)                \
+    X(VIEWPORT, Viewport) X(READPIXELS, ReadPixels) X(ENABLE, Enable)          \
+    X(DISABLE, Disable) X(BLENDFUNC, BlendFunc) X(BLENDFUNCI, BlendFunci)      \
+    X(DRAWARRAYS, DrawArrays) X(DRAWARRAYSINSTANCED, DrawArraysInstanced)      \
+    X(DRAWARRAYSINDIRECT, DrawArraysIndirect)                                  \
+    X(CREATESHADER, CreateShader) X(SHADERSOURCE, ShaderSource)                \
+    X(COMPILESHADER, CompileShader) X(GETSHADERIV, GetShaderiv)                \
+    X(GETSHADERINFOLOG, GetShaderInfoLog) X(CREATEPROGRAM, CreateProgram)      \
+    X(ATTACHSHADER, AttachShader) X(DELETESHADER, DeleteShader)                \
+    X(LINKPROGRAM, LinkProgram) X(GETPROGRAMIV, GetProgramiv)                  \
+    X(GETPROGRAMINFOLOG, GetProgramInfoLog) X(USEPROGRAM, UseProgram)          \
+    X(GETUNIFORMLOCATION, GetUniformLocation) X(UNIFORM1I, Uniform1i)          \
+    X(UNIFORM1D, Uniform1d)                                                    \
+    X(TRANSFORMFEEDBACKVARYINGS, TransformFeedbackVaryings)                    \
+    X(BEGINTRANSFORMFEEDBACK, BeginTransformFeedback)                          \
+    X(ENDTRANSFORMFEEDBACK, EndTransformFeedback)                              \
+    X(PAUSETRANSFORMFEEDBACK, PauseTransformFeedback)                          \
+    X(RESUMETRANSFORMFEEDBACK, ResumeTransformFeedback)                        \
+    X(GENTRANSFORMFEEDBACKS, GenTransformFeedbacks)                            \
+    X(BINDTRANSFORMFEEDBACK, BindTransformFeedback)                            \
+    X(DRAWTRANSFORMFEEDBACK, DrawTransformFeedback)                            \
+    X(BINDBUFFERBASE, BindBufferBase) X(GENBUFFERS, GenBuffers)                \
+    X(BINDBUFFER, BindBuffer) X(BUFFERDATA, BufferData)                        \
+    X(GETBUFFERSUBDATA, GetBufferSubData)                                      \
+    X(GENVERTEXARRAYS, GenVertexArrays) X(BINDVERTEXARRAY, BindVertexArray)    \
+    X(VERTEXATTRIBPOINTER, VertexAttribPointer)                                \
+    X(ENABLEVERTEXATTRIBARRAY, EnableVertexAttribArray)                        \
+    X(DISABLEVERTEXATTRIBARRAY, DisableVertexAttribArray)                      \
+    X(GENQUERIES, GenQueries) X(BEGINQUERY, BeginQuery) X(ENDQUERY, EndQuery)  \
+    X(BEGINQUERYINDEXED, BeginQueryIndexed)                                    \
+    X(ENDQUERYINDEXED, EndQueryIndexed)                                        \
+    X(GETQUERYOBJECTUIV, GetQueryObjectuiv)                                    \
+    X(GETQUERYOBJECTUI64V, GetQueryObjectui64v)                                \
+    X(GENTEXTURES, GenTextures) X(BINDTEXTURE, BindTexture)                    \
+    X(TEXIMAGE2D, TexImage2D) X(TEXIMAGE3D, TexImage3D)                        \
+    X(TEXIMAGE2DMULTISAMPLE, TexImage2DMultisample)                            \
+    X(TEXPARAMETERI, TexParameteri) X(GENERATEMIPMAP, GenerateMipmap)          \
+    X(GENFRAMEBUFFERS, GenFramebuffers) X(BINDFRAMEBUFFER, BindFramebuffer)    \
+    X(FRAMEBUFFERTEXTURE, FramebufferTexture)                                  \
+    X(FRAMEBUFFERTEXTURE2D, FramebufferTexture2D)                              \
+    X(FRAMEBUFFERTEXTURELAYER, FramebufferTextureLayer)                        \
+    X(DRAWBUFFERS, DrawBuffers)                                                \
+    X(CHECKFRAMEBUFFERSTATUS, CheckFramebufferStatus)                          \
+    X(PATCHPARAMETERI, PatchParameteri) X(MINSAMPLESHADING, MinSampleShading)  \
+    X(GETSUBROUTINEINDEX, GetSubroutineIndex)                                  \
+    X(UNIFORMSUBROUTINESUIV, UniformSubroutinesuiv)                            \
+    X(PROVOKINGVERTEX, ProvokingVertex)
+
+#define DECLARE(T, n) static PFNGL##T##PROC gl##n;
+FUNCS(DECLARE)
+
+typedef void (*anyproc)(void);
+static anyproc glproc(const char *name);
+static bool speed = true;
+static int fails, passes, skips, version;
+
+enum { S = 64 };
+static GLuint fbo, fbotex, vao;
+static uint8_t px[S * S * 4];
+
+static double now_ms()
+{
+#ifdef _WIN32
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return 1000.0 * (double)t.QuadPart / (double)f.QuadPart;
+#else
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+#endif
+}
+
+static char why[600];
+static bool bad(const char *f, ...)
+{
+    va_list a;
+    va_start(a, f);
+    vsnprintf(why, sizeof why, f, a);
+    va_end(a);
+    return false;
+}
+
+// ---- Helpers --------------------------------------------------------------
+
+struct Stage {
+    GLenum type;
+    const char *src;
+};
+
+static GLuint program(const char *glsl, std::initializer_list<Stage> stages,
+                      const char *const *xfb = NULL, int nxfb = 0,
+                      GLenum mode = GL_INTERLEAVED_ATTRIBS)
+{
+    GLuint p = glCreateProgram();
+    for (const Stage &st : stages) {
+        GLuint s = glCreateShader(st.type);
+        const char *src[2] = {glsl, st.src};
+        glShaderSource(s, 2, src, NULL);
+        glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[400] = "";
+            glGetShaderInfoLog(s, sizeof log, NULL, log);
+            bad("shader 0x%x does not compile: %s", st.type, log);
+            return 0;
+        }
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    if (nxfb)
+        glTransformFeedbackVaryings(p, nxfb, xfb, mode);
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[400] = "";
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        bad("the program does not link: %s", log);
+        return 0;
+    }
+    glUseProgram(p);
+    return p;
+}
+
+#define G150 "#version 150\n"
+#define G330 "#version 330\n"
+#define G400 "#version 400\n"
+#define STAGES(...) {__VA_ARGS__}
+
+static void target()
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, S, S);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+static void read()
+{
+    glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, px);
+}
+
+static bool is(int x, int y, int r, int g, int b, int tol = 2)
+{
+    const uint8_t *p = px + (y * S + x) * 4;
+    if (abs(p[0] - r) <= tol && abs(p[1] - g) <= tol && abs(p[2] - b) <= tol)
+        return true;
+    return bad("pixel %d,%d is %d %d %d, expected %d %d %d", x, y, p[0], p[1], p[2], r, g, b);
+}
+
+static GLuint buffer(GLenum t, size_t size, const void *data)
+{
+    GLuint b;
+    glGenBuffers(1, &b);
+    glBindBuffer(t, b);
+    glBufferData(t, (GLsizeiptr)size, data, GL_STATIC_DRAW);
+    return b;
+}
+
+static GLuint query_result(GLuint q)
+{
+    GLuint v = 0;
+    glGetQueryObjectuiv(q, GL_QUERY_RESULT, &v);
+    return v;
+}
+
+// A triangle over the whole viewport from gl_VertexID, no vertex buffer.
+static const char VS_FULL[] =
+    "out vec2 uv; void main() { uv = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0;"
+    " gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }";
+static const char FS_COLOR[] = "in vec3 c; out vec4 o; void main() { o = vec4(c, 1.0); }";
+
+// ---- 3.2 ------------------------------------------------------------------
+
+// Four points, a quad of its own colour in each quarter from the GS.
+static const char VS_POINTS[] =
+    "out vec3 vc; void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);"
+    " vc = vec3(p, 1.0 - p.x); gl_Position = vec4(p - 0.5, 0.0, 1.0); }";
+static const char GS_QUAD[] =
+    "layout(points) in; layout(triangle_strip, max_vertices = 4) out;"
+    "in vec3 vc[]; out vec3 c;"
+    "void main() { for (int i = 0; i < 4; i++) { c = vc[0];"
+    " gl_Position = gl_in[0].gl_Position + vec4(vec2(i & 1, i >> 1) * 0.8 - 0.4, 0.0, 0.0);"
+    " EmitVertex(); } EndPrimitive(); }";
+
+static bool quads_ok()
+{
+    read();
+    return is(16, 16, 0, 0, 255) && is(48, 16, 255, 0, 0) && is(16, 48, 0, 255, 255) &&
+           is(48, 48, 255, 255, 0) && is(1, 1, 0, 0, 0) && is(32, 32, 0, 0, 0);
+}
+
+static bool t_gs()
+{
+    if (!program(G150, STAGES({GL_VERTEX_SHADER, VS_POINTS}, {GL_GEOMETRY_SHADER, GS_QUAD}, {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    target();
+    glDrawArrays(GL_POINTS, 0, 4);
+    return quads_ok();
+}
+
+// The number of emitted vertices depends on the input, and two strips each.
+static bool t_gs_dynamic()
+{
+    if (!program(G150, STAGES({GL_VERTEX_SHADER, "flat out int n; void main() { n = gl_VertexID; gl_Position = vec4(0.0); }"},
+        {GL_GEOMETRY_SHADER,
+         "layout(points) in; layout(triangle_strip, max_vertices = 32) out;"
+         "flat in int n[]; out vec3 c;"
+         "void main() { for (int s = 0; s < n[0]; s++) { for (int i = 0; i < 4; i++) {"
+         " c = vec3(1.0, float(s) / 8.0, 0.0);"
+         " gl_Position = vec4((vec2(n[0] - 1, s) + vec2(i & 1, i >> 1)) / 4.0 - 1.0, 0.0, 1.0); EmitVertex(); }"
+         " EndPrimitive(); } }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    target();
+    GLuint q;
+    glGenQueries(1, &q);
+    glBeginQuery(GL_PRIMITIVES_GENERATED, q);
+    glDrawArrays(GL_POINTS, 0, 9);
+    glEndQuery(GL_PRIMITIVES_GENERATED);
+    read();
+    for (int col = 0; col < 8; col++)
+        for (int row = 0; row < 8; row++)
+            if (row <= col ? !is(col * 8 + 4, row * 8 + 4, 255, row * 255 / 8, 0) : !is(col * 8 + 4, row * 8 + 4, 0, 0, 0))
+                return false;
+    // Point n draws n strips of two triangles: 2 * (1 + 2 + ... + 8).
+    GLuint n = query_result(q);
+    return n == 72 || bad("PRIMITIVES_GENERATED is %u, expected 72", n);
+}
+
+static bool t_layered()
+{
+    if (!program(G150, STAGES({GL_VERTEX_SHADER, "void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }"},
+        {GL_GEOMETRY_SHADER,
+         "layout(triangles) in; layout(triangle_strip, max_vertices = 12) out; out vec3 c;"
+         "void main() { for (int l = 0; l < 4; l++) { for (int i = 0; i < 3; i++) {"
+         " c = vec3(l & 1, l >> 1, 0.5); gl_Layer = l; gl_Position = gl_in[i].gl_Position; EmitVertex(); }"
+         " EndPrimitive(); } }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    GLuint t, f;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, t);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, S, S, 5, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE)
+        return bad("a layered framebuffer is incomplete (0x%x)", st);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    for (int l = 0; l < 5; l++) {
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, l);
+        read();
+        bool ok = l < 4 ? is(20, 20, (l & 1) * 255, (l >> 1) * 255, 128) : is(20, 20, 0, 0, 255);
+        if (!ok) {
+            char w[300];
+            snprintf(w, sizeof w, "%s", why);
+            return bad("layer %d: %.250s", l, w);
+        }
+    }
+    return true;
+}
+
+static bool t_multisample_tex()
+{
+    // Sample shading comes with 4.0; here the edge of a triangle must cover
+    // some samples of a pixel and not others.
+    GLuint t, f;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, S, S, GL_TRUE);
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, t, 0);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!program(G150, STAGES({GL_VERTEX_SHADER, "void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0, 0.0, 1.0); }"},
+        {GL_FRAGMENT_SHADER, "out vec4 o; void main() { o = vec4(1.0); }"})))
+        return false;
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!program(G150, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "uniform sampler2DMS t; out vec4 o; void main() { ivec2 p = ivec2(gl_FragCoord.xy); float s = 0.0;"
+         " for (int i = 0; i < 4; i++) s += texelFetch(t, p, i).x; o = vec4(s / 4.0, 0.0, 0.0, 1.0); }"})))
+        return false;
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    if (!is(10, 10, 255, 0, 0) || !is(60, 60, 0, 0, 0))
+        return false;
+    int e = px[(31 * S + 32) * 4];
+    return (e > 20 && e < 235) || bad("the edge pixel is %d, expected a partly covered one", e);
+}
+
+// ---- 3.3 ------------------------------------------------------------------
+
+static bool t_dual_source()
+{
+    if (!program(G330, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "layout(location = 0, index = 0) out vec4 a; layout(location = 0, index = 1) out vec4 b;"
+         "void main() { a = vec4(0.5, 0.5, 0.5, 1.0); b = vec4(1.0, 0.0, 0.5, 1.0); }"})))
+        return false;
+    target();
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC1_COLOR);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
+    read();
+    return is(32, 32, 128, 255, 255);
+}
+
+static bool t_timer()
+{
+    if (!program(G330, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "in vec2 uv; out vec4 o; void main() { vec2 z = uv; for (int i = 0; i < 400; i++) z = sin(z.yx * 3.1 + 0.3); o = vec4(z, 0.0, 1.0); }"})))
+        return false;
+    target();
+    GLuint q;
+    glGenQueries(1, &q);
+    double t = now_ms();
+    glBeginQuery(GL_TIME_ELAPSED, q);
+    for (int i = 0; i < 8; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    glEndQuery(GL_TIME_ELAPSED);
+    GLuint64 ns = 0;
+    glGetQueryObjectui64v(q, GL_QUERY_RESULT, &ns);
+    t = now_ms() - t;
+    printf("  (GL_TIME_ELAPSED %.3f ms, the CPU waited %.3f ms)\n", (double)ns / 1e6, t);
+    return (ns > 0 && (double)ns / 1e6 < t + 1.0) || bad("elapsed %llu ns in %.3f ms", (unsigned long long)ns, t);
+}
+
+static bool t_flat_provoking()
+{
+    if (!program(G330, STAGES({GL_VERTEX_SHADER, "flat out vec3 c; void main() { c = vec3(gl_VertexID == 0, gl_VertexID == 1, gl_VertexID == 2);"
+         " gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }"},
+        {GL_FRAGMENT_SHADER, "flat in vec3 c; out vec4 o; void main() { o = vec4(c, 1.0); }"})))
+        return false;
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    if (!is(32, 32, 0, 0, 255))
+        return false;
+    glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+    read();
+    return is(32, 32, 255, 0, 0);
+}
+
+static bool t_xfb()
+{
+    static const char *v[] = {"a", "b"};
+    if (!program(G330, STAGES({GL_VERTEX_SHADER, "out float a; out vec2 b; void main() { a = float(gl_VertexID); b = vec2(gl_InstanceID, a * 0.5); gl_Position = vec4(0.0); }"}), v, 2))
+        return false;
+    GLuint b = buffer(GL_TRANSFORM_FEEDBACK_BUFFER, 3 * 4 * 10, NULL), q;
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b);
+    glGenQueries(1, &q);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArraysInstanced(GL_POINTS, 0, 4, 3); // 12 points, room for 10
+    glEndTransformFeedback();
+    glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glDisable(GL_RASTERIZER_DISCARD);
+    float r[30] = {0};
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof r, r);
+    for (int i = 0; i < 10; i++)
+        if (r[i * 3] != i % 4 || r[i * 3 + 1] != i / 4 || r[i * 3 + 2] != (i % 4) * 0.5f)
+            return bad("record %d is %g %g %g", i, r[i * 3], r[i * 3 + 1], r[i * 3 + 2]);
+    GLuint n = query_result(q);
+    return n == 10 || bad("PRIMITIVES_WRITTEN is %u, expected 10", n);
+}
+
+// ---- 4.0 ------------------------------------------------------------------
+
+static const char VS_PATCH[] =
+    "void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) - 0.5, 0.0, 1.0); }";
+static const char TES_QUAD[] =
+    "vec4 at(vec2 p) { return mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, p.x),"
+    " mix(gl_in[2].gl_Position, gl_in[3].gl_Position, p.x), p.y); }";
+
+// How many triangles the tessellator makes, by OpenGL's own rules.
+static bool tess_count(const char *layout, const char *levels, GLuint expect, const char *what)
+{
+    char tcs[900], tes[900];
+    snprintf(tcs, sizeof tcs,
+             "layout(vertices = 4) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; %s }", levels);
+    snprintf(tes, sizeof tes, "layout(%s) in; %s out vec3 c; void main() { c = vec3(1.0); gl_Position = at(gl_TessCoord.xy); }", layout, TES_QUAD);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_PATCH}, {GL_TESS_CONTROL_SHADER, tcs}, {GL_TESS_EVALUATION_SHADER, tes}, {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    GLuint q;
+    glGenQueries(1, &q);
+    target();
+    glBeginQuery(GL_PRIMITIVES_GENERATED, q);
+    glDrawArrays(GL_PATCHES, 0, 4);
+    glEndQuery(GL_PRIMITIVES_GENERATED);
+    GLuint n = query_result(q);
+    return n == expect || bad("%s: %u primitives, expected %u", what, n, expect);
+}
+
+#define LV(o, i) "gl_TessLevelOuter = float[4](" o "); gl_TessLevelInner = float[2](" i ");"
+static bool t_tess_counts()
+{
+    glPatchParameteri(GL_PATCH_VERTICES, 4);
+    return tess_count("quads, equal_spacing", LV("4.0, 4.0, 4.0, 4.0", "4.0, 4.0"), 32, "quads 4") &&
+           tess_count("quads, equal_spacing", LV("1.0, 1.0, 1.0, 1.0", "1.0, 1.0"), 2, "quads 1") &&
+           tess_count("quads, fractional_even_spacing", LV("64.0, 64.0, 64.0, 64.0", "64.0, 64.0"), 8192, "quads 64") &&
+           tess_count("quads, equal_spacing", LV("0.0, 1.0, 1.0, 1.0", "1.0, 1.0"), 0, "a culled patch") &&
+           tess_count("triangles, equal_spacing", LV("3.0, 3.0, 3.0, 0.0", "3.0, 0.0"), 13, "triangles 3") &&
+           tess_count("triangles, fractional_odd_spacing", LV("1.0, 1.0, 1.0, 0.0", "1.0, 0.0"), 1, "triangles 1") &&
+           tess_count("isolines, equal_spacing", LV("3.0, 5.0, 0.0, 0.0", "0.0, 0.0"), 15, "isolines 3 x 5") &&
+           tess_count("quads, equal_spacing, point_mode", LV("2.0, 2.0, 2.0, 2.0", "2.0, 2.0"), 9, "points 2");
+}
+
+// Uneven levels: every pixel of the quad is covered exactly once.
+static bool t_tess_cover()
+{
+    static const char *spacing[] = {"equal_spacing", "fractional_even_spacing", "fractional_odd_spacing"};
+    glPatchParameteri(GL_PATCH_VERTICES, 4);
+    for (int s = 0; s < 3; s++) {
+        char tes[900];
+        snprintf(tes, sizeof tes, "layout(quads, %s, ccw) in; %s patch in vec3 pc; out vec3 c; void main() { c = pc; gl_Position = at(gl_TessCoord.xy); }",
+                 spacing[s], TES_QUAD);
+        if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_PATCH},
+            {GL_TESS_CONTROL_SHADER,
+             "layout(vertices = 4) out; patch out vec3 pc; out float v[];"
+             "void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+             " v[gl_InvocationID] = 0.125 * float(gl_InvocationID); barrier();"
+             " if (gl_InvocationID == 0) { pc = vec3(v[0] + v[1] + v[2] + v[3], 0.25, 0.0);" // 0.75: from all four after the barrier
+             LV("2.3, 5.7, 3.1, 7.9", "4.2, 6.6") " } }"},
+            {GL_TESS_EVALUATION_SHADER, tes}, {GL_FRAGMENT_SHADER, "in vec3 c; out vec4 o; void main() { o = vec4(c * 0.25, 1.0); }"})))
+            return false;
+        target();
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE); // twice covered would be twice as bright
+        glDrawArrays(GL_PATCHES, 0, 4);
+        glDisable(GL_BLEND);
+        read();
+        for (int y = 0; y < S; y++)
+            for (int x = 0; x < S; x++) {
+                bool in = x >= 16 && x < 48 && y >= 16 && y < 48;
+                if (!is(x, y, in ? 48 : 0, in ? 16 : 0, 0, 2)) {
+                    char w[300];
+                    snprintf(w, sizeof w, "%s", why);
+                    return bad("%s: %.250s", spacing[s], w);
+                }
+            }
+    }
+    return true;
+}
+
+// Vertex, tessellation, geometry and capture together.
+static bool t_tess_gs_xfb()
+{
+    static const char *v[] = {"area"};
+    glPatchParameteri(GL_PATCH_VERTICES, 4);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_PATCH},
+        {GL_TESS_CONTROL_SHADER, "layout(vertices = 4) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+         LV("5.0, 3.0, 4.0, 7.0", "6.0, 2.0") " }"},
+        {GL_TESS_EVALUATION_SHADER, "layout(quads, equal_spacing, ccw) in; vec4 at(vec2 p) { return mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, p.x),"
+         " mix(gl_in[2].gl_Position, gl_in[3].gl_Position, p.x), p.y); } void main() { gl_Position = at(gl_TessCoord.xy); }"},
+        {GL_GEOMETRY_SHADER, "layout(triangles) in; layout(points, max_vertices = 1) out; out float area;"
+         "void main() { vec2 a = gl_in[1].gl_Position.xy - gl_in[0].gl_Position.xy, b = gl_in[2].gl_Position.xy - gl_in[0].gl_Position.xy;"
+         " area = 0.5 * (a.x * b.y - a.y * b.x); gl_Position = vec4(0.0); EmitVertex(); }"}), v, 1))
+        return false;
+    static float r[4096];
+    GLuint b = buffer(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof r, NULL), q;
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b);
+    glGenQueries(1, &q);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_PATCHES, 0, 4);
+    glEndTransformFeedback();
+    glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glDisable(GL_RASTERIZER_DISCARD);
+    GLuint n = query_result(q);
+    if (n == 0 || n > 4096)
+        return bad("%u triangles", n);
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)(n * 4), r);
+    double sum = 0;
+    for (GLuint i = 0; i < n; i++) {
+        if (r[i] < -1e-6f)
+            return bad("triangle %u of %u is turned the wrong way (area %g)", i, n, r[i]);
+        sum += r[i];
+    }
+    return fabs(sum - 1.0) < 1e-3 || bad("the %u triangles have an area of %g, expected 1", n, sum);
+}
+
+static bool t_gs_instances_streams()
+{
+    static const char *v[] = {"a", "gl_NextBuffer", "b"};
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, "flat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0.0); }"},
+        {GL_GEOMETRY_SHADER, "layout(points, invocations = 3) in; layout(points, max_vertices = 3) out; flat in int id[];"
+         "layout(stream = 0) out float a; layout(stream = 1) out float b;"
+         "void main() { a = float(id[0] * 10 + gl_InvocationID); EmitStreamVertex(0);"
+         " for (int i = 0; i < 2; i++) { b = float(id[0] * 100 + gl_InvocationID * 10 + i); EmitStreamVertex(1); } }"}), v, 3))
+        return false;
+    GLuint b0 = buffer(GL_TRANSFORM_FEEDBACK_BUFFER, 4 * 12, NULL), b1 = buffer(GL_TRANSFORM_FEEDBACK_BUFFER, 4 * 24, NULL), q[2], x;
+    glGenTransformFeedbacks(1, &x);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, x);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b0);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 1, b1);
+    glGenQueries(2, q);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, 0, q[0]);
+    glBeginQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, 1, q[1]);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, 2);
+    glPauseTransformFeedback();
+    glDrawArrays(GL_POINTS, 0, 4); // not captured
+    glResumeTransformFeedback();
+    glDrawArrays(GL_POINTS, 2, 2);
+    glEndTransformFeedback();
+    glEndQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, 1);
+    glEndQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, 0);
+    glDisable(GL_RASTERIZER_DISCARD);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
+    float a[12] = {0}, b[24] = {0};
+    glBindBuffer(GL_ARRAY_BUFFER, b0);
+    glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof a, a);
+    glBindBuffer(GL_ARRAY_BUFFER, b1);
+    glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof b, b);
+    GLuint n0 = query_result(q[0]), n1 = query_result(q[1]);
+    if (n0 != 12 || n1 != 24)
+        return bad("%u and %u points captured, expected 12 and 24", n0, n1);
+    for (int i = 0; i < 12; i++)
+        if (a[i] != i / 3 * 10 + i % 3)
+            return bad("stream 0, point %d is %g", i, a[i]);
+    for (int i = 0; i < 24; i++)
+        if (b[i] != i / 6 * 100 + i / 2 % 3 * 10 + i % 2)
+            return bad("stream 1, point %d is %g", i, b[i]);
+
+    // And the captured count drives a draw.
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, "layout(location = 0) in float a; out vec3 c; void main() { c = vec3(1.0);"
+         " gl_Position = vec4(-1.0 + (a + 0.5) * 2.0 / 64.0, -1.0 + 1.0 / 64.0, 0.0, 1.0); }"}, {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    target();
+    glBindBuffer(GL_ARRAY_BUFFER, b0);
+    glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 4, NULL);
+    glEnableVertexAttribArray(0);
+    glDrawTransformFeedback(GL_POINTS, x);
+    glDisableVertexAttribArray(0);
+    read();
+    for (int i = 0; i < 64; i++) {
+        int want = i < 40 && i % 10 < 3 ? 255 : 0;
+        if (!is(i, 0, want, want, want))
+            return false;
+    }
+    return true;
+}
+
+static bool t_indirect()
+{
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_POINTS}, {GL_GEOMETRY_SHADER, GS_QUAD}, {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    static const GLuint cmd[] = {99, 99, 4, 1, 0, 0};
+    buffer(GL_DRAW_INDIRECT_BUFFER, sizeof cmd, cmd);
+    target();
+    glDrawArraysIndirect(GL_POINTS, (const void *)8);
+    return quads_ok();
+}
+
+static bool t_fp64()
+{
+    // 1 + 2^-40 is 1 in single precision: the difference shows doubles.
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "uniform double e; uniform double t; out vec4 o; void main() { double a = 1.0lf + e; double d = (a - 1.0lf) / e;"
+         " double q = sqrt(t); double f = fma(q, q, -t) / 1e-15lf; double g = double(int(gl_FragCoord.x)) / 64.0lf;"
+         " o = vec4(float(d) * 0.5, abs(f) < 1.0lf ? 1.0 : 0.0, float(floor(g * 4.0lf)) / 4.0, 1.0); }"})))
+        return false;
+    GLint cur = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
+    glUniform1d(glGetUniformLocation((GLuint)cur, "e"), 1.0 / 1099511627776.0);
+    glUniform1d(glGetUniformLocation((GLuint)cur, "t"), 2.0);
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    return is(4, 32, 128, 255, 0) && is(20, 32, 128, 255, 64) && is(60, 32, 128, 255, 191);
+}
+
+static bool t_sample_shading()
+{
+    GLuint t, f;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, S, S, GL_TRUE);
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, t, 0);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL}, {GL_FRAGMENT_SHADER, "out vec4 o; void main() { o = vec4(float(gl_SampleID) / 3.0, 0.0, 0.0, 1.0); }"})))
+        return false;
+    glEnable(GL_SAMPLE_SHADING);
+    glMinSampleShading(1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SAMPLE_SHADING);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "uniform sampler2DMS t; out vec4 o; void main() { ivec2 p = ivec2(gl_FragCoord.xy);"
+         " o = vec4(texelFetch(t, p, p.x & 3).x, 0.0, 0.0, 1.0); }"})))
+        return false;
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    return is(20, 20, 0, 0, 0) && is(21, 20, 85, 0, 0) && is(22, 20, 170, 0, 0) && is(23, 20, 255, 0, 0);
+}
+
+static bool t_cube_array()
+{
+    uint8_t d[12 * 4 * 4];
+    for (int i = 0; i < 12 * 4; i++) {
+        d[i * 4] = (uint8_t)(i / 4 * 20);
+        d[i * 4 + 1] = (uint8_t)(i / 24 * 255);
+        d[i * 4 + 2] = 0;
+        d[i * 4 + 3] = 255;
+    }
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, t);
+    glTexImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, GL_RGBA8, 2, 2, 12, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "uniform samplerCubeArray t; out vec4 o; void main() { int l = gl_FragCoord.x < 32.0 ? 0 : 1; float y = gl_FragCoord.y;"
+         " vec3 d = y < 16.0 ? vec3(1, 0.1, 0.1) : y < 32.0 ? vec3(-1, 0.1, 0.1) : y < 48.0 ? vec3(0.1, 0.1, 1) : vec3(0.1, 0.1, -1);"
+         " o = textureLod(t, vec4(d, float(l)), 0.0); }"})))
+        return false;
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    return is(8, 8, 0, 0, 0) && is(8, 24, 20, 0, 0) && is(8, 40, 80, 0, 0) && is(8, 56, 100, 0, 0) &&
+           is(40, 8, 120, 255, 0) && is(40, 56, 220, 255, 0);
+}
+
+static bool t_subroutine()
+{
+    GLuint p = program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "subroutine vec3 pick(float x); subroutine uniform pick f;"
+         "subroutine(pick) vec3 red(float x) { return vec3(x, 0.0, 0.0); } subroutine(pick) vec3 green(float x) { return vec3(0.0, x, 0.0); }"
+         "out vec4 o; void main() { o = vec4(f(1.0), 1.0); }"}));
+    if (!p)
+        return false;
+    static const char *n[] = {"red", "green"};
+    for (int i = 0; i < 2; i++) {
+        GLuint idx = glGetSubroutineIndex(p, GL_FRAGMENT_SHADER, n[i]);
+        glUniformSubroutinesuiv(GL_FRAGMENT_SHADER, 1, &idx);
+        target();
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        read();
+        if (!is(32, 32, i ? 0 : 255, i ? 255 : 0, 0))
+            return false;
+    }
+    return true;
+}
+
+static bool t_gpu_shader5()
+{
+    uint8_t d[8 * 8 * 4];
+    for (int i = 0; i < 64; i++) {
+        d[i * 4] = (uint8_t)(i * 4);
+        d[i * 4 + 1] = (uint8_t)(255 - i * 4);
+        d[i * 4 + 2] = 0;
+        d[i * 4 + 3] = 255;
+    }
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // The footprint of a gather at the corner of texels 2,3 is 2..3 x 3..4.
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "uniform sampler2D t; uniform int u; out vec4 o;"
+         "void main() { vec4 g = textureGather(t, vec2(3.0, 4.0) / 8.0, 1); ivec2 off[4] = ivec2[4](ivec2(-1, 0), ivec2(0, 0), ivec2(1, 0), ivec2(0, 1));"
+         " vec4 h = textureGatherOffsets(t, vec2(3.0, 4.0) / 8.0, off, 0); vec4 want = vec4(34, 35, 27, 26) * 4.0 / 255.0, wanh = vec4(25, 26, 27, 34) * 4.0 / 255.0;"
+         " bool a = all(lessThan(abs(1.0 - g - want), vec4(0.01))), b = all(lessThan(abs(h - wanh), vec4(0.01)));"
+         " bool c = bitfieldExtract(u, 4, 4) == -1 && bitfieldReverse(1) == int(0x80000000) && bitCount(u) == 6 && findMSB(u) == 9 && ldexp(1.5, u - 754) == 6.0;"
+         " o = vec4(a, b, c, 1.0); }"})))
+        return false;
+    GLint cur = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
+    glUniform1i(glGetUniformLocation((GLuint)cur, "u"), 0x2F4); // 756
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    return is(32, 32, 255, 255, 255);
+}
+
+static bool t_query_lod()
+{
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    // uv goes from 0 to 1 over 64 pixels: 4 texels a pixel, level 2.
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "in vec2 uv; uniform sampler2D t; out vec4 o; void main() { vec2 l = textureQueryLod(t, uv);"
+         " o = vec4(l / 8.0, textureQueryLod(t, uv * 0.01).x / 8.0, 1.0); }"})))
+        return false;
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    read();
+    return is(32, 32, 64, 64, 0, 4);
+}
+
+static bool t_blend_per_target()
+{
+    GLuint t[2], f;
+    glGenTextures(2, t);
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    for (int i = 0; i < 2; i++) {
+        glBindTexture(GL_TEXTURE_2D, t[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, t[i], 0);
+    }
+    static const GLenum bufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(2, bufs);
+    glClearColor(0.25f, 0.25f, 0.25f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
+        {GL_FRAGMENT_SHADER, "layout(location = 0) out vec4 a; layout(location = 1) out vec4 b; void main() { a = vec4(0.5); b = vec4(0.5); }"})))
+        return false;
+    glEnable(GL_BLEND);
+    glBlendFunci(0, GL_ONE, GL_ONE);
+    glBlendFunci(1, GL_ZERO, GL_SRC_COLOR);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    read();
+    if (!is(32, 32, 191, 191, 191, 3))
+        return false;
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[1], 0);
+    read();
+    return is(32, 32, 32, 32, 32, 3);
+}
+
+// ---- Speed ----------------------------------------------------------------
+
+static void frames(const char *what, GLenum mode, int count, int instances)
+{
+    int n = 0;
+    glDrawArraysInstanced(mode, 0, count, instances);
+    glFinish();
+    double t = now_ms(), e;
+    do {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArraysInstanced(mode, 0, count, instances);
+        glFinish();
+        n++;
+        e = now_ms() - t;
+    } while (e < 1500 && n < 500);
+    printf("SPEED %-44s %8.2f ms a frame\n", what, e / n);
+}
+
+static void t_speed()
+{
+    target();
+    static const char VS[] = "void main() { int i = gl_VertexID / 3 + gl_InstanceID * 1000; int k = gl_VertexID % 3;"
+                             " gl_Position = vec4((vec2(i % 200, i / 200 % 200) + vec2(k & 1, k >> 1)) / 100.0 - 1.0, 0.0, 1.0); }";
+    static const char FS[] = "out vec4 o; void main() { o = vec4(1.0); }";
+    if (program(G150, STAGES({GL_VERTEX_SHADER, VS}, {GL_FRAGMENT_SHADER, FS})))
+        frames("40000 triangles, vertex shader only", GL_TRIANGLES, 3000, 40);
+    if (program(G150, STAGES({GL_VERTEX_SHADER, VS},
+        {GL_GEOMETRY_SHADER, "layout(triangles) in; layout(triangle_strip, max_vertices = 3) out;"
+         "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }"},
+        {GL_FRAGMENT_SHADER, FS})))
+        frames("40000 triangles through a geometry shader", GL_TRIANGLES, 3000, 40);
+    if (version >= 40) {
+        glPatchParameteri(GL_PATCH_VERTICES, 4);
+        if (program(G400, STAGES({GL_VERTEX_SHADER, "void main() { int i = gl_VertexID / 4 + gl_InstanceID * 25; int k = gl_VertexID % 4;"
+             " gl_Position = vec4((vec2(i % 10, i / 10) + vec2(k & 1, k >> 1)) / 5.0 - 1.0, 0.0, 1.0); }"},
+            {GL_TESS_CONTROL_SHADER, "layout(vertices = 4) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; "
+             LV("14.0, 14.0, 14.0, 14.0", "14.0, 14.0") " }"},
+            {GL_TESS_EVALUATION_SHADER, "layout(quads) in; void main() { vec2 p = gl_TessCoord.xy; gl_Position = mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, p.x),"
+             " mix(gl_in[2].gl_Position, gl_in[3].gl_Position, p.x), p.y); }"},
+            {GL_FRAGMENT_SHADER, FS})))
+            frames("100 patches to 39200 triangles", GL_PATCHES, 100, 4);
+        static const char *body = "in vec2 uv; out vec4 o; void main() { T x = T(uv.x), y = T(uv.y); for (int i = 0; i < 16; i++) { T z = x * x - y * y + T(0.3); y = x * y * T(2.0) + T(0.1); x = z; } o = vec4(float(x), float(y), 0.0, 1.0); }";
+        char s[700];
+        for (int d = 0; d < 2; d++) {
+            snprintf(s, sizeof s, "#define T %s\n%s", d ? "double" : "float", body);
+            if (program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL}, {GL_FRAGMENT_SHADER, s})))
+                frames(d ? "64 x 64 pixels, 16 steps in double" : "64 x 64 pixels, 16 steps in float", GL_TRIANGLES, 3, 1);
+        }
+    }
+}
+
+// ---- The list -------------------------------------------------------------
+
+static const struct {
+    int version;
+    const char *name;
+    bool (*run)();
+} tests[] = {
+    {32, "geometry shader: points to quads", t_gs},
+    {32, "geometry shader: varying output count", t_gs_dynamic},
+    {32, "geometry shader: layered rendering", t_layered},
+    {32, "multisample textures", t_multisample_tex},
+    {33, "dual source blending", t_dual_source},
+    {33, "timer query", t_timer},
+    {33, "flat colours, both provoking vertices", t_flat_provoking},
+    {33, "transform feedback with a full buffer", t_xfb},
+    {40, "tessellation: primitive counts", t_tess_counts},
+    {40, "tessellation: every pixel covered once", t_tess_cover},
+    {40, "tessellation + geometry + capture", t_tess_gs_xfb},
+    {40, "geometry shader instances, vertex streams", t_gs_instances_streams},
+    {40, "indirect draw with a geometry shader", t_indirect},
+    {40, "double precision", t_fp64},
+    {40, "sample shading", t_sample_shading},
+    {40, "cube map arrays", t_cube_array},
+    {40, "shader subroutines", t_subroutine},
+    {40, "gather, offsets and bit operations", t_gpu_shader5},
+    {40, "textureQueryLod", t_query_lod},
+    {40, "blending set per target", t_blend_per_target},
+};
+
+static int run_all()
+{
+#define LOAD(T, n) gl##n = (PFNGL##T##PROC)glproc("gl" #n);
+    FUNCS(LOAD)
+    if (!glGetString || !glGetString(GL_VERSION)) {
+        printf("FAIL no GL_VERSION\n");
+        return 100;
+    }
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    version = major * 10 + minor;
+    printf("GL_RENDERER: %s\nGL_VERSION: %s\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+
+    if (version >= 31) {
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glGenTextures(1, &fbotex);
+        glBindTexture(GL_TEXTURE_2D, fbotex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fbotex, 0);
+    }
+    for (const auto &t : tests) {
+        if (version < t.version) {
+            printf("SKIP %d.%d %s\n", t.version / 10, t.version % 10, t.name);
+            skips++;
+            continue;
+        }
+        while (glGetError() != GL_NO_ERROR)
+            ;
+        why[0] = 0;
+        bool ok = t.run();
+        GLenum e = glGetError();
+        if (ok && e != GL_NO_ERROR)
+            ok = bad("GL error 0x%x", e);
+        printf("%s %d.%d %s%s%s\n", ok ? "PASS" : "FAIL", t.version / 10, t.version % 10, t.name, ok ? "" : ": ", ok ? "" : why);
+        ok ? passes++ : fails++;
+    }
+    if (speed && version >= 32)
+        t_speed();
+    printf("%d passed, %d failed, %d skipped, OpenGL %d.%d\n", passes, fails, skips, major, minor);
+    return fails;
+}
+
+static const int versions[][2] = {{4, 0}, {3, 3}, {3, 2}, {3, 1}};
+
+#ifdef _WIN32
+
+static HMODULE gl;
+static PROC(WINAPI *p_getproc)(LPCSTR);
+
+static anyproc glproc(const char *name)
+{
+    PROC p = p_getproc ? p_getproc(name) : NULL;
+    if ((intptr_t)p >= -1 && (intptr_t)p <= 3)
+        p = (PROC)GetProcAddress(gl, name);
+    return (anyproc)p;
+}
+
+int main(int argc, char **argv)
+{
+    const char *which = "system";
+    setvbuf(stdout, NULL, _IONBF, 0);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--no-speed") == 0)
+            speed = false;
+        else
+            which = argv[i];
+    bool sys = _stricmp(which, "system") == 0;
+    gl = sys ? LoadLibraryExA("opengl32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32) : LoadLibraryExA(which, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!gl) {
+        printf("FAIL loading %s: error %lu\n", which, GetLastError());
+        return 100;
+    }
+    typedef HGLRC(WINAPI * Create)(HDC);
+    typedef BOOL(WINAPI * Current)(HDC, HGLRC);
+    typedef int(WINAPI * Choose)(HDC, const PIXELFORMATDESCRIPTOR *);
+    typedef BOOL(WINAPI * Set)(HDC, int, const PIXELFORMATDESCRIPTOR *);
+    typedef HGLRC(WINAPI * Attribs)(HDC, HGLRC, const int *);
+    Create create = (Create)(void *)GetProcAddress(gl, "wglCreateContext");
+    Current current = (Current)(void *)GetProcAddress(gl, "wglMakeCurrent");
+    Choose choose = (Choose)(void *)GetProcAddress(gl, "wglChoosePixelFormat");
+    Set set = (Set)(void *)GetProcAddress(gl, "wglSetPixelFormat");
+    p_getproc = (PROC(WINAPI *)(LPCSTR))(void *)GetProcAddress(gl, "wglGetProcAddress");
+    if (!create || !current || !p_getproc || (!sys && (!choose || !set))) {
+        printf("FAIL %s lacks a wgl entry point\n", which);
+        return 100;
+    }
+
+    WNDCLASSA wc = {};
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "mali-gl40test";
+    RegisterClassA(&wc);
+    HWND w = CreateWindowA("mali-gl40test", "mali-gl40test", WS_OVERLAPPEDWINDOW, 40, 40, 200, 200, NULL, NULL, wc.hInstance, NULL);
+    HDC dc = GetDC(w);
+    PIXELFORMATDESCRIPTOR pfd = {};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    int pf = sys ? ChoosePixelFormat(dc, &pfd) : choose(dc, &pfd);
+    if (!pf || !(sys ? SetPixelFormat(dc, pf, &pfd) : set(dc, pf, &pfd))) {
+        printf("FAIL pixel format %d: error %lu\n", pf, GetLastError());
+        return 100;
+    }
+    HGLRC rc = create(dc);
+    if (!rc || !current(dc, rc)) {
+        printf("FAIL wglCreateContext: error %lu\n", GetLastError());
+        return 100;
+    }
+    Attribs attribs = (Attribs)glproc("wglCreateContextAttribsARB");
+    for (const auto &v : versions) {
+        const int a[] = {0x2091, v[0], 0x2092, v[1], v[0] * 10 + v[1] >= 32 ? 0x9126 : 0, 1, 0};
+        HGLRC n = attribs ? attribs(dc, NULL, a) : NULL;
+        if (n && current(dc, n))
+            break;
+    }
+    int r = run_all();
+    current(NULL, NULL);
+    return r;
+}
+
+#else
+
+static anyproc glproc(const char *name)
+{
+    return (anyproc)eglGetProcAddress(name);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--no-speed") == 0)
+            speed = false;
+    EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    if (!eglInitialize(d, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) {
+        printf("FAIL EGL: 0x%x\n", eglGetError());
+        return 100;
+    }
+    EGLContext c = EGL_NO_CONTEXT;
+    for (const auto &v : versions) {
+        const EGLint a[] = {EGL_CONTEXT_MAJOR_VERSION, v[0], EGL_CONTEXT_MINOR_VERSION, v[1],
+                            v[0] * 10 + v[1] >= 32 ? EGL_CONTEXT_OPENGL_PROFILE_MASK : EGL_NONE, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+        c = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a);
+        if (c != EGL_NO_CONTEXT)
+            break;
+    }
+    if (c == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) {
+        printf("FAIL no context: 0x%x\n", eglGetError());
+        return 100;
+    }
+    return run_all();
+}
+
+#endif
