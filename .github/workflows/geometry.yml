@@ -45,7 +45,7 @@ jobs:
             -DPIGLIT_BUILD_GLX_TESTS=OFF -DPIGLIT_BUILD_CL_TESTS=OFF \
             -DPIGLIT_BUILD_VK_TESTS=OFF -DPIGLIT_BUILD_GLES1_TESTS=OFF \
             -DPIGLIT_BUILD_GLES2_TESTS=OFF -DPIGLIT_BUILD_GLES3_TESTS=OFF \
-            -DPIGLIT_USE_WAFFLE=ON -DPIGLIT_USE_WAYLAND=OFF -DPIGLIT_USE_X11=OFF
+            -DPIGLIT_USE_WAFFLE=ON -DPIGLIT_BUILD_DMA_BUF_TESTS=OFF -DPIGLIT_USE_WAYLAND=OFF -DPIGLIT_USE_X11=OFF
           ninja -C piglit
           rm -rf piglit/.git
           tar -c piglit --exclude='*.o' --exclude='*.a' | zstd -T0 -6 -o piglit.tar.zst
