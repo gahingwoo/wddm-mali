@@ -1,0 +1,1346 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: compute shaders by way of dxbc-spirv and SPIR-V
+
+With D3D11_FIX_SPIRV (UmdD3D11Fixes 32, default off) a compute shader goes
+from DXBC to dxbc-spirv (the translator of DXVK), to SPIR-V, to
+spirv_to_nir, instead of to TGSI and tgsi_to_nir. A shader this path does
+not take is tried as TGSI, as before.
+
+What the TGSI path refuses and this one takes: thread groups larger than
+the GPU runs, up to the 1024 threads of feature level 11_0, with barriers
+and groupshared memory (nir_lower_workgroup_size cuts them into passes);
+and, without D3D11_FIX_SHADERS, half floats, Gather and switch.
+
+DxbcNir.cpp is taken from mesa-expej-windows (MIT), which runs it on a
+PowerVR; its head says what came from there and what is new. It is in a
+directory of its own that needs no Windows header, so tests/sm5-host of
+wddm-mali runs it on Linux.
+
+tgsi_exec takes the offsets of a TG4 from each thread, as it does those of
+a GATHER4 since 0143: softpipe, which the tests run on, sees NIR as TGSI.
+
+dxbc-spirv is not part of Mesa: ci/dxbc-spirv.py of wddm-mali puts it into
+dxbc_nir/. A build without it has the TGSI path only.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/tgsi/tgsi_exec.c b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+index 9d07fd2..47cfbbe 100644
+--- a/src/gallium/auxiliary/tgsi/tgsi_exec.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+@@ -2641,6 +2641,26 @@ exec_gather(struct tgsi_exec_machine *mach,
+    mach->ExecMask = mask;
+ }
+ 
++/* TG4, which is what nir_to_tgsi makes of a gather: the same for it. */
++static void
++exec_tg4(struct tgsi_exec_machine *mach,
++         const struct tgsi_full_instruction *inst)
++{
++   const unsigned mask = mach->ExecMask;
++
++   if (inst->Texture.NumOffsets != 1 || inst->TexOffsets[0].File == TGSI_FILE_IMMEDIATE) {
++      exec_tex(mach, inst, TEX_MODIFIER_GATHER, 2);
++      return;
++   }
++   for (unsigned i = 0; i < TGSI_QUAD_SIZE; i++) {
++      if (!(mask & (1u << i)))
++         continue;
++      mach->ExecMask = 1u << i;
++      exec_tex(mach, inst, TEX_MODIFIER_GATHER, 2);
++   }
++   mach->ExecMask = mask;
++}
++
+ static void
+ exec_sample_d(struct tgsi_exec_machine *mach,
+               const struct tgsi_full_instruction *inst)
+@@ -5189,7 +5209,7 @@ exec_instruction(
+       /* src[0] = texcoord */
+       /* src[1] = component */
+       /* src[2] = sampler unit */
+-      exec_tex(mach, inst, TEX_MODIFIER_GATHER, 2);
++      exec_tg4(mach, inst);
+       break;
+ 
+    case TGSI_OPCODE_LODQ:
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index a758cd3..b042228 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -100,12 +100,13 @@ static bool IsShellProcess(void);
+ 
+ static_assert(sizeof(MaliUmdInfo) == (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT), "MW_UMD_ADAPTER_INFO");
+ 
+-/* UmdD3D11Fixes without UmdCompute: the two that need it are ignored, so no
++/* UmdD3D11Fixes without UmdCompute: the three that need it are ignored, so no
+  * application is given 11_0 without compute shaders. */
+ static unsigned
+ FixesThatApply(unsigned fixes, bool compute)
+ {
+-   return compute ? fixes : fixes & ~(unsigned)(D3D11_FIX_MEMORY | D3D11_FIX_FL11_APPS);
++   return compute ? fixes : fixes & ~(unsigned)(D3D11_FIX_MEMORY | D3D11_FIX_FL11_APPS |
++                                                  D3D11_FIX_SPIRV);
+ }
+ 
+ static unsigned
+diff --git a/src/gallium/frontends/d3d10umd/Compute.cpp b/src/gallium/frontends/d3d10umd/Compute.cpp
+index 4338d48..e3b4f1f 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.cpp
++++ b/src/gallium/frontends/d3d10umd/Compute.cpp
+@@ -10,6 +10,9 @@
+  * a structured view, is a gallium shader buffer: which of them each of the
+  * shader's buffers is, Shader_cs_info says, and a dispatch binds them.
+  *
++ * With D3D11_FIX_SPIRV the shader is NIR, by way of SPIR-V (DxbcNir.cpp),
++ * numbered the same way.
++ *
+  * DDI: Microsoft Learn, d3d10umddi.h, PFND3D11DDI_CREATECOMPUTESHADER,
+  * PFND3D11DDI_CREATEUNORDEREDACCESSVIEW, PFND3D11DDI_SETUNORDEREDACCESSVIEWS,
+  * PFND3D11DDI_DISPATCH, PFND3D11DDI_DISPATCHINDIRECT,
+@@ -31,10 +34,14 @@
+ #include "tgsi/tgsi_ureg.h"
+ #include "util/format/u_format.h"
+ #include "util/box.h"
++#include "util/mali_slow.h"
++#include "util/ralloc.h"
++#include "util/u_debug.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_transfer.h"
+ 
++#include <stdio.h>
+ #include <string.h>
+ 
+ 
+@@ -70,6 +77,139 @@ CastUnorderedAccessView(D3D11DDI_HUNORDEREDACCESSVIEW h)
+ 
+ /* -------------------------------------------------------------- shaders */
+ 
++/*
++ * D3D11_FIX_SPIRV. False when dxbc-spirv does not take the shader or is not
++ * in this build, and the TGSI path has to try.
++ */
++#ifdef HAVE_DXBC_SPIRV
++static bool
++CreateThroughSpirv(Device *pDevice, const UINT *pCode, Shader *pShader)
++{
++   static_assert(DXBC_NIR_BUFFER_UAV == (int)SHADER_CS_BUFFER_UAV &&
++                 DXBC_NIR_BUFFER_SRV == (int)SHADER_CS_BUFFER_SRV &&
++                 DXBC_NIR_BUFFER_COUNTER == (int)SHADER_CS_BUFFER_COUNTER &&
++                 DXBC_NIR_MAX_BUFFERS == SHADER_CS_MAX_BUFFERS, "Shader_cs_info");
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_screen *screen = pDevice->screen;
++   const unsigned limit = screen->compute_caps.max_threads_per_block;
++   struct dxbc_nir_resources *r = &pShader->nir;
++   Shader_cs_info *cs = &pShader->cs;
++   struct dxbc_nir_options options;
++   char why[256] = "";
++
++   memset(&options, 0, sizeof options);
++   /* A driver that takes TGSI makes it of NIR too (nir_to_tgsi). */
++   options.pair_units =
++      (screen->shader_caps[MESA_SHADER_COMPUTE].supported_irs & (1 << PIPE_SHADER_IR_TGSI)) != 0;
++   /* For the tests: thread groups cut on a driver that runs large ones. */
++   options.max_threads = (unsigned)debug_get_num_option("D3D10UMD_SM5_THREADS", 0);
++
++   for (;;) {
++      uint64_t t0 = mali_slow_now();
++      nir_shader *nir = dxbc_to_nir_compute(pCode, screen, &options, r, why, sizeof why);
++      MALI_SLOW(t0, "dxbc-to-nir", "%u dwords", pCode[1]);
++      if (!nir)
++         break;
++
++      bool fits = util_last_bit(r->images) <= SHADER_CS_MAX_UAVS;
++      for (unsigned i = 0; i < r->num_buffers; i++)
++         fits = fits && r->buffers[i].index < (r->buffers[i].kind == DXBC_NIR_BUFFER_SRV
++                                                  ? PIPE_MAX_SHADER_SAMPLER_VIEWS
++                                                  : SHADER_CS_MAX_UAVS);
++      if (!fits) {
++         ralloc_free(nir);
++         snprintf(why, sizeof why, "a view past those of feature level 11_0");
++         break;
++      }
++
++      struct pipe_compute_state state;
++      memset(&state, 0, sizeof state);
++      state.ir_type = PIPE_SHADER_IR_NIR;
++      state.prog = nir;         /* the driver's from here on */
++      state.static_shared_mem = r->shared_size;
++      pShader->handle = pipe->create_compute_state(pipe, &state);
++      if (!pShader->handle) {
++         snprintf(why, sizeof why, "the driver made no shader of it");
++         break;
++      }
++
++      /* As below: a large group may fit this shader. Cut only if not. */
++      const unsigned threads = r->block[0] * r->block[1] * r->block[2];
++      if (threads > limit) {
++         struct pipe_compute_state_object_info info;
++         memset(&info, 0, sizeof info);
++         if (pipe->get_compute_state_info)
++            pipe->get_compute_state_info(pipe, pShader->handle, &info);
++         if (threads > info.max_threads) {
++            pipe->delete_compute_state(pipe, pShader->handle);
++            pShader->handle = NULL;
++            if (options.max_threads == limit) {
++               snprintf(why, sizeof why, "a thread group larger than the GPU runs");
++               break;
++            }
++            options.max_threads = limit;
++            continue;
++         }
++      }
++
++      memcpy(cs->block, r->block, sizeof cs->block);
++      cs->shared_size = r->shared_size;
++      cs->images = r->images;
++      cs->num_buffers = r->num_buffers;
++      for (unsigned i = 0; i < r->num_buffers; i++) {
++         cs->buffers[i].kind = r->buffers[i].kind;
++         cs->buffers[i].index = r->buffers[i].index;
++      }
++      DebugPrintf("compute: shader through SPIR-V, run as %ux%ux%u threads, %u buffers,"
++                  " %u groupshared bytes%s\n", cs->block[0], cs->block[1], cs->block[2],
++                  cs->num_buffers, cs->shared_size, r->cut ? ", cut" : "");
++      return true;
++   }
++
++   memset(r, 0, sizeof *r);
++   DebugPrintf("compute: shader not through SPIR-V: %s\n", why);
++   return false;
++}
++#else
++static bool
++CreateThroughSpirv(Device *, const UINT *, Shader *)
++{
++   DebugPrintf("compute: shader not through SPIR-V: a build without dxbc-spirv\n");
++   return false;
++}
++#endif
++
++
++/* The views and samplers of a shader whose texture units are pairs of them
++ * (dxbc_nir_options::pair_units), and back. */
++static void
++BindUnits(Device *pDevice, const struct dxbc_nir_resources *r)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_sampler_view *views[DXBC_NIR_MAX_UNITS] = {};
++   void *samplers[DXBC_NIR_MAX_UNITS] = {};
++
++   for (unsigned i = 0; i < r->num_units; i++) {
++      views[i] = pDevice->sampler_views[MESA_SHADER_COMPUTE][r->units[i].view];
++      if (r->units[i].sampler >= 0)
++         samplers[i] = pDevice->samplers[MESA_SHADER_COMPUTE][r->units[i].sampler];
++   }
++   pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, r->num_units, 0, views);
++   pipe->bind_sampler_states(pipe, MESA_SHADER_COMPUTE, 0, r->num_units, samplers);
++}
++
++static void
++UnbindUnits(Device *pDevice)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++
++   pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, PIPE_MAX_SHADER_SAMPLER_VIEWS, 0,
++                           pDevice->sampler_views[MESA_SHADER_COMPUTE]);
++   pipe->bind_sampler_states(pipe, MESA_SHADER_COMPUTE, 0, PIPE_MAX_SAMPLERS,
++                             pDevice->samplers[MESA_SHADER_COMPUTE]);
++}
++
++
+ static VOID APIENTRY
+ CreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_HSHADER hShader,
+                     D3D10DDI_HRTSHADER)
+@@ -87,6 +227,8 @@ CreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_HSHADE
+    memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_COMPUTE;
+    pShader->output_resolved = true;
++   if ((pDevice->fixes & D3D11_FIX_SPIRV) && CreateThroughSpirv(pDevice, pCode, pShader))
++      return;
+    pShader->state.tokens =
+       Shader_tgsi_translate_flags(pCode, NULL,
+                                   pDevice->fixes & D3D11_FIX_SHADERS ? SHADER_XLATE_SM5 : 0, cs);
+@@ -585,6 +727,8 @@ Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
+       pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, cs->num_buffers, buffers, writable);
+    if (num_images)
+       pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, num_images, 0, images);
++   if (pShader->nir.num_units)
++      BindUnits(pDevice, &pShader->nir);
+ 
+    grid->work_dim = 3;
+    for (unsigned i = 0; i < 3; i++)
+@@ -603,6 +747,8 @@ Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
+       pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, cs->num_buffers, NULL, 0);
+    if (num_images)
+       pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, num_images, 0, NULL);
++   if (pShader->nir.num_units)
++      UnbindUnits(pDevice);
+ }
+ 
+ 
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index f7f3664..7fa5b77 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -37,6 +37,7 @@
+ #include "util/u_hash_table.h"
+ #include "cso_cache/cso_context.h"
+ 
++#include "dxbc_nir/DxbcNir.h"
+ #include "ShaderParse.h"
+ 
+ #define SUPPORT_MSAA 0
+@@ -59,6 +60,8 @@
+ #define D3D11_FIX_MEMORY      0x08  /* raw and structured buffers in vertex and pixel shaders, unordered
+                                      * access views in pixel shaders (Compute.cpp); needs UmdCompute */
+ #define D3D11_FIX_FL11_APPS   0x10  /* feature level 11_0 in every process but the shell (Adapter.cpp) */
++#define D3D11_FIX_SPIRV       0x20  /* compute shaders through dxbc-spirv (DxbcNir.cpp), TGSI for what it
++                                     * does not take; needs UmdCompute */
+ 
+ struct Adapter
+ {
+@@ -112,6 +115,8 @@ struct Shader
+    bool output_resolved;
+    struct Shader_cs_info cs;     /* a compute shader's resources; with D3D11_FIX_MEMORY
+                                   * a vertex or pixel shader's too */
++   struct dxbc_nir_resources nir; /* a compute shader's that came through DxbcNir.cpp: its texture
++                                   * units; the rest is in cs */
+ };
+ 
+ struct Query;
+diff --git a/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp b/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp
+new file mode 100644
+index 0000000..ba8c8fc
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp
+@@ -0,0 +1,842 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * DxbcNir.cpp --
++ *    Direct3D 11 compute shaders through dxbc-spirv
++ *    (https://github.com/doitsujin/dxbc-spirv, MIT) and spirv_to_nir. What
++ *    comes out is the NIR tgsi_to_nir would give the driver:
++ *
++ *    - constant buffer cb# is load_ubo(#);
++ *    - a raw or structured view, and the hidden counter of one, is a shader
++ *      buffer, numbered in the order the shader first uses them;
++ *    - a typed unordered access view u# is shader image #;
++ *    - groupshared memory is load_shared and store_shared.
++ *
++ *    An access to a shader buffer that does not lie in it, and an atomic
++ *    outside an image, reads zero and writes nothing; a buffer that is not
++ *    bound has size 0. Panfrost turns buffer accesses into plain memory
++ *    accesses, so one outside must not run at all.
++ *
++ *    Taken from src/gallium/frontends/d3d10umd/DxbcNir.cpp of
++ *    https://github.com/BigfootACA/mesa-expej-windows, commit
++ *    118b9f018a5770228c552aad0447257e01d03013 (MIT): the container around
++ *    the DDI's tokens, the descriptor mapping and the order of the passes.
++ *    That file has the other stages too. New here: the checks above,
++ *    groupshared memory, images by index, the shader_info Panfrost reads,
++ *    a texture and a sampler with numbers of their own, and thread groups
++ *    cut without subgroups.
++ */
++
++#include "DxbcNir.h"
++
++#include <algorithm>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "dxbc/dxbc_container.h"
++#include "dxbc/dxbc_converter.h"
++#include "ir/ir_builder.h"
++#include "ir/ir_legalize.h"
++#include "spirv/spirv_builder.h"
++#include "spirv/spirv_mapping.h"
++#include "util/util_byte_stream.h"
++#include "util/util_log.h"
++
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_deref.h"
++#include "compiler/spirv/nir_spirv.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/ralloc.h"
++
++using namespace dxbc_spv;
++
++namespace {
++
++/* The descriptor sets of the SPIR-V: one a kind of register, the binding is
++ * the register's number. */
++enum DescriptorSet : uint32_t {
++   SET_CBV,
++   SET_SRV,
++   SET_SAMPLER,
++   SET_UAV,
++   SET_COUNTER,
++   SET_OTHER,
++};
++
++class RegisterMapping : public spirv::ResourceMapping {
++public:
++   bool spaces_used = false;
++
++   spirv::DescriptorBinding
++   mapDescriptor(ir::ScalarType type, uint32_t space, uint32_t index) override
++   {
++      spirv::DescriptorBinding binding;
++      spaces_used |= space != 0;
++      switch (type) {
++      case ir::ScalarType::eCbv: binding.set = SET_CBV; break;
++      case ir::ScalarType::eSrv: binding.set = SET_SRV; break;
++      case ir::ScalarType::eSampler: binding.set = SET_SAMPLER; break;
++      case ir::ScalarType::eUav: binding.set = SET_UAV; break;
++      case ir::ScalarType::eUavCounter: binding.set = SET_COUNTER; break;
++      default: binding.set = SET_OTHER; break;
++      }
++      binding.binding = index;
++      return binding;
++   }
++
++   uint32_t mapPushData(ir::ShaderStageMask) override { return 0; }
++};
++
++/* dxbc-spirv logs to the thread's logger: the first error is the reason. */
++class FirstError : public util::Logger {
++public:
++   std::string text;
++
++   void message(util::LogLevel severity, const char *msg) override
++   {
++      if (severity >= util::LogLevel::eError && text.empty())
++         text = msg;
++   }
++
++   util::LogLevel getMinimumSeverity() override { return util::LogLevel::eError; }
++};
++
++struct Failure {
++   char *why;
++   size_t size;
++
++   /* Always false, for "return fail.set(...)". */
++   bool set(const char *fmt, ...)
++   {
++      if (why && size && !why[0]) {
++         va_list args;
++         va_start(args, fmt);
++         vsnprintf(why, size, fmt, args);
++         va_end(args);
++      }
++      return false;
++   }
++};
++
++/* Opcodes of d3d11TokenizedProgramFormat.hpp, which is a Windows header. */
++enum {
++   SB_OPCODE_CUSTOMDATA = 53,
++   SB_OPCODE_DCL_INTERFACE = 146,
++   SB_OPCODE_DCL_THREAD_GROUP = 155,
++};
++
++/*
++ * What dxbc-spirv would translate into something the frontend does not bind,
++ * or not notice: interfaces become reads of a constant buffer of class
++ * instances, and a program without a thread group has none.
++ */
++bool
++check_tokens(const uint32_t *code, Failure &fail)
++{
++   const uint32_t length = code[1];
++   bool group = false;
++
++   if ((code[0] >> 16) != 5)
++      return fail.set("not a compute shader");
++   if (length < 2 || length > (1u << 26))
++      return fail.set("a length of %u dwords", length);
++   for (uint32_t i = 2; i < length;) {
++      const uint32_t opcode = code[i] & 0x7ff;
++      uint32_t size = (code[i] >> 24) & 0x7f;
++      if (opcode == SB_OPCODE_CUSTOMDATA)
++         size = i + 1 < length ? code[i + 1] : 0;
++      if (!size || size > length - i)
++         return fail.set("an instruction of %u dwords at %u", size, i);
++      if (opcode == SB_OPCODE_DCL_INTERFACE)
++         return fail.set("interfaces");
++      group |= opcode == SB_OPCODE_DCL_THREAD_GROUP;
++      i += size;
++   }
++   return group || fail.set("no thread group");
++}
++
++/* The DDI gives the contents of the SHEX chunk; dxbc-spirv reads a container.
++ * A compute shader has no signatures. */
++bool
++build_container(const uint32_t *code, std::vector<unsigned char> &out, Failure &fail)
++{
++   const uint32_t bytes = code[1] * 4;
++   util::ByteWriter writer;
++
++   writer.write(util::FourCC("DXBC"));
++   for (unsigned i = 0; i < 4; i++)
++      writer.write(uint32_t(0));            /* the hash, which is not checked */
++   writer.write(uint32_t(1));               /* version */
++   writer.write(uint32_t(36 + 8 + bytes));  /* size of the file */
++   writer.write(uint32_t(1));               /* chunks */
++   writer.write(uint32_t(36));              /* offset of the first */
++   writer.write(util::FourCC("SHEX"));
++   writer.write(bytes);
++   writer.write(size_t(bytes), reinterpret_cast<const unsigned char *>(code));
++   out = std::move(writer).extract();
++   return out.size() == size_t(bytes) + 44 || fail.set("container");
++}
++
++bool
++dxbc_to_spirv(const uint32_t *code, std::vector<uint32_t> &words, Failure &fail)
++{
++   std::vector<unsigned char> container;
++   if (!build_container(code, container, fail))
++      return false;
++
++   FirstError log;
++   dxbc::Container dxbc{util::ByteReader(container.data(), container.size())};
++   if (!dxbc)
++      return fail.set("container: %s", log.text.c_str());
++
++   dxbc::Converter::Options convert;
++   convert.name = "main";
++   convert.includeDebugNames = false;
++   convert.lowerIcb = false;
++
++   ir::Builder builder;
++   {
++      dxbc::Converter converter(std::move(dxbc), convert);
++      if (!converter.convertShader(builder))
++         return fail.set("dxbc-spirv: %s", log.text.empty() ? "not converted" : log.text.c_str());
++   }
++
++   ir::CompileOptions compile;
++   /* Minimum precision in 32 bits, as in the TGSI path. */
++   compile.min16Options.enableFloat16 = false;
++   compile.min16Options.enableInt16 = false;
++   /* Direct3D: udiv by zero gives ~0. NIR leaves it undefined. */
++   compile.arithmeticOptions.lowerUdiv = true;
++   /* A typed view that is read has an R32 format in feature level 11_0:
++    * said in the shader, for the drivers that convert by it. */
++   compile.bufferOptions.forceFormatForTypedUavRead = true;
++   /* Constant buffers as arrays of vec4. */
++   compile.resourceOptions.structuredCbv = false;
++   ir::legalizeIr(builder, compile);
++   if (!log.text.empty())
++      return fail.set("dxbc-spirv: %s", log.text.c_str());
++
++   RegisterMapping mapping;
++   spirv::SpirvBuilder::Options options;
++   options.includeDebugNames = false;
++   spirv::SpirvBuilder spirv(builder, mapping, options);
++   spirv.buildSpirvBinary();
++   words = spirv.getSpirvBinary();
++   if (!log.text.empty())
++      return fail.set("dxbc-spirv: %s", log.text.c_str());
++   if (mapping.spaces_used)
++      return fail.set("register spaces");
++   return words.size() >= 5 || fail.set("no SPIR-V");
++}
++
++/* ------------------------------------------------------------ resources */
++
++/* The (t#, s#) of a texture instruction, s -1 for one without a sampler. */
++bool
++tex_registers(nir_tex_instr *tex, int *t, int *s, Failure &fail)
++{
++   *t = *s = -1;
++   for (unsigned i = 0; i < tex->num_srcs; i++) {
++      const nir_tex_src_type type = tex->src[i].src_type;
++      if (type != nir_tex_src_texture_deref && type != nir_tex_src_sampler_deref)
++         continue;
++      nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
++      if (!deref || deref->deref_type != nir_deref_type_var)
++         return fail.set("an array of textures or samplers");
++      const unsigned set = deref->var->data.descriptor_set;
++      if (set != (type == nir_tex_src_texture_deref ? SET_SRV : SET_SAMPLER))
++         return fail.set("a texture instruction on descriptor set %u", set);
++      *(type == nir_tex_src_texture_deref ? t : s) = int(deref->var->data.binding);
++   }
++   if (*t < 0 || *t >= PIPE_MAX_SHADER_SAMPLER_VIEWS || *s >= PIPE_MAX_SAMPLERS)
++      return fail.set("t%d with s%d", *t, *s);
++   return true;
++}
++
++/* One unit a (t#, s#) pair; a load takes any unit that has its t#. */
++bool
++plan_units(nir_shader *nir, struct dxbc_nir_resources *r, Failure &fail)
++{
++   for (int loads = 0; loads < 2; loads++) {
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               int t, s;
++               if (instr->type != nir_instr_type_tex)
++                  continue;
++               if (!tex_registers(nir_instr_as_tex(instr), &t, &s, fail))
++                  return false;
++               if ((s < 0) != (loads == 1))
++                  continue;
++               unsigned k = 0;
++               while (k < r->num_units &&
++                      !(r->units[k].view == t && (s < 0 || r->units[k].sampler == s)))
++                  k++;
++               if (k < r->num_units)
++                  continue;
++               if (k == DXBC_NIR_MAX_UNITS || k == PIPE_MAX_SAMPLERS)
++                  return fail.set("more than %u pairs of texture and sampler", k);
++               r->units[k].view = (unsigned char)t;
++               r->units[k].sampler = (signed char)s;
++               r->num_units++;
++            }
++         }
++      }
++   }
++   return true;
++}
++
++bool
++lower_texture(nir_tex_instr *tex, bool pair_units, const struct dxbc_nir_resources *r, Failure &fail)
++{
++   int t, s;
++   if (!tex_registers(tex, &t, &s, fail))
++      return false;
++   for (int i = int(tex->num_srcs) - 1; i >= 0; i--) {
++      if (tex->src[i].src_type == nir_tex_src_texture_deref ||
++          tex->src[i].src_type == nir_tex_src_sampler_deref)
++         nir_tex_instr_remove_src(tex, unsigned(i));
++   }
++   tex->texture_index = unsigned(t);
++   tex->sampler_index = s < 0 ? 0 : unsigned(s);
++   if (!pair_units)
++      return true;
++   for (unsigned k = 0; k < r->num_units; k++) {
++      if (r->units[k].view == t && (s < 0 || r->units[k].sampler == s)) {
++         tex->texture_index = tex->sampler_index = k;
++         return true;
++      }
++   }
++   return fail.set("t%d with s%d has no unit", t, s);
++}
++
++/* The number of the shader buffer for a register, a new one if it has none. */
++int
++buffer_number(struct dxbc_nir_resources *r, unsigned max, unsigned set, unsigned binding)
++{
++   const unsigned char kind = set == SET_SRV ? DXBC_NIR_BUFFER_SRV
++                              : set == SET_UAV ? DXBC_NIR_BUFFER_UAV
++                                               : DXBC_NIR_BUFFER_COUNTER;
++   unsigned k = 0;
++   while (k < r->num_buffers && !(r->buffers[k].kind == kind && r->buffers[k].index == binding))
++      k++;
++   if (k == r->num_buffers) {
++      if (k >= MIN2(max, DXBC_NIR_MAX_BUFFERS) || binding > 255)
++         return -1;
++      r->buffers[k].kind = kind;
++      r->buffers[k].index = (unsigned char)binding;
++      r->num_buffers++;
++   }
++   return int(k);
++}
++
++/* Descriptors to the numbers the frontend binds. */
++bool
++lower_descriptors(nir_shader *nir, const struct pipe_shader_caps *caps, bool pair_units,
++                  struct dxbc_nir_resources *r, unsigned *num_ubos, Failure &fail)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type == nir_instr_type_tex) {
++            if (!lower_texture(nir_instr_as_tex(instr), pair_units, r, fail))
++               return false;
++            continue;
++         }
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         b.cursor = nir_before_instr(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_vulkan_resource_index: {
++            const unsigned set = nir_intrinsic_desc_set(intr);
++            const unsigned binding = nir_intrinsic_binding(intr);
++            const bool ubo = nir_intrinsic_desc_type(intr) == nir_descriptor_type_uniform_buffer;
++            int index;
++            if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]))
++               return fail.set("an array of buffers");
++            if (ubo != (set == SET_CBV) || set == SET_SAMPLER || set == SET_OTHER)
++               return fail.set("a buffer in descriptor set %u", set);
++            if (ubo) {
++               index = int(binding);
++               *num_ubos = MAX2(*num_ubos, binding + 1);
++            } else {
++               index = buffer_number(r, caps->max_shader_buffers, set, binding);
++               if (index < 0)
++                  return fail.set("more than %u raw, structured and counter buffers",
++                                  r->num_buffers);
++            }
++            nir_def_replace(&intr->def, nir_imm_ivec2(&b, index, 0));
++            break;
++         }
++         case nir_intrinsic_load_vulkan_descriptor:
++            nir_def_replace(&intr->def, intr->src[0].ssa);
++            break;
++         case nir_intrinsic_vulkan_resource_reindex:
++            return fail.set("an array of buffers");
++         case nir_intrinsic_image_deref_load:
++         case nir_intrinsic_image_deref_store:
++         case nir_intrinsic_image_deref_atomic:
++         case nir_intrinsic_image_deref_atomic_swap:
++         case nir_intrinsic_image_deref_size: {
++            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++            if (!deref || deref->deref_type != nir_deref_type_var ||
++                deref->var->data.descriptor_set != SET_UAV)
++               return fail.set("an array of typed views");
++            const unsigned u = deref->var->data.binding;
++            if (u >= caps->max_shader_images || u >= 32)
++               return fail.set("typed u%u", u);
++            r->images |= 1u << u;
++            nir_rewrite_image_intrinsic(intr, nir_imm_int(&b, int(u)),
++                                        nir_image_intrinsic_type_default);
++            /* The deref form has no such index: what is in its place is the
++             * value's type, which nir_to_tgsi would add to the number. */
++            nir_intrinsic_set_range_base(intr, 0);
++            break;
++         }
++         default:
++            break;
++         }
++      }
++   }
++   nir_progress(true, impl, nir_metadata_control_flow);
++   return true;
++}
++
++/* --------------------------------------------------------- memory bounds */
++
++unsigned
++access_bytes(const nir_intrinsic_instr *intr, bool store)
++{
++   const nir_def *value = store ? intr->src[0].ssa : &intr->def;
++   return value->num_components * value->bit_size / 8;
++}
++
++/* offset + bytes <= size, without the sum running over. */
++nir_def *
++buffer_condition(nir_builder *b, nir_def *block, nir_def *offset, unsigned bytes)
++{
++   nir_def *size = nir_get_ssbo_size(b, 32, block);
++   return nir_iand(b, nir_uge(b, size, nir_imm_int(b, int(bytes))),
++                   nir_uge(b, nir_iadd_imm(b, size, -int64_t(bytes)), offset));
++}
++
++/* The texel is in the image: Panfrost makes an atomic one on its address. */
++nir_def *
++image_condition(nir_builder *b, const nir_intrinsic_instr *intr)
++{
++   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
++   const bool is_array = nir_intrinsic_image_array(intr);
++   const unsigned n = glsl_get_sampler_dim_coordinate_components(dim) + is_array;
++
++   nir_intrinsic_instr *size = nir_intrinsic_instr_create(b->shader, nir_intrinsic_image_size);
++   size->num_components = uint8_t(n);
++   size->src[0] = nir_src_for_ssa(intr->src[0].ssa);
++   size->src[1] = nir_src_for_ssa(nir_imm_int(b, 0));
++   nir_intrinsic_set_image_dim(size, dim);
++   nir_intrinsic_set_image_array(size, is_array);
++   nir_intrinsic_set_format(size, nir_intrinsic_format(intr));
++   nir_intrinsic_set_access(size, nir_intrinsic_access(intr));
++   nir_def_init(&size->instr, &size->def, n, 32);
++   nir_builder_instr_insert(b, &size->instr);
++
++   nir_def *inside = nir_imm_true(b);
++   for (unsigned c = 0; c < n; c++)
++      inside = nir_iand(b, inside, nir_ult(b, nir_channel(b, intr->src[1].ssa, c),
++                                           nir_channel(b, &size->def, c)));
++   return inside;
++}
++
++/* The access only if the condition holds, zero for its result otherwise. */
++void
++guard(nir_builder *b, nir_intrinsic_instr *intr, nir_def *condition)
++{
++   const bool result = nir_intrinsic_infos[intr->intrinsic].has_dest;
++   nir_def *zero = result ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
++
++   nir_push_if(b, condition);
++   nir_instr *inner = nir_instr_clone(b->shader, &intr->instr);
++   nir_builder_instr_insert(b, inner);
++   nir_pop_if(b, NULL);
++   if (result)
++      nir_def_rewrite_uses(&intr->def, nir_if_phi(b, &nir_instr_as_intrinsic(inner)->def, zero));
++   nir_instr_remove(&intr->instr);
++}
++
++void
++bound_accesses(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   std::vector<nir_intrinsic_instr *> accesses;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_load_ssbo:
++         case nir_intrinsic_store_ssbo:
++         case nir_intrinsic_ssbo_atomic:
++         case nir_intrinsic_ssbo_atomic_swap:
++         case nir_intrinsic_load_shared:
++         case nir_intrinsic_store_shared:
++         case nir_intrinsic_shared_atomic:
++         case nir_intrinsic_shared_atomic_swap:
++         case nir_intrinsic_image_atomic:
++         case nir_intrinsic_image_atomic_swap:
++            accesses.push_back(intr);
++            break;
++         default:
++            break;
++         }
++      }
++   }
++
++   nir_builder b = nir_builder_create(impl);
++   for (nir_intrinsic_instr *intr : accesses) {
++      b.cursor = nir_before_instr(&intr->instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_ssbo_atomic:
++      case nir_intrinsic_ssbo_atomic_swap:
++         guard(&b, intr, buffer_condition(&b, intr->src[0].ssa, intr->src[1].ssa,
++                                          access_bytes(intr, false)));
++         break;
++      case nir_intrinsic_store_ssbo:
++         guard(&b, intr, buffer_condition(&b, intr->src[1].ssa, intr->src[2].ssa,
++                                          access_bytes(intr, true)));
++         break;
++      case nir_intrinsic_image_atomic:
++      case nir_intrinsic_image_atomic_swap:
++         guard(&b, intr, image_condition(&b, intr));
++         break;
++      default: {
++         /* Past groupshared memory is another group's: held inside, where
++          * Direct3D leaves the contents undefined. */
++         const bool store = intr->intrinsic == nir_intrinsic_store_shared;
++         nir_src *offset = &intr->src[store ? 1 : 0];
++         const unsigned bytes = access_bytes(intr, store);
++         const unsigned last = nir->info.shared_size > bytes ? nir->info.shared_size - bytes : 0;
++         nir_src_rewrite(offset, nir_umin(&b, offset->ssa, nir_imm_int(&b, int(last))));
++         break;
++      }
++      }
++   }
++   nir_progress(!accesses.empty(), impl, nir_metadata_none);
++}
++
++/* ------------------------------------------------------------ the passes */
++
++/* ttn_optimize_nir() of tgsi_to_nir.c. */
++void
++optimize(nir_shader *nir)
++{
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(progress, nir, nir_remove_dead_variables,
++               nir_variable_mode(nir_var_function_temp | nir_var_shader_temp), NULL);
++      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
++      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
++      if (nir->options->lower_to_scalar) {
++         NIR_PASS(progress, nir, nir_lower_alu_to_scalar, nir->options->lower_to_scalar_filter, NULL);
++         NIR_PASS(progress, nir, nir_lower_phis_to_scalar, NULL, NULL);
++      }
++      NIR_PASS(progress, nir, nir_lower_alu);
++      NIR_PASS(progress, nir, nir_lower_pack);
++      NIR_PASS(progress, nir, nir_opt_copy_prop);
++      NIR_PASS(progress, nir, nir_opt_remove_phis);
++      NIR_PASS(progress, nir, nir_opt_dce);
++      if (nir_opt_loop(nir)) {
++         progress = true;
++         NIR_PASS(progress, nir, nir_opt_copy_prop);
++         NIR_PASS(progress, nir, nir_opt_dce);
++      }
++      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      NIR_PASS(progress, nir, nir_opt_dead_cf);
++      NIR_PASS(progress, nir, nir_opt_cse);
++      nir_opt_peephole_select_options select = {};
++      select.limit = 8;
++      select.indirect_load_ok = true;
++      select.expensive_alu_ok = true;
++      NIR_PASS(progress, nir, nir_opt_peephole_select, &select);
++      NIR_PASS(progress, nir, nir_opt_phi_precision);
++      NIR_PASS(progress, nir, nir_opt_algebraic);
++      NIR_PASS(progress, nir, nir_opt_constant_folding);
++      if (!nir->info.flrp_lowered) {
++         const unsigned lower_flrp = (nir->options->lower_flrp16 ? 16 : 0) |
++                                     (nir->options->lower_flrp32 ? 32 : 0) |
++                                     (nir->options->lower_flrp64 ? 64 : 0);
++         if (lower_flrp)
++            NIR_PASS(progress, nir, nir_lower_flrp, lower_flrp, false);
++         nir->info.flrp_lowered = true;
++      }
++      NIR_PASS(progress, nir, nir_opt_undef);
++      if (nir->options->max_unroll_iterations)
++         NIR_PASS(progress, nir, nir_opt_loop_unroll);
++   } while (progress);
++}
++
++void
++shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
++{
++   const unsigned bytes = glsl_type_is_boolean(type) ? 4 : glsl_get_bit_size(type) / 8;
++   *size = bytes * glsl_get_vector_elements(type);
++   *align = bytes;
++}
++
++bool
++uses_64bit_float(const nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            const nir_alu_instr *alu = nir_instr_as_alu(instr);
++            const nir_op_info *info = &nir_op_infos[alu->op];
++            if (alu->def.bit_size == 64 &&
++                nir_alu_type_get_base_type(info->output_type) == nir_type_float)
++               return true;
++            for (unsigned i = 0; i < info->num_inputs; i++) {
++               if (nir_src_bit_size(alu->src[i].src) == 64 &&
++                   nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float)
++                  return true;
++            }
++         }
++      }
++   }
++   return false;
++}
++
++/*
++ * What nir_shader_gather_info does not find in instructions that name their
++ * resources by number, and Panfrost sizes its tables from: tgsi_to_nir sets
++ * the same.
++ */
++void
++set_resource_info(nir_shader *nir, const struct dxbc_nir_resources *r, unsigned num_ubos)
++{
++   shader_info *info = &nir->info;
++   unsigned textures = 0;
++
++   BITSET_ZERO(info->textures_used);
++   BITSET_ZERO(info->textures_used_by_txf);
++   BITSET_ZERO(info->texture_buffers);
++   BITSET_ZERO(info->samplers_used);
++   BITSET_ZERO(info->images_used);
++   BITSET_ZERO(info->image_buffers);
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_tex) {
++               const nir_tex_instr *tex = nir_instr_as_tex(instr);
++               BITSET_SET(info->textures_used, tex->texture_index);
++               BITSET_SET(info->samplers_used, tex->sampler_index);
++               if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
++                  BITSET_SET(info->textures_used_by_txf, tex->texture_index);
++               if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
++                  BITSET_SET(info->texture_buffers, tex->texture_index);
++               textures = MAX2(textures, tex->texture_index + 1);
++            } else if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_image_load:
++               case nir_intrinsic_image_store:
++               case nir_intrinsic_image_atomic:
++               case nir_intrinsic_image_atomic_swap:
++               case nir_intrinsic_image_size:
++                  if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
++                     BITSET_SET(info->image_buffers, nir_src_as_uint(intr->src[0]));
++                  break;
++               default:
++                  break;
++               }
++            }
++         }
++      }
++   }
++   /* Every one the resources name, as the frontend binds them. */
++   for (unsigned u = 0; u < 32; u++) {
++      if (r->images & (1u << u))
++         BITSET_SET(info->images_used, u);
++   }
++   info->num_textures = uint8_t(textures);
++   info->num_images = uint8_t(util_last_bit(r->images));
++   info->num_ssbos = uint8_t(r->num_buffers);
++   info->num_ubos = uint8_t(MAX2(info->num_ubos, num_ubos));
++   /* cb0 is UBO 0: nir_lower_uniforms_to_ubo has no other to make room for. */
++   info->first_ubo_is_default_ubo = true;
++}
++
++bool
++finish(nir_shader *nir, struct pipe_screen *screen, const struct dxbc_nir_options *options,
++       struct dxbc_nir_resources *r, Failure &fail)
++{
++   const struct pipe_shader_caps *caps = &screen->shader_caps[MESA_SHADER_COMPUTE];
++   unsigned num_ubos = 0;
++
++   /* As vk_spirv_to_nir() (src/vulkan/runtime/vk_nir.c). */
++   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
++   NIR_PASS(_, nir, nir_lower_returns);
++   NIR_PASS(_, nir, nir_inline_functions);
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_constant_folding);
++   NIR_PASS(_, nir, nir_opt_deref);
++   nir_remove_non_entrypoints(nir);
++   NIR_PASS(_, nir, nir_lower_variable_initializers,
++            nir_variable_mode(~unsigned(nir_var_mem_shared)));
++   NIR_PASS(_, nir, nir_split_var_copies);
++   NIR_PASS(_, nir, nir_split_per_member_structs);
++
++   if (nir->info.workgroup_size_variable || !nir->info.workgroup_size[0] ||
++       !nir->info.workgroup_size[1] || !nir->info.workgroup_size[2])
++      return fail.set("no thread group");
++   if (uses_64bit_float(nir))
++      return fail.set("doubles");
++
++   if (options->pair_units && !plan_units(nir, r, fail))
++      return false;
++   if (!lower_descriptors(nir, caps, options->pair_units, r, &num_ubos, fail))
++      return false;
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_variable_mode(nir_var_mem_ubo | nir_var_mem_ssbo),
++            nir_address_format_32bit_index_offset);
++
++   /* Direct3D 11 promises nothing about what groupshared memory holds at the
++    * start; dxbc-spirv asks for zeros, which would cost every group a loop. */
++   nir->info.zero_initialize_shared_memory = false;
++   nir->info.shared_size = 0;
++   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, NULL);
++   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_type_info);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
++   nir->info.shared_size = ALIGN_POT(nir->info.shared_size, 4);
++   if (nir->info.shared_size > screen->compute_caps.max_local_size)
++      return fail.set("%u bytes of groupshared memory", nir->info.shared_size);
++
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_remove_dead_variables,
++            nir_variable_mode(nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo |
++                              nir_var_mem_shared), NULL);
++   nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo |
++                                   nir_var_mem_push_const)
++      return fail.set("a resource in descriptor set %u was not lowered", var->data.descriptor_set);
++
++   /* As ttn_finalize_nir(). */
++   NIR_PASS(_, nir, nir_lower_continue_constructs);
++   NIR_PASS(_, nir, nir_lower_returns);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   NIR_PASS(_, nir, nir_split_var_copies);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++   NIR_PASS(_, nir, nir_lower_system_values);
++   /* No base group and no base thread: the options say so by being zero. */
++   nir_lower_compute_system_values_options sysvals = {};
++   NIR_PASS(_, nir, nir_lower_compute_system_values, &sysvals);
++
++   const unsigned threads = unsigned(nir->info.workgroup_size[0]) * nir->info.workgroup_size[1] *
++                            nir->info.workgroup_size[2];
++   if (options->max_threads && threads > options->max_threads) {
++      /* Written for subgroups, but it only counts them: the thread's number
++       * in the large group is the pass times the small group plus its number
++       * in the small one. The subgroup numbers it also makes have no user in
++       * a Direct3D 11 shader and go with the dead code. */
++      optimize(nir);
++      r->cut = true;
++      /* It makes the thread's number out of the id. A driver that wants the
++       * id made out of the number (lower_cs_local_index_to_id, both of ours)
++       * would have the two follow each other without end. */
++      const nir_shader_compiler_options *driver = nir->options;
++      nir_shader_compiler_options plain = *driver;
++      plain.lower_cs_local_index_to_id = false;
++      /* Nor does it know the global id, a register on Bifrost and Valhall. */
++      plain.has_cs_global_id = false;
++      nir->options = &plain;
++      NIR_PASS(_, nir, nir_lower_workgroup_size, options->max_threads);
++      nir->options = driver;
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++   sysvals.lower_local_invocation_index = true;
++   NIR_PASS(_, nir, nir_lower_compute_system_values, &sysvals);
++   if (nir->options->lower_int64_options)
++      NIR_PASS(_, nir, nir_lower_int64);
++
++   bound_accesses(nir);
++   optimize(nir);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++   set_resource_info(nir, r, num_ubos);
++   nir_validate_shader(nir, "dxbc_to_nir_compute");
++
++   for (unsigned i = 0; i < 3; i++)
++      r->block[i] = nir->info.workgroup_size[i];
++   r->shared_size = nir->info.shared_size;
++   return true;
++}
++
++} /* namespace */
++
++extern "C" struct nir_shader *
++dxbc_to_nir_compute(const uint32_t *code, struct pipe_screen *screen,
++                    const struct dxbc_nir_options *options,
++                    struct dxbc_nir_resources *resources, char *why, size_t why_size)
++{
++   Failure fail = {why, why_size};
++   std::vector<uint32_t> words;
++
++   memset(resources, 0, sizeof *resources);
++   if (why && why_size)
++      why[0] = 0;
++   if (!check_tokens(code, fail) || !dxbc_to_spirv(code, words, fail))
++      return NULL;
++
++   /* The types SPIR-V makes live as long as someone holds this. */
++   static const bool types = (glsl_type_singleton_init_or_ref(), true);
++   (void)types;
++
++   std::string error;
++   struct spirv_to_nir_options spirv = {};
++   spirv.environment = NIR_SPIRV_VULKAN;
++   spirv.ubo_addr_format = nir_address_format_32bit_index_offset;
++   spirv.ssbo_addr_format = nir_address_format_32bit_index_offset;
++   spirv.phys_ssbo_addr_format = nir_address_format_64bit_global;
++   spirv.push_const_addr_format = nir_address_format_32bit_offset;
++   spirv.shared_addr_format = nir_address_format_32bit_offset;
++   spirv.global_addr_format = nir_address_format_64bit_global;
++   spirv.temp_addr_format = nir_address_format_32bit_offset;
++   spirv.constant_addr_format = nir_address_format_32bit_offset;
++   spirv.min_ubo_alignment = 16;
++   /* A structured view starts at any element. */
++   spirv.min_ssbo_alignment = 4;
++   spirv.skip_os_break_in_debug_build = true;
++   spirv.ignore_replacement = true;
++   spirv.debug.func = [](void *data, enum nir_spirv_debug_level level, size_t, const char *msg) {
++      std::string *first = static_cast<std::string *>(data);
++      if (level >= NIR_SPIRV_DEBUG_LEVEL_ERROR && first->empty() && msg)
++         *first = msg;
++   };
++   spirv.debug.private_data = &error;
++
++   nir_shader *nir = spirv_to_nir(words.data(), words.size(), NULL, MESA_SHADER_COMPUTE, "main",
++                                  &spirv, screen->nir_options[MESA_SHADER_COMPUTE]);
++   if (!nir) {
++      fail.set("spirv_to_nir: %s", error.c_str());
++      return NULL;
++   }
++   if (!finish(nir, screen, options, resources, fail)) {
++      ralloc_free(nir);
++      return NULL;
++   }
++   return nir;
++}
+diff --git a/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.h b/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.h
+new file mode 100644
+index 0000000..34ad95f
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * DxbcNir.h --
++ *    The second way from a Direct3D 11 compute shader to the driver:
++ *    DXBC -> dxbc-spirv -> SPIR-V -> spirv_to_nir -> NIR, in place of
++ *    ShaderTGSI.c and tgsi_to_nir. See DxbcNir.cpp.
++ *
++ *    No Windows types: tests/sm5-host of wddm-mali builds it on Linux.
++ */
++
++#ifndef DXBC_NIR_H
++#define DXBC_NIR_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct nir_shader;
++struct pipe_screen;
++
++#define DXBC_NIR_MAX_BUFFERS 32
++#define DXBC_NIR_MAX_UNITS   32
++
++enum dxbc_nir_buffer_kind {
++   DXBC_NIR_BUFFER_UAV,          /* a raw or structured u# */
++   DXBC_NIR_BUFFER_SRV,          /* a raw or structured t# */
++   DXBC_NIR_BUFFER_COUNTER,      /* the hidden counter of a u# */
++};
++
++struct dxbc_nir_options {
++   /* A thread group larger than this is cut into passes the driver runs one
++    * after another in one group of this size. 0: the driver's own limit. */
++   unsigned max_threads;
++   /* Number each (t#, s#) pair as one texture unit (units below), for a
++    * driver that makes TGSI of the NIR, where the two are one register.
++    * Otherwise texture_index is t# and sampler_index is s#. */
++   bool pair_units;
++};
++
++/* What the frontend binds for the shader. cb# n is constant buffer n. */
++struct dxbc_nir_resources {
++   unsigned block[3];            /* the thread group the driver is given */
++   bool cut;                     /* smaller than the shader's own (max_threads) */
++   unsigned shared_size;         /* bytes of groupshared memory */
++   uint32_t images;              /* mask of the typed u#: shader image n is u# n */
++   unsigned num_buffers;         /* shader buffer k is buffers[k] */
++   struct {
++      unsigned char kind;        /* dxbc_nir_buffer_kind */
++      unsigned char index;       /* the u# or t# */
++   } buffers[DXBC_NIR_MAX_BUFFERS];
++   unsigned num_units;           /* 0 without pair_units */
++   struct {
++      unsigned char view;        /* the t# */
++      signed char sampler;       /* the s#, -1: the unit only loads */
++   } units[DXBC_NIR_MAX_UNITS];
++};
++
++/*
++ * code: a cs_5_0 program as the DDI gives it, code[0] the version token and
++ * code[1] the length in dwords. Returns NULL, and one line of why, for a
++ * shader this path does not take; the caller then tries the TGSI path.
++ */
++struct nir_shader *
++dxbc_to_nir_compute(const uint32_t *code, struct pipe_screen *screen,
++                    const struct dxbc_nir_options *options,
++                    struct dxbc_nir_resources *resources, char *why, size_t why_size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXBC_NIR_H */
+diff --git a/src/gallium/frontends/d3d10umd/dxbc_nir/meson.build b/src/gallium/frontends/d3d10umd/dxbc_nir/meson.build
+new file mode 100644
+index 0000000..d021706
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/dxbc_nir/meson.build
+@@ -0,0 +1,72 @@
++# dxbc-spirv (MIT, https://github.com/doitsujin/dxbc-spirv), if it is here:
++# ci/dxbc-spirv.py of wddm-mali puts it here. Its shader model 5 front end, its
++# IR and its SPIR-V back end, for DxbcNir.cpp. Without it UmdD3D11Fixes 32
++# has nothing to use and the shaders are TGSI.
++dxbc_nir_libs = []
++dxbc_nir_args = []
++if fs.is_file('dxbc-spirv/dxbc/dxbc_converter.cpp')
++  libdxbc_spv = static_library(
++    'dxbc_spv',
++    files(
++      'dxbc-spirv/dxbc/dxbc_container.cpp',
++      'dxbc-spirv/dxbc/dxbc_converter.cpp',
++      'dxbc-spirv/dxbc/dxbc_disasm.cpp',
++      'dxbc-spirv/dxbc/dxbc_interface.cpp',
++      'dxbc-spirv/dxbc/dxbc_io_map.cpp',
++      'dxbc-spirv/dxbc/dxbc_parser.cpp',
++      'dxbc-spirv/dxbc/dxbc_registers.cpp',
++      'dxbc-spirv/dxbc/dxbc_resources.cpp',
++      'dxbc-spirv/dxbc/dxbc_signature.cpp',
++      'dxbc-spirv/dxbc/dxbc_types.cpp',
++      'dxbc-spirv/ir/ir.cpp',
++      'dxbc-spirv/ir/ir_builder.cpp',
++      'dxbc-spirv/ir/ir_divergence.cpp',
++      'dxbc-spirv/ir/ir_dominance.cpp',
++      'dxbc-spirv/ir/ir_legalize.cpp',
++      'dxbc-spirv/ir/ir_utils.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_buffer_indexing.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_buffer_kind.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_cfg_cleanup.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_cfg_convert.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_conditions.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_cse.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_derivative.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_descriptor_indexing.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_eval.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_function.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_lower_consume.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_lower_io.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_lower_min16.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_propagate_resource_types.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_propagate_types.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_remove_unused.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_scalarize.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_scratch.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_ssa.cpp',
++      'dxbc-spirv/ir/passes/ir_pass_sync.cpp',
++      'dxbc-spirv/spirv/spirv_builder.cpp',
++      'dxbc-spirv/spirv/spirv_mapping.cpp',
++      'dxbc-spirv/util/util_float16.cpp',
++      'dxbc-spirv/util/util_log.cpp',
++      'dxbc-spirv/util/util_md5.cpp',
++      'dxbc-spirv/util/util_swizzle.cpp',
++    ),
++    override_options : ['cpp_std=c++17', 'warning_level=0'],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  libd3d10umd_dxbc_nir = static_library(
++    'd3d10umd_dxbc_nir',
++    files('DxbcNir.cpp'),
++    override_options : ['cpp_std=c++17'],
++    include_directories : [
++      inc_include, inc_src, inc_gallium, inc_gallium_aux, include_directories('dxbc-spirv'),
++    ],
++    gnu_symbol_visibility : 'hidden',
++    dependencies : [idep_nir, idep_vtn],
++    build_by_default : false,
++  )
++  dxbc_nir_libs = [libd3d10umd_dxbc_nir, libdxbc_spv]
++  dxbc_nir_args = ['-DHAVE_DXBC_SPIRV']
++endif
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index 1f98492..3245014 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -5,6 +5,9 @@ if cc.get_argument_syntax() == 'gcc'
+   _c_args_d3d10umd += '-Wno-unknown-pragmas'
+ endif
+ 
++# Compute shaders by way of SPIR-V, if dxbc-spirv is there (dxbc_nir_libs).
++subdir('dxbc_nir')
++
+ libd3d10umd = static_library(
+   'd3d10umd',
+   files(
+@@ -47,9 +50,10 @@ libd3d10umd = static_library(
+     'video/vdpu383/lib/vpu981_av1_cdf.c',
+   ),
+   c_args : _c_args_d3d10umd,
+-  cpp_args : _c_args_d3d10umd,
++  cpp_args : _c_args_d3d10umd + dxbc_nir_args,
+   include_directories : [
+     inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
+   ],
++  link_with : dxbc_nir_libs,
+   dependencies: idep_mesautilformat,
+ )
