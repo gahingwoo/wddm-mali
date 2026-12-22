@@ -1,0 +1,1151 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * umd-lost-host: the whole of win32-compat/malikm_drm.c, the kernel side of
+ * the Direct3D, OpenGL and Vulkan drivers on maliwddm, against a kernel that
+ * goes away. The Win32 API, the runtime's callbacks and D3DKMT are below.
+ *
+ * Each scenario runs once to count its kernel calls, and then once for each
+ * of them, in a process of its own (the shim's state is static), with
+ *
+ *   LOST      that call and all later ones failing: the adapter was disabled,
+ *             restarted or updated (dwm.exe's crash at every one of those);
+ *   GENERIC   the same with a status that does not say so;
+ *   SILENT    the render that lost the device answering S_OK, as the runtime
+ *             does, with no new buffers;
+ *   ONE       that call alone failing: out of memory.
+ *
+ * Whatever fails: no access to memory that is gone, no call to an address of
+ * 0 (ASan and the exit code see to those), the lock is never taken twice and
+ * is free afterwards, nothing waits for long, and the caller is told.
+ */
+#define mmap shim_mmap
+#define munmap shim_munmap
+#include "../../win32-compat/malikm_drm.c"
+#undef mmap
+#undef munmap
+#include <signal.h>
+#include <sys/wait.h>
+
+uint32_t mock_count_flags = 0xFFFFFFFFu;
+static int failures, verbose;
+
+#define CHECK(c) do { if (!(c)) { failures++; \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+void
+DebugPrintf(const char *fmt, ...)
+{
+   va_list ap;
+   if (!verbose)
+      return;
+   va_start(ap, fmt);
+   vfprintf(stderr, fmt, ap);
+   va_end(ap);
+}
+
+/* ---- Win32 ---- */
+
+static ULONGLONG now_ms = 1000;
+static ULONGLONG k_up_at, k_there_at;   /* when the adapter answers, when it is listed */
+
+ULONGLONG GetTickCount64(void) { return now_ms; }
+void Sleep(DWORD ms) { now_ms += ms; }
+
+void
+mock_lock(SRWLOCK *l, const char *name)
+{
+   if (l->held) {
+      fprintf(stderr, "FAIL: %s taken twice on one thread: this never returns\n", name);
+      _exit(3);
+   }
+   l->held = 1;
+}
+
+void
+mock_unlock(SRWLOCK *l)
+{
+   CHECK(l->held);
+   l->held = 0;
+}
+
+void *mock_valloc(size_t n) { return calloc(1, n ? n : 1); }
+int mock_vfree(void *p) { free(p); return 1; }
+
+struct event { int refs, set; };
+
+HANDLE
+CreateEventW(void *sa, BOOL manual, BOOL initial, const void *name)
+{
+   struct event *e = calloc(1, sizeof(*e));
+   (void)sa; (void)manual; (void)name;
+   e->refs = 1;
+   e->set = initial;
+   return e;
+}
+
+BOOL
+CloseHandle(HANDLE h)
+{
+   struct event *e = h;
+   if (--e->refs == 0)
+      free(e);
+   return TRUE;
+}
+
+BOOL
+DuplicateHandle(HANDLE sp, HANDLE h, HANDLE dp, HANDLE *out, DWORD a, BOOL i, DWORD o)
+{
+   (void)sp; (void)dp; (void)a; (void)i; (void)o;
+   ((struct event *)h)->refs++;
+   *out = h;
+   return TRUE;
+}
+
+static void k_run(void);
+
+DWORD
+WaitForSingleObject(HANDLE h, DWORD ms)
+{
+   struct event *e = h;
+   if (ms)
+      k_run();
+   if (e->set)
+      return WAIT_OBJECT_0;
+   now_ms += ms;
+   return WAIT_TIMEOUT;
+}
+
+/* ---- the kernel ---- */
+
+enum { NONE, LOST, GENERIC, SILENT, ONE };
+static const char *const mode_name[] = {"none", "lost", "generic", "silent", "one"};
+
+#define KALLOCS 4096
+#define KQUEUE 256
+static struct {
+   int g610, wddm2;
+   int mode;
+   unsigned n, fail_at;                 /* calls so far; the one that fails */
+   int hit;                             /* it was made */
+   int dead;
+   unsigned adapters, ours;             /* listed; which of them is ours */
+   struct { void *cpu; size_t size; uint64_t va; int used; } a[KALLOCS];
+   uint64_t va;
+   void *cmd[3];                        /* the DMA buffer and lists handed out last */
+   struct event *q[KQUEUE];
+   unsigned nq;
+   uint64_t fence, renders;
+   UINT64 paging;
+   uint32_t heaps;
+} k;
+
+/* What the run without a failure made, for the ones with. */
+#define KCALLS 4096
+static struct calls { unsigned n; uint8_t render[KCALLS]; } made;
+
+/* 0, or the status this call fails with. Closing never fails for want of
+ * memory. */
+static int32_t
+k_call(const char *name, int close)
+{
+   k.n++;
+   if (k.n < KCALLS)
+      made.render[k.n] = !strcmp(name, "Render");
+   if (verbose)
+      fprintf(stderr, "kernel %u: %s\n", k.n, name);
+   if (k.mode != NONE && k.n == k.fail_at) {
+      k.hit = 1;
+      if (k.mode == ONE)
+         return close ? 0 : (int32_t)0xC0000017;        /* STATUS_NO_MEMORY */
+      k.dead = 1;
+      if (k.mode == SILENT && !strcmp(name, "Render"))
+         return 1;
+   }
+   if (!k.dead)
+      return 0;
+   return k.mode == GENERIC ? (int32_t)0xC0000001 : (int32_t)0x88760870;
+}
+
+/* What was submitted runs, unless the adapter is gone. */
+static void
+k_run(void)
+{
+   for (unsigned i = 0; i < k.nq; i++) {
+      if (!k.dead)
+         k.q[i]->set = 1;
+      CloseHandle(k.q[i]);
+   }
+   k.nq = 0;
+}
+
+static void
+k_signal(HANDLE ev)
+{
+   if (k.nq == KQUEUE)
+      k_run();
+   ((struct event *)ev)->refs++;
+   k.q[k.nq++] = ev;
+}
+
+/* New buffers; the ones handed out before are the kernel's again. */
+static void
+k_buffers(void **cmd, UINT *cs, D3DDDI_ALLOCATIONLIST **al, UINT *as, D3DDDI_PATCHLOCATIONLIST **pl, UINT *ps)
+{
+   for (int i = 0; i < 3; i++)
+      free(k.cmd[i]);
+   *cs = 32 * sizeof(MW_COMMAND);
+   *as = 512;
+   *ps = 1;
+   *cmd = k.cmd[0] = malloc(*cs);
+   *al = k.cmd[1] = malloc(*as * sizeof(**al));
+   *pl = k.cmd[2] = malloc(sizeof(**pl));
+}
+
+static int32_t
+k_render(const UINT len, UINT nalloc)
+{
+   int32_t st = k_call("Render", 0);
+
+   if (st < 0)
+      return st;
+   if (st > 0)
+      return st;
+   CHECK(len && k.cmd[0] && nalloc <= 512);
+   if (*(uint32_t *)k.cmd[0] != (uint32_t)(k.g610 ? MW_CMD_CSF : MW_CMD_JOB))
+      return (int32_t)0xC000000D;       /* MwRender refuses it (render_probe) */
+   for (UINT i = 0; i < nalloc; i++) {
+      uint32_t h = ((D3DDDI_ALLOCATIONLIST *)k.cmd[1])[i].hAllocation;
+      CHECK(h && h < KALLOCS && k.a[h].used);
+   }
+   k.renders++;
+   k.fence++;
+   return 0;
+}
+
+static int32_t
+k_alloc(D3DDDI_ALLOCATIONINFO *ai, UINT n)
+{
+   int32_t st = k_call("Allocate", 0);
+   const MW_ALLOCATION_INFO *pi = ai->pPrivateDriverData;
+
+   CHECK(n == 1);
+   if (st < 0)
+      return st;
+   for (uint32_t h = 1; h < KALLOCS; h++) {
+      if (k.a[h].used)
+         continue;
+      k.a[h].used = 1;
+      k.a[h].size = (pi->Size + 4095) & ~4095ull;
+      k.a[h].cpu = calloc(1, k.a[h].size);
+      k.a[h].va = 0x2000000 + k.va;
+      k.va += (k.a[h].size + 0xffff) & ~0xffffull;
+      ai->hAllocation = h;
+      return 0;
+   }
+   return (int32_t)0xC0000017;
+}
+
+static int32_t
+k_free(const D3DKMT_HANDLE *h, UINT n)
+{
+   int32_t st = k_call("Destroy", 1);
+   if (st < 0)
+      return st;
+   for (UINT i = 0; i < n; i++) {
+      CHECK(h[i] && h[i] < KALLOCS && k.a[h[i]].used);
+      free(k.a[h[i]].cpu);
+      memset(&k.a[h[i]], 0, sizeof(k.a[0]));
+   }
+   return 0;
+}
+
+static int32_t
+k_lock(uint32_t h, void **p)
+{
+   int32_t st = k_call("Lock", 0);
+   if (st < 0)
+      return st;
+   CHECK(h && h < KALLOCS && k.a[h].used);
+   *p = k.a[h].cpu;
+   return 0;
+}
+
+static int32_t
+k_escape(void *data, UINT size)
+{
+   static const uint32_t g610[4] = {0xa867, 0, 0x50005, 0}, g52[2] = {0x7402, 0};
+   int32_t st = k_call("Escape", 0);
+
+   if (st < 0)
+      return st;
+   switch (*(uint32_t *)data) {
+   case MW_ESCAPE_GPU_INFO: {
+      MW_ESCAPE_GPU_INFO_DATA *g = data;
+      g->Count = MW_GPU_PARAMS;
+      g->Valid = 0;
+      if (now_ms < k_up_at)
+         return 0;                      /* the driver is there, the GPU not yet */
+      if (k.g610) {
+         memcpy(g->Value, (uint64_t[]){g610[0], g610[1], g610[2]}, 24);
+         g->Valid = 7;
+      } else {
+         for (int i = 0; i < MW_GPU_PARAMS; i++)
+            g->Value[i] = 1;
+         g->Value[0] = g52[0];
+         g->Valid = (1ull << MW_GPU_PARAMS) - 1;
+      }
+      return 0;
+   }
+   case MW_ESCAPE_ALLOC_INFO: {
+      MW_ESCAPE_ALLOC_INFO_DATA *a = data;
+      CHECK(a->hAllocation && a->hAllocation < KALLOCS && k.a[a->hAllocation].used);
+      a->GpuVa = k.a[a->hAllocation].va;
+      a->Size = k.a[a->hAllocation].size;
+      return 0;
+   }
+   case MW_ESCAPE_WDDM:
+      ((MW_ESCAPE_WDDM_DATA *)data)->WddmVersion = k.wddm2 ? 0x2000 : 0x1300;
+      ((MW_ESCAPE_WDDM_DATA *)data)->Needs = k.wddm2 ? MW_WDDM_NEEDS_RESIDENCY : 0;
+      return 0;
+   case MW_ESCAPE_UMD:
+      ((MW_ESCAPE_UMD_DATA *)data)->Flags = MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT;
+      return 0;
+   case MW_ESCAPE_STATS:
+      k_run();
+      memset((char *)data + 4, 0, size - 4);
+      ((MW_ESCAPE_STATS_DATA *)data)->LastCompletedFence = k.fence;
+      ((MW_ESCAPE_STATS_DATA *)data)->LastSubmittedFence = k.fence;
+      return 0;
+   case MW_ESCAPE_CSF: {
+      MW_ESCAPE_CSF_DATA *d = data;
+      d->ResetGen = 0;
+      d->State = MW_CSF_STATE_UP | MW_CSF_STATE_GROUPS;
+      d->Result = 0;
+      if (d->Op == MW_CSF_OP_DRM && d->Nr == MALIKM_NR_PANTHOR_TILER_HEAP_CREATE) {
+         struct drm_panthor_tiler_heap_create *t = (void *)(d + 1);
+         t->handle = ++k.heaps;
+         t->tiler_heap_ctx_gpu_va = 0xe0000000;
+         t->first_heap_chunk_gpu_va = 0xe1000000;
+      } else if (d->Op == MW_CSF_OP_DRM && d->Nr == MALIKM_NR_PANTHOR_GROUP_CREATE) {
+         ((struct drm_panthor_group_create *)(d + 1))->group_handle = 1;
+      }
+      return 0;
+   }
+   default:
+      return (int32_t)0xC00000BB;
+   }
+}
+
+/* The runtime's callbacks. A runtime turns the kernel's status into an
+ * HRESULT; these pass on the two kinds that matter. */
+#define RT_DEVICE(i) ((HANDLE)(uintptr_t)(0xD0000 + (i)))
+#define RT_ADAPTER ((HANDLE)(uintptr_t)0xA0000)
+#define RT_RESOURCE ((HANDLE)(uintptr_t)0xE0000)
+static int note_removed_in_render;
+static struct { uint32_t h; HANDLE res; } k_res[8];
+
+static HRESULT
+cb_hr(int32_t st)
+{
+   return st >= 0 ? S_OK : st == (int32_t)0x88760870 ? st : st == (int32_t)0xC0000017 ? E_OUTOFMEMORY : E_FAIL;
+}
+
+static HRESULT
+cb_allocate(HANDLE d, D3DDDICB_ALLOCATE *a)
+{
+   HRESULT hr = cb_hr(k_alloc(a->pAllocationInfo, a->NumAllocations));
+   (void)d;
+   for (int i = 0; hr >= 0 && a->hResource && i < 8; i++) {
+      if (!k_res[i].h) {
+         k_res[i].h = a->pAllocationInfo->hAllocation;
+         k_res[i].res = a->hResource;
+         break;
+      }
+   }
+   return hr;
+}
+
+static HRESULT
+cb_deallocate(HANDLE d, const D3DDDICB_DEALLOCATE *a)
+{
+   (void)d;
+   if (!a->hResource)
+      return cb_hr(k_free(a->HandleList, a->NumAllocations));
+   for (int i = 0; i < 8; i++) {
+      if (k_res[i].res == a->hResource) {
+         HRESULT hr = cb_hr(k_free(&k_res[i].h, 1));
+         memset(&k_res[i], 0, sizeof(k_res[i]));
+         return hr;
+      }
+   }
+   return cb_hr(k_call("Destroy", 1));
+}
+
+static HRESULT cb_lock(HANDLE d, D3DDDICB_LOCK *l) { (void)d; return cb_hr(k_lock(l->hAllocation, &l->pData)); }
+static HRESULT cb_unlock(HANDLE d, const D3DDDICB_UNLOCK *u) { (void)d; (void)u; return cb_hr(k_call("Unlock", 1)); }
+static HRESULT cb_escape(HANDLE a, const D3DDDICB_ESCAPE *e)
+{
+   CHECK(a == RT_ADAPTER);
+   return cb_hr(k_escape(e->pPrivateDriverData, e->PrivateDriverDataSize));
+}
+
+static HRESULT
+cb_render(HANDLE d, D3DDDICB_RENDER *r)
+{
+   int32_t st = k_render(r->CommandLength, r->NumAllocations);
+   /* The runtime moves the function table from inside the callback that
+    * lost the device. */
+   if (st && note_removed_in_render) {
+      note_removed_in_render = 0;
+      malikm_note_removed(d);
+   }
+   if (st < 0)
+      return cb_hr(st);
+   if (st == 0)
+      k_buffers(&r->pNewCommandBuffer, &r->NewCommandBufferSize, &r->pNewAllocationList,
+                &r->NewAllocationListSize, &r->pNewPatchLocationList, &r->NewPatchLocationListSize);
+   return S_OK;
+}
+
+static HRESULT
+cb_context(HANDLE d, D3DDDICB_CREATECONTEXT *c)
+{
+   int32_t st = k_call("CreateContext", 0);
+   (void)d;
+   if (st < 0)
+      return cb_hr(st);
+   c->hContext = (HANDLE)(uintptr_t)0xC0000;
+   k_buffers(&c->pCommandBuffer, &c->CommandBufferSize, &c->pAllocationList, &c->AllocationListSize,
+             &c->pPatchLocationList, &c->PatchLocationListSize);
+   return S_OK;
+}
+
+static HRESULT
+cb_signal(HANDLE d, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *s)
+{
+   int32_t st = k_call("Signal", 0);
+   (void)d;
+   if (st >= 0)
+      k_signal(s->CpuEventHandle);
+   return cb_hr(st);
+}
+
+static HRESULT cb_mode(HANDLE d, D3DDDICB_SETDISPLAYMODE *m) { (void)d; (void)m; return cb_hr(k_call("SetDisplayMode", 0)); }
+static HRESULT cb_present(HANDLE d, DXGIDDICB_PRESENT *p) { (void)d; CHECK(p->hSrcAllocation); return cb_hr(k_call("Present", 0)); }
+
+static HRESULT
+cb_paging(HANDLE d, D3DDDICB_CREATEPAGINGQUEUE *q)
+{
+   int32_t st = k_call("CreatePagingQueue", 0);
+   (void)d;
+   q->hPagingQueue = 1;
+   q->FenceValueCPUVirtualAddress = &k.paging;
+   return cb_hr(st);
+}
+
+static HRESULT
+cb_resident(HANDLE d, D3DDDI_MAKERESIDENT *m)
+{
+   int32_t st = k_call("MakeResident", 0);
+   (void)d;
+   if (st >= 0)
+      m->PagingFenceValue = ++k.paging;
+   return cb_hr(st);
+}
+
+static const D3DDDI_DEVICECALLBACKS callbacks = {
+   cb_allocate, cb_deallocate, cb_lock, cb_unlock, cb_render, cb_escape, cb_context, cb_signal, cb_mode,
+   cb_paging, cb_resident,
+};
+static const DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {cb_present};
+
+/* D3DKMT, by name. */
+static int kmt_missing;                 /* no such calls in win32u.dll */
+
+static NTSTATUS
+kmt_enum(void *p)
+{
+   D3DKMT_ENUMADAPTERS2 *e = p;
+   int32_t st = k_call("EnumAdapters2", 0);
+   unsigned n = now_ms < k_there_at ? k.adapters - 1 : k.adapters;
+
+   if (st < 0)
+      return st;
+   if (e->NumAdapters < n)
+      return (NTSTATUS)0xC0000023;      /* STATUS_BUFFER_TOO_SMALL */
+   for (unsigned i = 0, j = 0; j < n; i++) {
+      if (i == k.ours && n != k.adapters)
+         continue;
+      e->pAdapters[j++].hAdapter = 0x40000 + i;
+   }
+   e->NumAdapters = n;
+   return 0;
+}
+
+static NTSTATUS
+kmt_escape_(void *p)
+{
+   D3DKMT_ESCAPE *e = p;
+   if (e->hAdapter != 0x40000 + k.ours)
+      return (NTSTATUS)0xC00000BB;      /* not ours: refused, not counted */
+   return k_escape(e->pPrivateDriverData, e->PrivateDriverDataSize);
+}
+
+static unsigned kmt_closed, kmt_devices;
+static NTSTATUS kmt_close(void *p) { (void)p; kmt_closed++; return 0; }
+static NTSTATUS kmt_device(void *p) { int32_t st = k_call("CreateDevice", 0); if (st >= 0) { kmt_devices++; ((D3DKMT_CREATEDEVICE *)p)->hDevice = 0x50000; } return st; }
+static NTSTATUS kmt_undevice(void *p) { (void)p; kmt_devices--; return k_call("DestroyDevice", 1); }
+static NTSTATUS
+kmt_context(void *p)
+{
+   D3DKMT_CREATECONTEXT *c = p;
+   int32_t st = k_call("CreateContext", 0);
+   if (st < 0)
+      return st;
+   c->hContext = 0x60000;
+   k_buffers(&c->pCommandBuffer, &c->CommandBufferSize, &c->pAllocationList, &c->AllocationListSize,
+             &c->pPatchLocationList, &c->PatchLocationListSize);
+   return 0;
+}
+static NTSTATUS kmt_alloc(void *p) { D3DKMT_CREATEALLOCATION *a = p; return k_alloc(a->pAllocationInfo, a->NumAllocations); }
+static NTSTATUS kmt_unalloc(void *p) { D3DKMT_DESTROYALLOCATION *a = p; return k_free(a->phAllocationList, a->AllocationCount); }
+static NTSTATUS kmt_lock(void *p) { D3DKMT_LOCK *l = p; return k_lock(l->hAllocation, &l->pData); }
+static NTSTATUS kmt_unlock(void *p) { (void)p; return k_call("Unlock", 1); }
+static NTSTATUS
+kmt_render(void *p)
+{
+   D3DKMT_RENDER *r = p;
+   int32_t st = k_render(r->CommandLength, r->AllocationCount);
+   if (st == 0)
+      k_buffers(&r->pNewCommandBuffer, &r->NewCommandBufferSize, &r->pNewAllocationList,
+                &r->NewAllocationListSize, &r->pNewPatchLocationList, &r->NewPatchLocationListSize);
+   return st;
+}
+static NTSTATUS kmt_idle(void *p) { int32_t st = k_call("WaitForIdle", 0); (void)p; k_run(); return st; }
+static NTSTATUS
+kmt_signal(void *p)
+{
+   int32_t st = k_call("Signal", 0);
+   if (st >= 0)
+      k_signal(((D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 *)p)->CpuEventHandle);
+   return st;
+}
+static NTSTATUS
+kmt_paging(void *p)
+{
+   D3DKMT_CREATEPAGINGQUEUE *q = p;
+   q->hPagingQueue = 1;
+   q->FenceValueCPUVirtualAddress = &k.paging;
+   return k_call("CreatePagingQueue", 0);
+}
+static NTSTATUS
+kmt_resident(void *p)
+{
+   int32_t st = k_call("MakeResident", 0);
+   if (st >= 0)
+      ((D3DDDI_MAKERESIDENT *)p)->PagingFenceValue = ++k.paging;
+   return st;
+}
+
+HMODULE LoadLibraryA(const char *name) { return (HMODULE)(uintptr_t)(name[0] == 'w' ? 1 : 2); }
+
+FARPROC
+GetProcAddress(HMODULE m, const char *name)
+{
+   static const struct { const char *name; NTSTATUS (*f)(void *); } t[] = {
+      {"EnumAdapters2", kmt_enum}, {"Escape", kmt_escape_}, {"CloseAdapter", kmt_close},
+      {"CreateDevice", kmt_device}, {"DestroyDevice", kmt_undevice}, {"CreateContext", kmt_context},
+      {"CreateAllocation", kmt_alloc}, {"DestroyAllocation", kmt_unalloc}, {"Lock", kmt_lock},
+      {"Unlock", kmt_unlock}, {"Render", kmt_render}, {"WaitForIdle", kmt_idle},
+      {"SignalSynchronizationObject2", kmt_signal}, {"CreatePagingQueue", kmt_paging},
+      {"MakeResident", kmt_resident},
+   };
+   if (m != (HMODULE)1 || strncmp(name, "NtGdiDdDDI", 10) || kmt_missing)
+      return NULL;
+   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+      if (!strcmp(name + 10, t[i].name))
+         return (FARPROC)t[i].f;
+   return NULL;
+}
+
+/* ---- what Mesa does with it ---- */
+
+#define BOS 68
+struct buf { uint32_t h; uint64_t va; uint32_t *cpu; size_t size; };
+struct dev {
+   int fd, i;
+   uint32_t sync, group, heap, vm;
+   struct buf b[BOS];
+};
+
+static int is_lost(void) { return wactive->lost; }
+
+/* 0, or errno. */
+static int
+io(struct dev *d, unsigned long req, void *arg)
+{
+   int r = drmIoctl(d->fd, req, arg) ? errno : 0;
+   CHECK(!wddm_lock.held && !wddm_held);
+   return r;
+}
+
+static int
+buf_new(struct dev *d, struct buf *b, size_t size)
+{
+   memset(b, 0, sizeof(*b));
+   if (k.g610) {
+      struct drm_panthor_bo_create a = {.size = size, .exclusive_vm_id = d->vm};
+      struct drm_panthor_vm_bind_op op = {0};
+      struct drm_panthor_vm_bind vb = {.vm_id = d->vm, .ops = DRM_PANTHOR_OBJ_ARRAY(1, &op)};
+      struct drm_panthor_bo_mmap_offset mo = {0};
+      if (io(d, DRM_IOCTL_PANTHOR_BO_CREATE, &a))
+         return -1;
+      b->h = a.handle;
+      b->size = a.size;
+      op.flags = DRM_PANTHOR_VM_BIND_OP_TYPE_MAP | MALIKM_PANTHOR_VM_BIND_OP_MAP_KMD_VA;
+      op.bo_handle = a.handle;
+      op.size = a.size;
+      op.va = 4096;
+      mo.handle = a.handle;
+      if (io(d, DRM_IOCTL_PANTHOR_VM_BIND, &vb) || io(d, DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET, &mo))
+         return -1;
+      b->va = op.va;
+      b->cpu = shim_mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, (off_t)mo.offset);
+   } else {
+      struct drm_panfrost_create_bo a = {.size = size};
+      struct drm_panfrost_mmap_bo m = {0};
+      if (io(d, DRM_IOCTL_PANFROST_CREATE_BO, &a))
+         return -1;
+      b->h = a.handle;
+      b->va = a.offset;
+      b->size = size;
+      m.handle = a.handle;
+      if (io(d, DRM_IOCTL_PANFROST_MMAP_BO, &m))
+         return -1;
+      b->cpu = shim_mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, (off_t)m.offset);
+   }
+   if (b->cpu == MAP_FAILED)
+      b->cpu = NULL;
+   if (!b->cpu)
+      return -1;
+   CHECK(b->va);
+   memset(b->cpu, 0x5a, size);
+   return 0;
+}
+
+static void
+buf_free(struct dev *d, struct buf *b)
+{
+   struct drm_gem_close c = {.handle = b->h};
+   if (b->cpu)
+      CHECK(shim_munmap(b->cpu, b->size) == 0);         /* Panfrost aborts if it fails */
+   if (b->h)
+      CHECK(io(d, DRM_IOCTL_GEM_CLOSE, &c) == 0);
+   memset(b, 0, sizeof(*b));
+}
+
+static int
+wait_buf(struct dev *d, struct buf *b, int64_t ns)
+{
+   if (k.g610)
+      return drmSyncobjWait(d->fd, &d->sync, 1, ns, 0, NULL) ? errno : 0;
+   struct drm_panfrost_wait_bo w = {.handle = b->h, .timeout_ns = ns};
+   return io(d, DRM_IOCTL_PANFROST_WAIT_BO, &w);
+}
+
+/* A batch: the vertex/tiler and the fragment chain, or a stream. */
+static int
+draw(struct dev *d)
+{
+   int r;
+   if (k.g610) {
+      struct drm_panthor_sync_op so = {
+         .flags = DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ | DRM_PANTHOR_SYNC_OP_SIGNAL, .handle = d->sync};
+      struct drm_panthor_queue_submit q = {
+         .stream_size = 64, .stream_addr = d->b[0].va, .syncs = DRM_PANTHOR_OBJ_ARRAY(1, &so)};
+      struct drm_panthor_group_submit s = {.group_handle = d->group, .queue_submits = DRM_PANTHOR_OBJ_ARRAY(1, &q)};
+      memset(d->b[0].cpu, 0, 64);
+      return io(d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s);
+   }
+   uint32_t bos[2] = {d->b[0].h, d->b[1].h};
+   struct drm_panfrost_submit s = {.jc = d->b[0].va, .bo_handles = (uintptr_t)bos, .bo_handle_count = 2};
+   r = io(d, DRM_IOCTL_PANFROST_SUBMIT, &s);
+   if (r)
+      return r;
+   s.requirements = PANFROST_JD_REQ_FS;
+   s.out_sync = d->sync;
+   return io(d, DRM_IOCTL_PANFROST_SUBMIT, &s);
+}
+
+/* The state of the context's group (csf_check_ctx_state_and_reinit). */
+static int
+group_reset(struct dev *d)
+{
+   struct drm_panthor_group_get_state gs = {.group_handle = d->group};
+   if (!k.g610)
+      return 0;
+   return io(d, DRM_IOCTL_PANTHOR_GROUP_GET_STATE, &gs) == 0 &&
+          (gs.state & (DRM_PANTHOR_GROUP_STATE_TIMEDOUT | DRM_PANTHOR_GROUP_STATE_FATAL_FAULT)) != 0;
+}
+
+/* Group, heap: csf_init_context. */
+static int
+context_up(struct dev *d)
+{
+   if (!k.g610)
+      return 0;
+   struct drm_panthor_queue_create qc = {.priority = 1, .ringbuf_size = 65536};
+   struct drm_panthor_group_create g = {.queues = DRM_PANTHOR_OBJ_ARRAY(1, &qc), .max_compute_cores = 4,
+      .max_fragment_cores = 4, .max_tiler_cores = 1, .compute_core_mask = 0x50005,
+      .fragment_core_mask = 0x50005, .tiler_core_mask = 1, .vm_id = d->vm};
+   struct drm_panthor_tiler_heap_create h = {.vm_id = d->vm, .initial_chunk_count = 5, .chunk_size = 2 << 20,
+      .max_chunks = 64, .target_in_flight = 65535};
+   d->group = d->heap = 0;
+   if (io(d, DRM_IOCTL_PANTHOR_GROUP_CREATE, &g))
+      return -1;
+   d->group = g.group_handle;
+   if (io(d, DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE, &h))
+      return -1;
+   d->heap = h.handle;
+   return 0;
+}
+
+static void
+context_down(struct dev *d)
+{
+   struct drm_panthor_tiler_heap_destroy h = {.handle = d->heap};
+   struct drm_panthor_group_destroy g = {.group_handle = d->group};
+   if (d->heap)
+      io(d, DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &h);
+   if (d->group)
+      CHECK(io(d, DRM_IOCTL_PANTHOR_GROUP_DESTROY, &g) == 0);
+   d->heap = d->group = 0;
+}
+
+/* The screen: 0, or -1 for "no device" (Panfrost then has no screen). */
+static int
+screen_up(struct dev *d)
+{
+   drmVersionPtr v;
+   int g610;
+
+   d->fd = malikm_open();
+   CHECK(!wddm_lock.held);
+   if (d->fd < 0)
+      return -1;
+   v = drmGetVersion(d->fd);
+   if (!v)
+      return -1;
+   g610 = !strcmp(v->name, "panthor");
+   drmFreeVersion(v);
+   CHECK(g610 == k.g610);
+   if (k.g610) {
+      struct drm_panthor_vm_create vm = {.user_va_range = 1ull << 32};
+      if (io(d, DRM_IOCTL_PANTHOR_VM_CREATE, &vm))
+         return -1;
+      d->vm = vm.id;
+   } else {
+      struct drm_panfrost_get_param p = {.param = DRM_PANFROST_PARAM_GPU_PROD_ID};
+      if (io(d, DRM_IOCTL_PANFROST_GET_PARAM, &p))
+         return -1;
+      CHECK(p.value == 0x7402);
+   }
+   return drmSyncobjCreate(d->fd, 0, &d->sync);
+}
+
+/* What a program draws with the device it has. Each failure is Mesa's to
+ * deal with; here it only ends the step it is in. */
+static void
+frames(struct dev *d, void *rt)
+{
+   static uint32_t image[16 * 16];
+   int done = 0;
+
+   if (context_up(d) == 0 && buf_new(d, &d->b[0], 8192) == 0 && buf_new(d, &d->b[1], 65536) == 0) {
+      for (int f = 0; f < 4; f++) {
+         int r = draw(d);
+         if (r && group_reset(d)) {
+            context_down(d);
+            if (context_up(d))
+               break;
+         }
+         r = wait_buf(d, &d->b[1], f & 1 ? INT64_MAX : 0);
+         CHECK(r == 0 || r == ETIMEDOUT || r == ETIME || k.hit);
+         /* Buffers that come and go, once enough of them to have the closed
+          * ones destroyed (WDEAD_FLUSH). */
+         for (int i = 2; i < (f == 1 ? BOS : 4); i++)
+            if (buf_new(d, &d->b[i], 4096 * (1 + i % 3)) && k.mode != ONE)
+               break;
+         for (int i = 2; i < BOS; i++)
+            if (d->b[i].h)
+               buf_free(d, &d->b[i]);
+         if (d->b[0].cpu)
+            memset(d->b[0].cpu, 0, 64);
+         done++;
+      }
+   }
+   if (rt) {
+      long hr;
+      unsigned h;
+
+      malikm_primary_begin_create(rt, RT_RESOURCE, 16, 16, 64, 0);
+      if (buf_new(d, &d->b[2], 4096) && k.mode != ONE && k.hit)
+         CHECK(is_lost());
+      h = malikm_shared_end();
+      hr = malikm_set_display_mode(rt, h ? h : 1);
+      CHECK(!is_lost() || hr == D3DDDIERR_DEVICEREMOVED);
+      if (h) {
+         hr = malikm_present_allocation(rt, h, 0, NULL);
+         CHECK(!is_lost() || hr == D3DDDIERR_DEVICEREMOVED);
+      }
+      malikm_shared_destroy(rt, RT_RESOURCE);
+      buf_free(d, &d->b[2]);
+      for (int primary = 0; primary < 2; primary++) {
+         h = primary ? malikm_primary_create(rt, RT_RESOURCE, 16, 16, 0) : 0;
+         for (int rows = 0; rows < 2; rows++) {
+            /* Never "not on the runtime": the caller would take DXGI's
+             * context for a D3DKMT_PRESENT. */
+            malikm_present_target(rt, h, 0, 1);
+            CHECK((rows ? malikm_present_d3dddi_rows(image, 64, 16, 16, 1, (void *)16)
+                        : malikm_present_d3dddi(image, 16, 16, (void *)16)) == 0);
+            CHECK(malikm_present_result() != E_FAIL || k.mode == GENERIC);
+            CHECK(!is_lost() || malikm_present_result() < 0);
+            malikm_present_target(NULL, 0, 0, 0);
+         }
+         if (h) {
+            malikm_primary_destroy(rt, h);
+            memset(k_res, 0, sizeof(k_res));
+         }
+      }
+      CHECK(malikm_wait_idle(rt) == 0 || !k.dead);
+   }
+   if (!k.hit)
+      CHECK(done == 4);
+}
+
+static void
+screen_down(struct dev *d)
+{
+   for (int i = 0; i < BOS; i++)
+      buf_free(d, &d->b[i]);
+   context_down(d);
+   if (d->sync)
+      drmSyncobjDestroy(d->fd, d->sync);
+   if (d->fd >= 0)
+      close(d->fd);
+}
+
+/* d3d10umd's CreateDevice, frames, DestroyDevice. -1: it said removed. */
+static int
+d3d_device(int i)
+{
+   void *rt = RT_DEVICE(i);
+   struct dev d = {.fd = -1, .i = i};
+   int ret = -1;
+
+   if (malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0) {
+      if (screen_up(&d) == 0) {
+         malikm_bind_done();
+         frames(&d, rt);
+         ret = 0;
+      } else {
+         CHECK(k.hit);
+      }
+      malikm_bind_done();
+      /* The call that lost it may have been one whose failure nobody sees:
+       * the next one that matters tells. */
+      if (k.dead && ret == 0) {
+         (void)draw(&d);
+         (void)wait_buf(&d, &d.b[1], INT64_MAX);
+         CHECK(malikm_device_lost(rt));
+      }
+      if (!k.dead)
+         CHECK(!malikm_device_lost(rt));
+      screen_down(&d);
+   }
+   malikm_unbind_d3dddi(rt);
+   CHECK(!malikm_device_lost(rt));
+   return ret;
+}
+
+static void
+k_restart(void)
+{
+   k_run();
+   k.dead = 0;
+   k.mode = NONE;
+}
+
+static void
+finish(void)
+{
+   k_run();
+   for (int i = 0; i < 3; i++)
+      free(k.cmd[i]);
+   for (int i = 0; i < KALLOCS; i++)
+      free(k.a[i].cpu);
+}
+
+/* ---- the scenarios ---- */
+
+/* A device; what it had fails; the adapter is back and the process, as
+ * dwm.exe does, makes another. */
+static void
+s_d3d(void)
+{
+   ULONGLONG t0 = now_ms;
+   int r = d3d_device(1);
+
+   CHECK(r == 0 || k.hit);
+   CHECK(now_ms - t0 < 5000);
+   made.n = k.n;                        /* the second device is to work */
+   k_restart();
+   k.hit = 0;
+   CHECK(d3d_device(2) == 0);
+   CHECK(wlost_count == 0 && wsuspect_count == 0);
+}
+
+/* The same, with the runtime moving the table inside the render. */
+static void
+s_d3d_moved(void)
+{
+   note_removed_in_render = 1;
+   s_d3d();
+}
+
+/* A second device of the process is lost and the first is not touched. */
+static void
+s_d3d_two(void)
+{
+   struct dev d = {.fd = -1, .i = 9};
+   unsigned at = k.fail_at;
+
+   k.fail_at = 0;
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(9), &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   k.n = 0;
+   k.fail_at = at;
+   frames(&d, NULL);
+   (void)d3d_device(1);
+   if (!k.dead)
+      CHECK(!malikm_device_lost(RT_DEVICE(9)));
+   screen_down(&d);
+   malikm_unbind_d3dddi(RT_DEVICE(9));
+}
+
+/* OpenGL and Vulkan: the process's own device, through D3DKMT. */
+static void
+s_gl(void)
+{
+   struct dev d = {.fd = -1};
+   ULONGLONG t0 = now_ms;
+
+   if (screen_up(&d) == 0) {
+      frames(&d, NULL);
+      if (k.dead) {
+         (void)draw(&d);
+         (void)wait_buf(&d, &d.b[1], INT64_MAX);
+         CHECK(is_lost());
+      }
+   } else {
+      CHECK(k.hit);
+   }
+   screen_down(&d);
+   CHECK(now_ms - t0 < 5000 + WRESTART_MS);
+}
+
+/* Vulkan's submissions are not to vanish: VK_ERROR_DEVICE_LOST. */
+static void
+s_vk(void)
+{
+   struct dev d = {.fd = -1};
+   malikm_syncobj_state(1);
+   if (screen_up(&d) == 0 && context_up(&d) == 0 && buf_new(&d, &d.b[0], 8192) == 0 &&
+       buf_new(&d, &d.b[1], 8192) == 0) {
+      for (int i = 0; i < 4; i++) {
+         (void)draw(&d);
+         (void)drmSyncobjWait(d.fd, &d.sync, 1, INT64_MAX, 0, NULL);
+      }
+      if (k.dead && !k.g610)
+         CHECK(draw(&d) == ENODEV);
+   }
+   screen_down(&d);
+}
+
+/* Not failure by number: what happened on the board, step by step. */
+
+/* dwm.exe jumped to address 0. A device of the process is on maliwddm; the
+ * adapter stops; the next device does not bind, and its screen is made all
+ * the same (d3d10umd did, until Mesa patch 0127). */
+static void
+t_null_call(void)
+{
+   struct dev d = {.fd = -1};
+   struct drm_panfrost_get_param p = {0};
+   struct drm_panfrost_create_bo bo = {.size = 4096};
+   int fd;
+
+   CHECK(d3d_device(1) == 0);
+   k.mode = LOST;
+   k.dead = 1;
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(2), &callbacks, &dxgi_callbacks) != 0);
+   fd = open("/dev/null", O_RDWR);
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_GET_PARAM, &p) != 0 && errno == ENODEV);
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &bo) != 0 && errno == ENODEV);   /* the jump to 0 */
+   CHECK(drmGetVersion(fd) == NULL);
+   close(fd);
+   CHECK(screen_up(&d) != 0);
+   malikm_unbind_d3dddi(RT_DEVICE(2));
+}
+
+/* An OpenGL program started while the adapter restarts. */
+static void
+t_gl_restart(void)
+{
+   struct dev d = {.fd = -1};
+
+   k_up_at = now_ms + 1200;             /* it answers, the GPU is not up */
+   CHECK(screen_up(&d) == 0);
+   CHECK(now_ms >= k_up_at && now_ms < k_up_at + 200);
+   CHECK(kmt_devices == 1);
+   frames(&d, NULL);
+   screen_down(&d);
+}
+
+static void
+t_gl_listed_late(void)
+{
+   struct dev d = {.fd = -1};
+
+   k_there_at = now_ms + 1200;          /* not in the list yet */
+   malikm_expect_adapter(3000);
+   CHECK(screen_up(&d) == 0);
+   frames(&d, NULL);
+   screen_down(&d);
+}
+
+static void
+t_gl_no_adapter(void)
+{
+   struct dev d = {.fd = -1};
+   ULONGLONG t0 = now_ms;
+
+   k_there_at = ~0ull;                  /* no Mali: at once, and not for good */
+   CHECK(screen_up(&d) != 0);
+   CHECK(now_ms - t0 < 50);
+   k_there_at = 0;
+   CHECK(screen_up(&d) == 0);
+   screen_down(&d);
+}
+
+/* More adapters than the first list had room for: every start of the
+ * display driver may leave one more. */
+static void
+t_gl_many(void)
+{
+   struct dev d = {.fd = -1};
+
+   k.adapters = 70;
+   k.ours = 69;
+   CHECK(screen_up(&d) == 0);
+   CHECK(kmt_closed == 69);
+   screen_down(&d);
+}
+
+static void
+t_no_kmt(void)
+{
+   struct dev d = {.fd = -1};
+   kmt_missing = 1;
+   CHECK(screen_up(&d) != 0);
+}
+
+/* ---- */
+
+static int
+run(void (*f)(void), int g610, int wddm2, int mode, unsigned at, struct calls *calls)
+{
+   int p[2], st;
+   pid_t c;
+
+   if (pipe(p))
+      return -1;
+   fflush(NULL);
+   c = fork();
+   if (c == 0) {
+      close(p[0]);
+      alarm(60);
+      k.g610 = g610;
+      k.wddm2 = wddm2;
+      k.adapters = 2;
+      k.ours = 1;
+      k.mode = mode;
+      k.fail_at = at;
+      f();
+      if (!made.n)
+         made.n = k.n < KCALLS ? k.n : KCALLS - 1;
+      finish();
+      if (calls && write(p[1], &made, sizeof(made)) != sizeof(made))
+         _exit(4);
+      _exit(failures ? 1 : 0);
+   }
+   close(p[1]);
+   for (size_t got = 0; calls && got < sizeof(*calls);) {
+      ssize_t r = read(p[0], (char *)calls + got, sizeof(*calls) - got);
+      if (r <= 0)
+         break;
+      got += (size_t)r;
+   }
+   close(p[0]);
+   waitpid(c, &st, 0);
+   if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+      return 0;
+   fprintf(stderr, "FAILED: %s, WDDM %s, %s at call %u: %s %d\n", g610 ? "G610" : "G52", wddm2 ? "2.0" : "1.3",
+           mode_name[mode], at, WIFSIGNALED(st) ? "signal" : "exit code",
+           WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+   return 1;
+}
+
+int
+main(int argc, char **argv)
+{
+   static const struct { const char *name; void (*f)(void); int each; } s[] = {
+      {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"vk", s_vk, 1},
+      {"null-call", t_null_call, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
+      {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},
+   };
+   const char *only = argc > 1 ? argv[1] : NULL;
+   unsigned bad = 0, runs = 0;
+
+   /* umd-lost-host NAME g610 wddm2 MODE CALL: one run, with the log. */
+   if (argc > 5) {
+      verbose = 1;
+      for (size_t i = 0; i < sizeof(s) / sizeof(s[0]); i++)
+         if (!strcmp(only, s[i].name))
+            return run(s[i].f, atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), (unsigned)atoi(argv[5]), NULL);
+      return 2;
+   }
+   for (size_t i = 0; i < sizeof(s) / sizeof(s[0]); i++) {
+      if (only && strcmp(only, s[i].name))
+         continue;
+      for (int c = 0; c < 4; c++) {
+         static struct calls calls;
+         unsigned before = bad, r0 = runs;
+         memset(&calls, 0, sizeof(calls));
+         bad += run(s[i].f, c & 1, c >> 1, NONE, 0, &calls);
+         runs++;
+         for (int m = LOST; s[i].each && m <= ONE; m++)
+            for (unsigned at = 1; at <= calls.n && bad < 40; at++) {
+               if (m == SILENT && !calls.render[at])
+                  continue;             /* the same as LOST */
+               bad += run(s[i].f, c & 1, c >> 1, m, at, NULL);
+               runs++;
+            }
+         printf("%-17s %s WDDM %s: %u kernel calls, %u runs, %s\n", s[i].name, c & 1 ? "G610" : "G52 ",
+                c >> 1 ? "2.0" : "1.3", calls.n, runs - r0, bad == before ? "ok" : "FAILED");
+      }
+   }
+   printf("%u runs, %u failed\n", runs, bad);
+   return bad != 0;
+}

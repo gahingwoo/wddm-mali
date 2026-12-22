@@ -60,6 +60,8 @@ pt_on(int fd)
    if (fake_on()) {
       k = pt_fake_g610();
    } else if (wddm_on()) {
+      if (!(wgpu.Valid & 1))
+         return 0;   /* no device's answer yet: do not keep it */
       k = pt_wddm();
    } else {
       MALIKM_VERSION v = {0};
@@ -1541,6 +1543,10 @@ ptw_escape(uint32_t op, uint32_t nr, uint8_t *b, uint32_t len, MW_ESCAPE_CSF_DAT
 
    if (!m)
       return -MK_ENOMEM;
+   if (wactive->lost) {
+      free(m);
+      return -MK_ENODEV;
+   }
    d->Code = MW_ESCAPE_CSF;
    d->Op = op;
    d->Nr = nr;
@@ -1571,6 +1577,8 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
    uint32_t nalloc = 0;
    NTSTATUS st;
 
+   if (!w_have_buffers())
+      return -MK_EIO;
    if ((size_t)n * sizeof(MW_CSF_COMMAND) > wcmd_size)
       return -MK_E2BIG;
    mark++;
@@ -1854,6 +1862,72 @@ ptw_submit_own(uint32_t g, uint8_t *b, uint32_t len, const struct drm_panthor_ob
    return 0;
 }
 
+/*
+ * A Panthor call on a lost device (w_probe_lost, malikm_drm.c). 1 and *r if
+ * it is answered here. A gallium context is made and used as ever, with
+ * nothing behind it; its group reads as reset, not by its own fault, which
+ * is what GL's robustness and csf_sync_ctx_state ask. A group of its own in
+ * the KMD (Vulkan's) cannot be made, and one that exists takes no more work,
+ * from which panvk says VK_ERROR_DEVICE_LOST.
+ */
+static int
+ptw_lost(uint32_t nr, uint8_t *b, uint32_t len, int *r)
+{
+   *r = 0;
+   switch (nr) {
+   case MALIKM_NR_PANTHOR_DEV_QUERY:
+      *r = -MK_ENODEV;
+      return 1;
+   case MALIKM_NR_PANTHOR_TILER_HEAP_CREATE: {
+      struct drm_panthor_tiler_heap_create *a = (void *)b;
+      a->handle = 1;
+      a->tiler_heap_ctx_gpu_va = wdummy_va(4096);
+      a->first_heap_chunk_gpu_va = wdummy_va(a->chunk_size);
+      return 1;
+   }
+   case MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY:
+      return 1;
+   case MALIKM_NR_PANTHOR_VM_GET_STATE:
+      ((struct drm_panthor_vm_get_state *)b)->state = DRM_PANTHOR_VM_STATE_USABLE;
+      return 1;
+   case MALIKM_NR_PANTHOR_GROUP_CREATE:
+      if (((struct drm_panthor_group_create *)b)->queues.count <= 1)
+         return 0;
+      *r = -MK_ENODEV;
+      return 1;
+   case MALIKM_NR_PANTHOR_GROUP_GET_STATE: {
+      struct drm_panthor_group_get_state *a = (void *)b;
+      if (!a->group_handle || a->group_handle > PTW_GROUPS || !ptw_groups[a->group_handle - 1].used) {
+         *r = -MK_EINVAL;
+         return 1;
+      }
+      a->state = DRM_PANTHOR_GROUP_STATE_TIMEDOUT | DRM_PANTHOR_GROUP_STATE_INNOCENT;
+      a->fatal_queues = 0;
+      return 1;
+   }
+   case MALIKM_NR_PANTHOR_GROUP_SUBMIT: {
+      struct drm_panthor_group_submit *a = (void *)b;
+      if (!a->group_handle || a->group_handle > PTW_GROUPS || !ptw_groups[a->group_handle - 1].used ||
+          !PTW_ARRAY_OK(len, &a->queue_submits, struct drm_panthor_queue_submit)) {
+         *r = -MK_EINVAL;
+         return 1;
+      }
+      if (ptw_groups[a->group_handle - 1].kmd) {
+         *r = -MK_ENODEV;
+         return 1;
+      }
+      for (uint32_t i = 0; i < a->queue_submits.count && !*r; i++) {
+         const struct drm_panthor_queue_submit *qs =
+            (const void *)(b + a->queue_submits.array + (size_t)i * a->queue_submits.stride);
+         *r = ptw_signal_ops(b, len, &qs->syncs, 0);
+      }
+      return 1;
+   }
+   default:
+      return 0;
+   }
+}
+
 static int pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len);
 
 /* Every Panthor call over maliwddm. A failure is logged (the first 32, and
@@ -1876,8 +1950,12 @@ pt_wddm_drm(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
 static int
 pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
 {
+   int lost_r;
+
    if (len < size)
       return -MK_EINVAL;
+   if (wactive->lost && ptw_lost(nr, b, len, &lost_r))
+      return lost_r;
    switch (nr) {
    case MALIKM_NR_GET_CAP: {
       struct drm_get_cap *a = (void *)b;
@@ -2040,7 +2118,10 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       MW_ESCAPE_CSF_DATA info = {0};
       if (!a->group_handle || a->group_handle > PTW_GROUPS || !ptw_groups[a->group_handle - 1].used)
          return -MK_EINVAL;
-      (void)ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info);
+      /* No answer is not a reset: a context made again after it would only
+       * fail the same way. */
+      if (ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info))
+         return -MK_EIO;
       /* The shared group's trouble is not that of a group of its own: if its
        * reset takes this one too, the generation says so. */
       a->state = info.ResetGen != ptw_groups[a->group_handle - 1].gen ||
@@ -2450,4 +2531,13 @@ dmabuf_ioctl(int fd, unsigned long request, void *arg)
    malikm_poll_hook = malikm_poll;
    a->fd = sfd;
    return 0;
+}
+
+/* What the emulated G610 says of a group once its device is lost. */
+static void
+pt_fake_group_lost(uint8_t *b)
+{
+   struct drm_panthor_group_get_state *a = (void *)b;
+
+   a->state = DRM_PANTHOR_GROUP_STATE_TIMEDOUT | DRM_PANTHOR_GROUP_STATE_INNOCENT;
 }

@@ -524,6 +524,10 @@ drmGetVersion(int fd)
       errno = ENODEV;
       return NULL;
    }
+   if (v.Name[0] == 0) {
+      errno = ENODEV;
+      return NULL;
+   }
    if (trace_on())
       fprintf(stderr, "malikm: VERSION %.16s %d.%d\n", v.Name, v.Major, v.Minor);
    drmVersionPtr r = calloc(1, sizeof(*r));
@@ -971,6 +975,7 @@ static struct {
    KMT_FN CreatePagingQueue, MakeResident;
    /* A CPU event per submission (optional): see w_render_inner */
    KMT_FN SignalSynchronizationObject2;
+   KMT_FN CloseAdapter;         /* optional */
 } kmt;
 
 struct wbo {
@@ -1002,6 +1007,10 @@ struct wbo {
     * from (malikm_present_begin_create): exportable, like vdec, so that
     * Panfrost marks it shared and neither caches nor replaces its BO. */
    int present;
+   /* A lost device's (wdev.lost): 1, the BO is memory of this process and
+    * h names no allocation; 2, the allocation could not be locked any more
+    * and only cpu is. */
+   int dummy;
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
@@ -1256,6 +1265,11 @@ static struct wdev {
    D3DKMT_HANDLE rq;
    volatile UINT64 *rq_fence;
    int rq_state;
+   /* The device is gone: w_probe_lost, below. */
+   int lost;
+   /* The runtime moved the function table (malikm_note_removed), which it
+    * does when it removes a device: ask before the next call. */
+   int suspect;
 } wdevs[WDEV_MAX] = {{1}};
 static struct wdev *wactive = &wdevs[0];
 static __declspec(thread) struct wdev *wbinding;
@@ -1359,6 +1373,20 @@ wselect_rt(void *hRTDevice)
    return 0;
 }
 
+/* The statuses (NTSTATUS or HRESULT) that say a device is gone for good. */
+static int
+status_is_removed(long st)
+{
+   switch ((uint32_t)st) {
+   case 0x88760870u:            /* D3DDDIERR_DEVICEREMOVED */
+   case 0x887A0005u:            /* DXGI_ERROR_DEVICE_REMOVED */
+   case 0xC00002B6u:            /* STATUS_DEVICE_REMOVED */
+      return 1;
+   default:
+      return 0;
+   }
+}
+
 static KMT_FN
 kmt_resolve(const char *name)
 {
@@ -1394,66 +1422,179 @@ wddm_on(void)
    return wddm > 0;
 }
 
-/* Find the adapter that answers MW_ESCAPE_GPU_INFO, open a device and a
- * context on it. 0 on success. */
-static int
-wddm_init(void)
+/*
+ * Device 0, the process's own on the D3DKMT path (OpenGL, Vulkan, OpenCL):
+ * -1 not tried yet, 1 it is there, 0 it is not. Kept apart from "wddm",
+ * which says that some device of this process is on maliwddm: a runtime
+ * device sets that and none of the kmt.* functions. Before the two were told
+ * apart, a call that belonged to no runtime device went to device 0 and
+ * jumped to address 0 (dwm.exe making its device again while the adapter was
+ * stopping: the bind failed, the screen was created all the same).
+ */
+static int wdev0 = -1;
+/* How long wddm_init waits for an adapter that is not there: 0 unless the
+ * caller knows that there is one (malikm_expect_adapter). */
+static unsigned wexpect_ms;
+#define WRESTART_MS 3000        /* an adapter that is there, but not ready */
+
+/* The front end was loaded because a maliwddm adapter exists (the OpenGL
+ * ICD: opengl32.dll asked the adapter for its name). One that does not
+ * answer is being restarted: wait for it this long. */
+void
+malikm_expect_adapter(unsigned ms)
 {
-   if (wddm >= 0)
-      return wddm > 0 ? 0 : -1;
-   wddm = 0;
+   wexpect_ms = ms;
+}
+
+/* One look at the adapters. 0: device 0 is up. 1: no maliwddm adapter.
+ * 2: there is one, and it is not ready, or went away just now. */
+static int
+wdev0_try(int say)
+{
+   D3DKMT_ADAPTERINFO *info = NULL;
+   D3DKMT_ENUMADAPTERS2 en = {0};
+   ULONG cap = 16;
+   NTSTATUS st;
+   int ret = 1;
+
+   for (int tries = 0; ; tries++) {
+      free(info);
+      info = calloc(cap, sizeof(*info));
+      if (!info)
+         return 1;
+      memset(&en, 0, sizeof(en));
+      en.NumAdapters = cap;
+      en.pAdapters = info;
+      st = kmt.EnumAdapters2(&en);
+      if (st >= 0)
+         break;
+      if (say)
+         DebugPrintf("maliwddm: EnumAdapters2 0x%08lx (room for %lu)\n", (unsigned long)st,
+                     (unsigned long)cap);
+      if (tries == 3) {
+         free(info);
+         return 1;
+      }
+      cap *= 2;
+   }
+   for (ULONG i = 0; i < en.NumAdapters; i++) {
+      MW_ESCAPE_GPU_INFO_DATA g = {0};
+      D3DKMT_CREATEDEVICE dev = {0};
+      D3DKMT_CREATECONTEXT ctx = {0};
+      const char *step = NULL;
+
+      if (ret == 0) {
+         /* Not needed. */
+         D3DKMT_CLOSEADAPTER ca = {info[i].hAdapter};
+         if (kmt.CloseAdapter)
+            kmt.CloseAdapter(&ca);
+         continue;
+      }
+      g.Code = MW_ESCAPE_GPU_INFO;
+      wadapter = info[i].hAdapter;
+      st = kmt_escape(0, &g, sizeof(g));
+      if (st >= 0 && g.Count != 0 && g.Valid == 0) {
+         step = "the GPU is not up";
+      } else if (st >= 0 && g.Count != 0) {
+         dev.hAdapter = wadapter;
+         st = kmt.CreateDevice(&dev);
+         if (st < 0) {
+            step = "CreateDevice";
+         } else {
+            ctx.hDevice = dev.hDevice;
+            ctx.NodeOrdinal = MwGpuInfoNode(&g);
+            ctx.EngineAffinity = 1;
+            ctx.ClientHint = D3DKMT_CLIENTHINT_DX10;
+            st = kmt.CreateContext(&ctx);
+            if (st < 0) {
+               D3DKMT_DESTROYDEVICE dd = {0};
+               dd.hDevice = dev.hDevice;
+               step = "CreateContext";
+               if (kmt.DestroyDevice)
+                  kmt.DestroyDevice(&dd);
+            }
+         }
+         if (!step) {
+            wgpu = g;
+            wluid = info[i].AdapterLuid;
+            wdevice = dev.hDevice;
+            wcontext = ctx.hContext;
+            wcmd = ctx.pCommandBuffer;
+            wcmd_size = ctx.CommandBufferSize;
+            walloc = ctx.pAllocationList;
+            walloc_size = ctx.AllocationListSize;
+            wpatch = ctx.pPatchLocationList;
+            wpatch_size = ctx.PatchLocationListSize;
+            ret = 0;
+            continue;
+         }
+      } else if (status_is_removed(st)) {
+         step = "MW_ESCAPE_GPU_INFO";
+      }
+      if (step)
+         ret = 2;
+      if (say)
+         DebugPrintf("maliwddm: adapter %lu of %lu (0x%x): %s 0x%08lx\n", (unsigned long)i + 1,
+                     (unsigned long)en.NumAdapters, (unsigned)wadapter,
+                     step ? step : "not this driver's,", (unsigned long)st);
+      {
+         D3DKMT_CLOSEADAPTER ca = {wadapter};
+         if (kmt.CloseAdapter)
+            kmt.CloseAdapter(&ca);
+      }
+      wadapter = 0;
+   }
+   free(info);
+   return ret;
+}
+
+/* Find the adapter that answers MW_ESCAPE_GPU_INFO, open a device and a
+ * context on it. 0 on success. A failure is not kept: a program that tries
+ * again gets another look. Under wddm_lock, with device 0 current. */
+static int
+wdev0_init(void)
+{
+   ULONGLONG t0 = GetTickCount64();
    const char *off = getenv("MALIKM_WDDM");
+   int r;
+
+   if (wdev0 == 1)
+      return wdevs[0].lost ? -1 : 0;
+   wdev0 = 0;
    if (off && *off == '0')
       return -1;
 
 #define R(n) kmt.n = kmt_resolve(#n)
    R(CreateDevice); R(DestroyDevice); R(CreateContext); R(CreateAllocation); R(DestroyAllocation);
    R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
-   R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2);
+   R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2); R(CloseAdapter);
 #undef R
    if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
        !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
       return -1;
 
-   D3DKMT_ADAPTERINFO info[16];
-   D3DKMT_ENUMADAPTERS2 en = {0};
-   en.NumAdapters = 16;
-   en.pAdapters = info;
-   if (kmt.EnumAdapters2(&en) < 0)
-      return -1;
-   for (ULONG i = 0; i < en.NumAdapters && !wadapter; i++) {
-      MW_ESCAPE_GPU_INFO_DATA g = {0};
-      g.Code = MW_ESCAPE_GPU_INFO;
-      wadapter = info[i].hAdapter;
-      if (kmt_escape(0, &g, sizeof(g)) >= 0 && g.Count != 0 && g.Valid != 0) {
-         wgpu = g;
-         wluid = info[i].AdapterLuid;
+   /* An adapter that was just disabled and enabled, or updated: its driver
+    * answers before the GPU is up, or the old one is still in the list. The
+    * first look then failed, and the program went without the Mali until
+    * it was started again. */
+   for (int n = 0; ; n++) {
+      unsigned limit;
+      r = wdev0_try(n == 0);
+      if (r == 0)
+         break;
+      limit = r == 2 && wexpect_ms < WRESTART_MS ? WRESTART_MS : wexpect_ms;
+      if (GetTickCount64() - t0 >= limit) {
+         DebugPrintf("maliwddm: no device on it after %lu ms: %s\n",
+                     (unsigned long)(GetTickCount64() - t0),
+                     r == 2 ? "the adapter does not come up" : "no such adapter");
+         return -1;
       }
-      else
-         wadapter = 0;
+      Sleep(50);
    }
-   if (!wadapter)
-      return -1;
-
-   D3DKMT_CREATEDEVICE dev = {0};
-   dev.hAdapter = wadapter;
-   if (kmt.CreateDevice(&dev) < 0)
-      return -1;
-   wdevice = dev.hDevice;
-   D3DKMT_CREATECONTEXT ctx = {0};
-   ctx.hDevice = wdevice;
-   ctx.NodeOrdinal = 0;
-   ctx.EngineAffinity = 1;
-   ctx.ClientHint = D3DKMT_CLIENTHINT_DX10;
-   if (kmt.CreateContext(&ctx) < 0)
-      return -1;
-   wcontext = ctx.hContext;
-   wcmd = ctx.pCommandBuffer;
-   wcmd_size = ctx.CommandBufferSize;
-   walloc = ctx.pAllocationList;
-   walloc_size = ctx.AllocationListSize;
-   wpatch = ctx.pPatchLocationList;
-   wpatch_size = ctx.PatchLocationListSize;
+   if (GetTickCount64() - t0 >= 50)
+      DebugPrintf("maliwddm: the adapter was ready after %lu ms\n",
+                  (unsigned long)(GetTickCount64() - t0));
+   wdev0 = 1;
    wddm = 1;
    if (trace_on())
       fprintf(stderr, "malikm-wddm: adapter 0x%x device 0x%x context 0x%x, %u allocation slots\n",
@@ -1461,7 +1602,37 @@ wddm_init(void)
    return 0;
 }
 
+/* Has this process, or the runtime device being created on this thread, a
+ * maliwddm device? Makes device 0 if there is no such runtime device. */
+static int
+wddm_init(void)
+{
+   int r = 0;
+
+   wlock(__func__);
+   if (!wbinding || !wbinding->used) {
+      wselect(&wdevs[0]);
+      r = wdev0_init();
+   }
+   if (wddm < 0)
+      wddm = 0;
+   wunlock();
+   return r;
+}
+
 /* ---- the kernel calls, by D3DKMT or by the runtime's callbacks ---- */
+
+/* The last status of a kernel call that failed, as the runtime or the
+ * kernel gave it. Under wddm_lock. */
+static long wlast_status;
+
+static long
+w_note(long st)
+{
+   if (st < 0)
+      wlast_status = st;
+   return st;
+}
 
 static NTSTATUS
 w_escape(void *data, UINT size)
@@ -1471,9 +1642,64 @@ w_escape(void *data, UINT size)
       e.hDevice = ddi.device;
       e.pPrivateDriverData = data;
       e.PrivateDriverDataSize = size;
-      return ddi.cb.pfnEscapeCb(ddi.adapter, &e) >= 0 ? 0 : (NTSTATUS)0xC0000001;
+      return w_note(ddi.cb.pfnEscapeCb(ddi.adapter, &e)) >= 0 ? 0 : (NTSTATUS)0xC0000001;
    }
-   return kmt_escape(wdevice, data, size);
+   return (NTSTATUS)w_note(kmt_escape(wdevice, data, size));
+}
+
+/*
+ * A lost device: its adapter was disabled, restarted or updated under it, or
+ * the kernel removed it. Every call on it fails from then on, whatever the
+ * call. Mesa was not made for that: a failed submission had it make the
+ * context again, that failed, and the next draw read buffers which were gone
+ * (dwm.exe at every stop of the adapter, csf_emit_tiler_desc).
+ *
+ * So the kernel is out of it from the first call that fails for this
+ * reason. The call is made again and answered here, as all later ones: a
+ * new buffer is memory of this process, a submission runs nothing, nothing
+ * is waited for. Draws do nothing, no pointer goes stale, and buffers the
+ * device had stay mapped until they are closed. The program is told: the
+ * frontends ask (malikm_device_lost), the group state says it was reset
+ * (GROUP_GET_STATE), and Vulkan's submissions fail.
+ *
+ * What is refused is what cannot be made up: a runtime resource's
+ * allocation, a new screen's questions, a Vulkan queue's group.
+ *
+ * A failed call alone does not make a device lost: running out of memory
+ * is not this. The status says so, or the driver no longer answers
+ * MW_ESCAPE_GPU_INFO, which reads no hardware. Under wddm_lock, for the
+ * current device.
+ */
+static volatile LONG wlost_count, wsuspect_count;
+
+static int
+w_probe_lost(const char *what)
+{
+   struct wdev *d = wactive;
+   long status = wlast_status;
+   int gone = status_is_removed(status);
+
+   if (d->lost)
+      return 1;
+   for (int i = 0; i < 3 && !gone; i++) {
+      MW_ESCAPE_GPU_INFO_DATA g = {0};
+      g.Code = MW_ESCAPE_GPU_INFO;
+      wlast_status = 0;
+      if (w_escape(&g, sizeof(g)) >= 0) {
+         wlast_status = status;
+         return 0;
+      }
+      gone = status_is_removed(wlast_status);
+      if (!gone)
+         Sleep(20);
+      gone |= i == 2;
+   }
+   d->lost = 1;
+   InterlockedIncrement(&wlost_count);
+   DebugPrintf("lost: device %u (runtime %p) is gone, seen at %s (0x%08lx, then 0x%08lx):"
+               " nothing it draws is carried out any more\n", (unsigned)(d - wdevs),
+               (void *)ddi.device, what, (unsigned long)status, (unsigned long)wlast_status);
+   return 1;
 }
 
 static NTSTATUS
@@ -1483,13 +1709,13 @@ w_create(D3DDDI_ALLOCATIONINFO *ai)
       D3DDDICB_ALLOCATE a = {0};
       a.NumAllocations = 1;
       a.pAllocationInfo = ai;
-      return ddi.cb.pfnAllocateCb(ddi.device, &a) >= 0 ? 0 : (NTSTATUS)0xC0000017;
+      return w_note(ddi.cb.pfnAllocateCb(ddi.device, &a)) >= 0 ? 0 : (NTSTATUS)0xC0000017;
    }
    D3DKMT_CREATEALLOCATION ca = {0};
    ca.hDevice = wdevice;
    ca.NumAllocations = 1;
    ca.pAllocationInfo = ai;
-   return kmt.CreateAllocation(&ca);
+   return (NTSTATUS)w_note(kmt.CreateAllocation(&ca));
 }
 
 /*
@@ -1722,7 +1948,7 @@ w_lock(D3DKMT_HANDLE h)
       l.hAllocation = h;
       l.Flags.IgnoreSync = 1;
       cb_begin("Lock", (unsigned)h);
-      HRESULT lhr = cb_end("Lock", ddi.cb.pfnLockCb(ddi.device, &l), (unsigned)h, 0);
+      HRESULT lhr = (HRESULT)w_note(cb_end("Lock", ddi.cb.pfnLockCb(ddi.device, &l), (unsigned)h, 0));
       if (lhr < 0) {
          static volatile LONG said = 0;
          if (InterlockedIncrement(&said) <= 64)
@@ -1736,7 +1962,7 @@ w_lock(D3DKMT_HANDLE h)
    l.hDevice = wdevice;
    l.hAllocation = h;
    l.Flags.IgnoreSync = 1;
-   return kmt.Lock(&l) >= 0 ? l.pData : NULL;
+   return w_note(kmt.Lock(&l)) >= 0 ? l.pData : NULL;
 }
 
 static void
@@ -1757,6 +1983,19 @@ w_unlock(D3DKMT_HANDLE h)
    kmt.Unlock(&u);
 }
 
+/* The runtime moved the function table since the last call: is the device
+ * gone? It moves it for other reasons too. */
+static void
+w_ask_suspect(void)
+{
+   if (!wactive->suspect)
+      return;
+   wactive->suspect = 0;
+   InterlockedDecrement(&wsuspect_count);
+   wlast_status = 0;
+   (void)w_probe_lost("the runtime's removal");
+}
+
 /* Render what is in the command buffer and allocation list; on return the
  * buffers are the new ones the runtime handed back. */
 static NTSTATUS
@@ -1770,6 +2009,7 @@ w_render_inner(UINT commandLength, UINT allocations)
       cb_begin("Render", allocations);
       cb_flight_b = commandLength;
       HRESULT rhr = cb_end("Render", ddi.cb.pfnRenderCb(ddi.device, &r), allocations, commandLength);
+      w_note(rhr);
       if (rhr < 0) {
          /* A failed submission is where a device the runtime removes would
           * show first (Edge's GPU process, 2026-11-22): always in the log. */
@@ -1814,7 +2054,7 @@ w_render_inner(UINT commandLength, UINT allocations)
    r.hContext = wcontext;
    r.CommandLength = commandLength;
    r.AllocationCount = allocations;
-   NTSTATUS st = kmt.Render(&r);
+   NTSTATUS st = (NTSTATUS)w_note(kmt.Render(&r));
    if (st < 0)
       return st;
    wcmd = r.pNewCommandBuffer;
@@ -1901,6 +2141,17 @@ wumd_report(int force)
       mali_count_set_flags(d.Flags);
 }
 
+/* The buffers the next render is written into. The runtime answers S_OK to
+ * the render it removed the device in, and need not hand out new ones. */
+static int
+w_have_buffers(void)
+{
+   if (wcmd && walloc)
+      return 1;
+   wlast_status = (long)0x88760870;     /* D3DDDIERR_DEVICEREMOVED */
+   return 0;
+}
+
 static NTSTATUS
 w_render(UINT commandLength, UINT allocations)
 {
@@ -1985,6 +2236,10 @@ merge_on(void)
    return f != 0xFFFFFFFFu && (f & MW_UMD_FLAG_VALID) && (f & MW_UMD_FLAG_MERGE_SUBMIT);
 }
 
+/* Syncobjs that keep their state, when the Vulkan driver asks for them
+ * (malikm_syncobj_state); at the end of this file. */
+static int sstate;
+
 /* The chains of one render. */
 struct wchain {
    uint64_t jc;
@@ -2032,6 +2287,10 @@ wsubmit(const struct wchain *c, unsigned chains)
    uint64_t slow_t0;
    NTSTATUS st;
 
+   if (wactive->lost)
+      return sstate ? -MK_ENODEV : 0;
+   if (!w_have_buffers())
+      return -MK_EIO;
    if ((size_t)chains * sizeof(MW_COMMAND) > wcmd_size)
       return -MK_E2BIG;
    mark++;
@@ -2146,6 +2405,28 @@ wmerge_flush(void)
       DebugPrintf("merge: a kept vertex/tiler chain could not be submitted on its own: %d\n", r);
 }
 
+/* WaitForSingleObject, giving up when the device is lost: the event of a
+ * submission the adapter was stopped under is not known to be signalled. 0
+ * signalled, 1 lost, -1 the time is up. */
+#define WLOST_LOOK_MS 500
+static int
+w_wait_event(HANDLE ev, DWORD ms)
+{
+   DWORD waited = 0;
+
+   for (;;) {
+      DWORD step = ms - waited < WLOST_LOOK_MS ? ms - waited : WLOST_LOOK_MS;
+      if (WaitForSingleObject(ev, step) == WAIT_OBJECT_0)
+         return 0;
+      waited += step;
+      wlast_status = 0;
+      if (step == WLOST_LOOK_MS && w_probe_lost("a wait for the GPU"))
+         return 1;
+      if (waited >= ms)
+         return -1;
+   }
+}
+
 /* Everything submitted so far is done (one in-order queue in the KMD).
  * Why is for the slow-operation log: which caller waited. The wait is made
  * with wddm_lock held, so every other thread of the process that calls into
@@ -2157,20 +2438,27 @@ wddm_idle(const char *why)
    unsigned long long t0;
 
    wmerge_flush();              /* nothing is waited for that was never submitted */
+   if (wactive->lost) {
+      wdead_flush();
+      return 0;
+   }
    t0 = malikm_perf_now();
    uint64_t slow_t0 = mali_slow_now();
    uint32_t slow_dead = wdead_n;
 
    if (ddi.on) {
-      if (ddi.last_event && WaitForSingleObject(ddi.last_event, 10000) != WAIT_OBJECT_0)
+      if (ddi.last_event && w_wait_event(ddi.last_event, 10000) != 0)
          ret = -MK_ETIMEDOUT;
       else if (ddi.last_unsignalled)
          ret = wddm_poll_idle();
    } else {
       D3DKMT_WAITFORIDLE w = {0};
       w.hDevice = wdevice;
-      ret = kmt.WaitForIdle(&w) >= 0 ? 0 : -MK_EIO;
+      wlast_status = 0;
+      ret = w_note(kmt.WaitForIdle(&w)) >= 0 ? 0 : -MK_EIO;
    }
+   if (ret && w_probe_lost("a wait for the GPU"))
+      ret = 0;                  /* nothing runs any more */
    malikm_perf_add(7 /* gpu-wait */, t0);
    mali_count_add(MALI_COUNT_GPU_WAIT, 0, t0);
    MALI_SLOW(slow_t0, "gpu-idle", "for %s, %s, %s", why,
@@ -2232,7 +2520,7 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
    uint64_t slow_t0 = mali_slow_now();
    int ret;
 
-   if (!wait_keeps_timeout() || !ddi.on || timeout_ns == MALIKM_TIMEOUT_INFINITE ||
+   if (wactive->lost || !wait_keeps_timeout() || !ddi.on || timeout_ns == MALIKM_TIMEOUT_INFINITE ||
        timeout_ns >= 10000000000ll) {
       ret = wddm_idle(why);
    } else if (!ddi.last_event && !ddi.last_unsignalled) {
@@ -2250,7 +2538,7 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
          ret = busy;
    } else {
       DWORD ms = (DWORD)((timeout_ns + 999999) / 1000000);
-      ret = WaitForSingleObject(ddi.last_event, ms) == WAIT_OBJECT_0 ? wddm_idle(why) : busy;
+      ret = w_wait_event(ddi.last_event, ms) >= 0 ? wddm_idle(why) : busy;
    }
    MALI_SLOW(slow_t0, why, "timeout %lld ns%s, %s", (long long)timeout_ns,
              wait_keeps_timeout() ? "" : " (not kept)", ret == busy ? "busy" : ret ? "error" : "ready");
@@ -2341,7 +2629,9 @@ malikm_set_display_mode(void *hRTDevice, unsigned primary_allocation)
    HRESULT hr = S_OK;
 
    wlock(__func__);
-   if (wselect_rt(hRTDevice) && ddi.on && ddi.cb.pfnSetDisplayModeCb && primary_allocation) {
+   if (wselect_rt(hRTDevice) && wactive->lost) {
+      hr = D3DDDIERR_DEVICEREMOVED;
+   } else if (wselect_rt(hRTDevice) && ddi.on && ddi.cb.pfnSetDisplayModeCb && primary_allocation) {
       static volatile LONG said = 0;
       D3DDDICB_SETDISPLAYMODE m = {0};
 
@@ -2428,6 +2718,10 @@ malikm_present_allocation(void *hRTDevice, unsigned src_allocation, unsigned dst
    int called = 0;
 
    wlock(__func__);
+   if (wselect_rt(hRTDevice) && wactive->lost) {
+      wunlock();
+      return D3DDDIERR_DEVICEREMOVED;
+   }
    if (wselect_rt(hRTDevice) && ddi.on && ddi.dxgi && ddi.dxgi->pfnPresentCb && src_allocation) {
       called = 1;
       DXGIDDICB_PRESENT p = {0};
@@ -2494,6 +2788,10 @@ malikm_present_d3dddi_rows(const void *map, unsigned stride, unsigned w, unsigne
        !ddi.dxgi->pfnPresentCb)
       goto out;
    ret = 0;
+   if (wactive->lost) {
+      present_result = D3DDDIERR_DEVICEREMOVED;
+      goto out;
+   }
    if (present_target.src) {
       /* A primary: into its own allocation. */
       void *cpu = w_lock(present_target.src);
@@ -2527,11 +2825,12 @@ malikm_present_d3dddi_rows(const void *map, unsigned stride, unsigned w, unsigne
          if (w_create(&ai) >= 0) {
             w_make_resident(ai.hAllocation);
             ddi.present = ai.hAllocation;
-            ddi.present_cpu = w_lock(ddi.present);
             ddi.present_w = w;
             ddi.present_h = h;
          }
       }
+      if (ddi.present && !ddi.present_cpu)
+         ddi.present_cpu = w_lock(ddi.present);
       if (ddi.present && ddi.present_cpu) {
          copy_rows((uint8_t *)ddi.present_cpu, (size_t)w * 4, (const uint8_t *)map, stride, w, h,
                    rgba);
@@ -2576,11 +2875,19 @@ malikm_present_d3dddi(const void *bgrx, unsigned w, unsigned h, void *dxgi_conte
                      ddi.on, (void *)ddi.dxgi);
       goto out;
    }
+   /* From here on this is the runtime's device: a frame that cannot be
+    * presented is dropped and the runtime told. Not -1: the caller would
+    * take the runtime's DXGI context for its own D3DKMT_PRESENT and draw
+    * into whatever window that reads as. */
+   ret = 0;
+   present_result = wactive->lost ? D3DDDIERR_DEVICEREMOVED : E_OUTOFMEMORY;
+   if (wactive->lost)
+      goto out;
    if (present_target.set && present_target.src) {
       /* A primary: copy the frame into its own allocation and present that. */
       unsigned long long t0 = malikm_perf_now();
       void *cpu = w_lock(present_target.src);
-      HRESULT hr = E_FAIL;
+      HRESULT hr = E_OUTOFMEMORY;       /* E_FAIL would remove the device */
 
       if (cpu) {
          DXGIDDICB_PRESENT p = {0};
@@ -2602,7 +2909,6 @@ malikm_present_d3dddi(const void *bgrx, unsigned w, unsigned h, void *dxgi_conte
          DebugPrintf("present: primary 0x%x -> 0x%x, %ux%u, lock %p, pfnPresentCb 0x%08lx\n",
                      (unsigned)present_target.src, (unsigned)present_target.dst, w, h, cpu,
                      (unsigned long)hr);
-      ret = hr >= 0 ? 0 : -1;
       goto out;
    }
    if (ddi.present && (ddi.present_w != w || ddi.present_h != h)) {
@@ -2627,12 +2933,13 @@ malikm_present_d3dddi(const void *bgrx, unsigned w, unsigned h, void *dxgi_conte
          goto out;
       w_make_resident(ai.hAllocation);
       ddi.present = ai.hAllocation;
-      ddi.present_cpu = w_lock(ddi.present);
       ddi.present_w = w;
       ddi.present_h = h;
-      if (!ddi.present_cpu)
-         goto out;
    }
+   if (!ddi.present_cpu)        /* not locked then, or before */
+      ddi.present_cpu = w_lock(ddi.present);
+   if (!ddi.present_cpu)
+      goto out;
    memcpy(ddi.present_cpu, bgrx, (size_t)w * h * 4);
 
    DXGIDDICB_PRESENT p = {0};
@@ -2642,15 +2949,35 @@ malikm_present_d3dddi(const void *bgrx, unsigned w, unsigned h, void *dxgi_conte
    cb_begin("Present", (unsigned)p.hSrcAllocation);
    HRESULT hr = cb_end("Present", ddi.dxgi->pfnPresentCb(ddi.device, &p), (unsigned)p.hSrcAllocation,
                   (unsigned)p.hDstAllocation);
-   ret = hr >= 0 ? 0 : -1;
+   present_result = hr;
    if (InterlockedIncrement(&said) <= 20)
       DebugPrintf("present: %ux%u, pfnPresentCb 0x%08lx, DXGI context %p\n", w, h,
                   (unsigned long)hr, dxgi_context);
-   if (trace_on() && ret)
+   if (trace_on() && hr < 0)
       fprintf(stderr, "malikm: pfnPresentCb failed\n");
 out:
    wunlock();
    return ret;
+}
+
+/* The current device's state goes: its allocations went with the runtime's
+ * device. Device 0 is current afterwards. */
+static void
+wdev_forget(struct wdev *dev)
+{
+   for (uint32_t i = 0; i < wbo_cap; i++)
+      if (wbo[i].h && wbo[i].dummy && wbo[i].cpu)
+         VirtualFree(wbo[i].cpu, 0, MEM_RELEASE);
+   free(wbo);
+   free(wdead);
+   if (ddi.last_event)
+      CloseHandle(ddi.last_event);
+   wring_free();
+   if (dev->lost)
+      InterlockedDecrement(&wlost_count);
+   if (dev->suspect)
+      InterlockedDecrement(&wsuspect_count);
+   wselect(&wdevs[0]);
 }
 
 /* The runtime's device and callbacks, from d3d10umd's CreateDevice. 0 if
@@ -2663,7 +2990,9 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
    MW_ESCAPE_GPU_INFO_DATA g = {0};
    int ret = -1;
 
-   if (!cb || !cb->pfnEscapeCb || !cb->pfnAllocateCb || !cb->pfnRenderCb || !cb->pfnCreateContextCb) {
+   if (!cb || !cb->pfnEscapeCb || !cb->pfnAllocateCb || !cb->pfnRenderCb || !cb->pfnCreateContextCb ||
+       !cb->pfnDeallocateCb || !cb->pfnLockCb || !cb->pfnUnlockCb ||
+       !cb->pfnSignalSynchronizationObject2Cb) {
       DebugPrintf("bind: the runtime's callbacks are incomplete (%p)\n", (void *)cb);
       return -1;
    }
@@ -2689,12 +3018,7 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
       /* A chain kept for merging dies with its device. */
       if (wmerge.pending && wmerge.dev == dev)
          wmerge.pending = 0;
-      free(wbo);
-      free(wdead);
-      if (ddi.last_event)
-         CloseHandle(ddi.last_event);
-      wring_free();
-      wselect(&wdevs[0]);
+      wdev_forget(dev);
    }
    memset(dev, 0, sizeof(*dev));
    dev->used = 1;
@@ -2752,6 +3076,34 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
    return ret;
 }
 
+/* Is this runtime device lost? For d3d10umd, which tells the runtime. No
+ * lock and no question to the kernel while no device of the process is. */
+static int flost;               /* MALIKM_FAKE_LOST, reached */
+
+int
+malikm_device_lost(void *hRTDevice)
+{
+   int lost = 0;
+
+   if (flost)
+      return 1;
+   if (!wlost_count && !wsuspect_count)
+      return 0;
+   wlock(__func__);
+   for (int i = 1; i < WDEV_MAX; i++) {
+      struct wdev *d = &wdevs[i];
+      if (!d->used || d->rt_device != (HANDLE)hRTDevice)
+         continue;
+      if (d->suspect && !d->lost) {
+         wselect(d);
+         w_ask_suspect();
+      }
+      lost = d->lost;
+   }
+   wunlock();
+   return lost;
+}
+
 /* The device's screen exists (or will not): fds seen on this thread from
  * now on are looked up, not adopted. */
 void
@@ -2779,12 +3131,7 @@ malikm_unbind_d3dddi(void *hRTDevice)
       /* A chain kept for merging dies with its device. */
       if (wmerge.pending && wmerge.dev == dev)
          wmerge.pending = 0;
-      free(wbo);
-      free(wdead);
-      if (ddi.last_event)
-         CloseHandle(ddi.last_event);
-      wring_free();
-      wselect(&wdevs[0]);
+      wdev_forget(dev);
       memset(dev, 0, sizeof(*dev));
    }
    if (wbinding && !wbinding->used)
@@ -3127,6 +3474,16 @@ malikm_note_removed(void *hRTDevice)
       DebugPrintf("removed:   %u BOs live (%u of runtime resources, %u of them given back"
                   " but still held)\n", live, shared, opened_released);
    }
+   /* Nested: the runtime is inside a callback made for the current device,
+    * and that is the one it removes. */
+   if (locked || nested) {
+      for (int i = 1; i < WDEV_MAX; i++) {
+         if (wdevs[i].used && wdevs[i].rt_device == (HANDLE)hRTDevice && !wdevs[i].suspect) {
+            wdevs[i].suspect = 1;
+            InterlockedIncrement(&wsuspect_count);
+         }
+      }
+   }
    DebugPrintf("removed:   callback in flight on this thread: %s (0x%x)\n",
                cb_flight ? cb_flight : "none", cb_flight ? cb_flight_a : 0);
    for (unsigned k = 1; k <= CB_RING; k++) {
@@ -3211,7 +3568,9 @@ malikm_shared_destroy(void *hRTDevice, void *hRTResource)
          if (!bo->h || bo->rt_resource != hRTResource || bo->rt_device != (HANDLE)hRTDevice)
             continue;
          /* Panfrost has not closed it (a batch still refers to it). */
-         if (bo->cpu)
+         if (bo->cpu && bo->dummy)
+            VirtualFree(bo->cpu, 0, MEM_RELEASE);
+         else if (bo->cpu)
             w_unlock(bo->h);
          bo->cpu = NULL;
          bo->released = 1;
@@ -3242,9 +3601,103 @@ wbo_live(void)
 /* From malikm_panthor.c's BO_CREATE only: not a Panfrost flag. */
 #define PT_PF_BO_GPU_UNCACHED (1u << 27)
 
+/* An empty slot of the BO table, as a handle; 0 if there is no memory. */
+static uint32_t
+wbo_slot(void)
+{
+   uint32_t cap = wbo_cap ? wbo_cap * 2 : 256;
+   struct wbo *n;
+
+   for (uint32_t i = 0; i < wbo_cap; i++)
+      if (!wbo[i].h)
+         return i + 1;
+   n = realloc(wbo, cap * sizeof(*n));
+   if (!n)
+      return 0;
+   memset(n + wbo_cap, 0, (cap - wbo_cap) * sizeof(*n));
+   wbo = n;
+   cap = wbo_cap + 1;
+   wbo_cap = wbo_cap ? wbo_cap * 2 : 256;
+   return cap;
+}
+
+/* A GPU address for what no GPU will read: in the range the KMD's are in,
+ * and, as those of executable buffers, inside one 16 MB window. */
+static uint64_t
+wdummy_va(uint64_t size)
+{
+   static uint64_t next = 0x2000000;
+   uint64_t va;
+
+   if (size <= 0x1000000 && (next >> 24) != ((next + size - 1) >> 24))
+      next = (next + 0xffffff) & ~0xffffffull;
+   if (next + size > 0xf0000000ull)
+      next = 0x2000000;
+   va = next;
+   next += (size + 0xffff) & ~0xffffull;
+   return va;
+}
+
+#define WDUMMY_H 0xDEAD0001u
+
+/* A DRM call on a lost device (w_probe_lost). 1 and *r if it is answered
+ * here; the others change nothing outside this process. */
+static int
+wddm_lost_drm(uint32_t nr, uint8_t *b, int *r)
+{
+   switch (nr) {
+   case MALIKM_NR_PANFROST_CREATE_BO: {
+      struct drm_panfrost_create_bo *a = (void *)b;
+      uint64_t sz = ((uint64_t)a->size + 4095) & ~4095ull;
+      uint32_t h;
+      void *cpu;
+
+      if (a->flags & PANFROST_BO_HEAP)
+         sz = (sz + 0x1fffff) & ~0x1fffffull;
+      if (ddi.on && shared_next.mode && !shared_next.done && shared_next.mode != SHARED_PRESENT) {
+         *r = -MK_ENODEV;       /* the runtime's allocation, and there is none */
+         return 1;
+      }
+      cpu = VirtualAlloc(NULL, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+      h = cpu ? wbo_slot() : 0;
+      if (!h) {
+         if (cpu)
+            VirtualFree(cpu, 0, MEM_RELEASE);
+         *r = -MK_ENOMEM;
+         return 1;
+      }
+      memset(&wbo[h - 1], 0, sizeof(wbo[0]));
+      wbo[h - 1].h = WDUMMY_H;
+      wbo[h - 1].size = sz;
+      wbo[h - 1].va = wdummy_va(sz);
+      wbo[h - 1].cpu = cpu;
+      wbo[h - 1].dummy = 1;
+      a->handle = h;
+      a->offset = wbo[h - 1].va;
+      *r = 0;
+      return 1;
+   }
+   case MALIKM_NR_PANFROST_SUBMIT:
+      /* Vulkan is to say VK_ERROR_DEVICE_LOST. Gallium could do nothing
+       * with an error but make its context again. */
+      *r = sstate ? -MK_ENODEV : 0;
+      return 1;
+   case MALIKM_NR_SYNCOBJ_WAIT:
+      ((struct drm_syncobj_wait *)b)->first_signaled = 0;
+      *r = 0;
+      return 1;
+   default:
+      return 0;
+   }
+}
+
 static int
 wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 {
+   int lost_r;
+
+   if (wactive->lost && wddm_lost_drm(nr, b, &lost_r))
+      return lost_r;
    switch (nr) {
    case MALIKM_NR_PANFROST_GET_PARAM: {
       struct drm_panfrost_get_param *a = (void *)b;
@@ -3471,6 +3924,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       struct wbo *bo = wddm_bo(a->handle);
       if (!bo)
          return -MK_ENOENT;
+      if (wactive->lost)
+         return 0;
       if (wait_keeps_timeout() && ddi.on) {
          /* Is the last submission that named this BO done? */
          uint64_t slow_t0 = mali_slow_now();
@@ -3484,12 +3939,14 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          if (ev && a->timeout_ns != MALIKM_TIMEOUT_INFINITE && a->timeout_ns < 10000000000ll) {
             DWORD ms = (DWORD)((a->timeout_ns + 999999) / 1000000);
             unsigned long long wait_t0 = malikm_perf_now();
-            DWORD w = WaitForSingleObject(ev, ms);
+            int w = w_wait_event(ev, ms);
             malikm_perf_add(10 /* bo-wait */, wait_t0);
             MALI_SLOW(slow_t0, "wait-bo", "its own submission %llu, timeout %lld ns, %s",
                       (unsigned long long)bo->used, (long long)a->timeout_ns,
-                      w == WAIT_OBJECT_0 ? "ready" : "busy");
-            if (w != WAIT_OBJECT_0)
+                      w == 0 ? "ready" : w > 0 ? "lost" : "busy");
+            if (w > 0)
+               return 0;
+            if (w < 0)
                return -MK_ETIMEDOUT;
             wring_poll();
             return 0;
@@ -3566,6 +4023,14 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       if (trace_on())
          fprintf(stderr, "malikm-wddm: close bo %u va 0x%llx\n",
                  ((struct drm_gem_close *)b)->handle, (unsigned long long)bo->va);
+      if (bo->dummy && bo->cpu) {
+         VirtualFree(bo->cpu, 0, MEM_RELEASE);
+         bo->cpu = NULL;
+      }
+      if (bo->dummy == 1) {
+         memset(bo, 0, sizeof(*bo));
+         return 0;
+      }
       if (bo->cpu) {
          uint64_t slow_t0 = mali_slow_now();
          w_unlock(bo->h);
@@ -3622,28 +4087,14 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    }
 }
 
-/* Syncobjs that keep their state, when the Vulkan driver asks for them
- * (malikm_syncobj_state); at the end of this file. */
-static int sstate;
 static int sync_layer(int w, uint32_t nr, uint8_t *b, uint32_t size);
 
+/* One request, for the current device. Under wddm_lock. */
 static void
-wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
+wddm_run(DWORD code, void *buf, DWORD len)
 {
    MALIKM_DRM_HEADER *h = buf;
 
-   /* One lock for the whole process: a thread waiting for the GPU inside
-    * it holds up every other thread's allocations, maps and submissions. */
-   uint64_t slow_t0 = mali_slow_now();
-   AcquireSRWLockExclusive(&wddm_lock);
-   wddm_held = 1;
-   MALI_SLOW(slow_t0, "shim-lock", "waited for it, ioctl 0x%lx nr 0x%x", (unsigned long)code,
-             code == IOCTL_MALIKM_DRM ? h->Nr : 0);
-   wselect_fd(fd);
-   /* A kept vertex/tiler chain goes first unless this is the SUBMIT that
-    * may join it (see wmerge). */
-   if (wmerge.pending && !(code == IOCTL_MALIKM_DRM && h->Nr == MALIKM_NR_PANFROST_SUBMIT))
-      wmerge_flush();
    switch (code) {
    case IOCTL_MALIKM_VERSION: {
       MALIKM_VERSION *v = buf;
@@ -3671,6 +4122,10 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
       }
       h->Result = -MK_EINVAL;
       if (bo && !bo->released && m->Size <= bo->size) {
+         if (!bo->cpu && wactive->lost) {
+            bo->cpu = VirtualAlloc(NULL, (SIZE_T)bo->size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            bo->dummy = bo->cpu ? 2 : 0;
+         }
          if (!bo->cpu) {
             uint64_t lock_t0 = mali_slow_now();
             bo->cpu = w_lock(bo->h);
@@ -3699,6 +4154,49 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
       h->Result = -MK_ENOSYS;
       break;
    }
+}
+
+/* Whether a failure is worth a question to the kernel whether the device is
+ * still there. A timeout is an answer, and the waits ask for themselves. */
+static int
+wddm_ask(int result)
+{
+   return result < 0 && result != -MK_ETIME && result != -MK_ETIMEDOUT && result != -MK_ENOSYS;
+}
+
+static void
+wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
+{
+   MALIKM_DRM_HEADER *h = buf;
+
+   /* One lock for the whole process: a thread waiting for the GPU inside
+    * it holds up every other thread's allocations, maps and submissions. */
+   uint64_t slow_t0 = mali_slow_now();
+   AcquireSRWLockExclusive(&wddm_lock);
+   wddm_held = 1;
+   MALI_SLOW(slow_t0, "shim-lock", "waited for it, ioctl 0x%lx nr 0x%x", (unsigned long)code,
+             code == IOCTL_MALIKM_DRM ? h->Nr : 0);
+   wselect_fd(fd);
+   /* A kept vertex/tiler chain goes first unless this is the SUBMIT that
+    * may join it (see wmerge). */
+   if (wmerge.pending && !(code == IOCTL_MALIKM_DRM && h->Nr == MALIKM_NR_PANFROST_SUBMIT))
+      wmerge_flush();
+   if (wactive == &wdevs[0] && wdev0 != 1) {
+      /* No runtime device's fd, and the process has no device of its own
+       * (wdev0): nothing to ask. A VERSION with no name is ENODEV. */
+      if (code == IOCTL_MALIKM_VERSION)
+         memset(buf, 0, sizeof(MALIKM_VERSION));
+      else
+         h->Result = code == IOCTL_MALIKM_UNMAP ? 0 : -MK_ENODEV;
+      wunlock();
+      return;
+   }
+   w_ask_suspect();
+   wlast_status = 0;
+   wddm_run(code, buf, len);
+   if (code != IOCTL_MALIKM_VERSION && !wactive->lost && wddm_ask(h->Result) &&
+       w_probe_lost(code == IOCTL_MALIKM_MAP ? "a map" : "a DRM call"))
+      wddm_run(code, buf, len);         /* once more, answered here */
    if (trace_on() && code == IOCTL_MALIKM_DRM)
       fprintf(stderr, "malikm-wddm: nr 0x%x -> %d\n", h->Nr, h->Result);
    wunlock();
@@ -3876,6 +4374,96 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
 static int pt_fake_g610(void);
 static int pt_fake_drm(uint32_t nr, uint8_t *b, uint32_t size);
 static int pt_fake_map(MALIKM_MAP *m);
+static void pt_fake_group_lost(uint8_t *b);
+
+/*
+ * MALIKM_FAKE_FAIL=N: the Nth request fails, and every one after it, as on a
+ * device that went away. N- is that one alone (out of memory). Requests are
+ * counted from 1 in the order they are made; what cannot fail on Linux
+ * either (closing, unmapping, destroying) is counted and carried out. The
+ * count at the end goes to stderr, for the loop that raises N. This tests
+ * Mesa's own error paths: on maliwddm a device that is gone does not get
+ * there (w_probe_lost).
+ *
+ * MALIKM_FAKE_LOST=N: from the Nth request on the device is lost, with the
+ * answers maliwddm's shim gives then (wddm_lost_drm, ptw_lost). N-: it also
+ * refuses every submission and new group, as the shim did when dwm.exe
+ * crashed: Panfrost then tries to make its queue again, and cannot.
+ */
+static uint32_t ffail_at, ffail_n, flost_at;
+static int ffail_one, flost_refuse;
+
+static void
+fake_fail_report(void)
+{
+   fprintf(stderr, "malikm-fake: %u requests\n", ffail_n);
+}
+
+static int
+fake_fails(DWORD code, const MALIKM_DRM_HEADER *h)
+{
+   static int read;
+
+   if (!read) {
+      const char *e = getenv("MALIKM_FAKE_FAIL");
+      read = 1;
+      if (e && *e) {
+         char *end = NULL;
+         ffail_at = (uint32_t)strtoul(e, &end, 10);
+         ffail_one = end && *end == '-';
+         atexit(fake_fail_report);
+      }
+      e = getenv("MALIKM_FAKE_LOST");
+      if (e && *e) {
+         char *end = NULL;
+         flost_at = (uint32_t)strtoul(e, &end, 10);
+         flost_refuse = end && *end == '-';
+         atexit(fake_fail_report);
+      }
+   }
+   ffail_n++;
+   if (flost_at && ffail_n == flost_at) {
+      flost = 1;
+      fprintf(stderr, "malikm-fake: the device is lost from request %u on\n", ffail_n);
+   }
+   if (!ffail_at || ffail_n < ffail_at || (ffail_one && ffail_n > ffail_at) || code == IOCTL_MALIKM_UNMAP)
+      return 0;
+   if (code != IOCTL_MALIKM_DRM)
+      return 1;
+   if (h->Nr == MALIKM_NR_GEM_CLOSE || h->Nr == MALIKM_NR_SYNCOBJ_DESTROY)
+      return 0;
+   return !pt_fake_g610() || (h->Nr != MALIKM_NR_PANTHOR_VM_DESTROY &&
+                              h->Nr != MALIKM_NR_PANTHOR_GROUP_DESTROY &&
+                              h->Nr != MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY);
+}
+
+/* A DRM call of the emulated driver with its device lost: 1 if it is
+ * answered here. The rest changes nothing outside this process there either. */
+static int
+fake_lost_drm(MALIKM_DRM_HEADER *h)
+{
+   const int refuse = sstate || flost_refuse;
+
+   h->Result = 0;
+   if (!pt_fake_g610()) {
+      if (h->Nr != MALIKM_NR_PANFROST_SUBMIT)
+         return 0;
+      h->Result = refuse ? -MK_ENODEV : 0;
+      return 1;
+   }
+   switch (h->Nr) {
+   case MALIKM_NR_PANTHOR_DEV_QUERY:
+      h->Result = -MK_ENODEV;
+      return 1;
+   case MALIKM_NR_PANTHOR_GROUP_CREATE:
+   case MALIKM_NR_PANTHOR_GROUP_SUBMIT:
+      /* Vulkan's; Gallium's go on into the void. */
+      h->Result = refuse ? -MK_ENODEV : 0;
+      return refuse;
+   default:
+      return 0;
+   }
+}
 
 static void
 fake_ioctl(DWORD code, void *buf, DWORD len)
@@ -3884,6 +4472,14 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
    (void)len;
 
    AcquireSRWLockExclusive(&fake_lock);
+   if (fake_fails(code, h)) {
+      if (code == IOCTL_MALIKM_VERSION)
+         memset(buf, 0, sizeof(MALIKM_VERSION));
+      else
+         h->Result = ffail_one ? -MK_ENOMEM : -MK_EIO;
+      ReleaseSRWLockExclusive(&fake_lock);
+      return;
+   }
    if (fake_trace())
       fprintf(stderr, "malikm-fake: ioctl 0x%lx nr 0x%x size %u\n", (unsigned long)code,
               code == IOCTL_MALIKM_DRM ? h->Nr : 0, code == IOCTL_MALIKM_DRM ? h->Size : 0);
@@ -3920,6 +4516,8 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
       h->Result = 0;
       break;
    case IOCTL_MALIKM_DRM:
+      if (flost && fake_lost_drm(h))
+         break;
       if (pt_fake_g610())
          h->Result = pt_fake_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
       else
@@ -3930,6 +4528,9 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
       h->Result = -MK_ENOSYS;
       break;
    }
+   if (flost && code == IOCTL_MALIKM_DRM && pt_fake_g610() &&
+       h->Nr == MALIKM_NR_PANTHOR_GROUP_GET_STATE && h->Result == 0)
+      pt_fake_group_lost((uint8_t *)(h + 1));
    if (fake_trace() && code != IOCTL_MALIKM_VERSION)
       fprintf(stderr, "malikm-fake:   -> %d\n", h->Result);
    ReleaseSRWLockExclusive(&fake_lock);
@@ -4032,7 +4633,7 @@ s_done(int w, uint64_t seq)
    if (!w)
       return 1;
    unsigned d = s_dev(w);
-   if (seq <= sdone[d])
+   if (seq <= sdone[d] || wactive->lost)
       return 1;
    if (ddi.on || (ddi.last_event && !ddi.last_unsignalled)) {
       /* The submissions' own events (both paths, w_render_inner). */

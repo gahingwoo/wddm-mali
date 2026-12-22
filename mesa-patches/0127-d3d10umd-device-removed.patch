@@ -1,0 +1,450 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: tell the runtime when the adapter is gone
+
+Stopping, restarting or updating the display adapter ends every device on
+it. The frontend went on as if nothing had happened: DWM learned of it from
+the next call that crashed.
+
+- CreateDevice on maliwddm's adapter fails with D3DDDIERR_DEVICEREMOVED when
+  the adapter does not answer, or went away before the device was finished.
+  It used to go on with a screen whose calls belonged to no device, and one
+  of them went through a function pointer that was never set (the jump to
+  address 0 in dwm.exe). A failed CreateDevice now takes down what it made.
+- There is no software screen on that adapter any more unless GALLIUM_DRIVER
+  asks for one: it cannot make a primary or a shared surface there.
+- Flush, Present, a rotation, a map and a query report the removal
+  (D3DDDIERR_DEVICEREMOVED), and so does every call that fails on a device
+  that is gone. The application then makes a new device.
+- An index buffer, a sampler view or a query that could not be made is not
+  used.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index ec05e2c..0187fea 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -46,7 +46,7 @@
+ 
+ 
+ EXTERN_C struct pipe_screen *
+-d3d10_create_screen(void);
++d3d10_create_screen(bool hardware);
+ 
+ 
+ static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 839e35b..2dcd296 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -57,7 +57,7 @@
+ 
+ 
+ EXTERN_C struct pipe_screen *
+-d3d10_create_screen(void);
++d3d10_create_screen(bool hardware);
+ /* pKTCallbacks: D3DDDI_DEVICECALLBACKS; pDXGIBaseCallbacks:
+  * DXGI_DDI_BASE_CALLBACKS (void here: the target is C). */
+ EXTERN_C bool
+@@ -138,6 +138,21 @@ IsRedirectProcess(void)
+    return false;
+ }
+ 
++/* What was made is taken down again, and the runtime's device let go. */
++static HRESULT
++CreateDeviceFailed(HANDLE hRTDevice, struct pipe_screen *screen, struct pipe_context *pipe)
++{
++   HRESULT hr = d3d10_device_lost(hRTDevice) ? D3DDDIERR_DEVICEREMOVED : E_OUTOFMEMORY;
++
++   if (pipe)
++      pipe->destroy(pipe);
++   if (screen)
++      screen->destroy(screen);
++   d3d10_unbind_runtime(hRTDevice);
++   DebugPrintf("CreateDevice: failed, 0x%08lx\n", (unsigned long)hr);
++   return hr;
++}
++
+ HRESULT APIENTRY
+ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+              __in D3D10DDIARG_CREATEDEVICE *pCreateData) // IN
+@@ -194,15 +209,28 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+    /* A hardware driver's kernel driver is reached through this device's
+     * callbacks (the target decides whether the runtime is a hardware one);
+     * then the screen, whose buffers become this device's allocations. */
+-   d3d10_bind_runtime(pAdapter->hRTAdapter, (HANDLE)pCreateData->hRTDevice.handle,
+-                      pCreateData->pKTCallbacks, pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks);
+-   struct pipe_screen *screen = d3d10_create_screen();
++   const HANDLE hRTDevice = (HANDLE)pCreateData->hRTDevice.handle;
++   bool bound = d3d10_bind_runtime(pAdapter->hRTAdapter, hRTDevice, pCreateData->pKTCallbacks,
++                                   pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks);
++   if (pAdapter->kmd && !bound) {
++      /* maliwddm answered when the adapter was opened and does not any more:
++       * it is being stopped or restarted, and DWM is making its device again.
++       * The runtime then asks once more, for the adapter there is by then. A
++       * screen made here had calls that belonged to no device. */
++      DebugPrintf("CreateDevice: the adapter does not answer, D3DDDIERR_DEVICEREMOVED\n");
++      return D3DDDIERR_DEVICEREMOVED;
++   }
++   struct pipe_screen *screen = d3d10_create_screen(pAdapter->kmd);
+    if (!screen) {
+       DebugPrintf("CreateDevice: no screen\n");
+-      return E_OUTOFMEMORY;
++      return CreateDeviceFailed(hRTDevice, NULL, NULL);
+    }
+    DebugPrintf("CreateDevice: screen %s\n", screen->get_name(screen));
+    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
++   if (!pipe) {
++      DebugPrintf("CreateDevice: no context\n");
++      return CreateDeviceFailed(hRTDevice, screen, NULL);
++   }
+    pDevice->screen = screen;
+    pDevice->pipe = pipe;
+    pDevice->msaa = pAdapter->msaa;
+@@ -212,6 +240,10 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+    pDevice->compute = pAdapter->compute && pDevice->ddi11_1 && screen->caps.compute;
+    pDevice->caps_logged = 0;
+    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
++   if (!pDevice->cso) {
++      DebugPrintf("CreateDevice: no state cache\n");
++      return CreateDeviceFailed(hRTDevice, screen, pipe);
++   }
+    /* The first draw binds the vertex elements, even if IaSetInputLayout
+     * was never called (update_velems in Draw.cpp). */
+    pDevice->velems_changed = TRUE;
+@@ -229,6 +261,16 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+ 
+    pDevice->empty_vs = CreateEmptyShader(pDevice, MESA_SHADER_VERTEX);
+    pDevice->empty_fs = CreateEmptyShader(pDevice, MESA_SHADER_FRAGMENT);
++   if (!pDevice->empty_vs || !pDevice->empty_fs || d3d10_device_lost(hRTDevice)) {
++      /* Also an adapter that went away on the way here: everything above
++       * "worked" on it, and the runtime would find out one call later. */
++      DebugPrintf("CreateDevice: %s\n", pDevice->empty_vs && pDevice->empty_fs ?
++                  "the adapter went away" : "no shaders");
++      DeleteEmptyShader(pDevice, MESA_SHADER_FRAGMENT, pDevice->empty_fs);
++      DeleteEmptyShader(pDevice, MESA_SHADER_VERTEX, pDevice->empty_vs);
++      cso_destroy_context(pDevice->cso);
++      return CreateDeviceFailed(hRTDevice, screen, pipe);
++   }
+ 
+    pipe->bind_vs_state(pipe, pDevice->empty_vs);
+    pipe->bind_fs_state(pipe, pDevice->empty_fs);
+@@ -627,6 +669,7 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+ 
+    pipe->flush(pipe, NULL, 0);
++   (void)DeviceLost(hDevice);
+ }
+ 
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index 4826704..2c5272c 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -175,6 +175,8 @@ create_null_index_buffer(struct pipe_context *ctx, uint num_indices,
+    unsigned *buf = (unsigned*)MALLOC(buf_size);
+    struct pipe_resource *ibuf;
+ 
++   if (!buf)
++      return NULL;
+    memset(buf, 0, buf_size);
+ 
+    ibuf = pipe_buffer_create_with_data(ctx,
+@@ -259,6 +261,8 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+          create_null_index_buffer(pDevice->pipe,
+                                   StartIndexLocation + IndexCount,
+                                   &restart_index, &index_size, &ib_offset);
++      if (!null_ib)
++         return;
+    }
+ 
+    ResolveState(pDevice);
+@@ -366,6 +370,8 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+          create_null_index_buffer(pDevice->pipe,
+                                   StartIndexLocation + IndexCountPerInstance,
+                                   &restart_index, &index_size, &ib_offset);
++      if (!null_ib)
++         return;
+    }
+ 
+    ResolveState(pDevice);
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index bc1bcea..2d670cc 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -85,6 +85,11 @@ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
+    device->pipe->flush(device->pipe, NULL, 0);
+    d3d10_perf_add(D3D10_PERF_FLUSH, t0);
+ 
++   /* The flush is what finds out that the adapter is gone. Nothing of this
++    * frame was drawn, and there is no allocation left to present. */
++   if (d3d10_device_lost(device->hDevice))
++      return D3DDDIERR_DEVICEREMOVED;
++
+    /*
+     * A shared surface (LogonUI.exe presents the two it shares with dwm.exe,
+     * with the Blt flag and no destination): the allocation the runtime has
+@@ -458,6 +463,8 @@ RotateResourceIdentitiesImpl( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateRes
+    if (RotateResourceIdentities->Resources <= 1) {
+       return S_OK;
+    }
++   if (d3d10_device_lost(CastDevice(RotateResourceIdentities->hDevice)->hDevice))
++      return D3DDDIERR_DEVICEREMOVED;
+ 
+    struct pipe_context *pipe = CastPipeDevice(RotateResourceIdentities->hDevice);
+    struct pipe_screen *screen = pipe->screen;
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 665c25d..60b42fe 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -248,6 +248,8 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+     * Never return data for recently emitted queries immediately, to make
+     * wgfasync happy.
+     */
++   if (DeviceLost(hDevice))
++      return;
+    if (DataSize == 0 &&
+        (pQuery->SeqNo - pDevice->LastFinishedQuerySeqNo) > 0 &&
+        (pQuery->GetDataCount++) == 0) {
+@@ -392,7 +394,8 @@ CheckPredicate(Device *pDevice)
+ 
+    struct pipe_context *pipe = pDevice->pipe;
+    struct pipe_query *query = pQuery->handle;
+-   assert(query);
++   if (!query)
++      return true;
+ 
+    union pipe_query_result result;
+    memset(&result, 0, sizeof result);
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 1aab29f..e428165 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -1154,6 +1154,9 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
+             __out D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)   // OUT
+ {
+    LOG_ENTRYPOINT();
++   /* What was drawn is gone with the adapter: no contents to give. */
++   if (DeviceLost(hDevice))
++      return;
+    MaliSlowScope slow("map");
+    uint64_t count_t0 = mali_count_now();
+    SlowResource(slow, hResource, "%llux%llu, D3D10_DDI_MAP %llu", (unsigned long long)DDIMap);
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index 6296005..1312257 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -174,7 +174,8 @@ DeleteEmptyShader(Device *pDevice,
+       return;
+    }
+ 
+-   assert(handle != NULL);
++   if (!handle)
++      return;
+    switch (processor) {
+    case MESA_SHADER_FRAGMENT:
+       pipe->delete_fs_state(pipe, handle);
+@@ -1340,9 +1341,10 @@ CreateShaderResourceView(
+    resource = CastPipeResource(pCreateSRView->hDrvResource);
+    format = FormatTranslate(pCreateSRView->Format, false);
+ 
+-   u_sampler_view_default_template(&desc,
+-                                   resource,
+-                                   format);
++   if (resource)
++      u_sampler_view_default_template(&desc,
++                                      resource,
++                                      format);
+ 
+    switch (pCreateSRView->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER: {
+@@ -1386,7 +1388,11 @@ CreateShaderResourceView(
+       return;
+    }
+ 
+-   pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
++   pSRView->handle = resource ? pipe->create_sampler_view(pipe, resource, &desc) : NULL;
++   if (!pSRView->handle) {
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
+ 
+    /* A rotation of the swap chain gives a primary another buffer; the view
+     * has to follow it. */
+@@ -1457,9 +1463,10 @@ CreateShaderResourceView1(
+       pSRView->nv12_layers = pCreateSRView->Tex2D.ArraySize;
+    }
+ 
+-   u_sampler_view_default_template(&desc,
+-                                   resource,
+-                                   format);
++   if (resource)
++      u_sampler_view_default_template(&desc,
++                                      resource,
++                                      format);
+ 
+    switch (pCreateSRView->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER: {
+@@ -1505,7 +1512,11 @@ CreateShaderResourceView1(
+       return;
+    }
+ 
+-   pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
++   pSRView->handle = resource ? pipe->create_sampler_view(pipe, resource, &desc) : NULL;
++   if (!pSRView->handle) {
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
+ 
+    /* A rotation of the swap chain gives a primary another buffer; the view
+     * has to follow it. */
+@@ -1585,6 +1596,9 @@ GenMips(D3D10DDI_HDEVICE hDevice,                           // IN
+    struct pipe_context *pipe = pDevice->pipe;
+    struct pipe_sampler_view *sampler_view = CastPipeShaderResourceView(hShaderResourceView);
+ 
++   if (!sampler_view)
++      return;
++
+    util_gen_mipmap(pipe,
+                    sampler_view->texture,
+                    sampler_view->format,
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index caf1f73..5675679 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -249,14 +249,22 @@ ErrorTheRuntimeTakes(HRESULT hr)
+  * the call fails, the device lives (E_FAIL from a map that returned no
+  * pointer, E_INVALIDARG from OpenResource of a surface this driver did not
+  * make, E_NOTIMPL from a render target view of a buffer).
++ *
++ * Once the adapter is gone every error is D3DDDIERR_DEVICEREMOVED: that is
++ * why the call failed, and what makes the application (or DWM) make a new
++ * device instead of trying again.
+  */
+ #define SetError(hDevice, hr) SetErrorAt((hDevice), (hr), __func__)
+ 
++extern "C" bool d3d10_device_lost(void *hRTDevice);
++
+ static inline void
+ SetErrorAt(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *ddi)
+ {
+    if (FAILED(hr)) {
+       Device *pDevice = CastDevice(hDevice);
++      if (d3d10_device_lost(pDevice->hDevice))
++         hr = D3DDDIERR_DEVICEREMOVED;
+       HRESULT reported = ErrorTheRuntimeTakes(hr) ? hr : E_OUTOFMEMORY;
+       /* WASSTILLDRAWING is an answer, not a failure: the first few only,
+        * and on a count of their own. */
+@@ -275,6 +283,23 @@ SetErrorAt(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *ddi)
+    }
+ }
+ 
++/*
++ * For the DDIs that would otherwise succeed on a device whose adapter is
++ * gone: tells the runtime and returns true. Panfrost has nothing to draw
++ * with then, and its buffers are memory of the process (malikm_drm.c), so a
++ * caller that goes on does no harm.
++ */
++#define DeviceLost(hDevice) DeviceLostAt((hDevice), __func__)
++
++static inline bool
++DeviceLostAt(D3D10DDI_HDEVICE hDevice, const char *ddi)
++{
++   if (!d3d10_device_lost(CastDevice(hDevice)->hDevice))
++      return false;
++   SetErrorAt(hDevice, D3DDDIERR_DEVICEREMOVED, ddi);
++   return true;
++}
++
+ 
+ extern "C" {
+ /* The first argument of each is the runtime's device handle: a process may
+diff --git a/src/gallium/targets/d3d10umd/d3d10_gdi.c b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+index 6ce62a2..b56774b 100644
+--- a/src/gallium/targets/d3d10umd/d3d10_gdi.c
++++ b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+@@ -83,7 +83,7 @@ d3d10_open_mali(void)
+ #include <d3dkmthk.h>
+ 
+ extern struct pipe_screen *
+-d3d10_create_screen(void);
++d3d10_create_screen(bool hardware);
+ 
+ static HDC
+ d3d10_gdi_acquire_hdc(void *winsys_drawable_handle) {
+@@ -245,6 +245,7 @@ void malikm_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResour
+ void malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
+ int malikm_wait_idle(void *hRTDevice);
+ void malikm_note_removed(void *hRTDevice);
++int malikm_device_lost(void *hRTDevice);
+ int malikm_vdec_mark(void *hRTDevice, unsigned gem);
+ int malikm_vdec_export(void *hRTDevice, unsigned gem, unsigned long long *token, unsigned *pages);
+ #endif
+@@ -332,6 +333,20 @@ d3d10_note_removed(void *hRTDevice)
+ #endif
+ }
+ 
++/* The adapter behind the device was stopped, restarted or replaced: nothing
++ * drawn on it can reach a screen any more. Two loads and a compare while no
++ * device of the process is lost. */
++bool
++d3d10_device_lost(void *hRTDevice)
++{
++#ifdef GALLIUM_PANFROST
++   return malikm_device_lost(hRTDevice) != 0;
++#else
++   (void)hRTDevice;
++   return false;
++#endif
++}
++
+ long
+ d3d10_present_allocation(void *hRTDevice, unsigned src_allocation, unsigned dst_allocation,
+                          void *dxgi_context)
+@@ -481,15 +496,18 @@ d3d10_unbind_runtime(void *hRTDevice)
+ }
+ 
+ static struct pipe_screen *
+-d3d10_create_screen_inner(void);
++d3d10_create_screen_inner(bool hardware);
+ 
+ /* The screen of the device d3d10_bind_runtime was just called for (or of
+  * none). The shim tells this device's fds from other devices' by their
+- * first use happening in here. */
++ * first use happening in here. hardware: the adapter is maliwddm's, whose
++ * swap chains and shared surfaces a software screen cannot make. If Panfrost
++ * has no device there is no screen, unless GALLIUM_DRIVER names another
++ * driver. */
+ struct pipe_screen *
+-d3d10_create_screen(void)
++d3d10_create_screen(bool hardware)
+ {
+-   struct pipe_screen *screen = d3d10_create_screen_inner();
++   struct pipe_screen *screen = d3d10_create_screen_inner(hardware);
+ #ifdef GALLIUM_PANFROST
+    malikm_bind_done();
+ #endif
+@@ -497,12 +515,13 @@ d3d10_create_screen(void)
+ }
+ 
+ static struct pipe_screen *
+-d3d10_create_screen_inner(void)
++d3d10_create_screen_inner(bool hardware)
+ {
+    const char *default_driver;
+    const char *driver;
+    struct pipe_screen *screen = NULL;
+    struct sw_winsys *winsys;
++   (void)hardware;
+ 
+    winsys = gdi_create_sw_winsys(d3d10_gdi_acquire_hdc, d3d10_gdi_release_hdc);
+    if(!winsys)
+@@ -558,6 +577,8 @@ d3d10_create_screen_inner(void)
+       }
+       if (fd < 0)
+          DebugPrintf("create screen: no Mali device to open\n");
++      if (screen == NULL && hardware)
++         goto no_screen;
+       if (screen == NULL)
+          fprintf(stderr, "d3d10umd: Panfrost found no Mali device, using softpipe\n");
+    }

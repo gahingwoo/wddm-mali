@@ -39,7 +39,7 @@ struct wbo {
    int released, primary;
 };
 struct wdev {
-   int used;
+   int used, lost;
 };
 typedef struct {
    uint32_t hAllocation, WriteOperation;
@@ -89,6 +89,9 @@ static void DebugPrintf(const char *fmt, ...)
 static int w_escape(void *d, uint32_t n) { return kmd_escape(d, n); }
 
 static int w_render(uint32_t bytes, uint32_t allocs) { return kmd_render(wcmd, bytes); }
+
+static int w_have_buffers(void) { return 1; }
+static uint64_t wdummy_va(uint64_t size) { return 0x2000000; }
 
 static int s_done(int w, uint64_t seq) { return kmd_done() >= seq; }
 
