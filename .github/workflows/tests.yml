@@ -16,6 +16,7 @@ on:
       - 'tools/windows/d3d11gaps.cpp'
       - 'tools/windows/d2ddiff.cpp'
       - 'tools/windows/scrcap.c'
+      - 'tools/windows/vkprobe.cpp'
       - 'tools/windows/abicheck.py'
       - 'include/**'
       - 'drivers/maliwddm/bounds.h'
@@ -106,6 +107,11 @@ jobs:
           if ($LASTEXITCODE) { throw "d2ddiff WARP against WARP: $LASTEXITCODE" }
           cl /nologo /W3 /O2 /MT tools\windows\scrcap.c /Fe:out\scrcap.exe
           if ($LASTEXITCODE) { throw 'scrcap build failed' }
+          # vkprobe: that it builds. mesa.yml, where it runs, takes an hour
+          # to get to it, and has the one for the board.
+          git clone -q --depth 1 --branch v1.4.357 https://github.com/KhronosGroup/Vulkan-Headers.git vh
+          cl /nologo /EHsc /O2 /MT /I vh\include tools\windows\vkprobe.cpp /Fe:vkprobe.exe
+          if ($LASTEXITCODE) { throw 'vkprobe build failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: board-tests-arm64

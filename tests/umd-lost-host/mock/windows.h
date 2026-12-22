@@ -156,7 +156,33 @@ typedef struct {
    struct { UINT Primary; } Flags;
 } D3DDDI_ALLOCATIONINFO;
 typedef struct { D3DKMT_HANDLE hDevice; UINT NumAllocations; D3DDDI_ALLOCATIONINFO *pAllocationInfo; } D3DKMT_CREATEALLOCATION;
-typedef struct { D3DKMT_HANDLE hDevice; const D3DKMT_HANDLE *phAllocationList; UINT AllocationCount; } D3DKMT_DESTROYALLOCATION;
+typedef struct { D3DKMT_HANDLE hDevice, hResource; const D3DKMT_HANDLE *phAllocationList; UINT AllocationCount; } D3DKMT_DESTROYALLOCATION;
+typedef struct { D3DKMT_HANDLE hAllocation; const void *pPrivateDriverData; UINT PrivateDriverDataSize; } D3DDDI_OPENALLOCATIONINFO;
+typedef struct {
+   D3DKMT_HANDLE hDevice, hGlobalShare;
+   void *pPrivateRuntimeData;
+   UINT PrivateRuntimeDataSize, TotalPrivateDriverDataSize, ResourcePrivateDriverDataSize, NumAllocations;
+} D3DKMT_QUERYRESOURCEINFO;
+typedef struct {
+   D3DKMT_HANDLE hDevice, hGlobalShare;
+   UINT NumAllocations;
+   D3DDDI_OPENALLOCATIONINFO *pOpenAllocationInfo;
+   void *pPrivateRuntimeData;
+   UINT PrivateRuntimeDataSize;
+   void *pResourcePrivateDriverData;
+   UINT ResourcePrivateDriverDataSize;
+   void *pTotalPrivateDriverDataBuffer;
+   UINT TotalPrivateDriverDataBufferSize;
+   D3DKMT_HANDLE hResource;
+} D3DKMT_OPENRESOURCE;
+enum { D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL };
+typedef struct {
+   HANDLE hProcess;
+   D3DKMT_HANDLE hAdapter;
+   int MemorySegmentGroup;
+   UINT64 Budget, CurrentUsage, CurrentReservation, AvailableForReservation;
+   UINT PhysicalAdapterIndex;
+} D3DKMT_QUERYVIDEOMEMORYINFO;
 typedef struct { D3DKMT_HANDLE hDevice, hAllocation; struct { UINT IgnoreSync; } Flags; void *pData; } D3DKMT_LOCK;
 typedef struct { D3DKMT_HANDLE hDevice; UINT NumAllocations; const D3DKMT_HANDLE *phAllocations; } D3DKMT_UNLOCK;
 typedef struct {

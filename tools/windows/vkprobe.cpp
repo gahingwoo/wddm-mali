@@ -3,7 +3,9 @@
 // vkprobe: what vulkaninfo says about the Mali under panvk, then a little
 // GPU work through it, with no Vulkan loader in between.
 //
-//   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>]
+//   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--as-is]
+//               [--window <seconds> [--present fifo|mailbox|immediate] [--resize]]
+//               [--again] [--recover <seconds>] [--presentation]
 //   vkprobe.exe [<path to the ICD DLL> | loader] --pipeline <file.vkpl or wildcard>
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
@@ -12,11 +14,12 @@
 // and tests the driver alone. "loader" instead loads vulkan-1.dll, which
 // finds the driver the way a real program does (VulkanDriverName in the
 // adapter's key, or VK_DRIVER_FILES). Without an argument: malivk_arm64.dll
-// next to the tool, else "loader".
+// next to the tool (malivk_x64.dll, malivk_x86.dll for those builds), else
+// "loader".
 //
-// panvk turns the G52 (Bifrost v7), and on Windows the G610, down unless
-// PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set; the tool sets it in its own
-// environment before the driver is loaded.
+// panvk turns the G52 (Bifrost v7) down unless PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
+// is set; the tool sets it in its own environment before the driver is
+// loaded. --as-is leaves the environment alone: what any program gets.
 //
 // It prints, in order:
 //   - the instance version, the physical devices, and for the first one its
@@ -44,7 +47,18 @@
 //     else wrote into it. Three sizes of shared memory take turns;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
-//     the rate.
+//     the rate. --present picks the mode (FIFO without it); --resize makes
+//     the window another size twice a second, and each time a new swap chain
+//     from the old one;
+//   - with --again: the VkDevice is destroyed, another made on the same
+//     VkInstance, and the fill and copy repeated on it, three times;
+//   - with --recover <s>: a fill every 20 ms for that long, checked. When the
+//     device is lost (restart the display adapter meanwhile), it does what a
+//     program should: destroys the VkDevice and makes another on the same
+//     VkInstance. Good if the last fill was, on whatever device;
+//   - with --presentation: no Vulkan. Whether Windows would let a program
+//     present buffers of its own (IPresentationManager) on the default
+//     adapter's Direct3D 11 driver, for docs/VULKAN.md.
 //
 // --emulated: the GPU executes nothing (MALIKM_FAKE): the buffer and image
 // contents are printed but not judged. Everything else still is.
@@ -64,6 +78,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include <d3d11.h>
+#include <presentation.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -87,6 +103,8 @@ IFN(vkGetPhysicalDeviceProperties2KHR);
 IFN(vkGetPhysicalDeviceFeatures);
 IFN(vkGetPhysicalDeviceFeatures2KHR);
 IFN(vkGetPhysicalDeviceMemoryProperties);
+IFN(vkGetPhysicalDeviceMemoryProperties2KHR);
+IFN(vkGetPhysicalDeviceSurfacePresentModesKHR);
 IFN(vkGetPhysicalDeviceQueueFamilyProperties);
 IFN(vkGetPhysicalDeviceFormatProperties);
 IFN(vkEnumerateDeviceExtensionProperties);
@@ -131,6 +149,9 @@ DFN(vkBindImageMemory);
 DFN(vkCreateImageView);
 DFN(vkCreateRenderPass);
 DFN(vkCreateFramebuffer);
+DFN(vkDestroyFramebuffer);
+DFN(vkDestroyImageView);
+DFN(vkFreeCommandBuffers);
 DFN(vkResetCommandBuffer);
 DFN(vkCreateSemaphore);
 DFN(vkCreateSwapchainKHR);
@@ -165,6 +186,8 @@ load_instance_fns(VkInstance i)
    L(vkGetPhysicalDeviceFeatures);
    L(vkGetPhysicalDeviceFeatures2KHR);
    L(vkGetPhysicalDeviceMemoryProperties);
+   L(vkGetPhysicalDeviceMemoryProperties2KHR);
+   L(vkGetPhysicalDeviceSurfacePresentModesKHR);
    L(vkGetPhysicalDeviceQueueFamilyProperties);
    L(vkGetPhysicalDeviceFormatProperties);
    L(vkEnumerateDeviceExtensionProperties);
@@ -224,6 +247,9 @@ load_device_fns(VkDevice d)
    L(vkCreateImageView);
    L(vkCreateRenderPass);
    L(vkCreateFramebuffer);
+   L(vkDestroyFramebuffer);
+   L(vkDestroyImageView);
+   L(vkFreeCommandBuffers);
    L(vkResetCommandBuffer);
    L(vkCreateShaderModule);
    L(vkCreateDescriptorSetLayout);
@@ -429,6 +455,14 @@ print_device(VkPhysicalDevice pd)
              fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? " HOST_VISIBLE" : "",
              fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? " HOST_COHERENT" : "",
              fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? " HOST_CACHED" : "");
+   }
+   if (pvkGetPhysicalDeviceMemoryProperties2KHR) {
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+      VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+      pvkGetPhysicalDeviceMemoryProperties2KHR(pd, &mp2);
+      printf("  memory budget: %llu MiB, used %llu MiB\n", (unsigned long long)(mb.heapBudget[0] >> 20),
+             (unsigned long long)(mb.heapUsage[0] >> 20));
    }
 
    uint32_t nq = 0;
@@ -1277,8 +1311,84 @@ wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
    return DefWindowProcA(h, m, w, l);
 }
 
+// A swap chain and what draws to each of its images. old: replaced by it.
+struct window_chain {
+   VkSwapchainKHR sc;
+   VkExtent2D ext;
+   uint32_t ni;
+   VkImageView views[8];
+   VkFramebuffer fbs[8];
+   VkCommandBuffer cbs[8];
+};
+
+static void
+window_chain_free(window_chain *c)
+{
+   for (uint32_t i = 0; i < c->ni; i++) {
+      pvkDestroyFramebuffer(dev, c->fbs[i], NULL);
+      pvkDestroyImageView(dev, c->views[i], NULL);
+   }
+   pvkFreeCommandBuffers(dev, pool, c->ni, c->cbs);
+   pvkDestroySwapchainKHR(dev, c->sc, NULL);
+}
+
+static VkResult
+window_chain_make(VkPhysicalDevice pd, VkSurfaceKHR surf, VkSurfaceFormatKHR fmt, VkPresentModeKHR mode,
+           VkRenderPass rp, VkSwapchainKHR old, window_chain *c)
+{
+   VkSurfaceCapabilitiesKHR caps;
+   memset(c, 0, sizeof *c);
+   CHECK(pvkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps));
+   c->ext = caps.currentExtent;
+   if (c->ext.width == UINT32_MAX)
+      c->ext = {640, 480};
+   VkSwapchainCreateInfoKHR sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+   sci.surface = surf;
+   sci.minImageCount = mode == VK_PRESENT_MODE_FIFO_KHR ? 2 : 3;
+   if (sci.minImageCount < caps.minImageCount)
+      sci.minImageCount = caps.minImageCount;
+   if (caps.maxImageCount && sci.minImageCount > caps.maxImageCount)
+      sci.minImageCount = caps.maxImageCount;
+   sci.imageFormat = fmt.format;
+   sci.imageColorSpace = fmt.colorSpace;
+   sci.imageExtent = c->ext;
+   sci.imageArrayLayers = 1;
+   sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   sci.preTransform = caps.currentTransform;
+   sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+   sci.presentMode = mode;
+   sci.clipped = VK_TRUE;
+   sci.oldSwapchain = old;
+   VkResult r = pvkCreateSwapchainKHR(dev, &sci, NULL, &c->sc);
+   if (r != VK_SUCCESS)
+      return r;
+   CHECK(pvkGetSwapchainImagesKHR(dev, c->sc, &c->ni, NULL));
+   VkImage imgs[8];
+   if (c->ni > 8)
+      c->ni = 8;
+   CHECK(pvkGetSwapchainImagesKHR(dev, c->sc, &c->ni, imgs));
+   for (uint32_t i = 0; i < c->ni; i++) {
+      c->views[i] = view_of(imgs[i], fmt.format);
+      VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+      fi.renderPass = rp;
+      fi.attachmentCount = 1;
+      fi.pAttachments = &c->views[i];
+      fi.width = c->ext.width;
+      fi.height = c->ext.height;
+      fi.layers = 1;
+      CHECK(pvkCreateFramebuffer(dev, &fi, NULL, &c->fbs[i]));
+   }
+   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+   cai.commandPool = pool;
+   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cai.commandBufferCount = c->ni;
+   CHECK(pvkAllocateCommandBuffers(dev, &cai, c->cbs));
+   return VK_SUCCESS;
+}
+
 static int
-window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
+window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds, VkPresentModeKHR mode, bool resize)
 {
    WNDCLASSA wc = {};
    wc.lpfnWndProc = wndproc;
@@ -1321,55 +1431,30 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
    for (uint32_t i = 0; i < nf; i++)
       if (sf[i].format == VK_FORMAT_B8G8R8A8_UNORM)
          fmt = sf[i];
-   VkExtent2D ext = caps.currentExtent;
-   if (ext.width == UINT32_MAX)
-      ext = {640, 480};
 
-   VkSwapchainCreateInfoKHR sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
-   sci.surface = surf;
-   sci.minImageCount = caps.minImageCount < 2 ? 2 : caps.minImageCount;
-   if (caps.maxImageCount && sci.minImageCount > caps.maxImageCount)
-      sci.minImageCount = caps.maxImageCount;
-   sci.imageFormat = fmt.format;
-   sci.imageColorSpace = fmt.colorSpace;
-   sci.imageExtent = ext;
-   sci.imageArrayLayers = 1;
-   sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-   sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-   sci.preTransform = caps.currentTransform;
-   sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-   sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-   sci.clipped = VK_TRUE;
-   VkSwapchainKHR sc;
-   CHECK(pvkCreateSwapchainKHR(dev, &sci, NULL, &sc));
-   uint32_t ni = 0;
-   CHECK(pvkGetSwapchainImagesKHR(dev, sc, &ni, NULL));
-   VkImage imgs[8];
-   if (ni > 8)
-      ni = 8;
-   CHECK(pvkGetSwapchainImagesKHR(dev, sc, &ni, imgs));
-   printf("window: swap chain %ux%u, %u images, format %d\n", ext.width, ext.height, ni,
-          fmt.format);
+   uint32_t nm = 8;
+   VkPresentModeKHR modes[8];
+   VkResult mr = pvkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &nm, modes);
+   if (mr != VK_INCOMPLETE)
+      CHECK(mr);
+   printf("window: present modes");
+   bool has_mode = false;
+   for (uint32_t i = 0; i < nm; i++) {
+      printf(" %d", modes[i]);
+      has_mode |= modes[i] == mode;
+   }
+   printf(", asked for %d\n", mode);
+   if (!has_mode) {
+      // The CPU swap chain has no MAILBOX.
+      mode = VK_PRESENT_MODE_FIFO_KHR;
+      printf("window: not offered, FIFO instead\n");
+   }
 
    VkRenderPass rp = clear_pass(fmt.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false);
-   VkFramebuffer fbs[8];
-   for (uint32_t i = 0; i < ni; i++) {
-      VkImageView v = view_of(imgs[i], fmt.format);
-      VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-      fi.renderPass = rp;
-      fi.attachmentCount = 1;
-      fi.pAttachments = &v;
-      fi.width = ext.width;
-      fi.height = ext.height;
-      fi.layers = 1;
-      CHECK(pvkCreateFramebuffer(dev, &fi, NULL, &fbs[i]));
-   }
-   VkCommandBuffer cbs[8];
-   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-   cai.commandPool = pool;
-   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-   cai.commandBufferCount = ni;
-   CHECK(pvkAllocateCommandBuffers(dev, &cai, cbs));
+   window_chain ch, next;
+   CHECK(window_chain_make(pd, surf, fmt, mode, rp, VK_NULL_HANDLE, &ch));
+   printf("window: swap chain %ux%u, %u images, format %d\n", ch.ext.width, ch.ext.height, ch.ni,
+          fmt.format);
    VkSemaphoreCreateInfo semi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
    VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -1384,7 +1469,7 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
    LARGE_INTEGER freq, t0, t;
    QueryPerformanceFrequency(&freq);
    QueryPerformanceCounter(&t0);
-   unsigned frames = 0;
+   unsigned frames = 0, chains = 1;
    int quit = 0;
    for (;;) {
       MSG msg;
@@ -1397,20 +1482,32 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
       QueryPerformanceCounter(&t);
       double el = (double)(t.QuadPart - t0.QuadPart) / freq.QuadPart;
       if (quit || el >= seconds) {
-         printf("window: %u frames in %.2f s, %.1f a second\n", frames, el, frames / el);
+         printf("window: %u frames in %.2f s, %.1f a second, %u swap chain(s)\n", frames, el,
+                frames / el, chains);
          break;
+      }
+      if (resize && el * 2 >= chains) {
+         static const int w[] = {656, 900, 333, 1100}, h[] = {519, 700, 300, 640};
+         SetWindowPos(hwnd, NULL, 0, 0, w[chains % 4], h[chains % 4], SWP_NOMOVE | SWP_NOZORDER);
+         // As most programs do it: the new one from the old one, then idle,
+         // then the old one goes.
+         CHECK(window_chain_make(pd, surf, fmt, mode, rp, ch.sc, &next));
+         CHECK(pvkDeviceWaitIdle(dev));
+         window_chain_free(&ch);
+         ch = next;
+         chains++;
       }
       unsigned s = frames & 1;
       CHECK(pvkWaitForFences(dev, 1, &inflight[s], VK_TRUE, 10ull * 1000 * 1000 * 1000));
       uint32_t idx;
-      VkResult r = pvkAcquireNextImageKHR(dev, sc, 10ull * 1000 * 1000 * 1000, acq[s],
+      VkResult r = pvkAcquireNextImageKHR(dev, ch.sc, 10ull * 1000 * 1000 * 1000, acq[s],
                                           VK_NULL_HANDLE, &idx);
       if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
          printf("window: vkAcquireNextImageKHR %s after %u frames\n", vkr(r), frames);
          return r == VK_ERROR_OUT_OF_DATE_KHR ? 0 : 4;
       }
       CHECK(pvkResetFences(dev, 1, &inflight[s]));
-      VkCommandBuffer cb = cbs[idx];
+      VkCommandBuffer cb = ch.cbs[idx];
       CHECK(pvkResetCommandBuffer(cb, 0));
       VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       CHECK(pvkBeginCommandBuffer(cb, &bi));
@@ -1422,8 +1519,8 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
       cv.color.float32[3] = 1.0f;
       VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
       rbi.renderPass = rp;
-      rbi.framebuffer = fbs[idx];
-      rbi.renderArea.extent = ext;
+      rbi.framebuffer = ch.fbs[idx];
+      rbi.renderArea.extent = ch.ext;
       rbi.clearValueCount = 1;
       rbi.pClearValues = &cv;
       pvkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -1443,7 +1540,7 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
       pi.waitSemaphoreCount = 1;
       pi.pWaitSemaphores = &done[s];
       pi.swapchainCount = 1;
-      pi.pSwapchains = &sc;
+      pi.pSwapchains = &ch.sc;
       pi.pImageIndices = &idx;
       r = pvkQueuePresentKHR(queue, &pi);
       if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
@@ -1453,10 +1550,197 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
       frames++;
    }
    CHECK(pvkDeviceWaitIdle(dev));
-   pvkDestroySwapchainKHR(dev, sc, NULL);
+   window_chain_free(&ch);
    pvkDestroySurfaceKHR(inst, surf, NULL);
    DestroyWindow(hwnd);
    return frames ? 0 : 5;
+}
+
+// A fill and a copy, checked on the CPU, and the fence around them. 1: wrong.
+static int
+fill_copy(VkFence fence)
+{
+   const VkDeviceSize n = 64 * 1024;
+   hbuf src = host_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   hbuf dst = host_buffer(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   for (uint32_t i = 0; i < n / 4; i++) {
+      ((uint32_t *)src.map)[i] = 0x01000000u + i;
+      ((uint32_t *)dst.map)[i] = 0;
+   }
+   VkCommandBuffer cb = begin_cmd();
+   pvkCmdFillBuffer(cb, dst.buf, 0, n / 2, 0xdeadbeefu);
+   VkBufferCopy bc = {n / 2, n / 2, n / 2};
+   pvkCmdCopyBuffer(cb, src.buf, dst.buf, 1, &bc);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, NULL, 0, NULL);
+   submit_wait(cb, fence);
+   expect("submitted fence, after vkWaitForFences", pvkGetFenceStatus(dev, fence), VK_SUCCESS);
+   CHECK(pvkResetFences(dev, 1, &fence));
+   expect("submitted fence, after vkResetFences", pvkGetFenceStatus(dev, fence), VK_NOT_READY);
+   {
+      const uint32_t *d = (const uint32_t *)dst.map;
+      uint32_t bad = 0, first = UINT32_MAX;
+      for (uint32_t i = 0; i < n / 4; i++) {
+         uint32_t want = i < n / 8 ? 0xdeadbeefu : 0x01000000u + i;
+         if (d[i] != want) {
+            bad++;
+            if (first == UINT32_MAX)
+               first = i;
+         }
+      }
+      printf("fill+copy: %s (%u of %u words wrong; word 0 = 0x%08x, word %u = 0x%08x)%s\n",
+             bad ? "WRONG" : "ok", bad, (unsigned)(n / 4), d[0], (unsigned)(n / 8),
+             d[n / 8], emulated && bad ? ", not judged: emulated" : "");
+      return bad && !emulated;
+   }
+}
+
+// One fill on a device that may be lost at any call. value: what to fill with.
+struct refill {
+   VkBuffer buf;
+   uint32_t *map;
+   VkFence fence;
+   VkCommandBuffer cb;
+};
+
+#define TRY(call)                                                          \
+   do {                                                                    \
+      VkResult r_ = (call);                                                \
+      if (r_ != VK_SUCCESS)                                                \
+         return r_;                                                        \
+   } while (0)
+
+static VkResult
+refill_make(refill *f)
+{
+   memset(f, 0, sizeof *f);
+   VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+   bi.size = 4096;
+   bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   TRY(pvkCreateBuffer(dev, &bi, NULL, &f->buf));
+   VkMemoryRequirements req;
+   pvkGetBufferMemoryRequirements(dev, f->buf, &req);
+   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+   ai.allocationSize = req.size;
+   ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   VkDeviceMemory mem;
+   TRY(pvkAllocateMemory(dev, &ai, NULL, &mem));
+   TRY(pvkBindBufferMemory(dev, f->buf, mem, 0));
+   TRY(pvkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, (void **)&f->map));
+   VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   TRY(pvkCreateFence(dev, &fi, NULL, &f->fence));
+   VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+   ca.commandPool = pool;
+   ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   ca.commandBufferCount = 1;
+   return pvkAllocateCommandBuffers(dev, &ca, &f->cb);
+}
+
+static VkResult
+refill_run(refill *f, uint32_t value)
+{
+   TRY(pvkResetCommandBuffer(f->cb, 0));
+   VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   TRY(pvkBeginCommandBuffer(f->cb, &bi));
+   pvkCmdFillBuffer(f->cb, f->buf, 0, VK_WHOLE_SIZE, value);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   pvkCmdPipelineBarrier(f->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, NULL, 0, NULL);
+   TRY(pvkEndCommandBuffer(f->cb));
+   TRY(pvkResetFences(dev, 1, &f->fence));
+   VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   si.commandBufferCount = 1;
+   si.pCommandBuffers = &f->cb;
+   TRY(pvkQueueSubmit(queue, 1, &si, f->fence));
+   TRY(pvkWaitForFences(dev, 1, &f->fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
+   if (!emulated && (f->map[0] != value || f->map[1023] != value)) {
+      printf("recover: a fill with 0x%08x that came back 0x%08x\n", value, f->map[0]);
+      return VK_ERROR_UNKNOWN;
+   }
+   return VK_SUCCESS;
+}
+
+static int
+recover_test(VkPhysicalDevice pd, const VkDeviceCreateInfo *dci, const VkCommandPoolCreateInfo *pci,
+             uint32_t qfi, double seconds)
+{
+   const ULONGLONG end = GetTickCount64() + (ULONGLONG)(seconds * 1000);
+   uint32_t fills = 0, lost = 0, wrong = 0;
+   refill f;
+   VkResult r = refill_make(&f);
+
+   while (GetTickCount64() < end) {
+      if (r == VK_SUCCESS)
+         r = refill_run(&f, 0x5a000000u + fills);
+      if (r == VK_SUCCESS) {
+         fills++;
+         Sleep(20);
+         continue;
+      }
+      if (r == VK_ERROR_UNKNOWN) {
+         wrong++;
+         r = VK_SUCCESS;
+         continue;
+      }
+      const ULONGLONG t0 = GetTickCount64();
+      printf("recover: %s after %u fills; another VkDevice\n", vkr(r), fills);
+      if (dev)
+         pvkDestroyDevice(dev, NULL);
+      dev = VK_NULL_HANDLE;
+      lost++;
+      r = pvkCreateDevice(pd, dci, NULL, &dev);
+      if (r != VK_SUCCESS) {
+         printf("recover: vkCreateDevice %s after %llu ms\n", vkr(r), GetTickCount64() - t0);
+         dev = VK_NULL_HANDLE;
+         Sleep(500);
+         continue;
+      }
+      if (load_device_fns(dev))
+         return 4;
+      pvkGetDeviceQueue(dev, qfi, 0, &queue);
+      r = pvkCreateCommandPool(dev, pci, NULL, &pool);
+      if (r == VK_SUCCESS)
+         r = refill_make(&f);
+      printf("recover: a new device after %llu ms: %s\n", GetTickCount64() - t0, vkr(r));
+   }
+   printf("recover: %u fills, %u wrong, %u time(s) without a device, at the end %s\n", fills, wrong,
+          lost, r == VK_SUCCESS ? "ok" : vkr(r));
+   return r != VK_SUCCESS || wrong || !fills;
+}
+
+static int
+presentation_probe(void)
+{
+   typedef HRESULT(WINAPI *PFN_factory)(IUnknown *, REFIID, void **);
+   HMODULE d3d11 = LoadLibraryA("d3d11.dll"), dcomp = LoadLibraryA("dcomp.dll");
+   PFN_D3D11_CREATE_DEVICE create =
+      d3d11 ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d3d11, "D3D11CreateDevice") : NULL;
+   PFN_factory make = dcomp ? (PFN_factory)(void *)GetProcAddress(dcomp, "CreatePresentationFactory") : NULL;
+   if (!create || !make) {
+      printf("presentation: this Windows has no CreatePresentationFactory\n");
+      return 0;
+   }
+   ID3D11Device *d = NULL;
+   HRESULT hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &d, NULL, NULL);
+   if (FAILED(hr)) {
+      printf("presentation: no Direct3D 11 device (0x%08lx)\n", (unsigned long)hr);
+      return 0;
+   }
+   IPresentationFactory *f = NULL;
+   hr = make(d, __uuidof(IPresentationFactory), (void **)&f);
+   printf("presentation: factory 0x%08lx, supported %d, with independent flip %d\n", (unsigned long)hr,
+          f ? (int)f->IsPresentationSupported() : -1,
+          f ? (int)f->IsPresentationSupportedWithIndependentFlip() : -1);
+   if (f)
+      f->Release();
+   d->Release();
+   return 0;
 }
 
 // A crash says where: the module and offset of the faulting address.
@@ -1487,6 +1771,9 @@ main(int argc, char **argv)
    const char *icd = NULL;
    const char *pipelines = NULL;
    double window_s = 0;
+   double recover_s = 0;
+   bool resize = false, as_is = false, again = false;
+   VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--emulated"))
          emulated = 1;
@@ -1494,19 +1781,41 @@ main(int argc, char **argv)
          window_s = atof(argv[++i]);
       else if (!strcmp(argv[i], "--pipeline") && i + 1 < argc)
          pipelines = argv[++i];
+      else if (!strcmp(argv[i], "--present") && i + 1 < argc) {
+         i++;
+         mode = !strcmp(argv[i], "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
+                : !strcmp(argv[i], "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                : VK_PRESENT_MODE_FIFO_KHR;
+      } else if (!strcmp(argv[i], "--resize"))
+         resize = true;
+      else if (!strcmp(argv[i], "--as-is"))
+         as_is = true;
+      else if (!strcmp(argv[i], "--again"))
+         again = true;
+      else if (!strcmp(argv[i], "--recover") && i + 1 < argc)
+         recover_s = atof(argv[++i]);
+      else if (!strcmp(argv[i], "--presentation"))
+         return presentation_probe();
       else
          icd = argv[i];
    }
    setvbuf(stdout, NULL, _IONBF, 0);
-   if (!getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"))
+   if (!as_is && !getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"))
       _putenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1");
 
+#if defined(_M_X64)
+   static const char beside[] = "malivk_x64.dll";
+#elif defined(_M_IX86)
+   static const char beside[] = "malivk_x86.dll";
+#else
+   static const char beside[] = "malivk_arm64.dll";
+#endif
    char self[MAX_PATH], path[MAX_PATH];
    GetModuleFileNameA(NULL, self, sizeof self);
    if (!icd) {
       strcpy(path, self);
       char *slash = strrchr(path, '\\');
-      strcpy(slash ? slash + 1 : path, "malivk_arm64.dll");
+      strcpy(slash ? slash + 1 : path, beside);
       icd = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES ? path : "loader";
    }
 
@@ -1651,6 +1960,9 @@ main(int argc, char **argv)
       return compile_files(pipelines);
    }
 
+   if (recover_s > 0)
+      return recover_test(pd, &dci, &pci, qfi, recover_s);
+
    // Fences and events: what the shim's syncobj state has to get right.
    printf("synchronisation:\n");
    VkFence fence;
@@ -1676,45 +1988,7 @@ main(int argc, char **argv)
    CHECK(pvkResetEvent(dev, ev));
    expect("after vkResetEvent", pvkGetEventStatus(dev, ev), VK_EVENT_RESET);
 
-   // A fill and a copy.
-   int gpu_bad = 0;
-   const VkDeviceSize n = 64 * 1024;
-   hbuf src = host_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-   hbuf dst = host_buffer(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-   for (uint32_t i = 0; i < n / 4; i++) {
-      ((uint32_t *)src.map)[i] = 0x01000000u + i;
-      ((uint32_t *)dst.map)[i] = 0;
-   }
-   VkCommandBuffer cb = begin_cmd();
-   pvkCmdFillBuffer(cb, dst.buf, 0, n / 2, 0xdeadbeefu);
-   VkBufferCopy bc = {n / 2, n / 2, n / 2};
-   pvkCmdCopyBuffer(cb, src.buf, dst.buf, 1, &bc);
-   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-   pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                         &mb, 0, NULL, 0, NULL);
-   submit_wait(cb, fence);
-   expect("submitted fence, after vkWaitForFences", pvkGetFenceStatus(dev, fence), VK_SUCCESS);
-   CHECK(pvkResetFences(dev, 1, &fence));
-   expect("submitted fence, after vkResetFences", pvkGetFenceStatus(dev, fence), VK_NOT_READY);
-   {
-      const uint32_t *d = (const uint32_t *)dst.map;
-      uint32_t bad = 0, first = UINT32_MAX;
-      for (uint32_t i = 0; i < n / 4; i++) {
-         uint32_t want = i < n / 8 ? 0xdeadbeefu : 0x01000000u + i;
-         if (d[i] != want) {
-            bad++;
-            if (first == UINT32_MAX)
-               first = i;
-         }
-      }
-      printf("fill+copy: %s (%u of %u words wrong; word 0 = 0x%08x, word %u = 0x%08x)%s\n",
-             bad ? "WRONG" : "ok", bad, (unsigned)(n / 4), d[0], (unsigned)(n / 8),
-             d[n / 8], emulated && bad ? ", not judged: emulated" : "");
-      if (bad && !emulated)
-         gpu_bad = 1;
-   }
+   int gpu_bad = fill_copy(fence);
 
    // Not judged: what the copy sees without a dependency is undefined.
    clear_test("clear, no dependency", VK_IMAGE_TILING_OPTIMAL, false, false, fence);
@@ -1732,8 +2006,22 @@ main(int argc, char **argv)
          printf("window: no VK_KHR_win32_surface or VK_KHR_swapchain\n");
          win = 5;
       } else {
-         win = window_test(pd, qfi, window_s);
+         win = window_test(pd, qfi, window_s, mode, resize);
       }
+   }
+
+   for (int i = 0; again && i < 3; i++) {
+      CHECK(pvkDeviceWaitIdle(dev));
+      pvkDestroyDevice(dev, NULL);
+      CHECK(pvkCreateDevice(pd, &dci, NULL, &dev));
+      if (load_device_fns(dev))
+         return 4;
+      pvkGetDeviceQueue(dev, qfi, 0, &queue);
+      CHECK(pvkCreateCommandPool(dev, &pci, NULL, &pool));
+      fci.flags = 0;
+      CHECK(pvkCreateFence(dev, &fci, NULL, &fence));
+      printf("another VkDevice: ");
+      gpu_bad |= fill_copy(fence);
    }
 
    CHECK(pvkDeviceWaitIdle(dev));

@@ -976,6 +976,8 @@ static struct {
    /* A CPU event per submission (optional): see w_render_inner */
    KMT_FN SignalSynchronizationObject2;
    KMT_FN CloseAdapter;         /* optional */
+   KMT_FN QueryResourceInfo, OpenResource;      /* optional: malikm_shared_open */
+   KMT_FN QueryVideoMemoryInfo;                 /* optional: malikm_memory_info */
 } kmt;
 
 struct wbo {
@@ -1011,6 +1013,10 @@ struct wbo {
     * h names no allocation; 2, the allocation could not be locked any more
     * and only cpu is. */
    int dummy;
+   /* A Direct3D texture of this process opened on a Vulkan device
+    * (malikm_shared_open): the kernel's resource, closed at GEM_CLOSE. The
+    * allocation is the Direct3D device's. */
+   D3DKMT_HANDLE kmt_resource;
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
@@ -1328,6 +1334,11 @@ wselect(struct wdev *d)
    wactive = d;
 }
 
+/* Syncobjs that keep their state, when the Vulkan driver asks for them
+ * (malikm_syncobj_state); at the end of this file. It is also how the shim
+ * knows a Vulkan program. */
+static int sstate;
+
 /* The device a DRM call on this fd is for. Under wddm_lock. */
 static void
 wselect_fd(int fd)
@@ -1353,7 +1364,8 @@ wselect_fd(int fd)
    if (!found) {
       static volatile LONG said = 0;
       found = &wdevs[0];
-      if (ddi.on || wactive != found) {
+      /* In a Vulkan program it is the physical device's. */
+      if (ddi.on || (wactive != found && !sstate)) {
          if (InterlockedIncrement(&said) <= 20)
             DebugPrintf("shim: fd %d belongs to no runtime device\n", fd);
       }
@@ -1450,8 +1462,45 @@ malikm_expect_adapter(unsigned ms)
    wexpect_ms = ms;
 }
 
-/* One look at the adapters. 0: device 0 is up. 1: no maliwddm adapter.
- * 2: there is one, and it is not ready, or went away just now. */
+/* A kernel device on wadapter and its context, as the current device's.
+ * NULL, or what failed, with its status. */
+static const char *
+wdev_kernel(const MW_ESCAPE_GPU_INFO_DATA *g, NTSTATUS *st)
+{
+   D3DKMT_CREATEDEVICE dev = {0};
+   D3DKMT_CREATECONTEXT ctx = {0};
+
+   dev.hAdapter = wadapter;
+   *st = kmt.CreateDevice(&dev);
+   if (*st < 0)
+      return "CreateDevice";
+   ctx.hDevice = dev.hDevice;
+   ctx.NodeOrdinal = MwGpuInfoNode(g);
+   ctx.EngineAffinity = 1;
+   ctx.ClientHint = D3DKMT_CLIENTHINT_DX10;
+   *st = kmt.CreateContext(&ctx);
+   if (*st < 0) {
+      D3DKMT_DESTROYDEVICE dd = {0};
+      dd.hDevice = dev.hDevice;
+      if (kmt.DestroyDevice)
+         kmt.DestroyDevice(&dd);
+      return "CreateContext";
+   }
+   wgpu = *g;
+   wdevice = dev.hDevice;
+   wcontext = ctx.hContext;
+   wcmd = ctx.pCommandBuffer;
+   wcmd_size = ctx.CommandBufferSize;
+   walloc = ctx.pAllocationList;
+   walloc_size = ctx.AllocationListSize;
+   wpatch = ctx.pPatchLocationList;
+   wpatch_size = ctx.PatchLocationListSize;
+   return NULL;
+}
+
+/* One look at the adapters. 0: the current device is up on ours. 1: no
+ * maliwddm adapter. 2: there is one, and it is not ready, or went away just
+ * now. */
 static int
 wdev0_try(int say)
 {
@@ -1483,8 +1532,6 @@ wdev0_try(int say)
    }
    for (ULONG i = 0; i < en.NumAdapters; i++) {
       MW_ESCAPE_GPU_INFO_DATA g = {0};
-      D3DKMT_CREATEDEVICE dev = {0};
-      D3DKMT_CREATECONTEXT ctx = {0};
       const char *step = NULL;
 
       if (ret == 0) {
@@ -1500,35 +1547,9 @@ wdev0_try(int say)
       if (st >= 0 && g.Count != 0 && g.Valid == 0) {
          step = "the GPU is not up";
       } else if (st >= 0 && g.Count != 0) {
-         dev.hAdapter = wadapter;
-         st = kmt.CreateDevice(&dev);
-         if (st < 0) {
-            step = "CreateDevice";
-         } else {
-            ctx.hDevice = dev.hDevice;
-            ctx.NodeOrdinal = MwGpuInfoNode(&g);
-            ctx.EngineAffinity = 1;
-            ctx.ClientHint = D3DKMT_CLIENTHINT_DX10;
-            st = kmt.CreateContext(&ctx);
-            if (st < 0) {
-               D3DKMT_DESTROYDEVICE dd = {0};
-               dd.hDevice = dev.hDevice;
-               step = "CreateContext";
-               if (kmt.DestroyDevice)
-                  kmt.DestroyDevice(&dd);
-            }
-         }
+         step = wdev_kernel(&g, &st);
          if (!step) {
-            wgpu = g;
             wluid = info[i].AdapterLuid;
-            wdevice = dev.hDevice;
-            wcontext = ctx.hContext;
-            wcmd = ctx.pCommandBuffer;
-            wcmd_size = ctx.CommandBufferSize;
-            walloc = ctx.pAllocationList;
-            walloc_size = ctx.AllocationListSize;
-            wpatch = ctx.pPatchLocationList;
-            wpatch_size = ctx.PatchLocationListSize;
             ret = 0;
             continue;
          }
@@ -1552,30 +1573,16 @@ wdev0_try(int say)
    return ret;
 }
 
-/* Find the adapter that answers MW_ESCAPE_GPU_INFO, open a device and a
- * context on it. 0 on success. A failure is not kept: a program that tries
- * again gets another look. Under wddm_lock, with device 0 current. */
+static void wdev0_drop(void);
+static unsigned wbo_live(void);
+
+/* The adapter that answers MW_ESCAPE_GPU_INFO, with a device and a context
+ * on it for the current device: 0. */
 static int
-wdev0_init(void)
+wdev_find(void)
 {
    ULONGLONG t0 = GetTickCount64();
-   const char *off = getenv("MALIKM_WDDM");
    int r;
-
-   if (wdev0 == 1)
-      return wdevs[0].lost ? -1 : 0;
-   wdev0 = 0;
-   if (off && *off == '0')
-      return -1;
-
-#define R(n) kmt.n = kmt_resolve(#n)
-   R(CreateDevice); R(DestroyDevice); R(CreateContext); R(CreateAllocation); R(DestroyAllocation);
-   R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
-   R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2); R(CloseAdapter);
-#undef R
-   if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
-       !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
-      return -1;
 
    /* An adapter that was just disabled and enabled, or updated: its driver
     * answers before the GPU is up, or the old one is still in the list. The
@@ -1598,6 +1605,39 @@ wdev0_init(void)
    if (GetTickCount64() - t0 >= 50)
       DebugPrintf("maliwddm: the adapter was ready after %lu ms\n",
                   (unsigned long)(GetTickCount64() - t0));
+   return 0;
+}
+
+/* Find the adapter that answers MW_ESCAPE_GPU_INFO, open a device and a
+ * context on it. 0 on success. A failure is not kept: a program that tries
+ * again gets another look. Under wddm_lock, with device 0 current. */
+static int
+wdev0_init(void)
+{
+   const char *off = getenv("MALIKM_WDDM");
+
+   /* A lost one stays lost while anything of it is in use. Vulkan's holds
+    * nothing (malikm_open_device): it is made again. */
+   if (wdev0 == 1 && wdevs[0].lost && sstate && !wbo_live())
+      wdev0_drop();
+   if (wdev0 == 1)
+      return wdevs[0].lost ? -1 : 0;
+   wdev0 = 0;
+   if (off && *off == '0')
+      return -1;
+
+#define R(n) kmt.n = kmt_resolve(#n)
+   R(CreateDevice); R(DestroyDevice); R(CreateContext); R(CreateAllocation); R(DestroyAllocation);
+   R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
+   R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2); R(CloseAdapter);
+   R(QueryResourceInfo); R(OpenResource); R(QueryVideoMemoryInfo);
+#undef R
+   if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
+       !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
+      return -1;
+
+   if (wdev_find())
+      return -1;
    wdev0 = 1;
    wddm = 1;
    if (trace_on())
@@ -1743,7 +1783,9 @@ w_create(D3DDDI_ALLOCATIONINFO *ai)
 static int wneeds_residency = -1;
 static volatile LONG wres_made, wres_failed;
 
-static void
+/* 0, or -1 when it could not be: a render that names it, or a job that
+ * touches it, will fail. */
+static int
 w_make_resident(D3DKMT_HANDLE h)
 {
    struct wdev *d = wactive;
@@ -1759,7 +1801,7 @@ w_make_resident(D3DKMT_HANDLE h)
                   wneeds_residency ? "every buffer is made resident" : "none (WDDM 1.x)");
    }
    if (!wneeds_residency || !h)
-      return;
+      return 0;
    if (d->rq_state == 0) {
       d->rq_state = -1;
       if (ddi.on) {
@@ -1785,7 +1827,7 @@ w_make_resident(D3DKMT_HANDLE h)
                   ddi.on, (unsigned)d->rq, d->rq_state > 0 ? "made" : "NOT made: renders will fail");
    }
    if (d->rq_state < 0)
-      return;
+      return -1;
    mr.hPagingQueue = d->rq;
    mr.NumAllocations = 1;
    mr.AllocationList = &h;
@@ -1808,9 +1850,10 @@ w_make_resident(D3DKMT_HANDLE h)
    if (st < 0 || st == (NTSTATUS)0x00000102) {
       if (InterlockedIncrement(&wres_failed) <= 16)
          DebugPrintf("residency: allocation 0x%x: MakeResident 0x%08lx\n", (unsigned)h, (unsigned long)st);
-   } else {
-      InterlockedIncrement(&wres_made);
+      return -1;
    }
+   InterlockedIncrement(&wres_made);
+   return 0;
 }
 
 static void
@@ -2255,10 +2298,6 @@ merge_on(void)
    /* ~0 is "no answer from the KMD yet". */
    return f != 0xFFFFFFFFu && (f & MW_UMD_FLAG_VALID) && (f & MW_UMD_FLAG_MERGE_SUBMIT);
 }
-
-/* Syncobjs that keep their state, when the Vulkan driver asks for them
- * (malikm_syncobj_state); at the end of this file. */
-static int sstate;
 
 /* The chains of one render. */
 struct wchain {
@@ -3007,6 +3046,154 @@ wdev_forget(struct wdev *dev)
    wselect(&wdevs[0]);
 }
 
+/* Device 0 goes, lost and with no buffer left on it: the next wdev0_init
+ * makes another. Under wddm_lock, with device 0 current. */
+static void
+wdev0_drop(void)
+{
+   const struct wstate none = {0};
+   D3DKMT_DESTROYDEVICE dd = {0};
+
+   dd.hDevice = wdevice;
+   if (wmerge.pending && wmerge.dev == &wdevs[0])
+      wmerge.pending = 0;
+   wdev_forget(&wdevs[0]);
+   wload(&none);
+   wseq = sdone[0];
+   memset(&wdevs[0], 0, sizeof(wdevs[0]));
+   wdevs[0].used = 1;
+   if (kmt.DestroyDevice)
+      kmt.DestroyDevice(&dd);
+   wdev0 = -1;
+}
+
+/*
+ * A kernel device of its own for a VkDevice.
+ *
+ * Every VkDevice of a process, and every VkInstance, was on device 0. After a
+ * TDR dxgkrnl takes nothing more from a device it holds to blame, and after a
+ * restart of the adapter from none: the program was told
+ * VK_ERROR_DEVICE_LOST, did what one does then, destroyed its VkDevice and
+ * made another, and that one was on the same kernel device and as dead. Only
+ * a new process got the Mali back.
+ *
+ * Returns an fd for Mesa, which closes it, or -1; *token is for
+ * malikm_close_device, after that. With no maliwddm (malikm, MALIKM_FAKE) the
+ * fd is as good as any other and there is no token.
+ */
+int
+malikm_open_device(void **token)
+{
+   MW_ESCAPE_GPU_INFO_DATA g = {0};
+   struct wdev *was, *d = NULL;
+   NTSTATUS st;
+   int fd = -1;
+
+   *token = NULL;
+   if (fake_on() || !wddm_on())
+      return placeholder_fd();
+   wlock(__func__);
+   was = wactive;
+   /* The physical device's own (its clock, a second VkInstance). */
+   wselect(&wdevs[0]);
+   if (wdev0_init()) {
+      wselect(was);
+      wunlock();
+      errno = ENODEV;
+      return -1;
+   }
+   for (int i = 1; i < WDEV_MAX && !d; i++)
+      if (!wdevs[i].used)
+         d = &wdevs[i];
+   if (!d) {
+      wselect(was);
+      wunlock();
+      errno = EMFILE;
+      return -1;
+   }
+   memset(d, 0, sizeof(*d));
+   d->used = 1;
+   d->st.wseq = sdone[d - wdevs];
+   wselect(d);
+   /* On the adapter as it was found, unless it is gone. */
+   g.Code = MW_ESCAPE_GPU_INFO;
+   st = kmt_escape(0, &g, sizeof(g));
+   if ((st >= 0 && g.Count != 0 && g.Valid != 0 && !wdev_kernel(&g, &st)) || wdev_find() == 0)
+      fd = placeholder_fd();
+   if (fd < 0) {
+      D3DKMT_DESTROYDEVICE dd = {0};
+      dd.hDevice = wdevice;
+      wdev_forget(d);
+      memset(d, 0, sizeof(*d));
+      if (dd.hDevice && kmt.DestroyDevice)
+         kmt.DestroyDevice(&dd);
+      errno = ENODEV;
+   } else {
+      /* Whoever had this number has closed it. */
+      for (int i = 0; i < WDEV_MAX; i++)
+         for (int k = 0; k < wdevs[i].nfds; k++)
+            if (wdevs[i].fds[k] == fd)
+               wdevs[i].fds[k--] = wdevs[i].fds[--wdevs[i].nfds];
+      d->fds[0] = fd;
+      d->nfds = 1;
+      *token = d;
+   }
+   wselect(was);
+   wunlock();
+   return fd;
+}
+
+/* The VkDevice is gone, and all it had: its kernel device goes. */
+void
+malikm_close_device(void *token)
+{
+   struct wdev *d = token, *was;
+   D3DKMT_DESTROYDEVICE dd = {0};
+
+   if (!d)
+      return;
+   wlock(__func__);
+   was = wactive;
+   wselect(d);
+   (void)wddm_idle("device-close");
+   dd.hDevice = wdevice;
+   wdev_forget(d);              /* device 0 is current */
+   memset(d, 0, sizeof(*d));
+   if (kmt.DestroyDevice)
+      kmt.DestroyDevice(&dd);   /* and with it what it still had */
+   if (was != d)
+      wselect(was);
+   wunlock();
+}
+
+/* What VidMm lets this process have of the GPU's memory, and what it has, in
+ * bytes. 0 if it does not say. */
+int
+malikm_memory_info(uint64_t *budget, uint64_t *used)
+{
+   int ok = 0;
+
+   *budget = *used = 0;
+   if (fake_on() || !wddm_on() || !kmt.QueryVideoMemoryInfo)
+      return 0;
+   wlock(__func__);
+   /* An adapter with no memory of its own has it all in one of the two. */
+   for (int group = 0; group < 2; group++) {
+      D3DKMT_QUERYVIDEOMEMORYINFO m;
+      memset(&m, 0, sizeof(m));
+      m.hAdapter = wadapter;
+      m.MemorySegmentGroup = group ? D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL
+                                   : D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
+      if (kmt.QueryVideoMemoryInfo(&m) < 0)
+         continue;
+      *budget += m.Budget;
+      *used += m.CurrentUsage;
+      ok = 1;
+   }
+   wunlock();
+   return ok && *budget;
+}
+
 /* The runtime's device and callbacks, from d3d10umd's CreateDevice. 0 if
  * this is maliwddm's adapter and Panfrost now goes through the callbacks. */
 int
@@ -3266,6 +3453,7 @@ malikm_vdec_export(void *hRTDevice, unsigned gem, unsigned long long *token, uns
 #define SHARED_OPEN   2
 #define SHARED_PRIMARY 3        /* malikm_primary_begin_create, below */
 #define SHARED_PRESENT 4        /* malikm_present_begin_create, below */
+#define SHARED_KMT 5            /* malikm_shared_open, below */
 #define SHARED_PRIV_MAX 128
 
 static __declspec(thread) struct {
@@ -3280,6 +3468,7 @@ static __declspec(thread) struct {
    unsigned char priv[SHARED_PRIV_MAX];
    unsigned priv_size;
    D3DKMT_HANDLE allocation;    /* open: in; create: out */
+   D3DKMT_HANDLE kmt_resource;  /* SHARED_KMT's */
 } shared_next;
 
 void
@@ -3298,6 +3487,130 @@ malikm_shared_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsig
    shared_next.h = h;
    memcpy(shared_next.priv, desc, desc_size);
    shared_next.priv_size = desc_size;
+}
+
+/*
+ * A Direct3D 11 texture of this process, made by our own UMD with
+ * D3D11_RESOURCE_MISC_SHARED, as a buffer of a Vulkan device: the swap chain
+ * that presents through Direct3D copies its frames there on the GPU
+ * (mesa-patches/vulkan/0015).
+ *
+ * Share is what IDXGIResource::GetSharedHandle gives. The kernel opens the
+ * texture's allocation on the device behind fd; the next buffer Mesa makes on
+ * this thread takes it (malikm_shared_taken says whether one did), and
+ * closing that buffer closes it. The texture must be w by h, 4 bytes a pixel,
+ * and is linear with rows of *pitch bytes: how the UMD makes every shared
+ * texture (mesa-patches/0099). 0, or -1 with nothing opened.
+ *
+ * Nothing orders the two devices' work on it: the caller waits on the CPU.
+ */
+struct shared_desc {            /* SharedResourceDesc, mesa-patches/0034 */
+   uint32_t magic[2], size, target, pipe_format, width, height, depth, array_size, last_level;
+   uint32_t nr_samples, nr_storage_samples, bind, usage, dxgi_format, mip_levels;
+};
+
+static int
+shared_desc_fits(const uint8_t *p, size_t n, unsigned w, unsigned h)
+{
+   for (size_t at = 0; p && at + sizeof(struct shared_desc) <= n; at += 4) {
+      struct shared_desc d;
+      memcpy(&d, p + at, sizeof(d));
+      if (d.magic[0] == 0x494c414d && d.magic[1] == 0x31524853 && d.size == sizeof(d))
+         return d.width == w && d.height == h && d.array_size <= 1 && d.last_level == 0 && d.nr_samples <= 1;
+   }
+   return 0;
+}
+
+int
+malikm_shared_open(int fd, void *share, unsigned w, unsigned h, unsigned *pitch, uint64_t *size)
+{
+   D3DKMT_QUERYRESOURCEINFO q;
+   D3DKMT_OPENRESOURCE o;
+   D3DDDI_OPENALLOCATIONINFO oa;
+   MW_ESCAPE_ALLOC_INFO_DATA where = {0};
+   uint8_t *data = NULL;
+   const char *step = NULL;
+   NTSTATUS st = 0;
+
+   *pitch = (w * 4 + 63) & ~63u;
+   *size = (uint64_t)*pitch * h;
+   memset(&shared_next, 0, sizeof(shared_next));
+   if (fake_on())
+      return 0;                 /* a buffer of the emulated driver's own */
+   if (!wddm_on() || !kmt.QueryResourceInfo || !kmt.OpenResource)
+      return -1;
+   memset(&q, 0, sizeof(q));
+   memset(&o, 0, sizeof(o));
+   memset(&oa, 0, sizeof(oa));
+   wlock(__func__);
+   wselect_fd(fd);
+   q.hDevice = o.hDevice = wdevice;
+   q.hGlobalShare = o.hGlobalShare = (D3DKMT_HANDLE)(uintptr_t)share;
+   st = wactive->lost ? -1 : kmt.QueryResourceInfo(&q);
+   if (st < 0 || q.NumAllocations != 1) {
+      step = "QueryResourceInfo";
+   } else {
+      size_t total = (size_t)q.PrivateRuntimeDataSize + q.ResourcePrivateDriverDataSize +
+                     q.TotalPrivateDriverDataSize;
+      data = calloc(1, total + 1);
+      o.NumAllocations = 1;
+      o.pOpenAllocationInfo = &oa;
+      o.pPrivateRuntimeData = data;
+      o.PrivateRuntimeDataSize = q.PrivateRuntimeDataSize;
+      o.pResourcePrivateDriverData = data + q.PrivateRuntimeDataSize;
+      o.ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize;
+      o.pTotalPrivateDriverDataBuffer = data + q.PrivateRuntimeDataSize + q.ResourcePrivateDriverDataSize;
+      o.TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize;
+      st = data ? kmt.OpenResource(&o) : -1;
+      if (st < 0) {
+         step = "OpenResource";
+      } else {
+         where.Code = MW_ESCAPE_ALLOC_INFO;
+         where.hAllocation = oa.hAllocation;
+         st = w_escape(&where, sizeof(where));
+         if (st < 0 || !where.GpuVa || where.Size < *size)
+            step = "its address";
+         else if (!shared_desc_fits(data, total, w, h))
+            step = "its description";
+      }
+   }
+   if (step) {
+      if (o.hResource) {
+         D3DKMT_DESTROYALLOCATION da = {0};
+         da.hDevice = wdevice;
+         da.hResource = o.hResource;
+         kmt.DestroyAllocation(&da);
+      }
+   } else {
+      shared_next.mode = SHARED_KMT;
+      shared_next.allocation = oa.hAllocation;
+      shared_next.kmt_resource = o.hResource;
+   }
+   wunlock();
+   free(data);
+   DebugPrintf("shared kmt: %ux%u, %s 0x%08lx, allocation 0x%x at GPU 0x%llx, %llu bytes\n", w, h,
+               step ? step : "opened", (unsigned long)st, (unsigned)oa.hAllocation,
+               (unsigned long long)where.GpuVa, (unsigned long long)where.Size);
+   return step ? -1 : 0;
+}
+
+/* Did a buffer take what malikm_shared_open opened? If not it is closed. */
+int
+malikm_shared_taken(int fd)
+{
+   int taken = shared_next.mode != SHARED_KMT || shared_next.done;
+
+   if (!taken) {
+      D3DKMT_DESTROYALLOCATION da = {0};
+      wlock(__func__);
+      wselect_fd(fd);
+      da.hDevice = wdevice;
+      da.hResource = shared_next.kmt_resource;
+      kmt.DestroyAllocation(&da);
+      wunlock();
+   }
+   memset(&shared_next, 0, sizeof(shared_next));
+   return taken;
 }
 
 void
@@ -3780,7 +4093,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       } priv;
       D3DDDI_ALLOCATIONINFO ai = {0};
       MW_ESCAPE_ALLOC_INFO_DATA where = {0};
-      int shared = ddi.on && !shared_next.done ? shared_next.mode : 0;
+      int shared = (ddi.on || shared_next.mode == SHARED_KMT) && !shared_next.done ? shared_next.mode : 0;
       unsigned long long t0 = malikm_perf_now();
       uint64_t slow_t0 = mali_slow_now();
 
@@ -3805,7 +4118,13 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
                      " (bound %d); it gets an allocation of its own\n",
                      (unsigned long long)sz, shared_next.rt_resource, ddi.on);
 
-      if (shared == SHARED_OPEN) {
+      if (shared == SHARED_KMT) {
+         /* The allocation exists: malikm_shared_open has it on this device. */
+         where.hAllocation = shared_next.allocation;
+         if (w_escape(&where, sizeof(where)) < 0 || where.GpuVa == 0 || where.Size < sz)
+            return -MK_ENOMEM;
+         ai.hAllocation = shared_next.allocation;
+      } else if (shared == SHARED_OPEN) {
          /* The allocation exists: the runtime opened it for this device. */
          NTSTATUS est;
          where.hAllocation = shared_next.allocation;
@@ -3911,7 +4230,14 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          }
       }
       /* WDDM 2.x: before any render can name it, whichever way it came. */
-      w_make_resident(ai.hAllocation);
+      if (w_make_resident(ai.hAllocation) && sstate && (!shared || shared == SHARED_KMT)) {
+         /* The segment is full. Vulkan has an answer for that
+          * (VK_ERROR_OUT_OF_DEVICE_MEMORY); taken for a buffer all the same,
+          * the next submission failed and the device was lost. */
+         if (!shared)
+            w_destroy(ai.hAllocation);
+         return -MK_ENOMEM;
+      }
       uint32_t h = 0;
       for (uint32_t i = 0; i < wbo_cap && !h; i++)
          if (!wbo[i].h)
@@ -3941,6 +4267,9 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          /* A BO of this device's own; only the handle goes back. */
          wbo[h - 1].present = 1;
          shared_next.allocation = ai.hAllocation;
+         shared_next.done = 1;
+      } else if (shared == SHARED_KMT) {
+         wbo[h - 1].kmt_resource = shared_next.kmt_resource;
          shared_next.done = 1;
       } else if (shared) {
          wbo[h - 1].rt_resource = shared_next.rt_resource;
@@ -4106,6 +4435,17 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          /* A runtime resource's allocation goes back through the resource,
           * in malikm_shared_destroy. */
          memset(bo, 0, sizeof(*bo));
+         return 0;
+      }
+      if (bo->kmt_resource) {
+         /* The Direct3D device's: only this device's view of it goes, once
+          * the GPU is done with it. */
+         D3DKMT_DESTROYALLOCATION da = {0};
+         da.hDevice = wdevice;
+         da.hResource = bo->kmt_resource;
+         memset(bo, 0, sizeof(*bo));
+         (void)wddm_idle("shared-close");
+         kmt.DestroyAllocation(&da);
          return 0;
       }
       /* Not destroyed yet: see wdead. The handle number is free at once. */
@@ -4746,6 +5086,83 @@ s_idle(int w, unsigned dev)
    return r;
 }
 
+/*
+ * Wait until submission seq of device dev is done; -MK_ETIME when the time is
+ * up first (end, in GetTickCount64's milliseconds, unless infinite).
+ *
+ * For the drivers whose syncobjs keep their state (Vulkan). s_idle, which the
+ * others use, waits for everything the device has submitted, for as long as
+ * that takes, and with wddm_lock held: a vkWaitForFences of one millisecond
+ * came back when the last frame in flight was done, and no other thread of
+ * the program could allocate, map or submit meanwhile. Here it is the
+ * submission's own completion event (wring), and the lock is free.
+ *
+ * So syncobjs, groups and buffers may change while this waits: a caller looks
+ * them up again by handle. The current device is the same as before.
+ */
+static int
+s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite)
+{
+   struct wdev *was = wactive;
+   unsigned looks = 0;
+   int r = 0;
+
+   if (!w)
+      return 0;
+   if (!sstate)
+      return s_idle(w, dev);
+   wselect(&wdevs[dev]);
+   wmerge_flush();
+   while (!s_done(w, seq)) {
+      HANDLE ev = wring_event_for(seq), mine = NULL;
+      ULONGLONG now = GetTickCount64();
+      DWORD ms = WLOST_LOOK_MS, got;
+
+      if (!infinite && now >= end) {
+         r = -MK_ETIME;
+         break;
+      }
+      /* Another thread closes the ring's own handle when it finds it done.
+       * No event (the signal call failed, or the ring has forgotten it), or
+       * ten seconds without one: everything, as the others wait. */
+      if (looks >= 10000 / WLOST_LOOK_MS || !ev ||
+          !DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &mine, 0, FALSE,
+                           DUPLICATE_SAME_ACCESS)) {
+         r = s_idle(w, dev);
+         break;
+      }
+      if (!infinite && end - now < ms)
+         ms = (DWORD)(end - now);
+      wunlock();
+      got = WaitForSingleObject(mine, ms);
+      CloseHandle(mine);
+      wlock("syncobj-wait");
+      wselect(&wdevs[dev]);
+      if (got == WAIT_OBJECT_0) {
+         wring_poll();
+         if (wring.done > sdone[dev])
+            sdone[dev] = wring.done;
+         continue;
+      }
+      if (ms < WLOST_LOOK_MS)
+         continue;
+      looks++;
+      wlast_status = 0;
+      if (w_probe_lost("a wait for the GPU"))
+         break;                 /* nothing runs any more */
+      /* A device dxgkrnl has reset (D3DKMT_DEVICEEXECUTION_RESET and up)
+       * never signals: what it had queued was thrown away. The group's state
+       * then says that the work did not run. */
+      if (w_device_state() > 1)
+         sdone[dev] = wseq;
+   }
+   /* As after an idle, when this was the last of it. */
+   if (r == 0 && wdead_n && (wactive->lost || sdone[dev] >= wseq))
+      wdead_flush();
+   wselect(was);
+   return r;
+}
+
 /* Let another thread in for a millisecond. */
 static void
 s_pause(int w)
@@ -4795,16 +5212,30 @@ s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
          return -MK_EINVAL;
       if (a->timeout_nsec == 0)
          return -MK_ETIME;
-      /* Pending ones: wait for their devices to go idle, then look again. */
+      /* Pending ones: wait for them (for any of them, the oldest), then
+       * look again. */
       int waited = 0;
+      uint32_t oldest = UINT32_MAX;
       for (uint32_t i = 0; i < a->count_handles; i++) {
          const struct sobj *o = sobj_get(hs[i]);
-         if (o && o->st == SO_PEND && !s_ready(w, o)) {
-            int r = s_idle(w, o->dev);
-            if (r < 0)
-               return r;
-            waited = 1;
+         if (!o || o->st != SO_PEND || s_ready(w, o))
+            continue;
+         if (!all) {
+            if (oldest == UINT32_MAX || o->seq < sobj_get(hs[oldest])->seq)
+               oldest = i;
+            continue;
          }
+         int r = s_wait_seq(w, o->dev, o->seq, end, infinite);
+         if (r < 0)
+            return r;
+         waited = 1;
+      }
+      if (oldest != UINT32_MAX) {
+         const struct sobj *o = sobj_get(hs[oldest]);
+         int r = s_wait_seq(w, o->dev, o->seq, end, infinite);
+         if (r < 0)
+            return r;
+         waited = 1;
       }
       if (waited)
          continue;

@@ -1,0 +1,182 @@
+name: Vulkan ICD as ARM64EC (trial)
+
+# panvk as ARM64EC, so that an x64 program under Windows' emulation runs the
+# driver as native code. It builds, and an x64 vkprobe runs on it (artifact
+# vulkan-arm64ec-log). A trial: it fails nothing and goes into no package
+# (docs/VULKAN.md, "x64 and x86 programs"), which has a plain x64 build that
+# Windows emulates.
+on:
+  push:
+    paths: ['.github/workflows/vulkan-arm64ec.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MESA_TAG: mesa-26.2.0
+  MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
+
+jobs:
+  libpan:
+    name: libpan SPIR-V (Linux, LLVM)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
+            python3-mako python3-yaml python3-packaging bison flex pkg-config \
+            libexpat1-dev zlib1g-dev ninja-build
+          python3 -m pip install --break-system-packages meson
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Mesa source
+        run: |
+          git clone --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
+          for p in repo/mesa-patches/*.patch; do echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
+      - name: Bifrost packing equals GCC's layout
+        run: |
+          # mesa-patches/0003 replaces memcpy-of-bitfield-struct with explicit
+          # packing so MSVC builds encode instructions correctly. Prove the two
+          # agree where GCC's layout is still the reference.
+          gcc -O1 -w -DHAVE_FUNC_ATTRIBUTE_PACKED -Imesa/src -Imesa/include \
+            -Imesa/src/panfrost/compiler/bifrost repo/tests/bifrost-pack/check.c -o bpcheck
+          ./bpcheck
+      - name: Configure
+        run: |
+          meson setup build mesa -Dbuildtype=release \
+            -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
+            || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
+      - name: Build libpan
+        run: |
+          targets=""
+          for v in 4 5 6 7 9 10 12 13 14; do
+            targets="$targets src/panfrost/libpan/libpan_v$v.spv src/panfrost/libpan/libpan_v$v.cpp src/panfrost/libpan/libpan_v$v.h"
+          done
+          ninja -C build $targets
+          mkdir -p libpan && cp build/src/panfrost/libpan/libpan_v*.spv build/src/panfrost/libpan/libpan_v*.cpp build/src/panfrost/libpan/libpan_v*.h libpan/
+          ls -la libpan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libpan-generated
+          path: libpan/
+  arm64ec:
+    name: panvk as ARM64EC
+    needs: libpan
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libpan-generated
+          path: libpan
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+      - name: Source and tools
+        shell: pwsh
+        run: |
+          python -m pip install meson ninja mako pyyaml packaging
+          Invoke-WebRequest https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip -OutFile wfb.zip
+          Expand-Archive wfb.zip -DestinationPath C:\winflexbison
+          "C:\winflexbison", "$pwd\ci\clc-stubs" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "LIBPAN_PREBUILT=$pwd\libpan" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
+          Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          Copy-Item -Recurse win32-compat mesa\include\win32-compat
+          Copy-Item include\malikm_ioctl.h, include\maliwddm_abi.h mesa\include\win32-compat\
+          foreach ($p in @(Get-ChildItem mesa-patches -Filter *.patch | Sort-Object Name) + @(Get-ChildItem mesa-patches\vulkan -Filter *.patch | Sort-Object Name)) {
+            git -C mesa apply --whitespace=nowarn $p.FullName
+            if ($LASTEXITCODE) { throw "patch failed: $($p.Name)" }
+          }
+          # clang defines __x86_64__ and __x86_64 for ARM64EC as well; Mesa
+          # took either for an x86 with SSE (355 files failed on it).
+          $h = 'mesa\src\util\detect_arch.h'
+          $t = [IO.File]::ReadAllText("$pwd\$h")
+          $n = $t.Replace('#if defined(__x86_64__) /* gcc */ || \', '#if (defined(__x86_64__) && !defined(__arm64ec__)) /* gcc */ || \').Replace('defined(__x86_64) /* Sun cc */', '(defined(__x86_64) && !defined(__arm64ec__)) /* Sun cc */')
+          if ($n -eq $t) { throw 'detect_arch.h is not as expected' }
+          [IO.File]::WriteAllText("$pwd\$h", $n)
+          $h = 'mesa\src\util\xxhash.h'
+          $t = [IO.File]::ReadAllText("$pwd\$h")
+          $n = $t.Replace('#  elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))', '#  elif defined(_MSC_VER) && !defined(_M_ARM64EC) && (defined(_M_X64) || defined(_M_IX86))')
+          if ($n -eq $t) { throw 'xxhash.h is not as expected' }
+          [IO.File]::WriteAllText("$pwd\$h", $n)
+      - name: One file, then Mesa
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cc = (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\ARM64\bin\clang-cl.exe') -replace '\\', '/'
+          & $cc --version
+          Set-Content -Encoding ascii t.c "#include <windows.h>`n__declspec(dllexport) int f(int a) { return a + 1; }`n"
+          & $cc /nologo /LD --target=arm64ec-pc-windows-msvc t.c /Fe:t.dll /link /machine:arm64ec
+          Write-Host "one file as ARM64EC: exit $LASTEXITCODE"
+          Write-Host 'what clang-cl says it is compiling for:'
+          Set-Content -Encoding ascii e.c ''
+          & $cc --target=arm64ec-pc-windows-msvc /clang:-dM /E e.c | Select-String '__arm64ec__|__aarch64__|__x86_64__|_M_ARM64EC|_M_X64|__ARM_NEON |__SSE' | ForEach-Object { "  $($_.Line)" }
+          Set-Content -Encoding ascii cross.ini ("[binaries]`nc = '$cc'`ncpp = '$cc'`nar = ['$($cc -replace 'clang-cl', 'llvm-lib')', '/machine:arm64ec']`n[properties]`nneeds_exe_wrapper = false`n" +
+            "[host_machine]`nsystem = 'windows'`ncpu_family = 'aarch64'`ncpu = 'arm64ec'`nendian = 'little'`n")
+          $f = '--target=arm64ec-pc-windows-msvc -DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert'
+          meson setup build mesa --backend=ninja --cross-file cross.ini `
+            -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static -Dplatforms=windows `
+            '-Dgallium-drivers=softpipe,panfrost' -Dgallium-d3d10umd=false -Dmesa-clc=system `
+            '-Dvulkan-drivers=panfrost' -Dllvm=disabled -Dopengl=true -Dgles1=disabled -Dgles2=disabled `
+            -Degl=disabled -Dglx=disabled -Dgbm=disabled '-Dvideo-codecs=' -Dmicrosoft-clc=disabled -Dspirv-to-dxil=false `
+            -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false `
+            "-Dc_args=$f" "-Dcpp_args=$f" '-Dc_link_args=/machine:arm64ec' '-Dcpp_link_args=/machine:arm64ec'
+          Write-Host "meson: exit $LASTEXITCODE"
+          if ($LASTEXITCODE) { Get-Content build\meson-logs\meson-log.txt -Tail 60 -ErrorAction SilentlyContinue; exit 0 }
+          # meson knows no ARM64EC and tells the archiver and the linker ARM64.
+          $t = [IO.File]::ReadAllText("$pwd\build\build.ninja")
+          [IO.File]::WriteAllText("$pwd\build\build.ninja", ($t -replace '(?i)([/-]machine:)arm64(?!ec)', '$1arm64ec'))
+          ninja -C build -k 0 src/panfrost/vulkan/vulkan_panfrost.dll 2>&1 | Out-File -Encoding utf8 build.log
+          Write-Host "ninja: exit $LASTEXITCODE"
+          $all = @(Select-String -Path build.log -Pattern '^\[\d+/(\d+)\]' | Select-Object -Last 1)
+          Write-Host "last step: $($all | ForEach-Object { $_.Line })"
+          Write-Host "failed steps: $(@(Select-String -Path build.log -Pattern 'FAILED:').Count)"
+          Select-String -Path build.log -Pattern 'FAILED:' | Select-Object -First 60 | ForEach-Object { $_.Line }
+          Select-String -Path build.log -Pattern 'error:|error LNK|error C\d|unresolved' | ForEach-Object { $_.Line -replace '^.*?(error)', '$1' } | Group-Object | Sort-Object Count -Descending | Select-Object -First 40 Count, Name | Format-Table -AutoSize -Wrap
+          exit 0
+      - name: An x64 program on it, over the emulated G610
+        if: always()
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dll = 'build\src\panfrost\vulkan\vulkan_panfrost.dll'
+          if (-not (Test-Path $dll)) { Write-Host 'no DLL'; exit 0 }
+          dumpbin /nologo /headers $dll | Select-String 'machine|hybrid' | ForEach-Object { $_.Line.Trim() }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $dll out\malivk_arm64ec.dll
+          Copy-Item ($dll -replace '\.dll$', '.pdb') out\malivk_arm64ec.pdb -ErrorAction SilentlyContinue
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          # From a clean environment: this one is set up for ARM64.
+          $cmd = "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" arm64_amd64 >nul && cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe-x64.exe"
+          cmd /c $cmd
+          dumpbin /nologo /headers out\vkprobe-x64.exe | Select-String 'machine' | Select-Object -First 1 | ForEach-Object { "vkprobe: $($_.Line.Trim())" }
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g610'
+          .\out\vkprobe-x64.exe out\malivk_arm64ec.dll --emulated --as-is --window 2 2>probe.err | Select-String -NotMatch '^    VK_' | Out-Host
+          Write-Host "x64 vkprobe on the ARM64EC driver: exit $LASTEXITCODE"
+          Get-Content probe.err | Select-Object -Last 15
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vulkan-arm64ec-log
+          path: |
+            build.log
+            build/meson-logs/meson-log.txt
+            out/
