@@ -1,0 +1,73 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panvk: a submit the kernel refuses is a lost device on v7
+
+The job manager backend only asserted that DRM_IOCTL_PANFROST_SUBMIT
+worked. After the display adapter was stopped an application went on
+submitting to nothing and was never told. Return VK_ERROR_DEVICE_LOST, as
+the CSF backend does for a group submit.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index bc1bc0f..5c26f63 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -29,7 +29,8 @@
+ 
+ #include "drm-uapi/panfrost_drm.h"
+ 
+-static void
++/* 0, or the error of a submit the kernel refused. */
++static int
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_batch *batch, uint32_t *bos,
+@@ -39,7 +40,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(dev->vk.physical);
+-   ASSERTED int ret;
++   int ret;
+ 
+    /* Reset the batch if it's already been issued */
+    if (batch->issued) {
+@@ -77,7 +78,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+       };
+ 
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+-      assert(!ret);
++      if (ret)
++         return ret;
+ 
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
+@@ -121,7 +123,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+       }
+ 
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+-      assert(!ret);
++      if (ret)
++         return ret;
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
+                               NULL);
+@@ -149,6 +152,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+       pandecode_next_frame(dev->debug.decode_ctx);
+ 
+    batch->issued = true;
++   return 0;
+ }
+ 
+ static void
+@@ -304,8 +308,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+ 
+          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+ 
+-         panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
+-                                  nr_in_fences);
++         if (panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
++                                      in_fences, nr_in_fences))
++            return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT: %m");
+ 
+          panvk_signal_event_syncobjs(queue, batch);
+       }

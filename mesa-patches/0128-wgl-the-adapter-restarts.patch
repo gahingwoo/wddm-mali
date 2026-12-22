@@ -1,0 +1,94 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] wgl: OpenGL while the display adapter restarts
+
+A program started right after the adapter was disabled and enabled, or
+while its driver was being updated, could find no adapter that answers, and
+never got one: stw_init_screen() remembered its first try for the life of
+the process, failed or not.
+
+Remember only a screen that was made. And when this DLL is maliwddm's
+OpenGL driver, which opengl32.dll loads because the adapter was there a
+moment ago, give an adapter that cannot be found up to three seconds to
+come back.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/wgl/stw_device.c b/src/gallium/frontends/wgl/stw_device.c
+index 6846f33..aca0975 100644
+--- a/src/gallium/frontends/wgl/stw_device.c
++++ b/src/gallium/frontends/wgl/stw_device.c
+@@ -189,11 +189,13 @@ stw_init_screen(HDC hdc)
+    EnterCriticalSection(&stw_dev->screen_mutex);
+ 
+    if (!stw_dev->screen_initialized) {
+-      stw_dev->screen_initialized = true;
++      /* Not remembered when it fails: the display adapter may be restarting,
++       * and the application may well ask again. */
+       if (!init_screen(stw_dev->stw_winsys, hdc)) {
+          LeaveCriticalSection(&stw_dev->screen_mutex);
+          return false;
+       }
++      stw_dev->screen_initialized = true;
+       init_options();
+       stw_pixelformat_init();
+    }
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+index d94ca88..a5ef138 100644
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -80,6 +80,7 @@
+  * it opens the maliwddm adapter itself through the D3DKMT system calls and
+  * makes one device and context for the process. */
+ int malikm_open(void);
++void malikm_expect_adapter(unsigned ms);
+ void glsl_type_singleton_init_or_ref(void);
+ 
+ /* Panfrost reads its driconf options from the screen config, which the
+@@ -90,16 +91,46 @@ static const driOptionDescription wgl_pan_driconf[] = {
+ static driOptionCache wgl_pan_info, wgl_pan_cache;
+ static bool use_panfrost = false;
+ 
++/* Is this DLL maliwddm's OpenGL driver (OpenGLDriverName in maliwddm.inf),
++ * and not a libgallium_wgl.dll next to an application? */
++static bool
++wgl_pan_is_icd(void)
++{
++   char path[MAX_PATH];
++   const char *base = path;
++   HMODULE self;
++
++   if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                           (LPCSTR)&wgl_pan_info, &self))
++      return false;
++   DWORD n = GetModuleFileNameA(self, path, sizeof path);
++   if (n == 0 || n >= sizeof path)
++      return false;
++   for (const char *c = path; *c; c++)
++      if (*c == '\\' || *c == '/')
++         base = c + 1;
++   return _strnicmp(base, "maligl", 6) == 0;
++}
++
+ static struct pipe_screen *
+ wgl_panfrost_create_screen(void)
+ {
+    struct pipe_screen *screen = NULL;
++   const char *fake = getenv("MALIKM_FAKE");
++
++   /* As the ICD of maliwddm (maligl*.dll) this is loaded because opengl32.dll
++    * found the adapter a moment ago. If it cannot be found now it is being
++    * restarted, or its driver updated: worth a wait, since the application
++    * asks only once. Not for a program with an opengl32.dll of its own. */
++   if (!(fake && *fake && *fake != '0') && wgl_pan_is_icd())
++      malikm_expect_adapter(3000);
++
+    int fd = malikm_open();
+ 
+    if (fd < 0) {
+       /* MALIKM_FAKE: the shim emulates the kernel driver in this process
+        * (CI, where there is no Mali). */
+-      const char *fake = getenv("MALIKM_FAKE");
+       if (fake && *fake && *fake != '0')
+          fd = _open("NUL", _O_RDWR);
+    }

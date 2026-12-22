@@ -1,0 +1,772 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: a context that outlives its device draws nothing
+
+dwm.exe died in csf_emit_tiler_desc() at nearly every stop of the display
+adapter. The submit fails, the group cannot be asked for its state, and
+panfrost_context_reinit() makes the queue again: that frees everything and
+then cannot set any of it up, which only an assert looked at. The next
+batch read the freed geometry buffer.
+
+- A context whose queue cannot be made again is marked lost. It hands out
+  no batch any more, so draws, clears and dispatches do nothing, and what
+  was open is let go. The callers that did not expect a missing batch do
+  now (launch_grid, timestamps, AFBC packing, the MTK detiler).
+- csf_init_context() and csf_cleanup_context() clear each pointer with its
+  BO, and an error also frees the BOs of the tiler OOM handler.
+- When a BO cannot be made, a pool hands out memory of the process with a
+  GPU address of 0. Hardly any caller looks at the result before it writes
+  its descriptors. A batch with such a part is never submitted, on the job
+  manager path (v4 to v9) and on the CSF path.
+- context_create, a map, a resource, a query and a fence that fail do so
+  without following a NULL pointer, and free what they had.
+
+Nothing changes while the kernel driver answers.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 61623c9..1b6a44d 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3714,7 +3714,8 @@ panfrost_draw_indirect(struct pipe_context *pipe,
+ 
+    struct panfrost_batch *batch = prepare_draw(pipe, info);
+    if (!batch) {
+-      mesa_loge("prepare_draw failed");
++      if (!ctx->lost)
++         mesa_loge("prepare_draw failed");
+       return;
+    }
+ 
+@@ -3769,7 +3770,8 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
+    struct panfrost_context *ctx = pan_context(pipe);
+    struct panfrost_batch *batch = prepare_draw(pipe, info);
+    if (!batch) {
+-      mesa_loge("prepare_draw failed");
++      if (!ctx->lost)
++         mesa_loge("prepare_draw failed");
+       return;
+    }
+ 
+@@ -3916,6 +3918,8 @@ panfrost_launch_grid(struct pipe_context *pipe,
+    panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
+ 
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (!batch)
++      return;
+    panfrost_launch_grid_on_batch(pipe, batch, info);
+ 
+    panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
+@@ -4148,15 +4152,16 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info
+ 
+    struct pipe_constant_buffer saved_const = {};
+    struct panfrost_constant_buffer *pbuf =
+-      &batch->ctx->constant_buffer[MESA_SHADER_COMPUTE];
+-   void *saved_cso = batch->ctx->uncompiled[MESA_SHADER_COMPUTE];
++      &ctx->constant_buffer[MESA_SHADER_COMPUTE];
++   void *saved_cso = ctx->uncompiled[MESA_SHADER_COMPUTE];
+    void *cso = shader->mtk_tiled.detile_cso;
+    util_copy_constant_buffer(&pbuf->cb[0], &saved_const);
+ 
+    pipe->bind_compute_state(pipe, cso);
+    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &cbuf);
+ 
+-   panfrost_launch_grid_on_batch(pipe, batch, &grid_info);
++   if (batch)
++      panfrost_launch_grid_on_batch(pipe, batch, &grid_info);
+ 
+    pipe->bind_compute_state(pipe, saved_cso);
+    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &saved_const);
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index c77739b..aab467c 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -632,11 +632,12 @@ panfrost_destroy(struct pipe_context *pipe)
+ 
+    pan_screen(pipe->screen)->vtbl.context_cleanup(panfrost);
+ 
+-   if (dev->arch >= 10) {
++   if (panfrost->has_trace_context) {
+       u_trace_context_fini(&panfrost->trace_context);
+    }
+ 
+-   u_printf_destroy(&panfrost->printf.ctx);
++   if (panfrost->printf.bo)
++      u_printf_destroy(&panfrost->printf.ctx);
+    panfrost_bo_unreference(panfrost->printf.bo);
+ 
+    if (panfrost->writers)
+@@ -675,6 +676,8 @@ panfrost_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
+    struct panfrost_context *ctx = pan_context(pipe);
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    struct panfrost_query *q = rzalloc(pipe, struct panfrost_query);
++   if (!q)
++      return NULL;
+ 
+    q->type = type;
+    q->index = index;
+@@ -734,6 +737,8 @@ panfrost_emit_write_timestamp(struct panfrost_context *ctx,
+ {
+    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+    struct panfrost_batch *batch = panfrost_get_fresh_batch_for_fbo(ctx, reason);
++   if (!batch)
++      return;
+ 
+    screen->vtbl.emit_write_timestamp(batch, rsrc, offset);
+ }
+@@ -844,6 +849,11 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    struct panfrost_resource *rsrc = pan_resource(query->rsrc);
+ 
++   if (rsrc && panfrost_bo_mmap(rsrc->bo)) {
++      memset(vresult, 0, sizeof(*vresult));
++      return true;
++   }
++
+    switch (query->type) {
+    case PIPE_QUERY_OCCLUSION_COUNTER:
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+@@ -1060,12 +1070,14 @@ panfrost_fence_server_sync(struct pipe_context *pctx,
+ {
+    struct panfrost_device *dev = pan_device(pctx->screen);
+    struct panfrost_context *ctx = pan_context(pctx);
+-   ASSERTED int ret;
+    int fd = -1;
+    assert(!value);
+ 
+-   ret = drmSyncobjExportSyncFile(panfrost_device_fd(dev), f->syncobj, &fd);
+-   assert(!ret);
++   /* No fence was made, or its device is gone: nothing to wait for. */
++   if (!f ||
++       drmSyncobjExportSyncFile(panfrost_device_fd(dev), f->syncobj, &fd) ||
++       fd < 0)
++      return;
+ 
+    sync_accumulate("panfrost", &ctx->in_sync_fd, fd);
+    close(fd);
+@@ -1098,6 +1110,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    }
+ 
+    ctx->flags = flags;
++   ctx->in_sync_fd = -1;
+ 
+    struct pipe_context *gallium = (struct pipe_context *)ctx;
+    struct panfrost_device *dev = pan_device(screen);
+@@ -1185,8 +1198,12 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    panfrost_shader_context_init(gallium);
+    panfrost_afbc_context_init(ctx);
+ 
++   util_dynarray_init(&ctx->global_buffers, ctx);
++
+    gallium->stream_uploader = u_upload_create_default(gallium);
+    gallium->const_uploader = gallium->stream_uploader;
++   if (!gallium->stream_uploader)
++      goto failed;
+ 
+    if (panfrost_pool_init(&ctx->descs, ctx, dev, 0, 4096, "Descriptors", true,
+                           false) ||
+@@ -1201,7 +1218,8 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    ctx->writers = _mesa_hash_table_create(gallium, _mesa_hash_pointer,
+                                           _mesa_key_pointer_equal);
+ 
+-   assert(ctx->blitter);
++   if (!ctx->blitter || !ctx->writers)
++      goto failed;
+ 
+    /* Prepare for render! */
+ 
+@@ -1209,12 +1227,10 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    ctx->sample_mask = ~0;
+    ctx->active_queries = true;
+ 
+-   util_dynarray_init(&ctx->global_buffers, ctx);
+-
+    /* Sync object/FD used for NATIVE_FENCE_FD. */
+-   ctx->in_sync_fd = -1;
+    ret = drmSyncobjCreate(panfrost_device_fd(dev), 0, &ctx->in_sync_obj);
+-   assert(!ret);
++   if (ret)
++      goto failed;
+ 
+    ctx->printf.bo =
+       panfrost_bo_create(dev, PAN_PRINTF_BUFFER_SIZE, 0, "Printf Buffer");
+@@ -1234,6 +1250,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+                                 panfrost_trace_capture_data,
+                                 panfrost_trace_get_data,
+                                 NULL);
++      ctx->has_trace_context = true;
+    }
+ 
+    ret = pan_screen(screen)->vtbl.context_init(ctx);
+@@ -1252,6 +1269,8 @@ void
+ panfrost_context_reinit(struct panfrost_context *ctx)
+ {
+    pan_screen(ctx->base.screen)->vtbl.context_cleanup(ctx);
+-   ASSERTED int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
+-   assert(!ret);
++   if (pan_screen(ctx->base.screen)->vtbl.context_init(ctx)) {
++      mesa_loge("The context could not be set up again: it draws nothing more");
++      ctx->lost = true;
++   }
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 2675c58..b65bea4 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -232,6 +232,14 @@ struct panfrost_context {
+ 
+    bool is_noop;
+ 
++   /* The queue could not be set up again after a reset: there is nothing to
++    * submit to any more. No batch is made (panfrost_get_batch), so every
++    * draw, clear and dispatch does nothing. */
++   bool lost;
++
++   /* trace_context is set up. */
++   bool has_trace_context;
++
+    /* Mask of active render targets */
+    uint8_t fb_rt_mask;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_csf.c b/src/gallium/drivers/panfrost/pan_csf.c
+index 4b1e95e..f1f3696 100644
+--- a/src/gallium/drivers/panfrost/pan_csf.c
++++ b/src/gallium/drivers/panfrost/pan_csf.c
+@@ -493,6 +493,8 @@ GENX(csf_init_batch)(struct panfrost_batch *batch)
+ 
+    /* Setup the queue builder */
+    batch->csf.cs.builder = malloc(sizeof(struct cs_builder));
++   if (!batch->csf.cs.builder)
++      return -1;
+    batch->csf.cs.current_ep_sb = ~0u;
+    cs_builder_init(batch->csf.cs.builder, &conf, queue);
+    cs_req_res(batch->csf.cs.builder,
+@@ -864,10 +866,9 @@ csf_submit_wait_and_dump(struct panfrost_batch *batch,
+ 
+    /* Wait so we can get errors reported back */
+    if (wait) {
+-      ASSERTED int ret =
+-         drmSyncobjTimelineWait(panfrost_device_fd(dev), &vm_sync_handle,
+-                                &vm_sync_signal_point, 1, INT64_MAX, 0, NULL);
+-      assert(ret >= 0);
++      if (drmSyncobjTimelineWait(panfrost_device_fd(dev), &vm_sync_handle,
++                                 &vm_sync_signal_point, 1, INT64_MAX, 0, NULL))
++         return;
+ 
+       struct pan_csf_tiler_oom_ctx *tiler_oom_ctx =
+          batch->csf.tiler_oom_ctx.cpu;
+@@ -915,6 +916,11 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
+    if (ret)
+       return ret;
+ 
++   /* Something it needs, a descriptor of this submission included, has no
++    * GPU memory. */
++   if (panfrost_batch_failed(batch) || !cs_is_valid(batch->csf.cs.builder))
++      return ENOMEM;
++
+    uint64_t cs_start = cs_root_chunk_gpu_addr(batch->csf.cs.builder);
+    uint32_t cs_size = cs_root_chunk_size(batch->csf.cs.builder);
+    struct panfrost_context *ctx = batch->ctx;
+@@ -984,7 +990,7 @@ csf_emit_tiler_desc(struct panfrost_batch *batch, const struct pan_fb_info *fb)
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+ 
+-   if (!batch->csf.pending_tiler_desc)
++   if (!batch->csf.pending_tiler_desc || !ctx->csf.is_init)
+       return;
+ 
+    /* The tiler chunk start with a header of 64 bytes */
+@@ -1428,11 +1434,17 @@ emit_tiler_oom_context(struct cs_builder *b, struct panfrost_batch *batch)
+       pan_pool_alloc_aligned(&batch->pool.base, sizeof(*ctx), 8);
+    ctx = batch->csf.tiler_oom_ctx.cpu;
+ 
++   if (!ctx)
++      return;
++
+    ctx->tiler_desc = csf_get_tiler_desc(batch);
+    ctx->counter = 0;
+    ctx->bbox_min = (batch->miny << 16) | batch->minx;
+    ctx->bbox_max = ((batch->maxy - 1) << 16) | (batch->maxx - 1);
+-   ctx->dump_addr = batch->ctx->csf.tiler_oom_handler.save_bo->ptr.gpu;
++   /* Not there if a flush for this draw lost the context: the batch is not
++    * submitted then. */
++   if (batch->ctx->csf.is_init)
++      ctx->dump_addr = batch->ctx->csf.tiler_oom_handler.save_bo->ptr.gpu;
+ 
+    for (unsigned i = 0; i < PAN_INCREMENTAL_RENDERING_PASS_COUNT; ++i)
+       ctx->fbds[i] = alloc_fbd(batch);
+@@ -1909,7 +1921,7 @@ GENX(csf_init_context)(struct panfrost_context *ctx)
+       goto err_tiler_heap_cs_bo;
+ 
+    if (csf_oom_handler_init(ctx))
+-      goto err_g_submit;
++      goto err_oom_handler;
+ 
+    struct cs_buffer init_buffer = {
+       .cpu = cs_bo->ptr.cpu,
+@@ -1969,7 +1981,8 @@ GENX(csf_init_context)(struct panfrost_context *ctx)
+    /* Wait before freeing the buffer. */
+    ret = drmSyncobjWait(panfrost_device_fd(dev), &ctx->syncobj, 1, INT64_MAX, 0,
+                         NULL);
+-   assert(!ret);
++   if (ret)
++      goto err_g_submit;
+ 
+    panfrost_bo_unreference(cs_bo);
+ 
+@@ -1977,12 +1990,20 @@ GENX(csf_init_context)(struct panfrost_context *ctx)
+    ctx->base.get_device_reset_status = get_device_reset_status;
+    ctx->csf.is_init = true;
+    return 0;
++   /* Each pointer goes with its BO: after a reset the context lives on. */
+ err_g_submit:
++   panfrost_bo_unreference(ctx->csf.tiler_oom_handler.cs_bo);
++   panfrost_bo_unreference(ctx->csf.tiler_oom_handler.save_bo);
++   ctx->csf.tiler_oom_handler.cs_bo = NULL;
++   ctx->csf.tiler_oom_handler.save_bo = NULL;
++err_oom_handler:
+    panfrost_bo_unreference(cs_bo);
+ err_tiler_heap_cs_bo:
+    panfrost_bo_unreference(ctx->csf.tmp_geom_bo);
++   ctx->csf.tmp_geom_bo = NULL;
+ err_tiler_heap_tmp_geom_bo:
+    panfrost_bo_unreference(ctx->csf.heap.desc_bo);
++   ctx->csf.heap.desc_bo = NULL;
+ err_tiler_heap_desc_bo:
+    pan_kmod_ioctl(panfrost_device_fd(dev),
+                   DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &thd);
+@@ -2029,6 +2050,10 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
+    panfrost_bo_unreference(ctx->csf.heap.desc_bo);
+    panfrost_bo_unreference(ctx->csf.tiler_oom_handler.cs_bo);
+    panfrost_bo_unreference(ctx->csf.tiler_oom_handler.save_bo);
++   ctx->csf.tmp_geom_bo = NULL;
++   ctx->csf.heap.desc_bo = NULL;
++   ctx->csf.tiler_oom_handler.cs_bo = NULL;
++   ctx->csf.tiler_oom_handler.save_bo = NULL;
+    ctx->csf.is_init = false;
+ }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_device.c b/src/gallium/drivers/panfrost/pan_device.c
+index 6a425d0..23a54b8 100644
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -143,6 +143,10 @@ err_free_kmod_dev:
+    panfrost_bo_unreference(dev->tiler_heap);
+    panfrost_bo_unreference(dev->sample_positions);
+ 
++   /* The tiler heap is in the cache now, and is to go before its device. */
++   if (dev->bo_cache.lru.next)
++      panfrost_bo_cache_evict_all(dev);
++
+    if (dev->kmod.vm)
+       pan_kmod_vm_destroy(dev->kmod.vm);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_fence.c b/src/gallium/drivers/panfrost/pan_fence.c
+index 25bdb43..e50c8e0 100644
+--- a/src/gallium/drivers/panfrost/pan_fence.c
++++ b/src/gallium/drivers/panfrost/pan_fence.c
+@@ -38,7 +38,8 @@ panfrost_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
+    struct panfrost_device *dev = pan_device(pscreen);
+    int ret;
+ 
+-   if (fence->signaled)
++   /* None if panfrost_fence_create() failed: do not have anybody wait. */
++   if (!fence || fence->signaled)
+       return true;
+ 
+    uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+@@ -58,6 +59,9 @@ panfrost_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
+    struct panfrost_device *dev = pan_device(screen);
+    int fd = -1;
+ 
++   if (!f)
++      return -1;
++
+    drmSyncobjExportSyncFile(panfrost_device_fd(dev), f->syncobj, &fd);
+    return fd;
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index 57ba7b3..cb3d7f3 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -106,7 +106,8 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+                           panfrost_pool_num_bos(&batch->invisible_pool) +
+                           batch->num_bos + 2,
+                        sizeof(*bo_handles));
+-   assert(bo_handles);
++   if (!bo_handles)
++      return ENOMEM;
+ 
+    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
+    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
+@@ -199,6 +200,11 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
+    uint32_t out_sync = batch->ctx->syncobj;
+    int ret = 0;
+ 
++   /* Something it needs, a descriptor of this submission included, has no
++    * GPU memory. */
++   if (panfrost_batch_failed(batch))
++      return ENOMEM;
++
+    unsigned reqs =
+       batch->need_job_req_cycle_count ? PANFROST_JD_REQ_CYCLE_COUNT : 0;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index c603755..cc926f1 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -73,6 +73,10 @@ panfrost_batch_init(struct panfrost_context *ctx,
+ 
+    util_copy_framebuffer_state(&batch->key, key);
+ 
++   /* Before anything can fail: panfrost_batch_cleanup() finishes it. */
++   if (dev->arch >= 10)
++      u_trace_init(&batch->trace, &ctx->trace_context);
++
+    /* Preallocate the main pool, since every batch has at least one job
+     * structure so it will be used */
+    if (panfrost_pool_init(&batch->pool, NULL, dev, 0, 65536, "Batch pool",
+@@ -91,9 +95,6 @@ panfrost_batch_init(struct panfrost_context *ctx,
+ 
+    panfrost_batch_add_surface(batch, &batch->key.zsbuf);
+ 
+-   if (dev->arch >= 10)
+-      u_trace_init(&batch->trace, &ctx->trace_context);
+-
+    return screen->vtbl.init_batch(batch);
+ }
+ 
+@@ -153,6 +154,9 @@ panfrost_get_batch(struct panfrost_context *ctx,
+ {
+    struct panfrost_batch *batch = NULL;
+ 
++   if (ctx->lost)
++      return NULL;
++
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum &&
+           util_framebuffer_state_equal(&ctx->batches.slots[i].key, key)) {
+@@ -173,6 +177,8 @@ panfrost_get_batch(struct panfrost_context *ctx,
+    if (batch->seqnum) {
+       perf_debug(ctx, "Flushing batch due to seqnum overflow");
+       panfrost_batch_submit(ctx, batch);
++      if (ctx->lost)
++         return NULL;
+    }
+ 
+    if (panfrost_batch_init(ctx, key, batch)) {
+@@ -194,6 +200,9 @@ panfrost_get_batch(struct panfrost_context *ctx,
+ struct panfrost_batch *
+ panfrost_get_batch_for_fbo(struct panfrost_context *ctx)
+ {
++   if (ctx->lost)
++      return NULL;
++
+    /* If we already began rendering, use that */
+ 
+    if (ctx->batch) {
+@@ -228,7 +237,7 @@ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
+    /* We only need to submit and get a fresh batch if there is no
+     * draw/clear queued. Otherwise we may reuse the batch. */
+ 
+-   if (batch->draw_count + batch->compute_count > 0) {
++   if (batch && batch->draw_count + batch->compute_count > 0) {
+       perf_debug(ctx, "Flushing the current FBO due to: %s", reason);
+       panfrost_batch_submit(ctx, batch);
+       batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+@@ -415,6 +424,9 @@ panfrost_batch_create_bo(struct panfrost_batch *batch, size_t size,
+        * destroyed (unless it's retained by someone else in the meantime).
+        */
+       panfrost_bo_unreference(bo);
++   } else {
++      /* The jobs that need it get an address of 0. */
++      batch->pool.failed = true;
+    }
+    return bo;
+ }
+@@ -678,6 +690,15 @@ panfrost_emit_tile_map(struct panfrost_batch *batch, struct pan_fb_info *fb)
+    }
+ }
+ 
++/* A part of the batch is not in GPU memory (panfrost_pool_scratch). */
++bool
++panfrost_batch_failed(const struct panfrost_batch *batch)
++{
++   return batch->pool.failed || batch->invisible_pool.failed ||
++          (pan_device(batch->ctx->base.screen)->arch >= 10 &&
++           batch->csf.cs_chunk_pool.failed);
++}
++
+ static void
+ panfrost_batch_submit(struct panfrost_context *ctx,
+                       struct panfrost_batch *batch)
+@@ -699,6 +720,9 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+    if (!has_frag && batch->compute_count == 0 && !batch->has_time_query)
+       goto out;
+ 
++   if (ctx->lost || panfrost_batch_failed(batch))
++      goto out;
++
+    if (batch->key.zsbuf.texture && has_frag) {
+       struct pipe_surface *surf = &batch->key.zsbuf;
+       struct panfrost_resource *z_rsrc = pan_resource(surf->texture);
+@@ -769,6 +793,16 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+ 
+    uint64_t slow_t0 = mali_slow_now();
+    unsigned slow_batches = 0;
++
++   if (ctx->lost) {
++      /* None of them is submitted; let go of what they hold. */
++      for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
++         if (ctx->batches.slots[i].seqnum)
++            panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
++      }
++      return;
++   }
++
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    if (!batch)
+       return;
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 60a081d..538adb4 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -213,6 +213,8 @@ struct panfrost_bo *panfrost_batch_create_bo(struct panfrost_batch *batch,
+                                              mesa_shader_stage stage,
+                                              const char *label);
+ 
++bool panfrost_batch_failed(const struct panfrost_batch *batch);
++
+ void panfrost_flush_all_batches(struct panfrost_context *ctx,
+                                 const char *reason);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.c b/src/gallium/drivers/panfrost/pan_mempool.c
+index 788af8c..18dbb9e 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.c
++++ b/src/gallium/drivers/panfrost/pan_mempool.c
+@@ -68,6 +68,8 @@ panfrost_pool_init(struct panfrost_pool *pool, void *memctx,
+    pool->label = label;
+    pool->owned = owned;
+ 
++   pool->scratch = UTIL_DYNARRAY_INIT;
++
+    if (owned)
+       util_dynarray_init(&pool->bos, memctx);
+ 
+@@ -84,6 +86,10 @@ panfrost_pool_cleanup(struct panfrost_pool *pool)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_MEMPOOL);
+ 
++   util_dynarray_foreach(&pool->scratch, void *, mem)
++      free(*mem);
++   util_dynarray_fini(&pool->scratch);
++
+    if (!pool->owned) {
+       panfrost_bo_unreference(pool->transient_bo);
+       return;
+@@ -116,6 +122,34 @@ panfrost_pool_get_bo_handles(struct panfrost_pool *pool, uint32_t *handles)
+    }
+ }
+ 
++/* There is no BO for an allocation. Hardly any of the callers looks, and
++ * they write through the CPU pointer at once: give them zeroed memory that
++ * lives as long as the pool, and a GPU address of 0.
++ */
++static struct pan_ptr
++panfrost_pool_scratch(struct panfrost_pool *pool, size_t sz,
++                      unsigned alignment)
++{
++   uint8_t *mem;
++
++   if (!pool->failed)
++      mesa_loge("%s: no memory for %zu bytes, what uses it is not drawn",
++                pool->label, sz);
++   pool->failed = true;
++
++   if (pool->create_flags & PAN_BO_INVISIBLE)
++      return (struct pan_ptr){0};
++
++   mem = calloc(1, sz + alignment);
++   if (!mem)
++      return (struct pan_ptr){0};
++
++   util_dynarray_append(&pool->scratch, (void *)mem);
++   return (struct pan_ptr){
++      .cpu = (void *)ALIGN_POT((uintptr_t)mem, (uintptr_t)alignment),
++   };
++}
++
+ #define PAN_GUARD_SIZE 4096
+ 
+ static struct pan_ptr
+@@ -163,7 +197,7 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
+       bo = panfrost_pool_alloc_backing(
+          pool, ALIGN_POT(MAX2(pool->base.slab_size, sz), 4096));
+       if (!bo)
+-         return (struct pan_ptr){0};
++         return panfrost_pool_scratch(pool, sz, alignment);
+ 
+       offset = 0;
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.h b/src/gallium/drivers/panfrost/pan_mempool.h
+index 34b4e56..029b942 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.h
++++ b/src/gallium/drivers/panfrost/pan_mempool.h
+@@ -34,6 +34,13 @@ struct panfrost_pool {
+    /* Within the topmost transient BO, how much has been used? */
+    unsigned transient_offset;
+ 
++   /* A BO could not be made. What was allocated then is memory of the
++    * process with a GPU address of 0 (panfrost_pool_scratch): whoever writes
++    * a descriptor there does no harm, and nothing that uses the pool may be
++    * given to the GPU. */
++   bool failed;
++   struct util_dynarray scratch;
++
+    /* Mode of the pool. BO management is in the pool for owned mode, but
+     * the consumed for unowned mode. */
+    bool owned;
+diff --git a/src/gallium/drivers/panfrost/pan_precomp.c b/src/gallium/drivers/panfrost/pan_precomp.c
+index c9b0c9b..6607f16 100644
+--- a/src/gallium/drivers/panfrost/pan_precomp.c
++++ b/src/gallium/drivers/panfrost/pan_precomp.c
+@@ -204,7 +204,7 @@ emit_tls(struct panfrost_batch *batch,
+    if (info.tls.size) {
+       struct panfrost_bo *bo = panfrost_batch_get_scratchpad(
+          batch, info.tls.size, dev->thread_tls_alloc, dev->core_id_range);
+-      info.tls.ptr = bo->ptr.gpu;
++      info.tls.ptr = bo ? bo->ptr.gpu : 0;
+    }
+ 
+    if (info.wls.size) {
+@@ -213,7 +213,7 @@ emit_tls(struct panfrost_batch *batch,
+ 
+       struct panfrost_bo *bo = panfrost_batch_get_shared_memory(batch, size, 1);
+ 
+-      info.wls.ptr = bo->ptr.gpu;
++      info.wls.ptr = bo ? bo->ptr.gpu : 0;
+    }
+ 
+    GENX(pan_emit_tls)(&info, t.cpu);
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 650becc..283e8b4 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1264,13 +1264,13 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
+ 
+       so->bo =
+          panfrost_bo_create(dev, so->plane.layout.data_size_B, flags, res_label);
+-      pan_crc_state_set_ptr(&so->crc_state, &so->bo->ptr);
+-
+       if (!so->bo) {
++         free(res_label);
+          panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+       }
+ 
++      pan_crc_state_set_ptr(&so->crc_state, &so->bo->ptr);
+       so->plane.base = so->bo->ptr.gpu;
+ 
+       so->constant_stencil = true;
+@@ -1672,6 +1672,9 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       return NULL;
+ 
+    struct panfrost_transfer *transfer = rzalloc(pctx, struct panfrost_transfer);
++   if (!transfer)
++      return NULL;
++
+    transfer->base.level = level;
+    transfer->base.usage = usage;
+    transfer->base.box = *box;
+@@ -1687,7 +1690,8 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+        drm_is_afrc(rsrc->modifier)) {
+       struct panfrost_resource *staging =
+          pan_alloc_staging(ctx, rsrc, level, box);
+-      assert(staging);
++      if (!staging)
++         goto fail;
+ 
+       /* Staging resources have one LOD: level 0. Query the strides
+        * on this LOD.
+@@ -1718,7 +1722,7 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       }
+ 
+       if (panfrost_bo_mmap(staging->bo))
+-         return NULL;
++         goto fail;
+ 
+       return staging->bo->ptr.cpu;
+    }
+@@ -1727,7 +1731,7 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+ 
+    /* If we haven't already mmaped, now's the time */
+    if (panfrost_bo_mmap(bo))
+-      return NULL;
++      goto fail;
+ 
+    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+       pandecode_inject_mmap(dev->decode_ctx, bo->ptr.gpu, bo->ptr.cpu,
+@@ -1817,7 +1821,7 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+ 
+             if (!copy_resource && drm_is_afbc(rsrc->modifier)) {
+                if (panfrost_resource_init_afbc_headers(rsrc))
+-                  return NULL;
++                  goto fail;
+             }
+ 
+             bo = newbo;
+@@ -1855,6 +1859,8 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       transfer->base.layer_stride = transfer->base.stride * box_blocks.height;
+       transfer->map =
+          ralloc_size(transfer, transfer->base.layer_stride * box->depth);
++      if (!transfer->map)
++         goto fail;
+ 
+       if (usage & PIPE_MAP_READ)
+          panfrost_load_tiled_images(transfer, rsrc);
+@@ -1870,7 +1876,7 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       unsigned dpw = PIPE_MAP_DIRECTLY | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT;
+ 
+       if ((usage & dpw) == dpw && rsrc->index_cache)
+-         return NULL;
++         goto fail;
+ 
+       transfer->base.stride =
+          rsrc->plane.layout.slices[level].tiled_or_linear.row_stride_B;
+@@ -1895,6 +1901,14 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+                 rsrc->plane.layout.slices[level].tiled_or_linear.row_stride_B +
+              box_blocks.x * bytes_per_block;
+    }
++
++fail:
++   /* Without a map there is no unmap: the transfer goes here. */
++   *out_transfer = NULL;
++   pipe_resource_reference(&transfer->staging.rsrc, NULL);
++   pipe_resource_reference(&transfer->base.resource, NULL);
++   ralloc_free(transfer);
++   return NULL;
+ }
+ 
+ void
+@@ -2144,6 +2158,10 @@ pan_resource_afbcp_get_payload_sizes(struct panfrost_context *ctx,
+    prsrc->afbcp->skip_access_updates = true;
+ 
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (!batch) {
++      prsrc->afbcp->skip_access_updates = false;
++      return false;
++   }
+    for (unsigned level = 0; level <= last_level; ++level)
+       screen->vtbl.afbc_size(batch, prsrc, prsrc->afbcp->layout_bo,
+                              prsrc->afbcp->layout_offsets[level], level);
+@@ -2291,6 +2309,10 @@ pan_resource_afbcp_pack(struct panfrost_context *ctx,
+    prsrc->afbcp->skip_access_updates = true;
+ 
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (!batch) {
++      prsrc->afbcp->skip_access_updates = false;
++      return false;
++   }
+    for (unsigned level = 0; level <= last_level; ++level)
+       screen->vtbl.afbc_pack(batch, prsrc, prsrc->afbcp->packed_bo,
+                              &prsrc->afbcp->plane.layout.slices[level],
