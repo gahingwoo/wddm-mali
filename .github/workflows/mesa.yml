@@ -234,7 +234,7 @@ jobs:
         run: |
           meson setup build mesa -Dbuildtype=release \
             -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
-            -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dpanfrost-geometry=true \
             -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
             || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
       - name: Build libpan
@@ -243,8 +243,13 @@ jobs:
           for v in 4 5 6 7 9 10 12 13 14; do
             targets="$targets src/panfrost/libpan/libpan_v$v.spv src/panfrost/libpan/libpan_v$v.cpp src/panfrost/libpan/libpan_v$v.h"
           done
-          ninja -C build $targets
+          # libpoly and u_geom's tessellator (geometry and tessellation shaders by
+          # compute, mesa-patches/0160) come from OpenCL C as well.
+          geom=""
+          for e in spv cpp h; do geom="$geom src/poly/cl/libpoly.$e src/gallium/auxiliary/geom/geom_cl.$e"; done
+          ninja -C build $targets $geom
           mkdir -p libpan && cp build/src/panfrost/libpan/libpan_v*.spv build/src/panfrost/libpan/libpan_v*.cpp build/src/panfrost/libpan/libpan_v*.h libpan/
+          (cd build && cp $geom ../libpan/)
           ls -la libpan
       - uses: actions/upload-artifact@v4
         with:
@@ -2022,6 +2027,7 @@ jobs:
             -Degl=disabled -Dglx=disabled -Dgbm=disabled `
             '-Dvideo-codecs=' -Dmicrosoft-clc=disabled -Dspirv-to-dxil=false `
             -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false `
+            -Dpanfrost-geometry=true `
             "-Dc_args=${{ matrix.cflags }}-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert" "-Dcpp_args=${{ matrix.cflags }}-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert"
           if ($LASTEXITCODE) { if (Test-Path build\meson-logs\meson-log.txt) { Get-Content build\meson-logs\meson-log.txt -Tail 80 }; throw 'meson setup failed' }
       - name: Build
@@ -2051,6 +2057,8 @@ jobs:
           if (@($ex).Count -lt 19) { throw 'libgallium_wgl.dll does not export the 19 Drv* entry points' }
           cl /nologo /EHsc /O2 /MT tools\windows\gltri.cpp /Fe:out\gltri.exe
           if ($LASTEXITCODE) { throw 'gltri build failed' }
+          cl /nologo /EHsc /O2 /MT /std:c++17 /Imesa\include tools\windows\gl40test.cpp /Fe:out\gl40test.exe user32.lib gdi32.lib
+          if ($LASTEXITCODE) { throw 'gl40test build failed' }
 
       - name: OpenGL on softpipe, then on Panfrost over the emulated kernel driver
         timeout-minutes: 20
@@ -2134,6 +2142,28 @@ jobs:
           if ($kerr -match 'using softpipe') { throw 'Panfrost fell back to softpipe' }
           if ($kerr -notmatch 'malikm-fake: submit') { throw 'Panfrost submitted no job' }
           if ($kout -notmatch '(?m)^presents: ') { throw 'gltri on Panfrost did not get through its presents' }
+
+      - name: OpenGL 3.1 by default, 3.3 and 4.0 behind PAN_MESA_DEBUG
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          # Nothing executes the GPU's jobs here: the pixels are arbitrary, so
+          # only the version, and that every test comes to its end, count.
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          foreach ($g in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $g
+            foreach ($d in @('', '3.1'), @('gl33', '3.3'), @('gl40', '4.0')) {
+              $env:PAN_MESA_DEBUG = $d[0]
+              $t = & .\out\gl40test.exe (Resolve-Path out\opengl32.dll).Path --no-speed 2>gl40.err
+              $code = $LASTEXITCODE
+              Write-Host "== $g, PAN_MESA_DEBUG='$($d[0])': exit code $code"
+              $t | Out-Host
+              if ($code -lt 0 -or $code -gt 20) { Get-Content gl40.err -Tail 40 | Out-Host; throw 'gl40test did not finish' }
+              if (-not ($t -match "OpenGL $([regex]::Escape($d[1]))$")) { throw "expected OpenGL $($d[1])" }
+            }
+          }
+          $global:LASTEXITCODE = 0
 
       - name: OpenGL with the device lost at each request (MALIKM_FAKE_LOST)
         if: matrix.arch == 'arm64'
