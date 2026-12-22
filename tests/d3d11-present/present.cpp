@@ -5,12 +5,14 @@
  * for Panfrost is the GDI copy in mesa-patches/0014.
  *
  *   present.exe <path to libgallium_d3d10.dll>   exit 0 = every call succeeded
+ *   present.exe <DLL> wait                        200 ms asleep in the second frame
  */
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -103,6 +105,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < 3; i++) {
         ctx->OMSetRenderTargets(1, &rtv, NULL);
         ctx->ClearRenderTargetView(rtv, colours[i]);
+        /* A frame the slow-operation log must blame on the program. */
+        if (i == 1 && argc > 2 && strcmp(argv[2], "wait") == 0)
+            Sleep(200);
         CHECK(swap->Present(0, 0), "Present");
         MSG m;
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE))
