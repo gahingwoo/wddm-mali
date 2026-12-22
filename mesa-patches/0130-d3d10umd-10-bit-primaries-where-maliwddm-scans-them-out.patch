@@ -11,7 +11,7 @@ which its VOP2 window then reads. Without the KMD's word nothing changes.
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
-index a50ac6a..4342ae3 100644
+index ec05e2c..6e1f7b2 100644
 --- a/src/gallium/frontends/d3d10umd/Adapter.cpp
 +++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
 @@ -80,7 +80,8 @@ struct MaliUmdInfo {
@@ -23,17 +23,17 @@ index a50ac6a..4342ae3 100644
 +   UINT Reserved[3];
  };
  #define MALI_UMD_INFO_MAGIC 0x3149574Du
- 
-@@ -91,7 +92,7 @@ static bool EffectiveFl11(unsigned setting);
+ /* MW_UMD_ADAPTER_INFO.Compute (UmdCompute): the last of its 16 words, so
+@@ -98,7 +99,7 @@ static_assert(sizeof(MaliUmdInfo) == (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT),
  static unsigned
  QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
              unsigned *pRedirect = NULL, unsigned *pVideo = NULL, bool *pFl11 = NULL,
--            bool *pKmd = NULL)
-+            bool *pKmd = NULL, bool *pPrimary10 = NULL)
+-            bool *pKmd = NULL, bool *pCompute = NULL)
++            bool *pKmd = NULL, bool *pCompute = NULL, bool *pPrimary10 = NULL)
  {
     MaliUmdInfo info = {};
     D3DDDICB_QUERYADAPTERINFO q = {};
-@@ -106,6 +107,8 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -113,6 +114,8 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
        *pVideo = 0;
     if (pFl11)
        *pFl11 = false;
@@ -42,7 +42,7 @@ index a50ac6a..4342ae3 100644
  
     if (pOpenData->pAdapterCallbacks && pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb) {
        q.pPrivateDriverData = &info;
-@@ -121,6 +124,11 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -128,6 +131,11 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
        if (pRedirect && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
            info.Size >= offsetof(MaliUmdInfo, Redirect) + sizeof(UINT) && info.Redirect <= 3)
           *pRedirect = info.Redirect;
@@ -54,18 +54,17 @@ index a50ac6a..4342ae3 100644
        /* UmdVideo (0 by default): the D3D11.1 and video DDIs, in the
         * processes VideoEffective names. */
        if (pVideo && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
-@@ -288,7 +296,8 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
- 
+@@ -334,7 +342,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
     pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
     pAdaptor->ddi = QueryUmdDdi(pOpenData, &pAdaptor->msaa, &pAdaptor->redirect,
--                               &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd);
-+                               &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
-+                               &pAdaptor->primary10);
+                                &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
+-                               &pAdaptor->compute);
++                               &pAdaptor->compute, &pAdaptor->primary10);
     pOpenData->hAdapter.pDrvPrivate = pAdaptor;
  
     pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
 diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
-index 343efda..b0a9600 100644
+index 839e35b..85acda1 100644
 --- a/src/gallium/frontends/d3d10umd/Device.cpp
 +++ b/src/gallium/frontends/d3d10umd/Device.cpp
 @@ -206,6 +206,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
@@ -77,10 +76,10 @@ index 343efda..b0a9600 100644
     pDevice->ddi11_1 = pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION;
     pDevice->fl11 = pAdapter->fl11;
 diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
-index 0208815..2d27680 100644
+index 1aab29f..5edfa97 100644
 --- a/src/gallium/frontends/d3d10umd/Resource.cpp
 +++ b/src/gallium/frontends/d3d10umd/Resource.cpp
-@@ -695,8 +695,12 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+@@ -708,8 +708,12 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
      * allocation over without reading the frame back and copying it. That
      * needs the layout the kernel driver shows a primary with: 32 bits a
      * pixel, blue first, one level, rows at the pitch told here, which is
@@ -94,7 +93,7 @@ index 0208815..2d27680 100644
     bool direct = false;
     unsigned direct_pitch = 0;
     if (pCreateResource->pPrimaryDesc && !shared && templat.target == PIPE_TEXTURE_2D &&
-@@ -704,14 +708,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+@@ -717,14 +721,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
         (templat.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
          templat.format == PIPE_FORMAT_B8G8R8X8_UNORM ||
          templat.format == PIPE_FORMAT_B8G8R8A8_SRGB ||
@@ -112,11 +111,11 @@ index 0208815..2d27680 100644
  
     pResource->resource = screen->resource_create(screen, &templat);
 diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
-index 5b0be1c..404f825 100644
+index caf1f73..50e2c9b 100644
 --- a/src/gallium/frontends/d3d10umd/State.h
 +++ b/src/gallium/frontends/d3d10umd/State.h
-@@ -74,6 +74,8 @@ struct Adapter
-    bool fl11;
+@@ -79,6 +79,8 @@ struct Adapter
+    bool compute;
     /* maliwddm answered the adapter query (false: the software driver path). */
     bool kmd;
 +   /* maliwddm scans out R10G10B10A2 primaries (its Hdmi10Bit). */
@@ -124,7 +123,7 @@ index 5b0be1c..404f825 100644
  };
  
  
-@@ -100,6 +102,7 @@ struct Device
+@@ -106,6 +108,7 @@ struct Device
     struct pipe_screen *screen;
     struct pipe_context *pipe;
     unsigned msaa;               /* the adapter's (Adapter::msaa) */
@@ -132,7 +131,7 @@ index 5b0be1c..404f825 100644
     unsigned video;              /* the adapter's (Adapter::video) */
     bool ddi11_1;                /* created on the D3D11.1 interface */
     bool fl11;                   /* the adapter's (Adapter::fl11) */
-@@ -308,7 +311,7 @@ enum {
+@@ -319,7 +322,7 @@ enum {
  };
  /* Primaries the driver renders into; see Resource.cpp. */
  void d3d10_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsigned h,

@@ -807,7 +807,11 @@ static VOID HpdThread(PVOID Context)
         KeWaitForSingleObject(&H->Wake, Executive, KernelMode, FALSE, &t);
         if (H->Stop)
             break;
-        Periodic(a);
+        {
+            LONG batch = MwLogBegin();
+            Periodic(a);
+            MwLogEnd(a, batch, TRUE);
+        }
         if (H->Scrambling && H->Connected)
             ScrambleCheck(a);
         if (H->Dp.On)
@@ -816,6 +820,7 @@ static VOID HpdThread(PVOID Context)
             R88Select(a);
         /* The last poll's plug, unplug or EDID to the HDMI audio driver. */
         MwSinkPoll(a);
+        MwVxRetry(a);               /* a pointer or gamma change HwLock kept out (vop2x.c) */
         hpd = MwHdmiReadHpd(a, &raw);
         H->Polls++;
         if (raw != H->LastRaw) {
@@ -3047,6 +3052,7 @@ NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Ar
     MW_ALLOCATION *p = (MW_ALLOCATION *)Arg->hAllocation;
     LONG seq;
 
+    MwHx(MW_HX_FLIP, 0, Arg->VidPnSourceId, Arg->PrimaryAddress.QuadPart);
     s->ScanAddr = Arg->PrimaryAddress;
     s->ScanAlloc = p;
     s->Flips++;

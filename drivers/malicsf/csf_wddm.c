@@ -12,6 +12,11 @@
 
 static void hang_free(struct csf_wddm *w, struct csf_vm *vm);
 static void probe_free(struct csf_wddm *w, struct csf_vm *vm);
+static int client_run(struct csf_wddm *w, struct csf_wddm_sub *e, u32 n);
+static int client_done(struct csf_wddm *w, const struct csf_wddm_sub *e);
+static int client_end(struct csf_wddm *w, struct csf_wddm_client *cl);
+static void clients_check(struct csf_wddm *w);
+static int clients_end(struct csf_wddm *w);
 
 static u32 popcount64(u64 x)
 {
@@ -131,6 +136,7 @@ int csf_wddm_init(struct csf_wddm *w, struct csf_dev *d, const struct csf_os *os
     w->d = d;
     w->os = os;
     w->lanes = 1;
+    w->nodes = 1;
     w->fw = fw;
     w->fw_size = fw_size;
     r = csf_init(d, os, fw, fw_size);
@@ -157,6 +163,8 @@ void csf_wddm_fini(struct csf_wddm *w)
     hang_free(w, NULL);
     probe_free(w, NULL);
     csf_fini(w->d);
+    memset(w->clients, 0, sizeof(w->clients));  /* they went with the kernel file */
+    w->full_next = 0;
     for (i = 0; i < w->nmaps; i++)
         csf_free(w->d, w->maps[i].pa);
     csf_free(w->d, w->maps);
@@ -488,6 +496,13 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
             n = 0;
             break;
         }
+    if (lane == CSF_WDDM_LANE_CLIENT) {
+        e->seqno = 0;
+        e->pin = e->node == 0 ? w->pin : 0;
+        if (client_run(w, e, n))
+            w->client_dropped++;
+        return;
+    }
     h = *lane_handle(w, lane);
     for (i = 0; i < n; i++) {
         struct {
@@ -525,7 +540,12 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         }
     }
     e->seqno = seq;
-    e->pin = w->pin;
+    /* The pin (the TDR test's or the probe's job, on the normal lane) holds
+     * node 0's later buffers only: with G610Csg 3 dwm's node has an order
+     * of its own, and pinned to a job that never ends its presents waited
+     * until dxgkrnl reset that node too (the board, 2026-12-22: two engine
+     * resets for every hang on node 0). */
+    e->pin = e->node == 0 ? w->pin : 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -691,8 +711,8 @@ int csf_wddm_preempt(struct csf_wddm *w)
     u64 t0;
     u32 l, i, n;
 
-    if (!d || !(w->state & CSF_WDDM_UP))
-        return 0;
+    if (!d || !(w->state & CSF_WDDM_UP) || w->nodes > 1)
+        return 0;               /* not with G610Csg 3's nodes */
     w->preempts++;
     if (!w->count)
         return 0;
@@ -750,6 +770,7 @@ int csf_wddm_preempt(struct csf_wddm *w)
     }
     w->count = 0;
     w->head = 0;
+    w->nreported = 0;
     w->preempt_handed_back += n;
     t0 = csf_now_us(d) - t0;
     if (t0 > w->preempt_max_us) {
@@ -775,24 +796,37 @@ void csf_wddm_context_gone(struct csf_wddm *w, const void *ctx)
 int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *owner, const void *ctx,
                          const struct csf_wddm_cmd *cmds, u32 n)
 {
+    return csf_wddm_submit_node(w, fence, 0, prio, owner, ctx, cmds, n);
+}
+
+int csf_wddm_submit_node(struct csf_wddm *w, u32 fence, u32 node, u32 prio, const void *owner,
+                         const void *ctx, const struct csf_wddm_cmd *cmds, u32 n)
+{
     struct csf_wddm_sub *e;
     u32 i, sig;
 
+    if (node >= w->nodes)
+        return -MK_EINVAL;
     if (w->count == CSF_WDDM_DEPTH)
         return -MK_EBUSY;
     if (n > CSF_WDDM_MAX_CMDS)
         return -MK_EINVAL;
     for (i = 0; i < n; i++)
-        if (cmds[i].queue != 0 || !cmds[i].stream_addr || (cmds[i].stream_addr & 63) ||
-            !cmds[i].stream_size || (cmds[i].stream_size & 7))
+        if (cmds[i].client != cmds[0].client ||
+            cmds[i].queue >= (cmds[i].client ? CSF_WDDM_CLIENT_QUEUES : 1u) || !cmds[i].stream_addr ||
+            (cmds[i].stream_addr & 63) || !cmds[i].stream_size || (cmds[i].stream_size & 7))
             return -MK_EINVAL;
     sig = cmds_sig(cmds, n);
     e = &w->q[(w->head + w->count) % CSF_WDDM_DEPTH];
     e->fence = fence;
+    e->node = (u8)node;
+    e->reported = 0;
     e->owner = owner;
     e->ctx = ctx;
     e->sig = sig;
     e->ncmds = n;
+    w->node_submitted[node] = fence;
+    e->finished = 0;
     if (n)
         memcpy(e->cmds, cmds, (usize)n * sizeof(*cmds));
     /* Submitted again after a preemption: its jobs are in the lane's ring
@@ -823,7 +857,14 @@ int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *ow
             pre_give_up(w, i, CSF_WDDM_GIVEUP_MISMATCH);
         lanes_end(w);
     }
-    e->lane = (u8)(prio && w->lanes > 1 ? CSF_WDDM_LANE_HIGH : CSF_WDDM_LANE_NORMAL);
+    if (w->nodes > 1)            /* node 1 is the high lane, while it has a group */
+        e->lane = (u8)(node && w->lanes > 1 ? CSF_WDDM_LANE_HIGH : CSF_WDDM_LANE_NORMAL);
+    else
+        e->lane = (u8)(prio && w->lanes > 1 ? CSF_WDDM_LANE_HIGH : CSF_WDDM_LANE_NORMAL);
+    e->client = n ? cmds[0].client : 0;
+    memset(e->cseq, 0, sizeof(e->cseq));
+    if (e->client)
+        e->lane = CSF_WDDM_LANE_CLIENT;
     sub_run(w, e);
     w->count++;
     w->last_submitted = fence;
@@ -835,13 +876,80 @@ int csf_wddm_submit_full(struct csf_wddm *w, u32 fence, u32 prio, const void *ow
 /* Every job of e has completed. */
 static int sub_done(struct csf_wddm *w, const struct csf_wddm_sub *e)
 {
-    struct csf_queue *q = lqueue(w, e->lane), *q0 = wqueue(w);
+    struct csf_queue *q0 = wqueue(w);
 
-    if (e->seqno && (!q || e->seqno > q->completed))
-        return 0;
+    if (e->lane == CSF_WDDM_LANE_CLIENT) {
+        if (!client_done(w, e))
+            return 0;
+    } else {
+        struct csf_queue *q = lqueue(w, e->lane);
+
+        if (e->seqno && (!q || e->seqno > q->completed))
+            return 0;
+    }
     if (e->pin && (!q0 || e->pin > q0->completed))
         return 0;
     return 1;
+}
+
+/* The submissions that are done, each node's in order of its own: one
+ * waits only for the earlier ones of its node. A done one behind an
+ * unfinished one of the other node is reported now and leaves the ring
+ * when everything before it has. 1 if node 0 reported (last_completed);
+ * done_mask and node_completed say it per node. */
+static int pop_done(struct csf_wddm *w)
+{
+    u32 i, blocked = 0;
+    int any = 0;
+
+    for (i = 0; i < w->count && blocked != (1u << w->nodes) - 1; i++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (e->reported || (blocked & (1u << e->node)))
+            continue;
+        if (!sub_done(w, e)) {
+            blocked |= 1u << e->node;
+            continue;
+        }
+        e->reported = 1;
+        w->nreported++;
+        w->node_completed[e->node] = e->fence;
+        w->done_mask |= 1u << e->node;
+        w->completions++;
+        if (e->node == 0) {
+            w->last_completed = e->fence;
+            w->any_completed = 1;
+            any = 1;
+        }
+    }
+    while (w->count && w->q[w->head].reported) {
+        w->q[w->head].reported = 0;
+        w->nreported--;
+        w->head = (w->head + 1) % CSF_WDDM_DEPTH;
+        w->count--;
+    }
+    /* A reported one behind another node's unfinished one leaves the ring
+     * too, the rest keeping their order: left there, the desktop node's
+     * filled the ring behind a hung job of node 0 (the board, 2026-12-22:
+     * CsfInRefused 3, and the refused fences timed node 2 out). */
+    if (w->nreported) {
+        u32 n = 0, count = w->count;
+
+        for (i = 0; i < count; i++) {
+            struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+            if (e->reported) {
+                e->reported = 0;
+                continue;
+            }
+            if (n != i)
+                w->q[(w->head + n) % CSF_WDDM_DEPTH] = *e;
+            n++;
+        }
+        w->count = n;
+        w->nreported = 0;
+    }
+    return any;
 }
 
 int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
@@ -863,20 +971,21 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
             csf_log(w->d, l ? "CsfWddmHighHung" : "CsfWddmHung", g->state);
         }
     }
+    clients_check(w);
     w->cs_faults_seen = w->d->cs_faults;
     w->mmu_faults_seen = w->d->mmu_faults;
-    while (w->count) {
-        const struct csf_wddm_sub *e = &w->q[w->head];
+    /* The hitch recorder: a buffer's work done on the GPU, whether or not
+     * it may be reported yet. */
+    for (l = 0; w->finished && l < w->count; l++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + l) % CSF_WDDM_DEPTH];
 
-        if (!sub_done(w, e))
-            break;
-        w->last_completed = e->fence;
-        w->any_completed = 1;
-        w->completions++;
-        any = 1;
-        w->head = (w->head + 1) % CSF_WDDM_DEPTH;
-        w->count--;
+        if (!e->finished && !e->reported && sub_done(w, e)) {
+            e->finished = 1;
+            w->finished(e->fence, e->lane, e->node);
+        }
     }
+    w->done_mask = 0;
+    any = pop_done(w);
     if (any)
         *fence = w->last_completed;
     return any;
@@ -884,7 +993,30 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
 
 u32 csf_wddm_busy(const struct csf_wddm *w)
 {
-    return w->count;
+    return w->count - w->nreported;
+}
+
+u32 csf_wddm_busy_node(const struct csf_wddm *w, u32 node)
+{
+    u32 i, n = 0;
+
+    for (i = 0; i < w->count; i++) {
+        const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        n += e->node == node && !e->reported;
+    }
+    return n;
+}
+
+int csf_wddm_set_nodes(struct csf_wddm *w, u32 n)
+{
+    if (n < 1 || n > CSF_WDDM_NODES || (n > 1 && w->lanes < 2))
+        return -MK_EINVAL;
+    if (w->count)
+        return -MK_EBUSY;
+    w->nodes = n;
+    csf_log(w->d, "CsfWddmNodes", n);
+    return 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1061,6 +1193,8 @@ static int full_reset(struct csf_wddm *w)
 
     w->resets_full++;
     memset(w->heaps, 0, sizeof(w->heaps));
+    memset(w->clients, 0, sizeof(w->clients));  /* with the kernel file, below */
+    w->full_next = 0;
     csf_fini(d);
     if (w->file_open) {
         csf_file_close(d, &w->f);
@@ -1089,16 +1223,18 @@ int csf_wddm_reset(struct csf_wddm *w)
 {
     struct csf_dev *d = w->d;
     struct csf_vm *vm;
-    int full = 0;
+    int full;
     u32 l;
 
     w->count = 0;
     w->head = 0;
+    w->nreported = 0;
     w->pin = 0;
     w->npre = 0;                /* their jobs go with the groups */
     w->reset_gen++;
     if (!d || (w->state & CSF_WDDM_DEAD) || !(w->state & CSF_WDDM_UP))
         return d ? full_reset(w) : -MK_ENODEV;
+    full = clients_end(w) || w->full_next;
     /* Every lane's jobs fail and its CSG is terminated (if the core has not
      * done that already, at its own timeout or a fatal error). */
     for (l = 0; l < w->lanes; l++) {
@@ -1185,6 +1321,39 @@ static int group_renew(struct csf_wddm *w, u32 lane)
     return group_make(w, lane) ? -1 : 0;
 }
 
+/* Has the client group jobs that are not done? */
+static int client_busy(struct csf_wddm *w, const struct csf_wddm_client *cl)
+{
+    const struct csf_group *g = w->file_open && cl->group ? w->f.groups[cl->group - 1] : NULL;
+
+    return g && !g->state && csf_group_busy(g);
+}
+
+/* An MMU fault ended every group of the VM (csf_vm_fault), client groups
+ * among them: they go, and their devices start again. One that had ended by
+ * itself before is left for its device to find (GROUP_GET_STATE). 0, or -1
+ * when the firmware has to go. */
+static int clients_after_fault(struct csf_wddm *w)
+{
+    struct csf_vm *vm = csf_wddm_vm(w);
+    u32 k;
+
+    if (w->full_next)
+        return -1;
+    for (k = 0; vm && vm->unusable && k < CSF_WDDM_CLIENTS; k++) {
+        struct csf_wddm_client *cl = &w->clients[k];
+        const void *owner = cl->owner;
+
+        if (!cl->handle || cl->ended)
+            continue;
+        if (client_end(w, cl))
+            return -1;
+        w->clients_lost++;
+        blame(w, owner, 0);
+    }
+    return 0;
+}
+
 /* Where each lane stood (find_running) and whose job to blame. */
 struct lane_pos {
     u64 done;
@@ -1192,40 +1361,142 @@ struct lane_pos {
     const void *owner;
 };
 
+/* Which lanes a node mask covers: with two nodes, the node's own lane;
+ * with one, every lane. */
+static u32 lanes_of(const struct csf_wddm *w, u32 nodes)
+{
+    if (w->nodes < 2)
+        return (1u << w->lanes) - 1;
+    return ((nodes & 1u) ? 1u << CSF_WDDM_LANE_NORMAL : 0) | ((nodes & 2u) ? 1u << CSF_WDDM_LANE_HIGH : 0);
+}
+
+/* Everything of the nodes in the mask leaves the ring; the rest stays, in
+ * its order. */
+static void drop_nodes(struct csf_wddm *w, u32 nodes)
+{
+    u32 i, n = 0, count = w->count;
+
+    for (i = 0; i < count; i++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (nodes & (1u << e->node)) {
+            if (e->reported)
+                w->nreported--;
+            continue;
+        }
+        if (n != i)
+            w->q[(w->head + n) % CSF_WDDM_DEPTH] = *e;
+        n++;
+    }
+    w->count = n;
+    if (!n) {
+        w->head = 0;
+        w->nreported = 0;
+    }
+}
+
+static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted);
+
 int csf_wddm_reset_engine(struct csf_wddm *w, u32 *aborted)
 {
+    return reset_engine_nodes(w, (1u << w->nodes) - 1, aborted);
+}
+
+int csf_wddm_reset_engine_node(struct csf_wddm *w, u32 node, u32 *aborted)
+{
+    if (node >= w->nodes) {
+        *aborted = 0;
+        return -MK_EINVAL;
+    }
+    return reset_engine_nodes(w, 1u << node, aborted);
+}
+
+static int reset_engine_nodes(struct csf_wddm *w, u32 nodes, u32 *aborted)
+{
     struct lane_pos p[CSF_WDDM_LANES];
-    int first = -1;
-    u32 l, guilty = 0;
+    const void *cowner = NULL;
+    int first = -1, client = 0;
+    u32 l, i, k, guilty = 0, lanes = lanes_of(w, nodes);
 
     memset(p, 0, sizeof(p));
     *aborted = 0;
     if (!w->d || (w->state & CSF_WDDM_DEAD) || !(w->state & CSF_WDDM_UP))
         return -MK_EIO;
+    if (w->full_next)
+        return -MK_EIO;         /* a client group the firmware did not let go */
     /* The packet in execution is the oldest not done, on whichever lane:
      * its lane's running job is the one to blame. */
     for (l = 0; l < w->lanes; l++) {
+        if (!(lanes & (1u << l)))
+            continue;
         p[l].hang = find_running(w, l, &p[l].done, &p[l].first, &p[l].running, &p[l].owner);
         if (p[l].first >= 0 && (first < 0 || p[l].first < first)) {
             first = p[l].first;
             guilty = l;
         }
     }
+    if (!(lanes & 1u))
+        guilty = CSF_WDDM_LANE_HIGH;
+    /* Or on a client group. (One that waits for the TDR test's job was
+     * found with it above.) */
+    for (i = 0; (nodes & 1u) && i < w->count && (first < 0 || (int)i < first); i++) {
+        const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (e->lane == CSF_WDDM_LANE_CLIENT && !e->reported && !client_done(w, e)) {
+            first = (int)i;
+            client = 1;
+            cowner = e->owner;
+        }
+    }
     /* The TDR test's job is no packet of dxgkrnl's: none named (the one
      * behind it is not to blame). */
-    if (first >= 0 && !p[guilty].hang)
+    if (first >= 0 && (client || !p[guilty].hang))
         *aborted = w->q[(w->head + (u32)first) % CSF_WDDM_DEPTH].fence;
-    for (l = 0; l < w->lanes; l++)
-        if (group_renew(w, l)) {
+    /* Every submission is dropped and comes again. A lane's runs from the
+     * start on the new group; a client group's cannot (its streams go on
+     * from what is in the queues' registers and in memory), so one with
+     * work not done ends, and its device starts again. Before the lanes:
+     * they are only touched once these have let go. */
+    for (k = 0; (nodes & 1u) && k < CSF_WDDM_CLIENTS; k++) {
+        struct csf_wddm_client *cl = &w->clients[k];
+        const void *owner = cl->owner;
+
+        if (!cl->handle || !client_busy(w, cl))
+            continue;
+        if (client_end(w, cl)) {
             csf_log(w->d, "CsfWddmEngineResetFailed", w->resets_engine);
             return -MK_EIO;
         }
-    w->count = 0;
-    w->head = 0;
-    w->pin = 0;
-    w->npre = 0;
+        if (!client || owner != cowner) {
+            w->clients_lost++;
+            blame(w, owner, 0);
+        }
+    }
+    for (l = 0; l < w->lanes; l++)
+        if ((lanes & (1u << l)) && group_renew(w, l)) {
+            csf_log(w->d, "CsfWddmEngineResetFailed", w->resets_engine);
+            return -MK_EIO;
+        }
+    drop_nodes(w, nodes);
+    if (lanes & 1u)
+        w->pin = 0;
+    if (lanes == (1u << w->lanes) - 1)
+        w->npre = 0;
     /* Nothing queued: the normal lane's (the TDR test's job, or nobody). */
-    blame(w, p[guilty].owner, p[guilty].hang);
+    if (client)
+        blame(w, cowner, 0);
+    else
+        blame(w, p[guilty].owner, p[guilty].hang);
+    /* The other running jobs of the lanes were cut short too. dxgkrnl
+     * submits them again, and on the same tiler heap a second pass finds the
+     * chunks of the first still taken (G610Csg 2 on the board: heap growth,
+     * then a CS fatal). Their devices start again as well, as in
+     * recover_isolated. */
+    for (l = 0; l < w->lanes; l++)
+        if ((lanes & (1u << l)) && (client || l != guilty) && p[l].owner &&
+            p[l].owner != (client ? cowner : p[guilty].owner) &&
+            (l == 0 || p[l].owner != p[0].owner))
+            blame(w, p[l].owner, p[l].hang);
     w->state = CSF_WDDM_UP;
     w->resets_group++;
     w->resets_engine++;
@@ -1257,6 +1528,8 @@ static int recover_isolated(struct csf_wddm *w, u32 *fence)
          * With no running one known, the ones before the oldest not done. */
         cut[l] = p[l].running >= 0 ? (u32)p[l].running + 1 : p[l].first >= 0 ? (u32)p[l].first : w->count;
     }
+    if (clients_after_fault(w))
+        return -1;
     for (l = 0; l < w->lanes; l++)
         if (ended[l] && group_renew(w, l))
             return -1;
@@ -1268,7 +1541,7 @@ static int recover_isolated(struct csf_wddm *w, u32 *fence)
     for (i = 0; i < w->count; i++) {
         struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
 
-        if (!ended[e->lane])
+        if (e->lane == CSF_WDDM_LANE_CLIENT || !ended[e->lane] || e->reported)
             continue;
         if (i < cut[e->lane]) {
             e->seqno = 0;
@@ -1284,22 +1557,23 @@ static int recover_isolated(struct csf_wddm *w, u32 *fence)
     w->replayed += keep;
     if (keep)
         csf_log(w->d, "CsfWddmReplayed", w->replayed);
-    while (w->count && sub_done(w, &w->q[w->head])) {
-        w->last_completed = w->q[w->head].fence;
-        w->any_completed = 1;
-        w->completions++;
-        w->head = (w->head + 1) % CSF_WDDM_DEPTH;
-        w->count--;
-        any = 1;
-    }
+    w->done_mask = 0;
+    any = pop_done(w);
     if (any)
         *fence = w->last_completed;
-    return any;
+    return any || w->done_mask;
 }
 
 int csf_wddm_recover(struct csf_wddm *w, u32 *fence)
 {
-    u32 last = w->last_submitted, queued = w->count;
+    u32 last = w->last_submitted, queued = w->count - w->nreported, i, mask = 0;
+
+    for (i = 0; i < w->count; i++) {
+        const struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (!e->reported)
+            mask |= 1u << e->node;
+    }
 
     if (!(w->state & CSF_WDDM_HUNG) || !w->d)
         return 0;
@@ -1316,12 +1590,264 @@ int csf_wddm_recover(struct csf_wddm *w, u32 *fence)
     /* The group is terminated (or the MCU stopped) before anything is
      * called done: the memory those fences cover is no longer in use. */
     (void)csf_wddm_reset(w);
+    w->done_mask = 0;
     if (!queued)
         return 0;
-    w->last_completed = last;
-    w->any_completed = 1;
+    /* Each node's newest is done: everything of it was queued here. */
+    for (i = 0; i < w->nodes; i++)
+        if (mask & (1u << i))
+            w->node_completed[i] = w->node_submitted[i];
+    w->done_mask = mask;
     w->completions += queued;
-    *fence = last;
+    if (!(mask & 1u))
+        return 1;
+    w->last_completed = w->nodes > 1 ? w->node_submitted[0] : last;
+    w->any_completed = 1;
+    *fence = w->last_completed;
+    return 1;
+}
+
+/* ---------------------------------------------------------------- */
+/* Client groups                                                     */
+/* ---------------------------------------------------------------- */
+
+/*
+ * Linux panthor gives every GROUP_CREATE a group; the lanes' groups exist
+ * because gallium's one queue can be shared (the shim puts each context's
+ * queue state back before its streams). panvk's three cannot: a stream on
+ * one waits (SYNC_WAIT64) for a count another stream of the same submission
+ * adds to, both ways, so in one queue it would wait for itself; and each
+ * queue keeps registers from one stream to the next.
+ */
+
+static struct csf_wddm_client *client_get(struct csf_wddm *w, u32 handle)
+{
+    u32 k;
+
+    for (k = 0; handle && k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].handle == handle)
+            return &w->clients[k];
+    return NULL;
+}
+
+static struct csf_group *client_group(struct csf_wddm *w, const struct csf_wddm_client *cl)
+{
+    return w->file_open && cl->group ? w->f.groups[cl->group - 1] : NULL;
+}
+
+u32 csf_wddm_client_queues(const struct csf_wddm *w, const void *owner, u32 handle)
+{
+    u32 k;
+
+    for (k = 0; handle && owner && k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].handle == handle && w->clients[k].owner == owner)
+            return w->clients[k].nqueues;
+    return 0;
+}
+
+/* End a client group: its jobs fail, its slot and memory go back. -1 when
+ * the firmware did not acknowledge the TERMINATE: the group stays in the
+ * kernel file, which the full reset now due closes with the MCU stopped. */
+static int client_end(struct csf_wddm *w, struct csf_wddm_client *cl)
+{
+    struct csf_group *g = client_group(w, cl);
+    u32 q;
+
+    cl->handle = 0;
+    cl->owner = NULL;
+    if (g) {
+        csf_group_kill(w->d, g, 0, -MK_ECANCELED);
+        if (g->slot >= 0) {
+            w->full_next = 1;
+            w->state |= CSF_WDDM_HUNG;
+            return -1;
+        }
+        (void)csf_group_destroy(w->d, &w->f, cl->group);
+    }
+    for (q = 0; q < cl->nqueues; q++)
+        if (cl->sync[q]) {
+            struct csf_syncobj_destroy a = {cl->sync[q], 0};
+
+            (void)csf_ioctl(w->d, &w->f, MALIKM_NR_SYNCOBJ_DESTROY, (u8 *)&a, sizeof(a));
+        }
+    memset(cl, 0, sizeof(*cl));
+    return 0;
+}
+
+static int clients_end(struct csf_wddm *w)
+{
+    int stuck = 0;
+    u32 k;
+
+    for (k = 0; k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].group && client_end(w, &w->clients[k]))
+            stuck = 1;
+    return stuck;
+}
+
+/* A client group that ended by itself (a fatal error, the core's job
+ * timeout) takes nothing else with it, unless its TERMINATE was not
+ * acknowledged: the GPU may then still be in its memory. */
+static void clients_check(struct csf_wddm *w)
+{
+    u32 k;
+
+    for (k = 0; k < CSF_WDDM_CLIENTS; k++) {
+        struct csf_group *g = client_group(w, &w->clients[k]);
+
+        const struct csf_vm *vm = csf_wddm_vm(w);
+
+        if (!g || !g->state)
+            continue;
+        if (g->slot >= 0) {
+            w->full_next = 1;
+            w->state |= CSF_WDDM_HUNG;
+        } else if (vm && !vm->unusable) {
+            w->clients[k].ended = 1;
+        }
+    }
+}
+
+static s32 client_create(struct csf_wddm *w, const void *owner, u8 *b, usize len)
+{
+    struct csf_group_create_args *a = (struct csf_group_create_args *)b;
+    struct csf_wddm_client *cl;
+    u32 k, q;
+    s32 r;
+
+    if (len < sizeof(*a) || !owner)
+        return -MK_EINVAL;
+    if (!w->client_max || w->preempt)
+        return -MK_EPERM;
+    if (a->priority > 1)        /* HIGH is dwm's (G610Csg), not a UMD's to ask for */
+        return -MK_EINVAL;
+    if (w->state & CSF_WDDM_HUNG)
+        return -MK_EBUSY;
+    if (a->queues.count < 2 || a->queues.count > CSF_WDDM_CLIENT_QUEUES)
+        return -MK_EINVAL;
+    for (k = 0; k < CSF_WDDM_CLIENTS && k < w->client_max && w->clients[k].group; k++)
+        ;
+    if (k == CSF_WDDM_CLIENTS || k == w->client_max) {
+        w->clients_refused++;
+        return -MK_ENOSPC;
+    }
+    cl = &w->clients[k];
+    a->vm_id = w->vm_id;
+    r = csf_group_create(w->d, &w->f, b, len);
+    if (r) {
+        w->clients_refused++;
+        return r;
+    }
+    memset(cl, 0, sizeof(*cl));
+    cl->group = a->group_handle;
+    cl->nqueues = a->queues.count;
+    for (q = 0; q < cl->nqueues; q++) {
+        struct csf_syncobj_create so = {0, 0};
+
+        r = csf_ioctl(w->d, &w->f, MALIKM_NR_SYNCOBJ_CREATE, (u8 *)&so, sizeof(so));
+        if (r) {
+            (void)client_end(w, cl);
+            return r;
+        }
+        cl->sync[q] = so.handle;
+    }
+    cl->owner = owner;
+    if (++w->client_serial >= 1u << 29)
+        w->client_serial = 1;
+    cl->handle = w->client_serial << 2 | k;
+    a->group_handle = cl->handle;
+    w->clients_made++;
+    csf_log(w->d, "CsfWddmClientGroups", w->clients_made);
+    return 0;
+}
+
+/* The jobs of one DMA buffer. A command marked after_all depends on every
+ * job this owner's client groups had before the buffer, not on the buffer's
+ * own: the streams of one submission may wait for each other on the GPU, so
+ * none of them may be held back for another. -1: the group has gone or
+ * ended, nothing (more) of the buffer runs. */
+static int client_run(struct csf_wddm *w, struct csf_wddm_sub *e, u32 n)
+{
+    const struct csf_wddm_cmd *cmds = e->cmds;
+    u64 before[CSF_WDDM_CLIENTS][CSF_WDDM_CLIENT_QUEUES];
+    struct csf_wddm_client *cl = client_get(w, e->client);
+    struct csf_group *g = cl ? client_group(w, cl) : NULL;
+    u32 i, k, q;
+
+    memset(e->cseq, 0, sizeof(e->cseq));
+    if (!n)
+        return 0;               /* stale: counted */
+    if (!g || cl->owner != e->owner || g->state || !(w->state & CSF_WDDM_UP))
+        return -1;
+    for (i = 0; i < n; i++)
+        if (cmds[i].queue >= cl->nqueues)
+            return -1;
+    memset(before, 0, sizeof(before));
+    for (k = 0; k < CSF_WDDM_CLIENTS; k++) {
+        const struct csf_group *o = w->clients[k].owner == cl->owner ? client_group(w, &w->clients[k]) : NULL;
+
+        for (q = 0; o && q < w->clients[k].nqueues; q++)
+            before[k][q] = o->queues[q]->submitted;
+    }
+    for (i = 0; i < n; i++) {
+        struct {
+            struct csf_group_submit_args a;
+            struct csf_queue_submit qs;
+            struct csf_sync_op s[CSF_WDDM_CLIENTS * CSF_WDDM_CLIENT_QUEUES + 1];
+        } m;
+        u32 ns = 0;
+        s32 r;
+
+        memset(&m, 0, sizeof(m));
+        for (k = 0; cmds[i].after_all && k < CSF_WDDM_CLIENTS; k++)
+            for (q = 0; q < CSF_WDDM_CLIENT_QUEUES; q++)
+                if (before[k][q]) {
+                    m.s[ns].flags = CSF_SYNC_OP_TIMELINE;
+                    m.s[ns].handle = w->clients[k].sync[q];
+                    m.s[ns++].timeline_value = before[k][q];
+                }
+        m.s[ns].flags = CSF_SYNC_OP_TIMELINE | CSF_SYNC_OP_SIGNAL;
+        m.s[ns].handle = cl->sync[cmds[i].queue];
+        m.s[ns++].timeline_value = g->queues[cmds[i].queue]->submitted + 1;
+        m.a.group_handle = cl->group;
+        m.a.queue_submits.stride = sizeof(m.qs);
+        m.a.queue_submits.count = 1;
+        m.a.queue_submits.array = (u64)((u8 *)&m.qs - (u8 *)&m);
+        m.qs.queue_index = cmds[i].queue;
+        m.qs.stream_addr = cmds[i].stream_addr;
+        m.qs.stream_size = cmds[i].stream_size;
+        m.qs.latest_flush = flush_id(w);
+        m.qs.syncs.stride = sizeof(m.s[0]);
+        m.qs.syncs.count = ns;
+        m.qs.syncs.array = (u64)((u8 *)m.s - (u8 *)&m);
+        r = csf_group_submit(w->d, &w->f, (u8 *)&m, sizeof(m));
+        if (r) {
+            /* Half a submission must not run on: what is there may wait
+             * for what is not. */
+            if (!g->state)
+                csf_group_kill(w->d, g, CSF_GROUP_STATE_TIMEDOUT, r);
+            return -1;
+        }
+        e->cseq[cmds[i].queue] = g->queues[cmds[i].queue]->submitted;
+        w->jobs++;
+        w->client_jobs++;
+    }
+    return 0;
+}
+
+static int client_done(struct csf_wddm *w, const struct csf_wddm_sub *e)
+{
+    const struct csf_wddm_client *cl = client_get(w, e->client);
+    const struct csf_group *g = cl ? client_group(w, cl) : NULL;
+    u32 q;
+
+    if (!g)
+        return !w->full_next;   /* gone; not acknowledged: at the full reset */
+    if (g->state)
+        return g->slot < 0;
+    for (q = 0; q < cl->nqueues; q++)
+        if (e->cseq[q] > g->queues[q]->completed)
+            return 0;
     return 1;
 }
 
@@ -1348,6 +1874,28 @@ s32 csf_wddm_drm(struct csf_wddm *w, const void *owner, u32 nr, u8 *b, usize len
             return -MK_EINVAL;
         a->state = !vm || vm->unusable;
         return 0;
+    }
+    case MALIKM_NR_PANTHOR_GROUP_CREATE:
+        return client_create(w, owner, b, len);
+    case MALIKM_NR_PANTHOR_GROUP_DESTROY: {
+        struct csf_group_destroy_args *a = (struct csf_group_destroy_args *)b;
+
+        if (len < sizeof(*a) || !csf_wddm_client_queues(w, owner, a->group_handle))
+            return -MK_EINVAL;
+        (void)client_end(w, client_get(w, a->group_handle));
+        return 0;
+    }
+    case MALIKM_NR_PANTHOR_GROUP_GET_STATE: {
+        struct csf_group_get_state_args *a = (struct csf_group_get_state_args *)b;
+        u32 handle;
+
+        if (len < sizeof(*a) || !csf_wddm_client_queues(w, owner, a->group_handle))
+            return -MK_EINVAL;
+        handle = a->group_handle;
+        a->group_handle = client_get(w, handle)->group;
+        r = csf_group_get_state(d, &w->f, b);
+        a->group_handle = handle;
+        return r;
     }
     case MALIKM_NR_PANTHOR_TILER_HEAP_CREATE: {
         struct csf_heap_create_args *a = (struct csf_heap_create_args *)b;
@@ -1398,6 +1946,11 @@ void csf_wddm_owner_gone(struct csf_wddm *w, const void *owner)
     }
     if (w->hang_owner == owner)
         w->hang_owner = NULL;
+    for (k = 0; k < CSF_WDDM_CLIENTS; k++)
+        if (w->clients[k].owner == owner)
+            (void)client_end(w, &w->clients[k]);
+    if (w->full_next)
+        return;         /* the GPU may still use the heaps: they go with the VM */
     for (k = 0; k < CSF_HEAP_MAX; k++)
         if (w->heaps[k].owner == owner) {
             if (w->file_open)

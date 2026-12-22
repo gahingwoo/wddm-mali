@@ -367,15 +367,17 @@ static NTSTATUS OpenProbeKey(HANDLE Sub, ACCESS_MASK Access, HANDLE *Key)
 }
 
 /* From MwLog, with Device Parameters\maliwddm open: the same value again,
- * under Probe<version>, flushed. */
-void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value)
+ * under Probe<version>, flushed (not in a trace batch: its one flush is of
+ * the whole hive, adapter.c MwLogEnd). */
+void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value, BOOLEAN Flush)
 {
     HANDLE key;
 
     if (!ProbeOn() || !NT_SUCCESS(OpenProbeKey(Sub, KEY_WRITE, &key)))
         return;
     (void)ZwSetValueKey(key, Name, 0, REG_DWORD, &Value, sizeof(Value));
-    (void)ZwFlushKey(key);
+    if (Flush)
+        (void)ZwFlushKey(key);
     ZwClose(key);
 }
 
@@ -494,6 +496,7 @@ typedef struct {
     ULONG Counters[MW_WD_COUNTERS];
     ULONG WorstMs;
     BOOLEAN WasStuck, WasStall;
+    LONG BcFlushed;             /* BcCount at the last flush of the journal */
 } MW_WATCHDOG;
 
 static MW_WATCHDOG *Wd;
@@ -615,8 +618,10 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
         MwBc("watchdog %us: %ws", Seconds, text);
     else if (!stuck && W->WasStuck)
         MwBc("watchdog %us: no longer stuck", Seconds);
-    if (BcKey != NULL && (Seconds % 10) == 0)
+    if (BcKey != NULL && (Seconds % 10) == 0 && (MwTraceFlush >= 2 || W->BcFlushed != BcCount)) {
+        W->BcFlushed = BcCount;
         (void)ZwFlushKey(BcKey);
+    }
 
     write = Seconds <= 300 || (Seconds % MW_WD_EVERY_S_LATE) == 0 || changed || stuck != W->WasStuck;
     if (write && NT_SUCCESS(OpenForWatchdog(A, &key))) {
@@ -677,7 +682,17 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
                     PutDword(key, name, (ULONG)PagingRefused[i]);
             }
         }
-        (void)ZwFlushKey(key);
+        /* The counters change every second there is a vsync, and a flush
+         * writes out the whole SYSTEM hive and holds up everyone who
+         * changes it: every second only in the first minute, then twice a
+         * minute, and at once when something gets stuck or stalls (adapter.c
+         * MwTraceFlush; 2: every second, as before 2026-12-22). */
+        if (MwTraceFlush >= 2 || Seconds <= 60 || stuck != W->WasStuck || stall != W->WasStall ||
+            (MwTraceFlush != 0 && (Seconds % 30) == 0)) {
+            ULONG64 t0 = MwTick();
+            (void)ZwFlushKey(key);
+            MwHxSince(MW_HX_REG, 0, t0, 0, 2);
+        }
         ZwClose(key);
     }
 

@@ -28,6 +28,13 @@
  * supply, once a second (docs/PERFDATA.md). Exit 0 when the temperature is
  * one Task Manager shows.
  *
+ * m5test hitch [n | all | sum]: what the driver kept around long waits of
+ * dwm's, as a summary of each and a timeline of the longest, the n'th or
+ * all. m5test hitch on [ms], off, clear; m5test hitch watch [seconds [ms
+ * [nowindow]]] times DwmFlush with a small window moving and has the driver
+ * keep what was around every one of ms (60) or more (docs/PERF.md,
+ * "Hitches").
+ *
  * m5test renderprobe submits renders with no GPU work in eight variants and
  * prints where D3DKMTRender fails (docs/WDDM2.md 16.9).
  *
@@ -50,7 +57,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tlhelp32.h>
 #include "maliwddm_abi.h"
+#include "maliwddm_hitch.h"
+
+#pragma comment(lib, "user32.lib")
 
 typedef NTSTATUS (APIENTRY *KMT_FN)(void *);
 static KMT_FN pCreateDevice, pDestroyDevice, pCreateContext, pDestroyContext, pCreateAllocation,
@@ -1051,6 +1062,406 @@ static int csf_probe(D3DKMT_HANDLE adapter)
     return 1;
 }
 
+/* ---- m5test hitch: the hitch recorder (maliwddm_hitch.h) ---- */
+
+static NTSTATUS hitch_op(D3DKMT_HANDLE adapter, MW_ESCAPE_HITCH_DATA *d, mw_u32 op)
+{
+    d->Code = MW_ESCAPE_HITCH;
+    d->Op = op;
+    return escape(adapter, 0, d, sizeof(*d));
+}
+
+static int hitch_refused(NTSTATUS st)
+{
+    printf("hitch: the driver answered 0x%08lx (installed before the recorder existed?)\n", (unsigned long)st);
+    return 2;
+}
+
+/* Process names, taken once: dwm's needs no right to open it this way. */
+static const char *hitch_pid(unsigned pid)
+{
+    static PROCESSENTRY32W *list;
+    static unsigned count;
+    static char text[80];
+
+    if (list == NULL) {
+        HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+
+        list = (PROCESSENTRY32W *)calloc(1024, sizeof(*list));
+        if (list == NULL)
+            return "?";
+        if (s != INVALID_HANDLE_VALUE) {
+            list[0].dwSize = sizeof(list[0]);
+            for (BOOL ok = Process32FirstW(s, &list[0]); ok && count < 1023;) {
+                count++;
+                list[count].dwSize = sizeof(list[0]);
+                ok = Process32NextW(s, &list[count]);
+            }
+            CloseHandle(s);
+        }
+    }
+    for (unsigned i = 0; i < count; i++)
+        if (list[i].th32ProcessID == pid) {
+            sprintf_s(text, sizeof(text), "%.40ls (%u)", list[i].szExeFile, pid);
+            return text;
+        }
+    sprintf_s(text, sizeof(text), "pid %u", pid);
+    return text;
+}
+
+static int hitch_by_tick(const void *a, const void *b)
+{
+    const MW_HITCH_EVENT *x = (const MW_HITCH_EVENT *)a, *y = (const MW_HITCH_EVENT *)b;
+
+    return x->Tick < y->Tick ? -1 : x->Tick > y->Tick ? 1 : x->Seq < y->Seq ? -1 : x->Seq > y->Seq;
+}
+
+static const char *const hitch_kinds[4] = {
+    "dwm's buffer, submitted to done", "a flip to its vsync", "a gap between vsyncs", "seen by m5test hitch watch",
+};
+
+static void hitch_event(const MW_HITCH_EVENT *e, const MW_HITCH_INFO *in, unsigned long long hz)
+{
+    double ms = e->Tick >= in->Start ? us_of(e->Tick - in->Start, hz) / 1000.0
+                                     : -us_of(in->Start - e->Tick, hz) / 1000.0;
+
+    printf("  %9.2f  cpu%u  ", ms, e->Code >> 16);
+    switch (e->Code & 0xFFFFu) {
+    case MW_HX_SUBMIT:
+        printf("submit    fence %u, %u job(s)%s%s, %s\n", e->A, (unsigned)(e->B & 0xFFu),
+               (e->B & MW_HX_PAGING) ? ", paging" : "", (e->B & 0x100u) ? ", a present's copy" : "",
+               (e->B & MW_HX_PAGING) ? "VidMm" : hitch_pid(e->Pid));
+        break;
+    case MW_HX_START:
+        printf("start     fence %u\n", e->A);
+        break;
+    case MW_HX_FINISH:
+        printf("finished  fence %u on the GPU (group %u)\n", e->A, (unsigned)e->B);
+        break;
+    case MW_HX_DONE:
+        printf("done      fence %u told to dxgkrnl\n", e->A);
+        break;
+    case MW_HX_PREEMPT:
+        printf("PREEMPT   asked, fence %u\n", e->A);
+        break;
+    case MW_HX_PREEMPTED:
+        printf("PREEMPT   answered, fence %u, done up to %u\n", e->A, (unsigned)e->B);
+        break;
+    case MW_HX_DDI:
+        printf("ddi       %s took %.2f ms, %s\n", e->B < MW_PERF_DDIS ? ddi_names[e->B] : "?", e->A / 1000.0,
+               hitch_pid(e->Pid));
+        break;
+    case MW_HX_WAKE:
+        printf("WORKER    was ready for %.2f ms and did not run\n", e->A / 1000.0);
+        break;
+    case MW_HX_ROUND:
+        printf("worker    a round of %.2f ms, %.2f of it waiting for the lock\n", e->A / 1000.0, (double)e->B / 1000.0);
+        break;
+    case MW_HX_LOCK:
+        printf("LOCK      waited %.2f ms for the GPU core, %s\n", e->A / 1000.0, hitch_pid(e->Pid));
+        break;
+    case MW_HX_HELD:
+        printf("lock      held for %.2f ms, %s\n", e->A / 1000.0, hitch_pid(e->Pid));
+        break;
+    case MW_HX_VSYNC:
+        printf("vsync     %.2f ms after the last, %u flips so far\n", e->A / 1000.0, (unsigned)e->B);
+        break;
+    case MW_HX_FLIP:
+        printf("flip      source %u to 0x%llx\n", e->A, (unsigned long long)e->B);
+        break;
+    case MW_HX_VSYNCCTL:
+        printf("VSYNC     turned %s, %.2f ms, %s\n", e->B ? "on" : "off", e->A / 1000.0, hitch_pid(e->Pid));
+        break;
+    case MW_HX_REG:
+        printf("REGISTRY  the SYSTEM hive flushed, %.2f ms (%s), %s\n", e->A / 1000.0,
+               e->B == 0 ? "one value" : e->B == 1 ? "a batch" : "the watchdog", hitch_pid(e->Pid));
+        break;
+    case MW_HX_IRQ:
+        printf("irq       job 0x%x mmu 0x%x gpu 0x%x\n", e->A, (unsigned)(e->B >> 32), (unsigned)e->B);
+        break;
+    case MW_HX_HEAP:
+        printf("HEAP      tiler heap chunks added so far: %u\n", e->A);
+        break;
+    case MW_HX_CLOCK:
+        printf("CLOCK     %u MHz\n", e->A);
+        break;
+    case MW_HX_MARK:
+        printf("MARK      a DwmFlush of %.2f ms ended here\n", e->A / 1000.0);
+        break;
+    default:
+        printf("event %u: 0x%x 0x%llx\n", e->Code & 0xFFFFu, e->A, (unsigned long long)e->B);
+        break;
+    }
+}
+
+static void hitch_summary(const MW_HITCH_INFO *in, const MW_HITCH_SUM *s)
+{
+    static const struct { mw_u32 bit; const char *what; } why[] = {
+        { MW_HV_VSYNC, "no vsync for half of it: the timer, its DPC or ControlInterrupt" },
+        { MW_HV_WORKER, "the CSF worker was ready and not run: CPU time or its priority (CsfWorkerPrio)" },
+        { MW_HV_LOCK, "a wait for the GPU core's lock" },
+        { MW_HV_ORDER, "dwm's work was done; its fence waited for another program's before it (one node, in order)" },
+        { MW_HV_GPU, "dwm's buffer waited for the GPU or ran on it" },
+        { MW_HV_REG, "flushes of the SYSTEM hive cover a quarter of it (TraceFlush)" },
+        { MW_HV_PAGING, "paging calls cover a quarter of it (VidMm mapping or trimming)" },
+        { MW_HV_DDI, "one DDI took a quarter of it" },
+        { MW_HV_PREEMPT, "a preemption request waited for a quarter of it" },
+        { MW_HV_DWM, "dwm submitted nothing: look above the driver (its CPU work, a shader, a page read from disk)" },
+        { MW_HV_RUNNING, "vsync and dwm went on all through: the watching thread was late, not the screen" },
+    };
+    mw_u32 v = MwHxWhy(s);
+
+    printf("  dwm: %u buffers, longest without one %.1f ms; its slowest, fence %u, took %.1f ms (%.1f before the GPU "
+           "had it, %.1f done and not reported)\n", s->DwmSubmits, s->DwmGapUs / 1000.0, s->DwmLateFence,
+           s->DwmLateUs / 1000.0, s->DwmQueueUs / 1000.0, s->DwmHeldUs / 1000.0);
+    printf("  others: %u buffers, the slowest %.1f ms", s->OtherSubmits, s->OtherLongUs / 1000.0);
+    if (s->OtherPid != 0)
+        printf(" (%s)", hitch_pid(s->OtherPid));
+    printf("; %u paging buffers, paging calls %.1f ms\n", s->Pagings, s->PagingUs / 1000.0);
+    printf("  vsync: %u, longest gap %.1f ms; %u flips; ControlInterrupt at most %.1f ms\n", s->Vsyncs,
+           s->VsyncGapUs / 1000.0, s->Flips, s->CtlUs / 1000.0);
+    printf("  worker: ready and not run %.1f ms, slowest round %.1f ms, lock waited for %.1f ms, held %.1f ms; %u "
+           "interrupts\n", s->WakeUs / 1000.0, s->RoundUs / 1000.0, s->LockUs / 1000.0, s->HeldUs / 1000.0, s->Irqs);
+    printf("  registry: %u flushes, the slowest %.1f ms, together %.1f ms; preemptions %u, the slowest answer %.1f "
+           "ms; slowest DDI %s %.1f ms; clock changes %u, heap growth %u\n", s->Regs, s->RegUs / 1000.0,
+           s->RegSumUs / 1000.0, s->Preempts, s->PreemptUs / 1000.0,
+           s->DdiUs != 0 && s->Ddi < MW_PERF_DDIS ? ddi_names[s->Ddi] : "none", s->DdiUs / 1000.0, s->Clocks,
+           s->Heaps);
+    if (in->Left != 0)
+        printf("  %u events from its middle were left out: the counts above are too low\n", in->Left);
+    for (unsigned i = 0; i < sizeof(why) / sizeof(why[0]); i++)
+        if (v & why[i].bit)
+            printf("  -> %s\n", why[i].what);
+    if (v == 0)
+        printf("  -> nothing stands out: read the timeline\n");
+}
+
+/* Every capture's summary; the timeline of capture `which`, of the longest
+ * with -1, of all with -2, of none with -3. */
+static int hitch_list(D3DKMT_HANDLE adapter, int which)
+{
+    MW_ESCAPE_HITCH_DATA *d = (MW_ESCAPE_HITCH_DATA *)calloc(1, sizeof(*d));
+    MW_HITCH_EVENT *ev = (MW_HITCH_EVENT *)calloc(MW_HITCH_CAP, sizeof(*ev));
+    unsigned held, longest = 0;
+    unsigned long long most = 0;
+    NTSTATUS st;
+    int ret = 0;
+
+    if (d == NULL || ev == NULL) {
+        free(d);
+        free(ev);
+        return 2;
+    }
+    st = hitch_op(adapter, d, MW_HITCH_OP_INFO);
+    if (st < 0) {
+        ret = hitch_refused(st);
+        goto out;
+    }
+    held = d->Held;
+    if (d->Ms != 0)
+        printf("hitch recorder: on, waits of %u ms and more; %u captured, %u kept (the longest), %u lost\n",
+               d->Ms, d->Total, held, d->Lost);
+    else
+        printf("hitch recorder: off (m5test hitch on 60); %u captures kept\n", held);
+    for (int pass = 0; pass < 2; pass++)
+        for (unsigned i = 0; i < held; i++) {
+            MW_HITCH_INFO in;
+            MW_HITCH_SUM s;
+            unsigned n = 0;
+
+            memset(&in, 0, sizeof(in));
+            do {
+                d->Index = i;
+                d->First = n;
+                st = hitch_op(adapter, d, MW_HITCH_OP_READ);
+                if (st < 0 || d->N > MW_HITCH_PAGE || (n != 0 && d->Info.Serial != in.Serial))
+                    break;
+                in = d->Info;
+                for (unsigned k = 0; k < d->N && n < MW_HITCH_CAP; k++)
+                    ev[n++] = d->Ev[k];
+            } while (d->N != 0 && n < in.Count);
+            if (in.Serial == 0 || d->PerfHz == 0)
+                continue;
+            qsort(ev, n, sizeof(*ev), hitch_by_tick);
+            MwHxSum(ev, n, in.Start, in.End, d->PerfHz, &s);
+            if (pass == 0) {
+                printf("\nhitch %u: %.1f ms, %.1f s after boot (%s)\n", i, s.LenUs / 1000.0,
+                       us_of(in.Start, d->PerfHz) / 1e6, hitch_kinds[in.Kind & 3]);
+                hitch_summary(&in, &s);
+                if (in.End - in.Start > most) {
+                    most = in.End - in.Start;
+                    longest = i;
+                }
+            } else if (which == -2 || (which == -1 && i == longest) || which == (int)i) {
+                printf("\ntimeline of hitch %u, ms from its start (it ends at %.2f):\n", i, s.LenUs / 1000.0);
+                for (unsigned k = 0; k < n; k++)
+                    hitch_event(&ev[k], &in, d->PerfHz);
+            }
+        }
+out:
+    free(d);
+    free(ev);
+    return ret;
+}
+
+typedef HRESULT (WINAPI *DWM_FLUSH)(void);
+static volatile LONG watch_stop;
+
+/* A small window going round, so that dwm has a frame to make every time. */
+static DWORD WINAPI watch_window(void *arg)
+{
+    HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"m5test hitch watch",
+                             WS_POPUP | WS_BORDER | WS_VISIBLE | SS_CENTER, 100, 100, 320, 200, NULL, NULL, NULL, NULL);
+
+    (void)arg;
+    if (w == NULL) {
+        printf("watch: no window (%lu): not in the desktop's session? A still desktop measures nothing.\n",
+               GetLastError());
+        return 0;
+    }
+    for (int i = 0; !watch_stop; i++) {
+        MSG m;
+        int x = i % 400;
+
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        SetWindowPos(w, NULL, 100 + 2 * (x < 200 ? x : 400 - x), 100, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Sleep(5);
+    }
+    DestroyWindow(w);
+    return 0;
+}
+
+static int hitch_by_value(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+/* DwmFlush after DwmFlush, 10 s at a time; one of ms or more is told to the
+ * driver at once. */
+static int hitch_watch(D3DKMT_HANDLE adapter, unsigned seconds, unsigned ms, int window)
+{
+    HMODULE m = LoadLibraryA("dwmapi.dll");
+    DWM_FLUSH flush = m != NULL ? (DWM_FLUSH)(void *)GetProcAddress(m, "DwmFlush") : NULL;
+    MW_ESCAPE_HITCH_DATA *d = (MW_ESCAPE_HITCH_DATA *)calloc(1, sizeof(*d));
+    double *gap = (double *)calloc(16384, sizeof(*gap));
+    LARGE_INTEGER hz, t, last, start, round;
+    HANDLE th = NULL;
+    unsigned n = 0, late = 0;
+    double sum = 0;
+    NTSTATUS st;
+    int ret = 0;
+
+    if (flush == NULL || d == NULL || gap == NULL) {
+        printf("watch: no DwmFlush or no memory\n");
+        ret = 2;
+        goto out;
+    }
+    st = hitch_op(adapter, d, MW_HITCH_OP_INFO);
+    if (st >= 0 && d->Ms != ms) {
+        d->Ms = ms;
+        st = hitch_op(adapter, d, MW_HITCH_OP_SET);
+    }
+    if (st < 0) {
+        ret = hitch_refused(st);
+        goto out;
+    }
+    if (window)
+        th = CreateThread(NULL, 0, watch_window, NULL, 0, NULL);
+    /* Not late because another program had the processor. */
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    Sleep(500);
+    QueryPerformanceFrequency(&hz);
+    if (flush() < 0) {
+        printf("watch: DwmFlush fails here: run it in the desktop's session\n");
+        ret = 2;
+    }
+    QueryPerformanceCounter(&start);
+    last = round = start;
+    while (ret == 0) {
+        double g;
+
+        (void)flush();
+        QueryPerformanceCounter(&t);
+        g = (double)(t.QuadPart - last.QuadPart) * 1000.0 / (double)hz.QuadPart;
+        if (n < 16384)
+            gap[n++] = g;
+        sum += g;
+        if (g >= ms) {
+            SYSTEMTIME now;
+
+            d->Start = (mw_u64)last.QuadPart;
+            d->End = (mw_u64)t.QuadPart;
+            st = hitch_op(adapter, d, MW_HITCH_OP_MARK);
+            GetLocalTime(&now);
+            printf("  %02u:%02u:%02u.%03u  %.1f ms between two DwmFlush%s\n", now.wHour, now.wMinute, now.wSecond,
+                   now.wMilliseconds, g, st < 0 ? " (the driver refused the mark)" : "");
+            late++;
+            QueryPerformanceCounter(&t);        /* the escape and the line are not the next gap's */
+        }
+        last = t;
+        if (t.QuadPart - round.QuadPart >= 10 * hz.QuadPart || t.QuadPart - start.QuadPart >= seconds * hz.QuadPart) {
+            qsort(gap, n, sizeof(*gap), hitch_by_value);
+            printf("%3.0f s: frames=%u fps=%.1f p50=%.1f p95=%.1f p99=%.1f max=%.1f ms\n",
+                   (double)(t.QuadPart - start.QuadPart) / (double)hz.QuadPart, n, 1000.0 * n / sum, gap[n / 2],
+                   gap[n * 95 / 100], gap[n * 99 / 100], gap[n - 1]);
+            n = 0;
+            sum = 0;
+            QueryPerformanceCounter(&t);
+            last = round = t;
+            if (t.QuadPart - start.QuadPart >= seconds * hz.QuadPart)
+                break;
+        }
+    }
+    printf("watch: %u gap(s) of %u ms or more\n", late, ms);
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    watch_stop = 1;
+    if (th != NULL) {
+        (void)WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+    }
+    Sleep(100);         /* the last capture's aftermath */
+out:
+    free(d);
+    free(gap);
+    return ret;
+}
+
+static int hitch(D3DKMT_HANDLE adapter, int argc, char **argv)
+{
+    const char *op = argc >= 3 ? argv[2] : "";
+    int v = argc >= 4 ? atoi(argv[3]) : 0;
+
+    if (strcmp(op, "on") == 0 || strcmp(op, "off") == 0 || strcmp(op, "clear") == 0) {
+        MW_ESCAPE_HITCH_DATA *d = (MW_ESCAPE_HITCH_DATA *)calloc(1, sizeof(*d));
+        NTSTATUS st;
+
+        if (d == NULL)
+            return 2;
+        d->Ms = strcmp(op, "on") == 0 ? (v > 0 ? (unsigned)v : 60) : 0;
+        st = hitch_op(adapter, d, strcmp(op, "clear") == 0 ? MW_HITCH_OP_CLEAR : MW_HITCH_OP_SET);
+        if (st >= 0)
+            printf("hitch recorder: %s, %u ms, %u captures kept\n", d->Ms != 0 ? "on" : "off", d->Ms, d->Held);
+        free(d);
+        return st < 0 ? hitch_refused(st) : 0;
+    }
+    if (strcmp(op, "watch") == 0) {
+        int ms = argc >= 5 ? atoi(argv[4]) : 60;
+
+        return hitch_watch(adapter, v > 0 && v <= 3600 ? (unsigned)v : 30, ms >= 5 && ms <= 5000 ? (unsigned)ms : 60,
+                           !(argc >= 6 && strcmp(argv[5], "nowindow") == 0));
+    }
+    if (strcmp(op, "all") == 0)
+        return hitch_list(adapter, -2);
+    if (strcmp(op, "sum") == 0)
+        return hitch_list(adapter, -3);
+    return hitch_list(adapter, op[0] >= '0' && op[0] <= '9' ? atoi(op) : -1);
+}
+
 int main(int argc, char **argv)
 {
     D3DKMT_HANDLE adapter;
@@ -1171,6 +1582,8 @@ int main(int argc, char **argv)
         print_stats(adapter, "now");
         return 0;
     }
+    if (argc >= 2 && strcmp(argv[1], "hitch") == 0)
+        return hitch(adapter, argc, argv);
     if (argc >= 2 && strcmp(argv[1], "mem") == 0)
         return mem(adapter);
     if (argc >= 2 && strcmp(argv[1], "wddm") == 0)

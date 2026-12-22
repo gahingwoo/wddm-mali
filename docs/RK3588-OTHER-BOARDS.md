@@ -14,7 +14,7 @@ added to the firmware by a contributor, who reports it working on Windows 11
 |---|---|---|
 | GPU (required) | ACPI device `GPU0`, `_HID` `RKCP7410`, and `PcdGpuPowerOnAtBoot`, which powers and clocks the GPU at boot | Windows has no device for the driver, or the GPU does not start |
 | Display (required) | A picture from the firmware when Windows starts, on one HDMI port | On USB-C DisplayPort there is no HDMI hot-plug or mode change |
-| GPU temperature | The firmware starts the TSADC | The driver cannot lower its 750 MHz clock when the GPU gets hot |
+| GPU temperature | The firmware starts the TSADC | The GPU stays at the firmware's 300 MHz |
 | Video decoder (optional) | `\_SB.VDEC` (`RKCP0381`) and `\_SB.AV1D` (`RKCP0981`), setup option "Video decoder (experimental)" | Video decodes on the CPU |
 | NPU (optional) | `\_SB.NPU0` (`RKCP3588`), setup option "NPU (experimental)" | No NPU. This driver does not use it; [woa-rockchip-npu](https://github.com/gahingwoo/woa-rockchip-npu) does |
 
@@ -24,7 +24,8 @@ too. Upstream pull requests
 [#306](https://github.com/edk2-porting/edk2-rk3588/pull/306) (GPU) and
 [#305](https://github.com/edk2-porting/edk2-rk3588/pull/305) (NPU) were still
 open on 2026-12-22. They have neither the video decoder nor the TSADC code.
-On firmware without the TSADC code, set `GpuClkR88` to 0 (step 3).
+On firmware without the TSADC code the driver keeps the firmware's GPU clock,
+300 MHz. The driver of release 0.8.0 does not: set `GpuClkR88` to 0 there.
 
 ## 2. Turn it on for your board
 
@@ -108,41 +109,26 @@ default). The video decoder and NPU options are there too, off by default.
 Needs Windows 11 on ARM64, Secure Boot off. Before you start, make sure you
 can reach WinRE or boot a WinPE stick (step 6).
 
-Take `rk3576-drivers-arm64.zip` from woa-rockchip's
-[`ci` pre-release](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci),
-an untested build of `main`. Release 0.8.0 also has the GPU driver, but
-without RK3588 HDMI hot-plug or video decode.
-
-Do not run `install.cmd /online tspi4m`: that list is for the 4M's own
-hardware. Install only the GPU driver, from an administrator command prompt
-in the unpacked folder:
+Take the driver package from woa-rockchip. Release 0.9.0 is the first with
+the `rk3588` board id used here; until it is out, the
+[`ci` pre-release](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci)
+has the untested build of `main`. Unpack it, connect the board to a network
+(the GPU's firmware is downloaded), and in an administrator command prompt in
+that folder:
 
 ```
-bcdedit /set testsigning on
+install.cmd /online rk3588
 shutdown /r /t 0
 ```
 
-After the restart, with a network (the script downloads `mali_csffw.bin`,
-the GPU's firmware):
+It checks Windows and the firmware first. If something is missing, for
+example test signing, it prints what to do and changes nothing; do that and
+run it again. It installs the GPU, video decoder and NPU drivers and leaves
+worproject's drivers alone. A driver whose firmware option is off waits until
+you turn it on.
 
-```
-powershell -ExecutionPolicy Bypass -File install-gpu-firmware.ps1
-certutil -addstore -f Root certs\wddm-mali-g52.cer
-certutil -addstore -f TrustedPublisher certs\wddm-mali-g52.cer
-pnputil /add-driver drivers\maliwddm\maliwddm.inf /install
-```
-
-If the firmware has no TSADC code, keep the GPU at the firmware's 300 MHz:
-
-```
-reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v GpuClkR88 /t REG_DWORD /d 0 /f
-```
-
-Then `shutdown /r /t 0`.
-
-Video decode, once the GPU works and the setup option is on: the same two
-`certutil` lines with `certs\woa-rk3576.cer`, then
-`pnputil /add-driver drivers\vdpu383\vdpu383.inf /install` and a restart.
+Do not use the `tspi4m` board id: that list is for the 4M's own hardware.
+[What is installed and why](https://github.com/gahingwoo/woa-rockchip/blob/main/tools/rk3576-drivers/README.md).
 
 ## 4. Check
 
@@ -160,7 +146,7 @@ Video decode, once the GPU works and the setup option is on: the same two
 | `CsfFirmwareOpen`, `CsfStart` | 0 | Check that `mali_csffw.bin` is in `C:\Windows\System32\drivers` |
 | `CsfJobs` | rises while you move a window | The Mali is not drawing |
 | `R88_Off` | absent | HDMI hot-plug is off: 3 is a firmware output that is not one HDMI port, the rest are in [HDMI-HPD.md](HDMI-HPD.md#rk3588-taishanpi-4m) |
-| `TsadcMapped` | 1 | The driver has no GPU temperature: set `GpuClkR88` to 0 |
+| `TsadcMapped` | 1 | No GPU temperature: the driver keeps the firmware's GPU clock by itself |
 
 Then try: unplug and replug HDMI, change the resolution, play a video, run a
 game or FurMark for a few minutes. All switches: [SETTINGS.md](SETTINGS.md),
@@ -201,11 +187,11 @@ Restart. Windows shows the firmware's picture through Basic Display again.
 Do this rather than keep restarting: after two or three failed starts the
 driver falls back to WDDM 1.3, which has not been run on the RK3588.
 
-To remove the driver, find its `oemNN.inf` and delete it:
+To remove everything section 3 installed, from the same package, then
+restart:
 
 ```
-pnputil /enum-drivers /class Display
-pnputil /delete-driver oemNN.inf /uninstall
+install.cmd /uninstall rk3588
 ```
 
 If there is no picture before Windows starts either, the firmware is the

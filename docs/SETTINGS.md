@@ -37,12 +37,13 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdMsaa` | 1 | Multisample answers. 0: none. 1: only in msedge.exe, chrome.exe, msedgewebview2.exe, d3dprobe.exe. 2: every process. 4 and 5 act as 1 and 2. Reboot to change. |
 | `UmdRedirect` | 3 at WDDM 2.x, 2 at 1.3 | DXGI redirection. 1: no process (at 2.x a D3D11 window then shows nothing). 2: the browsers above, by name. 3: every process. See [EDGE-PRESENT.md](EDGE-PRESENT.md). The files `C:\mali\noredirect` and `C:\mali\redirect` override it. |
 | `UmdReportFL11` | 1 | 0: off. 1: feature level 11_0 and the D3D11.1 interface for Chromium's GPU process only (`--type=gpu-process`). See [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md). |
+| `UmdCompute` | 0 | 1: Direct3D 11 compute shaders in the processes that have feature level 11_0 (Chromium's GPU process), and 11_0 for the test program `cstest.exe`. Applies to processes started afterwards. Not run on a board. See [D3D11-FL11.md](D3D11-FL11.md). |
 | `UmdCopyOnGpu` | 1 | Texture copies on the GPU. 0: on the CPU. |
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
 | `UmdCopyBatch` | 1 | A GPU copy becomes a draw in the open batch, with no flush. |
 
-The last four reach running processes within about a second.
+The last four reach running processes within about two seconds.
 
 ### Video decode
 
@@ -118,6 +119,8 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `TimeSlice` | 0 | Time slice in ms with soft-stop preemption, at most 1000. 0: preempt only between DMA buffers. |
 | `PollMs` | 1 | Job status poll period while work is in flight, 1 to 50. |
 | `VsyncTimer` | 1 | The emulated vsync keeps the mode's own refresh period on a high-resolution timer. 0: a 16 ms timer, as before 2026-11-28. |
+| `HitchMs` | 0 | Not 0: record what goes on around every wait of dwm's of this many ms (5 to 5000) or more, in 768 KB of memory; read with `m5test hitch` ([PERF.md](PERF.md#hitches)). 0: off. |
+| `TraceFlush` | 1 | How the driver's periodic trace values reach the disk. 0: Windows writes them out when it does. 1: one flush for each batch. 2: one flush for every value and one a second, as before 2026-12-22; only to compare, it makes the disk and the registry busy ([PERF.md](PERF.md#hitches)). |
 | `PreemptAnswer` | 1 | 0: ignore node-0 preemption requests at `TimeSlice` 0. For A/B tests only; it causes TDRs. |
 
 ### Mali-G610 (RK3588, `ACPI\RKCP7410`)
@@ -129,8 +132,10 @@ Read at adapter start. Details in [G610-M4.md](G610-M4.md).
 | `CsfGpu` | 1 | 0: the GPU stays off. The desktop is still copied to the screen; nothing renders. |
 | `CsfHangTest` | 0 | 1: allows `m5test csf hang`, the TDR test. Read at each request. |
 | `CsfIsolate` | 0 | 1: a GPU fault or hang restarts only the contexts of the process whose job was running; other apps and DWM keep their work. The engine reset keeps the firmware and fails over to a full adapter reset if the group does not stop. Board-tested on the TaishanPi 4M: FurMark kept running through three GPU hangs caused by another program. |
+| `G610Vulkan` | 0 | 1: a Vulkan program may have a CS group of its own with several queues, at most four at once ([VULKAN.md](VULKAN.md) section 11). 0: panvk finds no device on the G610. Has no effect with `G610Csg` 2. |
 | `IgnorePmu` | 0 | 1: start the GPU even when the PMU says PD_GPU is off. |
-| `G610Csg` | 0 | 1: dwm's work runs in a CS group of its own at a higher priority, everything else in the shared one (board-tested, recommended). 2: that, and preemption by suspending CS groups (set `EnablePreemption` 1 too): failed on the board, do not use. |
+| `G610Csg` | 0 | 1: dwm's work runs in a CS group of its own at a higher priority, everything else in the shared one (board-tested, recommended). 2: that, and preemption by suspending CS groups (set `EnablePreemption` 1 too): failed on the board, do not use. 3: 1, and that group behind a third (3D) node, so dwm's fences complete apart from other programs'; WDDM 2.x only, board-tested (no desktop hitches under FurMark, FurMark 6 % lower). |
+| `CsfWorkerPrio` | 16 | The priority of the thread that hands work to the GPU and reports it done. 8: an ordinary program's, as before 2026-12-22, to compare. |
 | `GpuClkR88` | 750 | The GPU clock in MHz set before the MCU boots, at most 750 (CPLL / 2); up to 600 a GPLL division. 0 leaves the firmware's clock (and `GpuDvfs` off). With `GpuDvfs` it is the top step. Not set and no GPU temperature readable (the firmware did not start the TSADC): the firmware's clock stays (`GpuClkR88NoTemp` 1). A value set here applies even then. If the temperature stops reading later, the clock drops to 198 MHz (`GpuClkR88SensorLost` 1). |
 | `GpuDvfs` | 0 | 0: the clock stays at `GpuClkR88` (one drop to 594 MHz at 85 C). 1: load governor, steps 198/297/396/594/750 MHz up to `GpuClkR88`, under the temperature cap (one step down a second at 85 C, up below 83 C) and Windows' passive cooling. 2: the same caps, no load governor. Without a GPU temperature both stay off (`GpuDvfsOff` 10); a sensor that stops reading drops the clock to 198 MHz. [G610-M4.md](G610-M4.md#clock-at-run-time-gpudvfs) |
 
@@ -140,8 +145,9 @@ Read once per boot. Details in [WDDM2.md](WDDM2.md).
 
 | Name | Default | Meaning |
 |---|---|---|
-| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (0x2400 is the Task Manager probe; on the RK3588 it is what shows the GPU temperature in Task Manager on 26100 and later). The driver deletes it when a probe falls back. |
+| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (0x2400 is the Task Manager probe; on the RK3588 it is what shows the GPU temperature in Task Manager on 26100 and later). The driver deletes it when a probe falls back; the next boot is 1.3, or 2.0 on the RK3588. |
 | `WddmProbeKeep` | 0 | 1: no fallback for a probe. |
+| `WddmProbeCaps` | 0 | With an explicit `WddmProbe`: the WDDM version in DRIVERCAPS (0x2100 to 0x2500, above the probe's), over the probe's DDI interface. `wddm-probe set 2000 caps2400` sets it. Removed with the probe when it falls back. |
 | `Wddm2Shape` | 0 | 0: physical mode with a copy paging node. 1: also GpuMmu caps and DDIs. |
 | `Wddm2Budget` | 1 | 0: no segment budget group or application-target flags. |
 | `Wddm2LocalBudget` | 1 | 0: the segment goes in the non-local budget group (bugcheck 0x7E). |

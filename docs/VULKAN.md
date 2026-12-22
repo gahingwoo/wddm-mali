@@ -1,4 +1,7 @@
-# Vulkan on the Mali-G52 under Windows: panvk on maliwddm
+# Vulkan under Windows: panvk on maliwddm
+
+Sections 1 to 10 are about the Mali-G52. The Mali-G610 of the RK3588 is
+section 11: work in progress, off by default, not board-tested.
 
 Study and plan, 2026-11-25; merged to `main` 2026-11-26 after a board run
 (section 10). Sources are Mesa 26.2.0 (the tag the rest of the UMD is built
@@ -371,3 +374,126 @@ The loader finds the ICD through `VulkanDriverName` with no
 `VK_DRIVER_FILES`. Programs still need `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`
 (`setx /M`, then sign out and in). The frame rate is the WSI's CPU path
 (section 4), not the GPU.
+
+## 11. The Mali-G610 (RK3588)
+
+Work in progress. Off by default and not board-tested.
+
+To try it:
+
+1. Set `G610Vulkan` to 1 and reboot (one line, administrator prompt):
+
+   ```
+   reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v G610Vulkan /t REG_DWORD /d 1 /f
+   ```
+
+2. Set `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER` to 1 for the program, or for
+   everyone with `setx /M` and a new sign-in, as on the G52.
+
+Without either one a program sees no Vulkan device. Only ARM64 programs do.
+
+What a program gets: Vulkan 1.4, without conformance (panvk's G610 results
+are from Linux), one graphics and compute family with two queues, timeline
+semaphores, buffer device address. No sparse binding, no capture and replay of
+addresses, no geometry or tessellation shaders, so no DXVK. Windows are drawn
+by the CPU copy of section 4.
+
+### What was missing, and what was done
+
+panvk's CSF backend (Mesa `src/panfrost/vulkan/csf`) expects what Linux
+panthor gives. Before this branch maliwddm had one VM, one group and one
+queue for everyone.
+
+| panvk wants | maliwddm and the shim had | Now |
+|---|---|---|
+| a group with three queues: vertex/tiler, fragment, compute | one queue | with `G610Vulkan` 1, GROUP_CREATE with 2 to 4 queues makes a real group in the KMD, in the shared VM |
+| waits between submits on different queues | dxgkrnl's order on one queue | the next stream after a wait is marked `MW_CSF_QUEUE_AFTER_ALL`, and the KMD starts it when everything the program had submitted before is done |
+| timeline syncobjs, point 0 of one, a reset that empties it | point 0 and the reset only knew binary fences | as `drm_syncobj.c` |
+| VM_BIND at addresses of its own | the KMD picks an address when a buffer is created | panvk takes the KMD's addresses, as on the G52 |
+| the descriptor ring mapped twice in a row | one mapping per buffer | a buffer of twice the size: an allocation runs over the end instead of wrapping |
+| buffers uncached for the GPU (events, query results) | everything cached | `MW_ALLOC_GPU_UNCACHED`, set when the buffer is created |
+| CPU-cached buffers, with cache maintenance from user mode | WDDM maps them write-combined, and Windows traps the instructions | not offered: memory types as in section 5 |
+| sparse binding | nothing to bind | not offered |
+| tiler heaps | already there | unchanged |
+
+The three queues cannot share one. A command buffer's vertex, fragment and
+compute streams wait for each other in both directions (`SYNC_WAIT64` on
+counters in memory), so the first in a single queue would wait for one
+behind it. Each queue also keeps registers from one stream to the next.
+For the same reason the streams of one command buffer always go in one DMA
+buffer.
+
+A command names its group and queue (`MW_CSF_COMMAND`); Render refuses a
+group the device did not make. A GPU error in a Vulkan group ends that group
+alone and the program gets `VK_ERROR_DEVICE_LOST`. An MMU fault still ends
+every group: there is one address space.
+
+With the other settings of the G610:
+
+- `G610Csg` 1: dwm's group has a higher priority than any Vulkan group, so
+  its frames get the cores first. A Vulkan program cannot ask for that
+  priority.
+- `G610Csg` 2: no Vulkan groups. Its preemption hands back unfinished work,
+  and a Vulkan group's cannot be taken up again.
+- `CsfIsolate` 1: another program's GPU error leaves a Vulkan program
+  running. A TDR ends every Vulkan group with work queued, whoever caused
+  it, because that work cannot be run a second time; idle ones stay.
+- `GpuDvfs`: Vulkan work counts as load like any other.
+
+### Limits
+
+- Four groups at once for the whole machine. Each `VkQueue` is one, so a
+  program that asks for both queues takes two.
+- 1 GB for all programs, and no protection between them, as on the G52.
+- One DMA buffer that runs longer than 2 s is a TDR, which every program
+  sees. Compute programs must split their work.
+- dxgkrnl reports fences in order, so the desktop waits for a long Vulkan
+  job, also with `G610Csg` 1.
+
+### Tests without a board
+
+- `tests/g610-host` (`csf-wddm-host`): the KMD's groups on a simulated G610:
+  streams that wait for each other, waits across queues and groups, errors,
+  resets, late DMA buffers, and `CsfIsolate` with `G610Csg` 1.
+- `tests/panthor-shim-host`: panvk's queue calls through the shim to that
+  KMD, with one DMA buffer at a time on the GPU.
+- `mesa.yml`, "Vulkan ICD, panvk (ARM64)": `vkprobe` on the emulated G610.
+  Nothing executes the shaders there.
+
+### Board test
+
+TaishanPi 4M, package of this branch, both switches above set, `G610Csg` 1
+and `CsfIsolate` 1. Stop at the
+first failure and collect the program's output, a run with `MALIKM_TRACE=1`,
+`C:\mali\log\*-vk.txt`, `reg export` of the `maliwddm` trace key and
+Display events 4101.
+
+1. Without `G610Vulkan`: `vkprobe.exe` prints 0 physical devices, and the
+   desktop is as before.
+2. `vkprobe.exe`: "Mali-G610", apiVersion 1.4, one queue family of two
+   queues. "fill+copy", "compute, 32 chained submits" and the lines
+   "clear 256x256", "clear, linear" and "clear + square" say ok, and the
+   last line is `result: sync ok, gpu ok`. "clear, no dependency" may say
+   WRONG: its copy does not wait for the pass, and on the G610 it runs on
+   another queue. Of the others, wrong only in the "same command buffer" is
+   a lost wait between queues; wrong "after the fence" too means the
+   fragment job wrote nothing (only the square wrong: the vertex/tiler
+   queue or the heap). Then look for `CsfCsFault`, `CsfCsFatal` and
+   `CsfMmuFaultStatus` in the trace key.
+3. `vkprobe.exe --window 10`: colours cycle for ten seconds.
+4. `vulkaninfo --summary` through the loader: GPU0 is the Mali-G610 with
+   driver panvk. A full `vulkaninfo` ends without an error.
+5. `vkcube --c 600`: the cube turns, no torn or missing faces, exit 0.
+6. A compute program in an ARM64 build: `vkpeak`, or llama.cpp's Vulkan build with a small
+   model (`llama-bench -ngl 99`). It ends, and the text makes sense.
+7. `vkcube` next to FurMark and Edge for five minutes: no TDR, no black
+   window.
+8. Isolation: with `CsfHangTest` 1 and `vkcube` running, `m5test csf
+   hangdev`. The screen stops for about 2 s; FurMark or Edge go on. `vkcube`
+   may end with a lost device (`CsfClientsLost` 1); started again, it runs.
+   Then `CsfHangTest` 0.
+9. After a boot with only steps 2 to 7: `CsfRecoveries` and `CsfClientDropped` 0, `CsfResetsFull` 0, no
+   event 4101. `d3d11diff` and FurMark's score as before. With `GpuDvfs` 1,
+   `GpuDvfsMHz` goes up under `vkcube` and down after it.
+
+Back out: `G610Vulkan` 0 and a reboot.

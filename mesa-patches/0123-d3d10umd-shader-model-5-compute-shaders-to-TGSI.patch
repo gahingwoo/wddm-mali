@@ -1,0 +1,1327 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: shader model 5 compute shaders to TGSI
+
+The parser and the translator take the instructions and declarations of
+cs_5_0 (d3d11TokenizedProgramFormat.hpp in the Windows SDK):
+
+- dcl_thread_group and the thread and group ids;
+- typed, raw and structured unordered access views, raw and structured
+  shader resource views, groupshared memory;
+- ld_uav_typed, ld_raw, ld_structured and their stores, every atomic_ and
+  imm_atomic_ instruction, imm_atomic_alloc and _consume on a view's
+  hidden counter, bufinfo, resinfo on a view, sync;
+- uaddc, usubb and swapc, in every stage.
+
+A typed view is a TGSI image. Everything that is bytes is a TGSI buffer,
+numbered as the shader uses them, with a table (Shader_cs_info) of what
+each one is. Groupshared variables share one block of TGSI memory; an
+access past one is held inside it, since past the block is another
+group's memory.
+
+A compute shader that uses anything else (doubles, f16tof32, f32tof16,
+gather4, multisample loads, interfaces) is refused whole and logged. The
+other stages still skip what they do not know, and still have no
+unordered access and no raw or structured buffers.
+
+An indexed read of the immediate constant buffer ignored the constant
+part of the index (icb[r0.x + 3] read icb[r0.x]), in every stage.
+
+An if, else or endif had no label. tgsi_exec jumps by it when no invocation
+of the four takes a branch, and so went back to the start of the shader and
+never ended (softpipe only; Panfrost's shaders do not use the labels).
+
+Host test: tests/sm5-host of wddm-mali.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.c b/src/gallium/frontends/d3d10umd/ShaderParse.c
+index b3a033c..7f2d002 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.c
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.c
+@@ -210,6 +210,58 @@ opcode_info[D3D10_SB_NUM_OPCODES] = {
+    [D3D11_SB_OPCODE_BFREV] =              {_(D3D11_SB_OPCODE_BFREV),              1, 1, 0},
+    [D3D11_SB_OPCODE_DCL_STREAM] =         {_(D3D11_SB_OPCODE_DCL_STREAM),         0, 0, OP_DCL | OP_NO_OPERANDS},
+    [D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT] = {_(D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT), 0, 0, OP_DCL},
++   [D3D11_SB_OPCODE_UADDC] =              {_(D3D11_SB_OPCODE_UADDC),              2, 2, 0},
++   [D3D11_SB_OPCODE_USUBB] =              {_(D3D11_SB_OPCODE_USUBB),              2, 2, 0},
++   [D3D11_SB_OPCODE_SWAPC] =              {_(D3D11_SB_OPCODE_SWAPC),              2, 3, 0},
++   [D3D11_SB_OPCODE_BUFINFO] =            {_(D3D11_SB_OPCODE_BUFINFO),            1, 1, 0},
++
++   /*
++    * Compute shaders, unordered access views, raw and structured buffers
++    * and groupshared memory. An atomic's u# or g# is counted with the
++    * destinations: its token carries no swizzle.
++    */
++   [D3D11_SB_OPCODE_DCL_THREAD_GROUP] =   {_(D3D11_SB_OPCODE_DCL_THREAD_GROUP),   0, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED] =
++      {_(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED), 1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW] =
++      {_(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW), 1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED] =
++      {_(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED), 1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW] =
++      {_(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW), 1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED] =
++      {_(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED), 1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_RESOURCE_RAW] =   {_(D3D11_SB_OPCODE_DCL_RESOURCE_RAW),   1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED] =
++      {_(D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED), 1, 0, OP_DCL},
++   [D3D11_SB_OPCODE_LD_UAV_TYPED] =       {_(D3D11_SB_OPCODE_LD_UAV_TYPED),       1, 2, 0},
++   [D3D11_SB_OPCODE_STORE_UAV_TYPED] =    {_(D3D11_SB_OPCODE_STORE_UAV_TYPED),    1, 2, 0},
++   [D3D11_SB_OPCODE_LD_RAW] =             {_(D3D11_SB_OPCODE_LD_RAW),             1, 2, 0},
++   [D3D11_SB_OPCODE_STORE_RAW] =          {_(D3D11_SB_OPCODE_STORE_RAW),          1, 2, 0},
++   [D3D11_SB_OPCODE_LD_STRUCTURED] =      {_(D3D11_SB_OPCODE_LD_STRUCTURED),      1, 3, 0},
++   [D3D11_SB_OPCODE_STORE_STRUCTURED] =   {_(D3D11_SB_OPCODE_STORE_STRUCTURED),   1, 3, 0},
++   [D3D11_SB_OPCODE_ATOMIC_AND] =         {_(D3D11_SB_OPCODE_ATOMIC_AND),         1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_OR] =          {_(D3D11_SB_OPCODE_ATOMIC_OR),          1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_XOR] =         {_(D3D11_SB_OPCODE_ATOMIC_XOR),         1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_CMP_STORE] =   {_(D3D11_SB_OPCODE_ATOMIC_CMP_STORE),   1, 3, 0},
++   [D3D11_SB_OPCODE_ATOMIC_IADD] =        {_(D3D11_SB_OPCODE_ATOMIC_IADD),        1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_IMAX] =        {_(D3D11_SB_OPCODE_ATOMIC_IMAX),        1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_IMIN] =        {_(D3D11_SB_OPCODE_ATOMIC_IMIN),        1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_UMAX] =        {_(D3D11_SB_OPCODE_ATOMIC_UMAX),        1, 2, 0},
++   [D3D11_SB_OPCODE_ATOMIC_UMIN] =        {_(D3D11_SB_OPCODE_ATOMIC_UMIN),        1, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC] =   {_(D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC),   2, 0, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME] = {_(D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME), 2, 0, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_IADD] =    {_(D3D11_SB_OPCODE_IMM_ATOMIC_IADD),    2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_AND] =     {_(D3D11_SB_OPCODE_IMM_ATOMIC_AND),     2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_OR] =      {_(D3D11_SB_OPCODE_IMM_ATOMIC_OR),      2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_XOR] =     {_(D3D11_SB_OPCODE_IMM_ATOMIC_XOR),     2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_EXCH] =    {_(D3D11_SB_OPCODE_IMM_ATOMIC_EXCH),    2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH] = {_(D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH), 2, 3, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_IMAX] =    {_(D3D11_SB_OPCODE_IMM_ATOMIC_IMAX),    2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_IMIN] =    {_(D3D11_SB_OPCODE_IMM_ATOMIC_IMIN),    2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_UMAX] =    {_(D3D11_SB_OPCODE_IMM_ATOMIC_UMAX),    2, 2, 0},
++   [D3D11_SB_OPCODE_IMM_ATOMIC_UMIN] =    {_(D3D11_SB_OPCODE_IMM_ATOMIC_UMIN),    2, 2, 0},
++   [D3D11_SB_OPCODE_SYNC] =               {_(D3D11_SB_OPCODE_SYNC),               0, 0, 0},
+ };
+ 
+ #undef _
+@@ -272,10 +324,14 @@ parse_relative_operand(const unsigned **curr,
+ {
+    unsigned token = **curr;
+ 
+-   assert(DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(**curr) == D3D10_SB_OPERAND_4_COMPONENT);
+-   assert(DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(**curr) == D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE);
+-
+-   operand->comp = DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(**curr);
++   if (DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(token) == D3D10_SB_OPERAND_1_COMPONENT) {
++      /* vThreadIDInGroupFlattened */
++      operand->comp = D3D10_SB_4_COMPONENT_X;
++   } else {
++      assert(DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(token) == D3D10_SB_OPERAND_4_COMPONENT);
++      assert(DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(token) == D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE);
++      operand->comp = DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(token);
++   }
+ 
+    operand->type = DECODE_D3D10_SB_OPERAND_TYPE(**curr);
+    assert(operand->type != D3D10_SB_OPERAND_TYPE_IMMEDIATE32);
+@@ -285,6 +341,13 @@ parse_relative_operand(const unsigned **curr,
+ 
+    (*curr)++;
+    skip_extended_operand(curr, token);
++   if (DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(token) == D3D10_SB_OPERAND_INDEX_0D) {
++      /* A register with no number: a compute shader's thread and group
++       * ids, a geometry shader's primitive id. */
++      operand->index_dim = 0;
++      return;
++   }
++   operand->index_dim = 1;
+    if (DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(token) == D3D10_SB_OPERAND_INDEX_1D) {
+       operand->index[0].imm = **curr;
+    } else {
+@@ -406,6 +469,17 @@ Shader_parse_opcode(struct Shader_parser *parser,
+    case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
+       opcode->specific.dcl_in_ps_interp = DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(*curr);
+       break;
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
++      opcode->dcl_uav_dimension = DECODE_D3D10_SB_RESOURCE_DIMENSION(*curr);
++      opcode->specific.dcl_memory.globally_coherent = DECODE_D3D11_SB_ACCESS_COHERENCY_FLAGS(*curr) != 0;
++      break;
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW:
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED:
++      opcode->specific.dcl_memory.globally_coherent = DECODE_D3D11_SB_ACCESS_COHERENCY_FLAGS(*curr) != 0;
++      break;
++   case D3D11_SB_OPCODE_SYNC:
++      opcode->specific.sync_flags = DECODE_D3D11_SB_SYNC_FLAGS(*curr);
++      break;
+    case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
+       opcode->specific.global_flags.refactoring_allowed = DECODE_D3D10_SB_GLOBAL_FLAGS(*curr) ? 1 : 0;
+       break;
+@@ -568,6 +642,8 @@ Shader_parse_opcode(struct Shader_parser *parser,
+           */
+          assert(num_components == D3D10_SB_OPERAND_0_COMPONENT);
+          assert(DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_SAMPLER ||
++                DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_RESOURCE ||
++                DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW ||
+                 DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_LABEL);
+ 
+          opcode->src[i].swizzle[0] = D3D10_SB_4_COMPONENT_X;
+@@ -633,6 +709,23 @@ Shader_parse_opcode(struct Shader_parser *parser,
+ 
+    /* Opcode specific trailing operands. */
+    switch (opcode->type) {
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP:
++      opcode->specific.dcl_thread_group[0] = *curr++;
++      opcode->specific.dcl_thread_group[1] = *curr++;
++      opcode->specific.dcl_thread_group[2] = *curr++;
++      break;
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED:
++   case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
++      opcode->specific.dcl_memory.stride = *curr++;
++      break;
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW:
++      opcode->specific.dcl_memory.count = *curr++;
++      break;
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED:
++      opcode->specific.dcl_memory.stride = *curr++;
++      opcode->specific.dcl_memory.count = *curr++;
++      break;
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
+    case D3D10_SB_OPCODE_DCL_RESOURCE:
+       opcode->dcl_resource_ret_type[0] = DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*curr, 0);
+       opcode->dcl_resource_ret_type[1] = DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*curr, 1);
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.h b/src/gallium/frontends/d3d10umd/ShaderParse.h
+index a9500ff..3b2e9e2 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -74,6 +74,7 @@ struct Shader_relative_index {
+ 
+ struct Shader_relative_operand {
+    D3D10_SB_OPERAND_TYPE type;
++   unsigned index_dim;
+    struct Shader_relative_index index[2];
+    D3D10_SB_4_COMPONENT_NAME comp;
+ };
+@@ -108,6 +109,13 @@ struct Shader_src_operand {
+    D3D10_SB_OPERAND_MODIFIER modifier;
+ };
+ 
++/* dcl_uav_*, dcl_tgsm_* and dcl_resource_raw/structured. */
++struct dx11_memory_decl {
++   bool globally_coherent;
++   unsigned stride;     /* structured: bytes a structure */
++   unsigned count;      /* structured TGSM: structures; raw TGSM: bytes */
++};
++
+ #define SHADER_MAX_DST_OPERANDS 2
+ #define SHADER_MAX_SRC_OPERANDS 5
+ 
+@@ -134,7 +142,13 @@ struct Shader_opcode {
+       struct dx10_indexable_temp dcl_indexable_temp;
+       unsigned index_range_count;
+       struct dx10_global_flags global_flags;
++      unsigned dcl_thread_group[3];
++      struct dx11_memory_decl dcl_memory;
++      unsigned sync_flags;       /* D3D11_SB_SYNC_* */
+    } specific;
++   /* Of a typed unordered access view (its resource dimension; the return
++    * type is dcl_resource_ret_type). */
++   D3D10_SB_RESOURCE_DIMENSION dcl_uav_dimension;
+    D3D10_SB_NAME dcl_siv_name;
+    D3D10_SB_RESOURCE_RETURN_TYPE dcl_resource_ret_type[4];
+ 
+@@ -172,6 +186,40 @@ const struct tgsi_token *
+ Shader_tgsi_translate(const unsigned *code,
+                       unsigned *output_mapping);
+ 
++/*
++ * A compute shader's resources, as the TGSI numbers them. Images take the
++ * u# register's own number. Everything that is a run of bytes takes the
++ * next TGSI buffer in the order the shader declares or first uses it; what
++ * each is, is here, for the bind at a dispatch (Compute.cpp).
++ */
++enum Shader_cs_buffer_kind {
++   SHADER_CS_BUFFER_UAV,         /* a raw or structured u# */
++   SHADER_CS_BUFFER_SRV,         /* a raw or structured t# */
++   SHADER_CS_BUFFER_COUNTER,     /* the hidden counter of a u# */
++};
++
++#define SHADER_CS_MAX_BUFFERS 32
++#define SHADER_CS_MAX_UAVS 8     /* D3D11_PS_CS_UAV_REGISTER_COUNT */
++
++struct Shader_cs_info {
++   unsigned block[3];            /* threads a group */
++   unsigned shared_size;         /* bytes of groupshared memory */
++   unsigned images;              /* mask of the typed u# */
++   unsigned num_buffers;
++   struct {
++      unsigned char kind;        /* Shader_cs_buffer_kind */
++      unsigned char index;       /* the u# or t# */
++   } buffers[SHADER_CS_MAX_BUFFERS];
++   /* TGSI that tgsi_to_nir does not take: switch, subroutines. */
++   bool needs_tgsi_driver;
++};
++
++/* NULL when the shader uses something this frontend does not carry out:
++ * unlike the other stages, whose unknown instructions are skipped, a
++ * compute shader is either whole or refused. */
++const struct tgsi_token *
++Shader_tgsi_translate_compute(const unsigned *code, struct Shader_cs_info *info);
++
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+index 412f570..4c46c38 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -199,6 +199,8 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
+    [D3D11_SB_OPCODE_BFREV] =              {D3D11_SB_OPCODE_BFREV,              OF_UINT,  TGSI_OPCODE_BREV},
+    [D3D11_SB_OPCODE_DCL_STREAM] =         {D3D11_SB_OPCODE_DCL_STREAM,         OF_FLOAT, TGSI_EXPAND},
+    [D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT] = {D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT, OF_FLOAT, TGSI_EXPAND},
++   /* The memory and compute instructions (ShaderParse.c) are all expanded
++    * by name in translate(), and need no entry. */
+ };
+ 
+ #define SHADER_MAX_TEMPS 4096
+@@ -208,6 +210,7 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
+ #define SHADER_MAX_RESOURCES PIPE_MAX_SHADER_SAMPLER_VIEWS
+ #define SHADER_MAX_SAMPLERS PIPE_MAX_SAMPLERS
+ #define SHADER_MAX_INDEXABLE_TEMPS 4096
++#define SHADER_MAX_IFS 256    /* Direct3D's flow control nests 64 deep */
+ 
+ struct Shader_call {
+    unsigned d3d_label;
+@@ -223,7 +226,46 @@ struct Shader_resource {
+    uint target;   /* TGSI_TEXTURE_x */
+ };
+ 
++/* A u#, raw or structured t#, or g#: memory an instruction addresses. */
++enum memory_kind {
++   MEMORY_NONE,
++   MEMORY_TYPED,        /* a TGSI image; the address is a texel's */
++   MEMORY_RAW,          /* the address is a byte offset */
++   MEMORY_STRUCTURED,   /* a structure's index and a byte offset in it */
++};
++
++struct Shader_memory {
++   enum memory_kind kind;
++   struct ureg_src reg;
++   unsigned stride;
++   unsigned qualifier;           /* TGSI_MEMORY_* */
++   uint target;                  /* typed: TGSI_TEXTURE_x */
++   enum pipe_format format;      /* typed: PIPE_FORMAT_NONE for a store only */
++   /* g#: where it starts in the group's memory, and its size. */
++   bool shared;
++   unsigned base, size;
++};
++
++#define SHADER_MAX_TGSMS 64
++
++/* What one pass over a compute shader finds out before the translation:
++ * the thread group's size is declared after the ids it is needed for, and
++ * a typed view's declaration does not say whether it is read. */
++struct Shader_cs_scan {
++   unsigned block[3];
++   unsigned typed_read;          /* mask of the u# loaded or used atomically */
++};
++
+ struct Shader_xlate {
++   /* Compute shaders only: NULL for the other stages. */
++   struct Shader_cs_info *cs;
++   struct Shader_cs_scan scan;
++   const char *refused;          /* why the shader cannot be translated */
++   struct Shader_memory uavs[SHADER_CS_MAX_UAVS];
++   struct Shader_memory buffers[SHADER_MAX_RESOURCES];
++   struct Shader_memory tgsms[SHADER_MAX_TGSMS];
++   struct ureg_src thread_id, group_id, thread_id_in_group, flattened_id;
++
+    struct ureg_program *ureg;
+ 
+    uint vertices_in;
+@@ -265,6 +307,10 @@ struct Shader_xlate {
+    struct Shader_label *labels;
+    uint num_labels;
+    uint max_labels;
++
++   /* The label token of the open UIF or ELSE of each nesting level. */
++   unsigned if_labels[SHADER_MAX_IFS];
++   uint num_ifs;
+ };
+ 
+ static uint
+@@ -678,6 +724,50 @@ dcl_ps_siv_input(struct Shader_xlate *sx,
+                   dcl_siv_name);
+ }
+ 
++/*
++ * if, else, endif with the labels tgsi_exec jumps by when no invocation
++ * takes a branch: a UIF's is its ELSE or ENDIF, an ELSE's its ENDIF. With
++ * none, it jumped to the start of the shader, for ever.
++ */
++static void
++emit_if(struct Shader_xlate *sx, struct ureg_src cond)
++{
++   unsigned label = 0;
++
++   ureg_UIF(sx->ureg, cond, &label);
++   if (sx->num_ifs < SHADER_MAX_IFS)
++      sx->if_labels[sx->num_ifs] = label;
++   sx->num_ifs++;
++}
++
++static void
++fixup_if(struct Shader_xlate *sx)
++{
++   if (sx->num_ifs && sx->num_ifs <= SHADER_MAX_IFS)
++      ureg_fixup_label(sx->ureg, sx->if_labels[sx->num_ifs - 1],
++                       ureg_get_instruction_number(sx->ureg));
++}
++
++static void
++emit_else(struct Shader_xlate *sx)
++{
++   unsigned label = 0;
++
++   fixup_if(sx);
++   ureg_ELSE(sx->ureg, &label);
++   if (sx->num_ifs && sx->num_ifs <= SHADER_MAX_IFS)
++      sx->if_labels[sx->num_ifs - 1] = label;
++}
++
++static void
++emit_endif(struct Shader_xlate *sx)
++{
++   fixup_if(sx);
++   ureg_ENDIF(sx->ureg);
++   if (sx->num_ifs)
++      sx->num_ifs--;
++}
++
+ static struct ureg_src
+ translate_relative_operand(struct Shader_xlate *sx,
+                            const struct Shader_relative_operand *operand)
+@@ -695,6 +785,19 @@ translate_relative_operand(struct Shader_xlate *sx,
+       reg = sx->prim_id;
+       break;
+ 
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
++      reg = sx->thread_id;
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
++      reg = sx->group_id;
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
++      reg = sx->thread_id_in_group;
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
++      reg = sx->flattened_id;
++      break;
++
+    case D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP:
+       assert(operand->index[1].imm < SHADER_MAX_TEMPS);
+ 
+@@ -1056,7 +1159,7 @@ translate_src_operand(struct Shader_xlate *sx,
+          reg = sx->imms;
+          reg.Index += operand->base.index[0].imm;
+          reg = ureg_src_indirect(
+-            sx->imms,
++            reg,
+             translate_relative_operand(sx, &operand->base.index[0].rel));
+          break;
+       default:
+@@ -1070,6 +1173,19 @@ translate_src_operand(struct Shader_xlate *sx,
+       reg = sx->prim_id;
+       break;
+ 
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
++      reg = sx->thread_id;
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
++      reg = sx->group_id;
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
++      reg = sx->thread_id_in_group;
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
++      reg = sx->flattened_id;
++      break;
++
+    default:
+       reg = ureg_src(translate_operand(sx, &operand->base, 0));
+    }
+@@ -1339,9 +1455,644 @@ expand_firstbit_hi(struct ureg_program *ureg, struct Shader_xlate *sx,
+    ureg_release_temporary(ureg, flip);
+ }
+ 
+-const struct tgsi_token *
+-Shader_tgsi_translate(const unsigned *code,
+-                      unsigned *output_mapping)
++/*
++ * uaddc dst, carry, a, b and usubb dst, borrow, a, b: the carry or borrow
++ * is 1 or 0. The operands are read before either destination is written.
++ */
++static void
++expand_addc_subb(struct ureg_program *ureg, struct Shader_xlate *sx,
++                 struct Shader_opcode *opcode, bool sub)
++{
++   struct ureg_dst a = ureg_DECL_temporary(ureg);
++   struct ureg_dst res = ureg_DECL_temporary(ureg);
++   struct ureg_dst over = ureg_DECL_temporary(ureg);
++   struct ureg_src b = translate_src_operand(sx, &opcode->src[1], OF_UINT);
++
++   /* UADD, not MOV: a negated operand is negated as an integer. */
++   ureg_UADD(ureg, a, translate_src_operand(sx, &opcode->src[0], OF_UINT), ureg_imm1u(ureg, 0));
++   if (sub) {
++      ureg_USLT(ureg, over, ureg_src(a), b);
++      ureg_UADD(ureg, res, ureg_src(a), ureg_negate(b));
++   } else {
++      ureg_UADD(ureg, res, ureg_src(a), b);
++      ureg_USLT(ureg, over, ureg_src(res), ureg_src(a));
++   }
++   if (opcode->dst[0].base.type != D3D10_SB_OPERAND_TYPE_NULL)
++      ureg_MOV(ureg, translate_dst_operand(sx, &opcode->dst[0], false), ureg_src(res));
++   if (opcode->dst[1].base.type != D3D10_SB_OPERAND_TYPE_NULL)
++      ureg_AND(ureg, translate_dst_operand(sx, &opcode->dst[1], false), ureg_src(over),
++               ureg_imm1u(ureg, 1));
++   ureg_release_temporary(ureg, a);
++   ureg_release_temporary(ureg, res);
++   ureg_release_temporary(ureg, over);
++}
++
++/* swapc dst0, dst1, cond, a, b: per component, (b, a) where cond is not
++ * zero, else (a, b). */
++static void
++expand_swapc(struct ureg_program *ureg, struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_dst first = ureg_DECL_temporary(ureg);
++   struct ureg_dst second = ureg_DECL_temporary(ureg);
++   struct ureg_src cond = translate_src_operand(sx, &opcode->src[0], OF_UINT);
++   struct ureg_src a = translate_src_operand(sx, &opcode->src[1], OF_UINT);
++   struct ureg_src b = translate_src_operand(sx, &opcode->src[2], OF_UINT);
++
++   ureg_UCMP(ureg, first, cond, b, a);
++   ureg_UCMP(ureg, second, cond, a, b);
++   if (opcode->dst[0].base.type != D3D10_SB_OPERAND_TYPE_NULL)
++      ureg_MOV(ureg, translate_dst_operand(sx, &opcode->dst[0], false), ureg_src(first));
++   if (opcode->dst[1].base.type != D3D10_SB_OPERAND_TYPE_NULL)
++      ureg_MOV(ureg, translate_dst_operand(sx, &opcode->dst[1], false), ureg_src(second));
++   ureg_release_temporary(ureg, first);
++   ureg_release_temporary(ureg, second);
++}
++
++/* ------------------------------------------------------ compute shaders */
++
++static void
++refuse(struct Shader_xlate *sx, const char *why)
++{
++   if (!sx->refused)
++      sx->refused = why;
++}
++
++/* The TGSI buffer of a u#, t# or counter, numbered at its first use. */
++static struct ureg_src
++cs_buffer(struct Shader_xlate *sx, enum Shader_cs_buffer_kind kind, unsigned index)
++{
++   struct Shader_cs_info *cs = sx->cs;
++   unsigned i;
++
++   for (i = 0; i < cs->num_buffers; i++)
++      if (cs->buffers[i].kind == kind && cs->buffers[i].index == index)
++         break;
++   if (i == cs->num_buffers) {
++      if (i == SHADER_CS_MAX_BUFFERS) {
++         refuse(sx, "too many buffers");
++         i = 0;
++      } else {
++         cs->buffers[i].kind = kind;
++         cs->buffers[i].index = index;
++         cs->num_buffers++;
++      }
++   }
++   return ureg_DECL_buffer(sx->ureg, i, false);
++}
++
++static bool
++scan_compute(const unsigned *code, struct Shader_cs_scan *scan)
++{
++   struct Shader_parser parser;
++   struct Shader_opcode opcode;
++
++   memset(scan, 0, sizeof *scan);
++   Shader_parse_init(&parser, code);
++   while (Shader_parse_opcode(&parser, &opcode)) {
++      const struct Shader_operand *u = NULL;
++
++      if (opcode.type == D3D11_SB_OPCODE_DCL_THREAD_GROUP)
++         memcpy(scan->block, opcode.specific.dcl_thread_group, sizeof scan->block);
++      else if (opcode.type == D3D11_SB_OPCODE_LD_UAV_TYPED)
++         u = &opcode.src[1].base;
++      else if (opcode.type >= D3D11_SB_OPCODE_ATOMIC_AND &&
++               opcode.type <= D3D11_SB_OPCODE_ATOMIC_UMIN)
++         u = &opcode.dst[0].base;
++      else if (opcode.type >= D3D11_SB_OPCODE_IMM_ATOMIC_IADD &&
++               opcode.type <= D3D11_SB_OPCODE_IMM_ATOMIC_UMIN)
++         u = &opcode.dst[1].base;
++      if (u && u->type == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW &&
++          u->index[0].imm < SHADER_CS_MAX_UAVS)
++         scan->typed_read |= 1u << u->index[0].imm;
++      Shader_opcode_free(&opcode);
++   }
++   return scan->block[0] && scan->block[1] && scan->block[2];
++}
++
++/* vThreadID, vThreadGroupID, vThreadIDInGroup and its flattened form, each
++ * in a temporary: they can index other registers, which a TGSI system value
++ * cannot. */
++static void
++dcl_cs_input(struct Shader_xlate *sx, struct ureg_program *ureg,
++             const struct Shader_dst_operand *dst)
++{
++   const unsigned *n = sx->scan.block;
++   struct ureg_dst tmp = ureg_DECL_temporary(ureg);
++   struct ureg_dst xyz = ureg_writemask(tmp, TGSI_WRITEMASK_XYZ);
++   struct ureg_src group = ureg_DECL_system_value(ureg, TGSI_SEMANTIC_BLOCK_ID, 0);
++   struct ureg_src local = ureg_DECL_system_value(ureg, TGSI_SEMANTIC_THREAD_ID, 0);
++
++   group = ureg_swizzle(group, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_Z);
++   local = ureg_swizzle(local, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_Z);
++
++   switch ((unsigned)dst->base.type) {
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
++      ureg_UMAD(ureg, xyz, group, ureg_imm3u(ureg, n[0], n[1], n[2]), local);
++      sx->thread_id = ureg_src(tmp);
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
++      ureg_MOV(ureg, xyz, group);
++      sx->group_id = ureg_src(tmp);
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
++      ureg_MOV(ureg, xyz, local);
++      sx->thread_id_in_group = ureg_src(tmp);
++      break;
++   case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED: {
++      /* (z * Y + y) * X + x */
++      struct ureg_dst x = ureg_writemask(tmp, TGSI_WRITEMASK_X);
++      ureg_UMAD(ureg, x, ureg_scalar(local, TGSI_SWIZZLE_Z), ureg_imm1u(ureg, n[1]),
++                ureg_scalar(local, TGSI_SWIZZLE_Y));
++      ureg_UMAD(ureg, x, ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X), ureg_imm1u(ureg, n[0]),
++                ureg_scalar(local, TGSI_SWIZZLE_X));
++      sx->flattened_id = ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X);
++      break;
++   }
++   default:
++      refuse(sx, "an input that is not a compute shader's");
++      break;
++   }
++}
++
++/* The declarations of u#, raw and structured t#, and g#. */
++static void
++dcl_cs_memory(struct Shader_xlate *sx, struct ureg_program *ureg, struct Shader_opcode *opcode)
++{
++   const struct dx11_memory_decl *decl = &opcode->specific.dcl_memory;
++   unsigned index = opcode->dst[0].base.index[0].imm;
++   struct Shader_memory *m;
++
++   switch (opcode->type) {
++   case D3D11_SB_OPCODE_DCL_RESOURCE_RAW:
++   case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
++      if (index >= SHADER_MAX_RESOURCES) {
++         refuse(sx, "a t# out of range");
++         return;
++      }
++      m = &sx->buffers[index];
++      m->kind = opcode->type == D3D11_SB_OPCODE_DCL_RESOURCE_RAW ? MEMORY_RAW : MEMORY_STRUCTURED;
++      m->stride = decl->stride;
++      m->reg = cs_buffer(sx, SHADER_CS_BUFFER_SRV, index);
++      return;
++
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW:
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED:
++      if (index >= SHADER_MAX_TGSMS) {
++         refuse(sx, "a g# out of range");
++         return;
++      }
++      m = &sx->tgsms[index];
++      m->kind = decl->stride ? MEMORY_STRUCTURED : MEMORY_RAW;
++      m->stride = decl->stride;
++      m->shared = true;
++      m->base = sx->cs->shared_size;
++      m->size = align(decl->stride ? decl->stride * decl->count : decl->count, 4);
++      m->reg = ureg_DECL_memory(ureg, TGSI_MEMORY_TYPE_SHARED);
++      sx->cs->shared_size += m->size;
++      return;
++
++   default:
++      break;
++   }
++
++   if (index >= SHADER_CS_MAX_UAVS) {
++      refuse(sx, "a u# out of range");
++      return;
++   }
++   m = &sx->uavs[index];
++   m->stride = decl->stride;
++   m->qualifier = decl->globally_coherent ? TGSI_MEMORY_COHERENT : 0;
++   if (opcode->type != D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED) {
++      m->kind = opcode->type == D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW ? MEMORY_RAW
++                                                                             : MEMORY_STRUCTURED;
++      m->reg = cs_buffer(sx, SHADER_CS_BUFFER_UAV, index);
++      return;
++   }
++
++   /*
++    * A typed view. Its declaration gives the type a value has in the
++    * shader, not the format in memory. Shader model 5 reads (and does
++    * atomics on) one-component 32-bit formats only, so where the shader
++    * does, the format is known; where it only writes, the view's format
++    * decides, and the declared image keeps the value type for the driver.
++    */
++   enum pipe_format value;
++   switch (opcode->dcl_resource_ret_type[0]) {
++   case D3D10_SB_RETURN_TYPE_UINT:
++      value = PIPE_FORMAT_R32_UINT;
++      break;
++   case D3D10_SB_RETURN_TYPE_SINT:
++      value = PIPE_FORMAT_R32_SINT;
++      break;
++   default:
++      value = PIPE_FORMAT_R32_FLOAT;
++      break;
++   }
++   m->kind = MEMORY_TYPED;
++   m->target = translate_resource_dimension(opcode->dcl_uav_dimension);
++   m->format = (sx->scan.typed_read & (1u << index)) ? value : PIPE_FORMAT_NONE;
++   m->reg = ureg_DECL_image(ureg, index, m->target, value, true, false);
++   sx->cs->images |= 1u << index;
++}
++
++static const struct Shader_memory *
++cs_memory(struct Shader_xlate *sx, const struct Shader_operand *operand)
++{
++   const struct Shader_memory *m = NULL;
++   unsigned index = operand->index[0].imm;
++
++   if (operand->index_dim == 1 && operand->index[0].index_rep == D3D10_SB_OPERAND_INDEX_IMMEDIATE32) {
++      if (operand->type == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW && index < SHADER_CS_MAX_UAVS)
++         m = &sx->uavs[index];
++      else if (operand->type == D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY &&
++               index < SHADER_MAX_TGSMS)
++         m = &sx->tgsms[index];
++      else if (operand->type == D3D10_SB_OPERAND_TYPE_RESOURCE && index < SHADER_MAX_RESOURCES)
++         m = &sx->buffers[index];
++   }
++   if (!m || m->kind == MEMORY_NONE) {
++      refuse(sx, "memory that was not declared");
++      return NULL;
++   }
++   return m;
++}
++
++/*
++ * The byte offset of an access of so many bytes to a raw or structured
++ * buffer, in tmp.x. The driver bounds a buffer's accesses; groupshared
++ * memory is bounded here, since what is past it is another group's.
++ */
++static struct ureg_src
++cs_byte_address(struct Shader_xlate *sx, const struct Shader_memory *m, struct ureg_dst tmp,
++                struct ureg_src index, struct ureg_src offset, unsigned bytes)
++{
++   struct ureg_program *ureg = sx->ureg;
++   struct ureg_dst x = ureg_writemask(tmp, TGSI_WRITEMASK_X);
++   struct ureg_src addr = ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X);
++
++   if (m->kind == MEMORY_STRUCTURED)
++      ureg_UMAD(ureg, x, index, ureg_imm1u(ureg, m->stride), offset);
++   else
++      ureg_UADD(ureg, x, offset, ureg_imm1u(ureg, 0));     /* MOV negates as a float */
++   if (m->shared) {
++      if (m->size < bytes)
++         refuse(sx, "an access larger than the groupshared variable");
++      else
++         ureg_UMIN(ureg, x, addr, ureg_imm1u(ureg, m->size - bytes));
++      if (m->base)
++         ureg_UADD(ureg, x, addr, ureg_imm1u(ureg, m->base));
++   }
++   return addr;
++}
++
++static void
++cs_memory_insn(struct Shader_xlate *sx, const struct Shader_memory *m, enum tgsi_opcode op,
++               struct ureg_dst dst, const struct ureg_src *src, unsigned nr_src)
++{
++   ureg_memory_insn(sx->ureg, op, &dst, 1, src, nr_src, m->qualifier,
++                    m->kind == MEMORY_TYPED ? m->target : 0,
++                    m->kind == MEMORY_TYPED ? m->format : PIPE_FORMAT_NONE);
++}
++
++/* ld_raw dst, offset, mem; ld_structured dst, index, offset, mem;
++ * ld_uav_typed dst, texel, u# */
++static void
++expand_cs_load(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   const struct Shader_src_operand *res = &opcode->src[opcode->num_src - 1];
++   const struct Shader_memory *m = cs_memory(sx, &res->base);
++   unsigned mask = opcode->dst[0].mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
++   struct ureg_dst addr, data;
++   struct ureg_src src[2];
++   unsigned n = 0;
++
++   if (!m || !mask)
++      return;
++   if ((m->kind == MEMORY_TYPED) != (opcode->type == D3D11_SB_OPCODE_LD_UAV_TYPED) ||
++       (m->kind == MEMORY_STRUCTURED) != (opcode->type == D3D11_SB_OPCODE_LD_STRUCTURED)) {
++      refuse(sx, "a load that does not match its view");
++      return;
++   }
++
++   /* The resource's swizzle says which of the four words from the address
++    * on each component gets: load as far as the last one wanted. */
++   for (unsigned i = 0; i < 4; i++)
++      if (mask & (1u << i))
++         n = MAX2(n, (unsigned)res->swizzle[i] + 1);
++
++   addr = ureg_DECL_temporary(ureg);
++   data = ureg_DECL_temporary(ureg);
++   src[0] = m->reg;
++   if (m->kind == MEMORY_TYPED) {
++      src[1] = translate_src_operand(sx, &opcode->src[0], OF_UINT);
++      n = 4;
++   } else {
++      struct ureg_src first = ureg_scalar(translate_src_operand(sx, &opcode->src[0], OF_UINT),
++                                          TGSI_SWIZZLE_X);
++      struct ureg_src second = m->kind == MEMORY_STRUCTURED ?
++         ureg_scalar(translate_src_operand(sx, &opcode->src[1], OF_UINT), TGSI_SWIZZLE_X) : first;
++      src[1] = cs_byte_address(sx, m, addr, first, second, n * 4);
++   }
++   cs_memory_insn(sx, m, TGSI_OPCODE_LOAD, ureg_writemask(data, (1u << n) - 1), src, 2);
++   ureg_MOV(ureg, translate_dst_operand(sx, &opcode->dst[0], false),
++            ureg_swizzle(ureg_src(data), res->swizzle[0], res->swizzle[1], res->swizzle[2],
++                         res->swizzle[3]));
++   ureg_release_temporary(ureg, addr);
++   ureg_release_temporary(ureg, data);
++}
++
++/* store_raw mem, offset, value; store_structured mem, index, offset, value;
++ * store_uav_typed u#, texel, value */
++static void
++expand_cs_store(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   const struct Shader_memory *m = cs_memory(sx, &opcode->dst[0].base);
++   unsigned mask = opcode->dst[0].mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
++   struct ureg_dst addr;
++   struct ureg_src src[2];
++
++   if (!m || !mask)
++      return;
++   if ((m->kind == MEMORY_TYPED) != (opcode->type == D3D11_SB_OPCODE_STORE_UAV_TYPED) ||
++       (m->kind == MEMORY_STRUCTURED) != (opcode->type == D3D11_SB_OPCODE_STORE_STRUCTURED)) {
++      refuse(sx, "a store that does not match its view");
++      return;
++   }
++
++   addr = ureg_DECL_temporary(ureg);
++   if (m->kind == MEMORY_TYPED) {
++      src[0] = translate_src_operand(sx, &opcode->src[0], OF_UINT);
++      mask = TGSI_WRITEMASK_XYZW;
++   } else {
++      struct ureg_src first = ureg_scalar(translate_src_operand(sx, &opcode->src[0], OF_UINT),
++                                          TGSI_SWIZZLE_X);
++      struct ureg_src second = m->kind == MEMORY_STRUCTURED ?
++         ureg_scalar(translate_src_operand(sx, &opcode->src[1], OF_UINT), TGSI_SWIZZLE_X) : first;
++      src[0] = cs_byte_address(sx, m, addr, first, second, util_last_bit(mask) * 4);
++   }
++   src[1] = translate_src_operand(sx, &opcode->src[opcode->num_src - 1], OF_UINT);
++   cs_memory_insn(sx, m, TGSI_OPCODE_STORE, ureg_writemask(ureg_dst(m->reg), mask), src, 2);
++   ureg_release_temporary(ureg, addr);
++}
++
++/*
++ * atomic_op mem, address, value and imm_atomic_op dst, mem, address, value
++ * (cmp_store and cmp_exch: address, compare, value). The address is a byte
++ * offset, a structure's index and a byte offset, or a texel.
++ */
++static void
++expand_cs_atomic(struct Shader_xlate *sx, struct Shader_opcode *opcode, enum tgsi_opcode op)
++{
++   struct ureg_program *ureg = sx->ureg;
++   bool imm = opcode->num_dst == 2;
++   const struct Shader_memory *m = cs_memory(sx, &opcode->dst[imm ? 1 : 0].base);
++   struct ureg_dst addr, old;
++   struct ureg_src src[4];
++
++   if (!m)
++      return;
++   addr = ureg_DECL_temporary(ureg);
++   old = ureg_DECL_temporary(ureg);
++   src[0] = m->reg;
++   src[1] = translate_src_operand(sx, &opcode->src[0], OF_UINT);
++   if (m->kind != MEMORY_TYPED)
++      src[1] = cs_byte_address(sx, m, addr, ureg_scalar(src[1], TGSI_SWIZZLE_X),
++                               ureg_scalar(src[1], m->kind == MEMORY_STRUCTURED ? TGSI_SWIZZLE_Y
++                                                                               : TGSI_SWIZZLE_X), 4);
++   for (unsigned i = 1; i < opcode->num_src; i++)
++      src[i + 1] = ureg_scalar(translate_src_operand(sx, &opcode->src[i], OF_UINT),
++                               TGSI_SWIZZLE_X);
++   cs_memory_insn(sx, m, op, ureg_writemask(old, TGSI_WRITEMASK_X), src, opcode->num_src + 1);
++   if (imm && opcode->dst[0].base.type != D3D10_SB_OPERAND_TYPE_NULL)
++      ureg_MOV(ureg, translate_dst_operand(sx, &opcode->dst[0], false),
++               ureg_scalar(ureg_src(old), TGSI_SWIZZLE_X));
++   ureg_release_temporary(ureg, addr);
++   ureg_release_temporary(ureg, old);
++}
++
++/* imm_atomic_alloc returns the counter before it is incremented,
++ * imm_atomic_consume after it is decremented. */
++static void
++expand_cs_counter(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   const struct Shader_memory *m = cs_memory(sx, &opcode->dst[1].base);
++   bool consume = opcode->type == D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME;
++   struct ureg_dst old;
++   struct ureg_src src[3], res;
++
++   if (!m)
++      return;
++   old = ureg_DECL_temporary(ureg);
++   src[0] = cs_buffer(sx, SHADER_CS_BUFFER_COUNTER, opcode->dst[1].base.index[0].imm);
++   src[1] = ureg_imm1u(ureg, 0);
++   src[2] = ureg_imm1i(ureg, consume ? -1 : 1);
++   {
++      struct ureg_dst dst = ureg_writemask(old, TGSI_WRITEMASK_X);
++      ureg_memory_insn(ureg, TGSI_OPCODE_ATOMUADD, &dst, 1, src, 3, 0, 0, PIPE_FORMAT_NONE);
++   }
++   res = ureg_scalar(ureg_src(old), TGSI_SWIZZLE_X);
++   if (opcode->dst[0].base.type != D3D10_SB_OPERAND_TYPE_NULL) {
++      struct ureg_dst dst = translate_dst_operand(sx, &opcode->dst[0], false);
++      if (consume)
++         ureg_UADD(ureg, dst, res, ureg_imm1i(ureg, -1));
++      else
++         ureg_MOV(ureg, dst, res);
++   }
++   ureg_release_temporary(ureg, old);
++}
++
++/* sync_*: the memory part, then the threads'. */
++static void
++expand_cs_sync(struct Shader_xlate *sx, unsigned flags)
++{
++   struct ureg_program *ureg = sx->ureg;
++   unsigned bar = 0;
++
++   if (flags & D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY)
++      bar |= TGSI_MEMBAR_SHARED;
++   if (flags & (D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GROUP |
++                D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL))
++      bar |= TGSI_MEMBAR_SHADER_BUFFER | TGSI_MEMBAR_SHADER_IMAGE;
++   if (bar) {
++      if (!(flags & D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL))
++         bar |= TGSI_MEMBAR_THREAD_GROUP;
++      struct ureg_src src = ureg_imm1u(ureg, bar);
++      ureg_insn(ureg, TGSI_OPCODE_MEMBAR, NULL, 0, &src, 1, 0);
++   }
++   if (flags & D3D11_SB_SYNC_THREADS_IN_GROUP)
++      ureg_insn(ureg, TGSI_OPCODE_BARRIER, NULL, 0, NULL, 0, 0);
++}
++
++/* The size of what resinfo or bufinfo names, in tmp: the dimensions of a
++ * typed view, or in every component a buffer's bytes or structures. */
++static void
++cs_memory_size(struct Shader_xlate *sx, const struct Shader_memory *m, struct ureg_dst tmp)
++{
++   struct ureg_program *ureg = sx->ureg;
++
++   if (m->kind == MEMORY_TYPED) {
++      cs_memory_insn(sx, m, TGSI_OPCODE_RESQ, ureg_writemask(tmp, TGSI_WRITEMASK_XYZ),
++                     &m->reg, 1);
++      /* An unordered access view has one level. */
++      ureg_MOV(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_W), ureg_imm1u(ureg, 1));
++      return;
++   }
++   cs_memory_insn(sx, m, TGSI_OPCODE_RESQ, ureg_writemask(tmp, TGSI_WRITEMASK_X), &m->reg, 1);
++   if (m->kind == MEMORY_STRUCTURED && m->stride)
++      ureg_UDIV(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X),
++                ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X), ureg_imm1u(ureg, m->stride));
++}
++
++/* bufinfo dst, buffer: its elements, bytes for a raw one. */
++static void
++expand_cs_bufinfo(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   const struct Shader_operand *res = &opcode->src[0].base;
++   struct ureg_dst tmp = ureg_DECL_temporary(ureg);
++
++   if (res->type == D3D10_SB_OPERAND_TYPE_RESOURCE && res->index[0].imm < SHADER_MAX_RESOURCES &&
++       sx->buffers[res->index[0].imm].kind == MEMORY_NONE) {
++      /* a typed buffer */
++      ureg_SVIEWINFO(ureg, tmp, ureg_imm1u(ureg, 0), sx->sv[res->index[0].imm]);
++   } else {
++      const struct Shader_memory *m = cs_memory(sx, res);
++      if (!m)
++         return;
++      cs_memory_size(sx, m, tmp);
++   }
++   ureg_MOV(ureg, translate_dst_operand(sx, &opcode->dst[0], false),
++            ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X));
++   ureg_release_temporary(ureg, tmp);
++}
++
++/* Every instruction and declaration of the above; false when the opcode is
++ * none of them. */
++static bool
++translate_cs_opcode(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   switch (opcode->type) {
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP:
++      return true;             /* scan_compute() */
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW:
++   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED:
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW:
++   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED:
++   case D3D11_SB_OPCODE_DCL_RESOURCE_RAW:
++   case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
++      dcl_cs_memory(sx, sx->ureg, opcode);
++      return true;
++   case D3D11_SB_OPCODE_LD_UAV_TYPED:
++   case D3D11_SB_OPCODE_LD_RAW:
++   case D3D11_SB_OPCODE_LD_STRUCTURED:
++      expand_cs_load(sx, opcode);
++      return true;
++   case D3D11_SB_OPCODE_STORE_UAV_TYPED:
++   case D3D11_SB_OPCODE_STORE_RAW:
++   case D3D11_SB_OPCODE_STORE_STRUCTURED:
++      expand_cs_store(sx, opcode);
++      return true;
++   case D3D11_SB_OPCODE_BUFINFO:
++      expand_cs_bufinfo(sx, opcode);
++      return true;
++   case D3D11_SB_OPCODE_SYNC:
++      expand_cs_sync(sx, opcode->specific.sync_flags);
++      return true;
++   case D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME:
++      expand_cs_counter(sx, opcode);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_AND:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_AND:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMAND);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_OR:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_OR:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMOR);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_XOR:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_XOR:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMXOR);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_CMP_STORE:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMCAS);
++      return true;
++   case D3D11_SB_OPCODE_IMM_ATOMIC_EXCH:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMXCHG);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_IADD:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_IADD:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMUADD);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_IMAX:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_IMAX:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMIMAX);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_IMIN:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_IMIN:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMIMIN);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_UMAX:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_UMAX:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMUMAX);
++      return true;
++   case D3D11_SB_OPCODE_ATOMIC_UMIN:
++   case D3D11_SB_OPCODE_IMM_ATOMIC_UMIN:
++      expand_cs_atomic(sx, opcode, TGSI_OPCODE_ATOMUMIN);
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Whether the compute shader's instruction is one translate() below does
++ * nothing with, or something TGSI alone can say. */
++static void
++check_cs_opcode(struct Shader_xlate *sx, const struct Shader_opcode *opcode)
++{
++   switch (opcode->type) {
++   case D3D10_SB_OPCODE_SWITCH:
++   case D3D10_SB_OPCODE_CASE:
++   case D3D10_SB_OPCODE_DEFAULT:
++   case D3D10_SB_OPCODE_CALL:
++   case D3D10_SB_OPCODE_CALLC:
++   case D3D10_SB_OPCODE_LABEL:
++      sx->cs->needs_tgsi_driver = true;
++      break;
++   case D3D11_SB_OPCODE_F32TOF16:
++   case D3D11_SB_OPCODE_F16TOF32:
++      refuse(sx, "f32tof16 or f16tof32");
++      break;
++   case D3D10_1_SB_OPCODE_LOD:
++   case D3D10_1_SB_OPCODE_GATHER4:
++   case D3D10_1_SB_OPCODE_SAMPLE_POS:
++   case D3D10_1_SB_OPCODE_SAMPLE_INFO:
++      refuse(sx, "gather4, lod or a sample query");
++      break;
++   case D3D10_SB_OPCODE_LD_MS:
++      refuse(sx, "a multisample load");
++      break;
++   case D3D11_SB_OPCODE_UADDC:
++   case D3D11_SB_OPCODE_USUBB:
++   case D3D11_SB_OPCODE_SWAPC:
++      break;
++   default:
++      if (opcode->type != D3D10_SB_OPCODE_ADD &&
++          opcode_xlate[opcode->type].type == D3D10_SB_OPCODE_ADD)
++         refuse(sx, "a shader model 5 instruction that is not carried out");
++      break;
++   }
++}
++
++static const struct tgsi_token *
++translate(const unsigned *code,
++          unsigned *output_mapping,
++          struct Shader_cs_info *cs)
+ {
+    /* About 90 KB (4096 temporaries and 4096 indexable temp offsets): on
+     * the heap. On the stack it took most of a DWM render thread's stack,
+@@ -1392,10 +2143,32 @@ Shader_tgsi_translate(const unsigned *code,
+    case D3D10_SB_GEOMETRY_SHADER:
+       ureg = ureg_create(MESA_SHADER_GEOMETRY);
+       break;
++   case D3D11_SB_COMPUTE_SHADER:
++      if (cs)
++         ureg = ureg_create(MESA_SHADER_COMPUTE);
++      break;
+    default:
+       UNREACHABLE("unsupported D3D10_SB_SHADER\n");
+    }
+ 
++   if (cs) {
++      memset(cs, 0, sizeof *cs);
++      sx.cs = cs;
++      if (!ureg || parser.header.type != D3D11_SB_COMPUTE_SHADER || !scan_compute(code, &sx.scan)) {
++         DebugPrintf("shader: not a compute shader with a thread group\n");
++         if (ureg)
++            ureg_destroy(ureg);
++         FREE(sx.labels);
++         FREE(sx.calls);
++         FREE(sxp);
++         return NULL;
++      }
++      memcpy(cs->block, sx.scan.block, sizeof cs->block);
++      ureg_property(ureg, TGSI_PROPERTY_CS_FIXED_BLOCK_WIDTH, cs->block[0]);
++      ureg_property(ureg, TGSI_PROPERTY_CS_FIXED_BLOCK_HEIGHT, cs->block[1]);
++      ureg_property(ureg, TGSI_PROPERTY_CS_FIXED_BLOCK_DEPTH, cs->block[2]);
++   }
++
+    assert(ureg);
+    sx.ureg = ureg;
+ 
+@@ -1405,7 +2178,28 @@ Shader_tgsi_translate(const unsigned *code,
+       assert(opcode.type < D3D10_SB_NUM_OPCODES);
+       ox = &opcode_xlate[opcode.type];
+ 
++      if (sx.cs && !sx.refused) {
++         if (translate_cs_opcode(&sx, &opcode)) {
++            Shader_opcode_free(&opcode);
++            continue;
++         }
++         check_cs_opcode(&sx, &opcode);
++      }
++      if (sx.refused) {
++         Shader_opcode_free(&opcode);
++         break;
++      }
++
+       switch (opcode.type) {
++      case D3D11_SB_OPCODE_UADDC:
++         expand_addc_subb(ureg, &sx, &opcode, false);
++         break;
++      case D3D11_SB_OPCODE_USUBB:
++         expand_addc_subb(ureg, &sx, &opcode, true);
++         break;
++      case D3D11_SB_OPCODE_SWAPC:
++         expand_swapc(ureg, &sx, &opcode);
++         break;
+       case D3D10_SB_OPCODE_EXP:
+          expand_unary_to_scalarf(ureg, ureg_EX2, &sx, &opcode);
+          break;
+@@ -1562,7 +2356,12 @@ Shader_tgsi_translate(const unsigned *code,
+          }
+          else {
+             struct ureg_dst r0 = ureg_DECL_temporary(ureg);
+-            struct ureg_src tsrc = translate_src_operand(&sx, &opcode.src[1], OF_UINT);
++            /* a u#, in a compute shader */
++            const struct Shader_memory *uav =
++               opcode.src[1].base.type == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW && sx.cs ?
++               cs_memory(&sx, &opcode.src[1].base) : NULL;
++            struct ureg_src tsrc = uav ? uav->reg
++                                       : translate_src_operand(&sx, &opcode.src[1], OF_UINT);
+             struct ureg_dst dstreg = translate_dst_operand(&sx, &opcode.dst[0],
+                                                            opcode.saturate);
+ 
+@@ -1572,9 +2371,12 @@ Shader_tgsi_translate(const unsigned *code,
+             tsrc.SwizzleZ = TGSI_SWIZZLE_Z;
+             tsrc.SwizzleW = TGSI_SWIZZLE_W;
+ 
+-            ureg_SVIEWINFO(ureg, r0,
+-                           translate_src_operand(&sx, &opcode.src[0], OF_UINT),
+-                           tsrc);
++            if (uav)
++               cs_memory_size(&sx, uav, r0);
++            else
++               ureg_SVIEWINFO(ureg, r0,
++                              translate_src_operand(&sx, &opcode.src[0], OF_UINT),
++                              tsrc);
+ 
+             tsrc = ureg_src(r0);
+             tsrc.SwizzleX = opcode.src[1].swizzle[0];
+@@ -1599,7 +2401,7 @@ Shader_tgsi_translate(const unsigned *code,
+                 * This is one sick modifier if you ask me!
+                 */
+                unsigned res_index = opcode.src[1].base.index[0].imm;
+-               unsigned target = sx.resources[res_index].target;
++               unsigned target = uav ? uav->target : sx.resources[res_index].target;
+                unsigned dims = texture_dim_from_tgsi_target(target);
+ 
+                ureg_I2F(ureg, r0, ureg_src(r0));
+@@ -2059,7 +2861,9 @@ Shader_tgsi_translate(const unsigned *code,
+          break;
+ 
+       case D3D10_SB_OPCODE_DCL_INPUT:
+-         if (parser.header.type == D3D10_SB_VERTEX_SHADER) {
++         if (sx.cs) {
++            dcl_cs_input(&sx, ureg, &opcode.dst[0]);
++         } else if (parser.header.type == D3D10_SB_VERTEX_SHADER) {
+             dcl_vs_input(&sx, ureg, &opcode.dst[0]);
+          } else {
+             assert(parser.header.type == D3D10_SB_GEOMETRY_SHADER);
+@@ -2234,44 +3038,55 @@ Shader_tgsi_translate(const unsigned *code,
+             sx.indexable_temp_offsets[opcode.specific.dcl_indexable_temp.index] =
+                sx.declared_temps;
+ 
++            /* A compute shader's as one TGSI array: tgsi_to_nir takes an
++             * indexed write to nothing else. */
++            struct ureg_dst array = ureg_dst_undef();
++            if (sx.cs && opcode.specific.dcl_indexable_temp.count)
++               array = ureg_DECL_array_temporary(ureg, opcode.specific.dcl_indexable_temp.count,
++                                                 false);
+             for (i = 0; i < opcode.specific.dcl_indexable_temp.count; i++) {
+-               sx.temps[sx.declared_temps + i] = ureg_DECL_temporary(ureg);
++               sx.temps[sx.declared_temps + i] = sx.cs ? ureg_dst_array_offset(array, i)
++                                                       : ureg_DECL_temporary(ureg);
+             }
+             sx.declared_temps += opcode.specific.dcl_indexable_temp.count;
+          }
+          break;
+       case D3D10_SB_OPCODE_IF: {
+-         unsigned label = 0;
+          if (opcode.specific.test_boolean == D3D10_SB_INSTRUCTION_TEST_ZERO) {
+             struct ureg_src src =
+                translate_src_operand(&sx, &opcode.src[0], OF_INT);
+             struct ureg_dst src_nz = ureg_DECL_temporary(ureg);
+             ureg_USEQ(ureg, src_nz, src, ureg_imm1u(ureg, 0));
+-            ureg_UIF(ureg, ureg_src(src_nz), &label);
++            emit_if(&sx, ureg_src(src_nz));
+             ureg_release_temporary(ureg, src_nz);;
+          } else {
+-            ureg_UIF(ureg, translate_src_operand(&sx, &opcode.src[0], OF_INT), &label);
++            emit_if(&sx, translate_src_operand(&sx, &opcode.src[0], OF_INT));
+          }
+       }
+          break;
++      case D3D10_SB_OPCODE_ELSE:
++         emit_else(&sx);
++         break;
++      case D3D10_SB_OPCODE_ENDIF:
++         emit_endif(&sx);
++         break;
+       case D3D10_SB_OPCODE_RETC:
+       case D3D10_SB_OPCODE_CONTINUEC:
+       case D3D10_SB_OPCODE_CALLC:
+       case D3D10_SB_OPCODE_DISCARD:
+       case D3D10_SB_OPCODE_BREAKC:
+       {
+-         unsigned label = 0;
+          assert(operand_is_scalar(&opcode.src[0]));
+          if (opcode.specific.test_boolean == D3D10_SB_INSTRUCTION_TEST_ZERO) {
+             struct ureg_src src =
+                translate_src_operand(&sx, &opcode.src[0], OF_INT);
+             struct ureg_dst src_nz = ureg_DECL_temporary(ureg);
+             ureg_USEQ(ureg, src_nz, src, ureg_imm1u(ureg, 0));
+-            ureg_UIF(ureg, ureg_src(src_nz), &label);
++            emit_if(&sx, ureg_src(src_nz));
+             ureg_release_temporary(ureg, src_nz);
+          }
+          else {
+-            ureg_UIF(ureg, translate_src_operand(&sx, &opcode.src[0], OF_INT), &label);
++            emit_if(&sx, translate_src_operand(&sx, &opcode.src[0], OF_INT));
+          }
+          switch (opcode.type) {
+          case D3D10_SB_OPCODE_RETC:
+@@ -2297,7 +3112,7 @@ Shader_tgsi_translate(const unsigned *code,
+             assert(0);
+             break;
+          }
+-         ureg_ENDIF(ureg);
++         emit_endif(&sx);
+       }
+          break;
+       case D3D10_SB_OPCODE_LABEL: {
+@@ -2379,7 +3194,9 @@ Shader_tgsi_translate(const unsigned *code,
+       default:
+          if (opcode.type != D3D10_SB_OPCODE_ADD && ox->type == D3D10_SB_OPCODE_ADD) {
+             /* No entry: a shader model 5 instruction this frontend does not
+-             * have (ShaderParse.c logged it and parsed no operands). */
++             * have, or one it has for compute shaders only. */
++            DebugPrintf("shader: opcode %u not carried out in this stage\n",
++                        (unsigned)opcode.type);
+             break;
+          }
+          {
+@@ -2435,6 +3252,9 @@ Shader_tgsi_translate(const unsigned *code,
+ 
+    ureg_END(ureg);
+ 
++   if (sx.refused)
++      sx.num_calls = 0;
++
+    for (i = 0; i < sx.num_calls; ++i) {
+       for (j = 0; j < sx.num_labels; ++j) {
+          if (sx.calls[i].d3d_label == sx.labels[j].d3d_label) {
+@@ -2449,6 +3269,13 @@ Shader_tgsi_translate(const unsigned *code,
+    FREE(sx.labels);
+    FREE(sx.calls);
+ 
++   if (sx.refused) {
++      DebugPrintf("shader: compute shader refused: %s\n", sx.refused);
++      ureg_destroy(ureg);
++      FREE(sxp);
++      return NULL;
++   }
++
+    tokens = ureg_get_tokens(ureg, &nr_tokens);
+    assert(tokens);
+    ureg_destroy(ureg);
+@@ -2486,3 +3313,16 @@ Shader_tgsi_translate(const unsigned *code,
+    return tokens;
+ #undef sx
+ }
++
++const struct tgsi_token *
++Shader_tgsi_translate(const unsigned *code,
++                      unsigned *output_mapping)
++{
++   return translate(code, output_mapping, NULL);
++}
++
++const struct tgsi_token *
++Shader_tgsi_translate_compute(const unsigned *code, struct Shader_cs_info *info)
++{
++   return translate(code, NULL, info);
++}

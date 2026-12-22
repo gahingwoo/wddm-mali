@@ -168,6 +168,8 @@ jobs:
         run: make -C tests/thermal-host run
       - name: maliwddm's emulated vsync at the mode's own rate (vsync_calc.h)
         run: make -C tests/vsync-host run
+      - name: maliwddm's hitch recorder (maliwddm_hitch.h)
+        run: make -C tests/hitch-host run
       - name: maliwddm's GPU clock switch, one field at a time (gpuclk_calc.h)
         run: make -C tests/gpuclk-host run
       - name: maliwddm's temperature and clock for Task Manager (perfdata_calc.h)
@@ -201,6 +203,13 @@ jobs:
             curl -fsSL -o "$fw" "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$rev/arm/mali/arch10.8/mali_csffw.bin"
           echo "a27847ea11f8efb3136340c3ba8aab413ae25145eeb4a7f64ff5edd829a2405b  $fw" | sha256sum -c
           make -C tests/g610-host run FW="$fw"
+      - name: panvk's CSF queue through the Panthor shim (win32-compat/malikm_panthor.c) on maliwddm's CSF backend and the simulated G610
+        run: |
+          # The uAPI headers as Mesa has them (mesa.yml's MESA_TAG and mirror).
+          git clone -q --depth 1 --filter=blob:none --sparse -b mesa-26.2.0 \
+            https://github.com/chaotic-cx/mesa-mirror.git "$RUNNER_TEMP/mesa"
+          git -C "$RUNNER_TEMP/mesa" sparse-checkout set include/drm-uapi
+          make -C tests/panthor-shim-host run FW="$RUNNER_TEMP/mali_csffw.bin" UAPI="$RUNNER_TEMP/mesa/include"
 
   vdec-host-arm64:
     # The same video backend test on ARM64, where the NV15 to P010 unpack
@@ -419,6 +428,12 @@ jobs:
           $drv = 'pkg\maliwddm'
           New-Item -ItemType Directory -Force -Path $drv | Out-Null
           Copy-Item kmd\maliwddm\maliwddm.inf, kmd\maliwddm\maliwddm.sys, kmd\maliwddm\maliwddm.man $drv
+          # dxgkrnl fails AddDevice (0xC0000182) at WDDM 2.1 and up when the .sys
+          # file version is not DriverVer's (maliwddm.vcxproj MwVersion).
+          $dv = (Select-String -Path "$drv\maliwddm.inf" -Pattern '^DriverVer\s*=\s*[^,]*,\s*([0-9.]+)').Matches[0].Groups[1].Value
+          $fv = (Get-Item "$drv\maliwddm.sys").VersionInfo.FileVersionRaw.ToString()
+          Write-Host "maliwddm.sys file version $fv, DriverVer $dv"
+          if ($fv -ne $dv) { throw "maliwddm.sys file version $fv is not DriverVer $dv" }
           # The null driver for the display controller; a catalog of its own.
           Copy-Item drivers\maliwddm\malivop.inf $drv
           # The INF copies this to System32\maliumd.dll (see the INF for why

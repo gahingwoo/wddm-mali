@@ -458,9 +458,30 @@ static void check_budget_knobs(void)
         }
 }
 
+/* G610Csg 3: a third node, 3D, for dwm; only on a 2.x plan, the paging
+ * node unchanged; at 1.3 nothing. */
+static void check_desktop_node(void)
+{
+    MW2_PLAN p;
+
+    Mw2Plan(MW2_WDDM_1_3, 0, 0, &p);
+    CHECK(!Mw2PlanDesktopNode(&p) && p.Nodes == 1, "1.3: no desktop node");
+    for (unsigned shape = 0; shape <= 1; shape++) {
+        Mw2Plan(MW2_WDDM_2_0, shape, MW2_BUDGET_LOCAL, &p);
+        CHECK(Mw2PlanDesktopNode(&p), "2.0 shape %u: desktop node added", shape);
+        CHECK(p.Nodes == 3 && MW2_NODE_DESKTOP < MW2_MAX_NODES, "2.0: three nodes, got %u", p.Nodes);
+        CHECK(p.Engine[MW2_NODE_DESKTOP] == MW2_ENGINE_3D, "2.0: node 2 is a 3D node");
+        CHECK(p.Engine[MW2_NODE_3D] == MW2_ENGINE_3D && p.Engine[MW2_NODE_COPY] == MW2_ENGINE_COPY,
+              "2.0: nodes 0 and 1 as before");
+        CHECK(p.PagingNode == MW2_NODE_COPY && p.VprPagingNode == MW2_NODE_COPY, "2.0: paging node stays 1");
+        CHECK(Mw2PlanDesktopNode(&p) && p.Nodes == 3, "2.0: a second call changes nothing");
+    }
+}
+
 int main(void)
 {
     check_stage_confirm();
+    check_desktop_node();
     for (unsigned shape = 0; shape <= 1; shape++)
         for (unsigned budget = MW2_BUDGET_NONE; budget <= MW2_BUDGET_LOCAL; budget++) {
             check_plan(MW2_WDDM_1_3, shape, budget);
@@ -487,6 +508,39 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    /* A refused probe on the RK3588 lands on 2.0, elsewhere on 1.3. */
+    CHECK(Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_2_0), "RK3588: 2.4 falls back to 2.0");
+    CHECK(Mw2ProbeFallsToDefault(1, 0x2100u, MW2_WDDM_2_0), "RK3588: 2.1 falls back to 2.0");
+    CHECK(!Mw2ProbeFallsToDefault(0, 0x2400u, MW2_WDDM_2_0), "RK3576: 2.4 falls back to 1.3 as before");
+    CHECK(Mw2ProbeFallsToDefault(1, 0x2000u, MW2_WDDM_2_0), "RK3588: an explicit 2.0 (caps2400) falls back to the plain default");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0x1300u, MW2_WDDM_2_0), "RK3588: 0x1300 asks for 1.3");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0, MW2_WDDM_2_0), "RK3588: the default is not a probe");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_1_3), "no 2.x default: nothing to land on");
+    {
+        /* The decision a fall-back-to-default boot takes: the default,
+         * armed, as a fresh default boot. */
+        MW2_BOOT_IN in = { 0, MW2_WDDM_2_0, 1, 0, 0, 0x2400u, 7, 7, MW2_STAGE_STARTED, 0, 0 };
+        MW2_BOOT_OUT out;
+        Mw2BootDecide(&in, &out);
+        CHECK(out.Result == MW2_RESULT_ACTIVE && out.Wanted == MW2_WDDM_2_0 && out.Arm,
+              "after a refused 2.4 the default 2.0 runs armed (result %u wanted 0x%x arm %u)",
+              out.Result, out.Wanted, out.Arm);
+    }
+    /* WddmProbeCaps (Mw2CapsOverride). */
+    CHECK(Mw2CapsOverride(0x2000u, 0x2400u, 0x2000u) == 0x2400u, "2.0 interface, 2.4 caps");
+    CHECK(Mw2CapsOverride(0, 0x2400u, 0x2000u) == 0, "never for the default");
+    CHECK(Mw2CapsOverride(0x2000u, 0, 0x2000u) == 0, "none asked");
+    CHECK(Mw2CapsOverride(0x2400u, 0x2400u, 0x2400u) == 0, "not the interface's own");
+    CHECK(Mw2CapsOverride(0x2400u, 0x2200u, 0x2400u) == 0, "never below the interface");
+    CHECK(Mw2CapsOverride(0x2000u, 0x2600u, 0x2000u) == 0, "not above 2.5");
+    CHECK(Mw2CapsOverride(0x2000u, 0x2450u, 0x2000u) == 0, "not a WDDM version");
+    CHECK(Mw2CapsOverride(0x2000u, 0x3000u, 0x2000u) == 0, "not 3.x");
+    /* dxgkrnl's DriverVer/file version check (Mw2FileVersionChecked). */
+    CHECK(!Mw2FileVersionChecked(0x4002u), "1.3 is not checked");
+    CHECK(!Mw2FileVersionChecked(0x5023u), "2.0's 0x5023 is not checked (why 2.0 starts)");
+    CHECK(Mw2FileVersionChecked(0x6003u), "2.1 is checked");
+    CHECK(Mw2FileVersionChecked(0x9006u), "2.4's 0x9006 is checked (the 4M's refused probe)");
+    CHECK(Mw2FileVersionChecked(0xB004u), "3.x is checked");
     /* The RK3588's own default (Mw2DefaultFor): elsewhere the common one;
      * on the RK3588 a version this driver knows, 2.0 until the 2.4 probe
      * confirmed on a 4M. */

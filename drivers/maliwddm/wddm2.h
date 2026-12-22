@@ -18,6 +18,8 @@ extern ULONG MwDdiInterface;    /* DRIVER_INITIALIZATION_DATA::Version */
 extern ULONG MwWddmProbe;       /* the 2.x version in effect (WddmProbe or the default), 0 at 1.3 */
 extern BOOLEAN MwWddmDefault;   /* it is the default: no WddmProbe value */
 extern BOOLEAN MwWddmRk3588;    /* GPU0 is an RK3588's (RKCP7410): its own default */
+extern BOOLEAN MwWddmFellToDefault; /* a refused probe fell back to the default, not 1.3 */
+extern ULONG MwWddmCapsOverride;    /* WddmProbeCaps in effect, 0 none */
 extern ULONG MwWddmProbeResult;
 
 #define MW_PROBE_NONE       MW2_RESULT_NONE
@@ -58,7 +60,7 @@ typedef struct _MW_DDI_SLOT {
 void MwDdiEnter(MW_DDI_SLOT *S);
 NTSTATUS MwDdiExit(MW_DDI_SLOT *S, NTSTATUS St);
 void MwProbePagingOp(ULONG Op, BOOLEAN Refused);
-void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value);
+void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value, BOOLEAN Flush);
 void MwProbeStart(MW_ADAPTER *A);
 void MwProbeStop(MW_ADAPTER *A);
 
@@ -95,6 +97,7 @@ extern ULONG MwWddm2RotOffset;          /* Wddm2RotOffset: Offset0 on every path
 extern ULONG MwWddm2PowerDdis;          /* Wddm2PowerDdis: CalibrateGpuClock, SetStablePowerState at 2.x (default 1) */
 
 #define MW_COPY_NODE            MW2_NODE_COPY
+#define MW_DESKTOP_NODE         MW2_NODE_DESKTOP  /* G610Csg 3 */
 #define MW_GPUMMU_INDEX_BITS    MW2_PT_INDEX_BITS
 
 ULONG MwNodeCount(void);

@@ -1,0 +1,1087 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: compute shaders and unordered access views, behind UmdCompute
+
+CreateComputeShader, the Cs* state, unordered access views with their
+counters and clears, Dispatch, DispatchIndirect and CopyStructureCount of
+the D3D11.1 interface, in Compute.cpp, and raw and structured shader
+resource views.
+
+maliwddm's UmdCompute (default 0) turns them on, in the processes that
+have feature level 11_0 already, which is Chromium's GPU process with
+UmdReportFL11. No other application is given 11_0 for it, because 11_0
+also promises hull and domain shaders and unordered access from pixel
+shaders. The exception is wddm-mali's own test program, cstest.exe. With
+UmdCompute 0 every entry point does what it did.
+
+A shader the driver cannot run (too many buffers, a thread group larger
+than the GPU runs, a switch where the driver takes no TGSI) fails at its
+creation with E_OUTOFMEMORY, and the log says why.
+
+A raw or structured view used to be created as a typed one of an unknown
+format, whatever the setting; it has no sampler view now, and a shader of
+another stage reads zero from it.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index a50ac6a..ec05e2c 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -83,15 +83,22 @@ struct MaliUmdInfo {
+    UINT Reserved[4];
+ };
+ #define MALI_UMD_INFO_MAGIC 0x3149574Du
++/* MW_UMD_ADAPTER_INFO.Compute (UmdCompute): the last of its 16 words, so
++ * the reserved ones before it are still taken from the front. 0 from a KMD
++ * that had a reserved word here. */
++#define MALI_UMD_INFO_COMPUTE 15
+ 
+ /* Below: UmdMsaa and UmdReportFL11 as they apply to this process. */
+ static unsigned EffectiveMsaa(unsigned setting);
+ static bool EffectiveFl11(unsigned setting);
++static bool IsComputeTest(void);
++
++static_assert(sizeof(MaliUmdInfo) == (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT), "MW_UMD_ADAPTER_INFO");
+ 
+ static unsigned
+ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+             unsigned *pRedirect = NULL, unsigned *pVideo = NULL, bool *pFl11 = NULL,
+-            bool *pKmd = NULL)
++            bool *pKmd = NULL, bool *pCompute = NULL)
+ {
+    MaliUmdInfo info = {};
+    D3DDDICB_QUERYADAPTERINFO q = {};
+@@ -132,6 +139,15 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       if (pFl11 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= offsetof(MaliUmdInfo, ReportFl11) + sizeof(UINT))
+          *pFl11 = EffectiveFl11(info.ReportFl11);
++      /* UmdCompute (0 by default): compute shaders for the processes that
++       * are at 11_0 already, and cstest.exe, the test of them, with them. */
++      if (pFl11 && pCompute && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
++          info.Size >= (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT) &&
++          ((const UINT *)&info)[MALI_UMD_INFO_COMPUTE] == 1) {
++         *pFl11 = *pFl11 || IsComputeTest();
++         *pCompute = *pFl11;
++         DebugPrintf("OpenAdapter: UmdCompute 1, here %u\n", *pCompute ? 1u : 0u);
++      }
+       /* UmdVideo's level is the low byte: since UmdVideoCodecs and
+        * UmdVideoZeroCopy ride above it (0081, 0082) the whole value is 2
+        * only with every codec and zero copy, as on the RK3576; on the
+@@ -165,6 +181,10 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+          *pVideo = VideoEffective((unsigned)debug_get_num_option("D3D10UMD_UMDVIDEO", 0));
+       if (pFl11)
+          *pFl11 = EffectiveFl11((unsigned)debug_get_num_option("D3D10UMD_UMDFL11", 0));
++      if (pFl11 && pCompute && debug_get_num_option("D3D10UMD_UMDCOMPUTE", 0) == 1) {
++         *pFl11 = *pFl11 || IsComputeTest();
++         *pCompute = *pFl11;
++      }
+       if (pVideo && pFl11 && *pFl11 && *pVideo == 0) {
+          unsigned v = (unsigned)debug_get_num_option("D3D10UMD_UMDVIDEO", 0);
+          if ((v & 0xFF) == 1 || (v & 0xFF) == 2)
+@@ -263,6 +283,31 @@ EffectiveFl11(unsigned setting)
+    return setting == 1 && IsChromiumGpuProcess();
+ }
+ 
++/*
++ * UmdCompute (maliwddm Device Parameters, default 0):
++ *   0  nothing changes anywhere.
++ *   1  compute shaders, unordered access views and dispatches are carried
++ *      out (Compute.cpp) in the processes that have feature level 11_0,
++ *      which is Chromium's GPU process (UmdReportFL11). No other
++ *      application is given 11_0 for it: hull and domain shaders and
++ *      unordered access from pixel shaders are missing. The one exception
++ *      is this repository's test program, cstest.exe.
++ */
++static bool
++IsComputeTest(void)
++{
++   char path[MAX_PATH];
++   DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
++   const char *base = path;
++
++   if (n == 0 || n >= sizeof path)
++      return false;
++   for (const char *c = path; *c; c++)
++      if (*c == '\\' || *c == '/')
++         base = c + 1;
++   return _stricmp(base, "cstest.exe") == 0;
++}
++
+ static bool
+ IsD3D10_1Interface(UINT Interface)
+ {
+@@ -288,7 +333,8 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
+ 
+    pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
+    pAdaptor->ddi = QueryUmdDdi(pOpenData, &pAdaptor->msaa, &pAdaptor->redirect,
+-                               &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd);
++                               &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
++                               &pAdaptor->compute);
+    pOpenData->hAdapter.pDrvPrivate = pAdaptor;
+ 
+    pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
+diff --git a/src/gallium/frontends/d3d10umd/Compute.cpp b/src/gallium/frontends/d3d10umd/Compute.cpp
+new file mode 100644
+index 0000000..88553aa
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/Compute.cpp
+@@ -0,0 +1,583 @@
++/*
++ * Compute.cpp --
++ *    Compute shaders, unordered access views and dispatches, for a device
++ *    on the D3D11.1 interface at feature level 11_0 whose adapter allows
++ *    them (Adapter::compute, maliwddm's UmdCompute).
++ *
++ * The shader is TGSI (ShaderTGSI.c). A typed view is a gallium shader
++ * image under the u# register's own number. A raw or structured view, an
++ * unordered access one or a shader resource one, and the hidden counter of
++ * a structured view, is a gallium shader buffer: which of them each of the
++ * shader's buffers is, Shader_cs_info says, and a dispatch binds them.
++ *
++ * DDI: Microsoft Learn, d3d10umddi.h, PFND3D11DDI_CREATECOMPUTESHADER,
++ * PFND3D11DDI_CREATEUNORDEREDACCESSVIEW, PFND3D11DDI_SETUNORDEREDACCESSVIEWS,
++ * PFND3D11DDI_DISPATCH, PFND3D11DDI_DISPATCHINDIRECT,
++ * PFND3D11DDI_COPYSTRUCTURECOUNT.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "Compute.h"
++#include "Format.h"
++#include "Query.h"
++#include "Shader.h"
++#include "State.h"
++#include "VideoProcessor.h"
++
++#include "Debug.h"
++
++#include "tgsi/tgsi_ureg.h"
++#include "util/format/u_format.h"
++#include "util/u_inlines.h"
++#include "util/u_memory.h"
++#include "util/u_transfer.h"
++
++#include <string.h>
++
++
++struct UnorderedAccessView
++{
++   Resource *resource;
++   /* A raw or structured view: its bytes. */
++   bool bytes;
++   unsigned offset, size;
++   /* A typed view, but for the resource, which is resource's when bound. */
++   struct pipe_image_view image;
++   /* D3D11_DDI_BUFFER_UAV_FLAG_APPEND or _COUNTER: the hidden counter. */
++   struct pipe_resource *counter;
++};
++
++
++static inline UnorderedAccessView *
++CastUnorderedAccessView(D3D11DDI_HUNORDEREDACCESSVIEW h)
++{
++   return static_cast<UnorderedAccessView *>(h.pDrvPrivate);
++}
++
++
++/* The first few of each kind, to the file log: a dispatch that does nothing
++ * is otherwise only missing pixels. */
++#define LOG_FEW(...) \
++   do { \
++      static volatile LONG logged = 0; \
++      if (InterlockedIncrement(&logged) <= 8) \
++         DebugPrintf(__VA_ARGS__); \
++   } while (0)
++
++
++/* -------------------------------------------------------------- shaders */
++
++static VOID APIENTRY
++CreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_HSHADER hShader,
++                    D3D10DDI_HRTSHADER)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_screen *screen = pDevice->screen;
++   const struct pipe_shader_caps *caps = &screen->shader_caps[MESA_SHADER_COMPUTE];
++   Shader *pShader = CastShader(hShader);
++   Shader_cs_info *cs = &pShader->cs;
++   const char *why = NULL;
++
++   memset(pShader, 0, sizeof *pShader);
++   pShader->type = MESA_SHADER_COMPUTE;
++   pShader->output_resolved = true;
++   pShader->state.tokens = Shader_tgsi_translate_compute(pCode, cs);
++
++   const unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
++   if (!pShader->state.tokens)
++      why = "not translated (above)";
++   else if (cs->num_buffers > caps->max_shader_buffers)
++      why = "more raw, structured and counter buffers than the driver has";
++   else if (util_last_bit(cs->images) > caps->max_shader_images)
++      why = "more typed views than the driver has";
++   else if (cs->shared_size > screen->compute_caps.max_local_size)
++      why = "more groupshared memory than the driver has";
++   else if (cs->needs_tgsi_driver && !(caps->supported_irs & (1 << PIPE_SHADER_IR_TGSI)))
++      why = "switch or a subroutine, which tgsi_to_nir does not take";
++
++   if (!why) {
++      struct pipe_compute_state state;
++      memset(&state, 0, sizeof state);
++      state.ir_type = PIPE_SHADER_IR_TGSI;
++      state.prog = pShader->state.tokens;
++      state.static_shared_mem = cs->shared_size;
++      pShader->handle = pipe->create_compute_state(pipe, &state);
++      if (!pShader->handle)
++         why = "the driver made no shader of it";
++   }
++
++   /* A group larger than the driver promises for every shader may still fit
++    * this one: threads trade against registers. */
++   if (!why && threads > screen->compute_caps.max_threads_per_block) {
++      struct pipe_compute_state_object_info info;
++      memset(&info, 0, sizeof info);
++      if (pipe->get_compute_state_info)
++         pipe->get_compute_state_info(pipe, pShader->handle, &info);
++      if (threads > info.max_threads) {
++         why = "a thread group larger than the GPU runs";
++         pipe->delete_compute_state(pipe, pShader->handle);
++         pShader->handle = NULL;
++      }
++   }
++
++   if (why) {
++      DebugPrintf("compute: shader of %ux%ux%u threads, %u buffers, %u groupshared bytes refused:"
++                  " %s\n", cs->block[0], cs->block[1], cs->block[2], cs->num_buffers,
++                  cs->shared_size, why);
++      SetError(hDevice, E_OUTOFMEMORY);
++   }
++}
++
++
++static VOID APIENTRY
++CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++
++   pDevice->bound_cs = CastShader(hShader);
++   pDevice->pipe->bind_compute_state(pDevice->pipe, CastPipeShader(hShader));
++}
++
++
++static VOID APIENTRY
++CsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT, const UINT *,
++                      const D3D11DDIARG_POINTERDATA *)
++{
++   /* A shader with interfaces is refused at its creation. */
++   CsSetShader(hDevice, hShader);
++}
++
++
++static VOID APIENTRY
++CsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT Start, UINT Num, const D3D10DDI_HRESOURCE *ph,
++                     const UINT *pFirst, const UINT *pNum)
++{
++   LOG_ENTRYPOINT();
++   SetConstantBuffers1(MESA_SHADER_COMPUTE, hDevice, Start, Num, ph, pFirst, pNum);
++}
++
++
++/* ---------------------------------------------------------------- views */
++
++bool
++ComputeBufferView(const D3D11DDIARG_CREATESHADERRESOURCEVIEW *p, struct pipe_resource **pBuffer,
++                  unsigned *pOffset, unsigned *pSize)
++{
++   Resource *pResource = CastResource(p->hDrvResource);
++   UINT first, num;
++   unsigned unit;
++
++   if (!pResource || !pResource->buffer)
++      return false;
++   if (p->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
++      first = p->BufferEx.FirstElement;
++      num = p->BufferEx.NumElements;
++      if (p->BufferEx.Flags & D3D11_DDI_BUFFEREX_SRV_FLAG_RAW)
++         unit = 4;
++      else if (p->Format == DXGI_FORMAT_UNKNOWN)
++         unit = pResource->byte_stride;
++      else
++         return false;
++   } else if (p->ResourceDimension == D3D10DDIRESOURCE_BUFFER && p->Format == DXGI_FORMAT_UNKNOWN) {
++      first = p->Buffer.FirstElement;
++      num = p->Buffer.NumElements;
++      unit = pResource->byte_stride;
++   } else {
++      return false;
++   }
++
++   const uint64_t width = pResource->resource->width0;
++   const uint64_t offset = MIN2((uint64_t)first * unit, width);
++   *pBuffer = pResource->resource;
++   *pOffset = (unsigned)offset;
++   *pSize = (unsigned)MIN2((uint64_t)num * unit, width - offset);
++   return true;
++}
++
++
++static SIZE_T APIENTRY
++CalcPrivateUnorderedAccessViewSize(D3D10DDI_HDEVICE, const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *)
++{
++   return sizeof(UnorderedAccessView);
++}
++
++
++static VOID APIENTRY
++CreateUnorderedAccessView(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *p,
++                          D3D11DDI_HUNORDEREDACCESSVIEW hView, D3D11DDI_HRTUNORDEREDACCESSVIEW)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_screen *screen = pDevice->screen;
++   UnorderedAccessView *v = CastUnorderedAccessView(hView);
++   Resource *pResource = CastResource(p->hDrvResource);
++
++   memset(v, 0, sizeof *v);
++   if (!pResource || !pResource->resource || pResource->nv12) {
++      SetError(hDevice, E_INVALIDARG);
++      return;
++   }
++   struct pipe_resource *res = pResource->resource;
++   struct pipe_image_view *image = &v->image;
++
++   image->access = PIPE_IMAGE_ACCESS_READ_WRITE;
++   image->shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
++   image->format = p->Format == DXGI_FORMAT_UNKNOWN ? PIPE_FORMAT_NONE
++                                                    : FormatTranslate(p->Format, false);
++
++   switch (p->ResourceDimension) {
++   case D3D10DDIRESOURCE_BUFFER: {
++      const bool raw = (p->Buffer.Flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW) != 0;
++      v->bytes = raw || p->Format == DXGI_FORMAT_UNKNOWN;
++      const uint64_t unit = raw ? 4 : v->bytes ? pResource->byte_stride
++                                               : util_format_get_blocksize(image->format);
++      const uint64_t offset = MIN2(p->Buffer.FirstElement * unit, (uint64_t)res->width0);
++      v->offset = (unsigned)offset;
++      v->size = (unsigned)MIN2(p->Buffer.NumElements * unit, res->width0 - offset);
++      image->u.buf.offset = v->offset;
++      image->u.buf.size = v->size;
++      if (p->Buffer.Flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND | D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) {
++         const uint32_t zero = 0;
++         v->counter = pipe_buffer_create_with_data(pDevice->pipe, PIPE_BIND_SHADER_BUFFER,
++                                                   PIPE_USAGE_DEFAULT, sizeof zero, &zero);
++         if (!v->counter) {
++            SetError(hDevice, E_OUTOFMEMORY);
++            return;
++         }
++      }
++      break;
++   }
++   case D3D10DDIRESOURCE_TEXTURE1D:
++      image->u.tex.level = p->Tex1D.MipSlice;
++      image->u.tex.first_layer = p->Tex1D.FirstArraySlice;
++      image->u.tex.last_layer = p->Tex1D.FirstArraySlice + p->Tex1D.ArraySize - 1;
++      image->u.tex.single_layer_view = p->Tex1D.ArraySize == 1 && res->array_size > 1;
++      break;
++   case D3D10DDIRESOURCE_TEXTURE2D:
++      image->u.tex.level = p->Tex2D.MipSlice;
++      image->u.tex.first_layer = p->Tex2D.FirstArraySlice;
++      image->u.tex.last_layer = p->Tex2D.FirstArraySlice + p->Tex2D.ArraySize - 1;
++      image->u.tex.single_layer_view = p->Tex2D.ArraySize == 1 && res->array_size > 1;
++      break;
++   case D3D10DDIRESOURCE_TEXTURE3D: {
++      const unsigned depth = u_minify(res->depth0, p->Tex3D.MipSlice);
++      image->u.tex.level = p->Tex3D.MipSlice;
++      image->u.tex.first_layer = MIN2(p->Tex3D.FirstW, depth - 1);
++      image->u.tex.last_layer = image->u.tex.first_layer +
++                                MIN2(p->Tex3D.WSize, depth - image->u.tex.first_layer) - 1;
++      break;
++   }
++   default:
++      SetError(hDevice, E_INVALIDARG);
++      return;
++   }
++
++   if (!v->bytes &&
++       (image->format == PIPE_FORMAT_NONE ||
++        !screen->is_format_supported(screen, image->format, res->target, 0, 0,
++                                     PIPE_BIND_SHADER_IMAGE))) {
++      DebugPrintf("compute: no unordered access view of format %s\n", FormatToName(p->Format));
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
++   v->resource = pResource;
++}
++
++
++static VOID APIENTRY
++DestroyUnorderedAccessView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   UnorderedAccessView *v = CastUnorderedAccessView(hView);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(pDevice->bound_uavs); i++)
++      if (pDevice->bound_uavs[i] == v)
++         pDevice->bound_uavs[i] = NULL;
++   pipe_resource_reference(&v->counter, NULL);
++   v->resource = NULL;
++}
++
++
++static VOID APIENTRY
++CsSetUnorderedAccessViews(D3D10DDI_HDEVICE hDevice, UINT Start, UINT Num,
++                          const D3D11DDI_HUNORDEREDACCESSVIEW *ph, const UINT *pInitialCounts)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++
++   for (UINT i = 0; i < Num; i++) {
++      UnorderedAccessView *v = CastUnorderedAccessView(ph[i]);
++      if (Start + i >= ARRAY_SIZE(pDevice->bound_uavs)) {
++         if (v)
++            LOG_FEW("compute: u%u is past the %u of feature level 11_0\n", Start + i,
++                    (unsigned)ARRAY_SIZE(pDevice->bound_uavs));
++         continue;
++      }
++      pDevice->bound_uavs[Start + i] = v;
++      if (v && v->counter && pInitialCounts && pInitialCounts[i] != (UINT)-1) {
++         const uint32_t count = pInitialCounts[i];
++         pipe_buffer_write(pDevice->pipe, v->counter, 0, sizeof count, &count);
++      }
++   }
++}
++
++
++/* The bits ClearUnorderedAccessViewUint writes for one texel: the low bits
++ * of each value, as many as its component has, whatever the format's type
++ * ("no format conversion", Microsoft Learn). */
++static void
++PackBits(enum pipe_format format, const UINT v[4], uint8_t texel[16])
++{
++   const struct util_format_description *desc = util_format_description(format);
++
++   memset(texel, 0, 16);
++   for (unsigned c = 0; c < 4; c++) {
++      const unsigned channel = desc->swizzle[c];
++      if (channel > PIPE_SWIZZLE_W || channel >= desc->nr_channels)
++         continue;
++      const unsigned shift = desc->channel[channel].shift, size = desc->channel[channel].size;
++      for (unsigned b = 0; b < size && b < 32; b++)
++         if (v[c] >> b & 1)
++            texel[(shift + b) / 8] |= 1u << ((shift + b) % 8);
++   }
++}
++
++
++static void
++ClearUnorderedAccessView(D3D10DDI_HDEVICE hDevice, UnorderedAccessView *v, const uint8_t *texel,
++                         unsigned texel_size)
++{
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++
++   if (!v->resource || !v->resource->resource || !CheckPredicate(pDevice))
++      return;
++   struct pipe_resource *res = v->resource->resource;
++
++   if (res->target == PIPE_BUFFER) {
++      const unsigned size = v->size - v->size % texel_size;
++      if (size)
++         (pipe->clear_buffer ? pipe->clear_buffer : u_default_clear_buffer)
++            (pipe, res, v->offset, size, texel, texel_size);
++      return;
++   }
++
++   const struct pipe_image_view *image = &v->image;
++   struct pipe_box box;
++   u_box_3d(0, 0, image->u.tex.first_layer, u_minify(res->width0, image->u.tex.level),
++            u_minify(res->height0, image->u.tex.level),
++            image->u.tex.last_layer - image->u.tex.first_layer + 1, &box);
++   pipe->clear_texture(pipe, res, image->u.tex.level, &box, texel);
++}
++
++
++static VOID APIENTRY
++ClearUnorderedAccessViewUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView,
++                             const UINT Values[4])
++{
++   LOG_ENTRYPOINT();
++
++   UnorderedAccessView *v = CastUnorderedAccessView(hView);
++   uint8_t texel[16];
++
++   if (v->bytes) {
++      ClearUnorderedAccessView(hDevice, v, (const uint8_t *)&Values[0], 4);
++   } else if (v->resource) {
++      PackBits(v->image.format, Values, texel);
++      ClearUnorderedAccessView(hDevice, v, texel, util_format_get_blocksize(v->image.format));
++   }
++}
++
++
++static VOID APIENTRY
++ClearUnorderedAccessViewFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView,
++                              const FLOAT Values[4])
++{
++   LOG_ENTRYPOINT();
++
++   UnorderedAccessView *v = CastUnorderedAccessView(hView);
++   uint8_t texel[16] = {};
++
++   /* The runtime takes no integer, raw or structured view here. */
++   if (v->bytes || !v->resource || util_format_is_pure_integer(v->image.format))
++      return;
++   util_format_pack_rgba(v->image.format, texel, Values, 1);
++   ClearUnorderedAccessView(hDevice, v, texel, util_format_get_blocksize(v->image.format));
++}
++
++
++static VOID APIENTRY
++CopyStructureCount(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT Offset,
++                   D3D11DDI_HUNORDEREDACCESSVIEW hSrc)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_resource *dst = CastPipeResource(hDst);
++   UnorderedAccessView *v = CastUnorderedAccessView(hSrc);
++
++   if (!dst || !v || !v->counter || Offset > dst->width0 || dst->width0 - Offset < 4 ||
++       !CheckPredicate(pDevice))
++      return;
++
++   struct pipe_box box;
++   u_box_1d(0, 4, &box);
++   pipe->resource_copy_region(pipe, dst, 0, Offset, 0, 0, v->counter, 0, &box);
++}
++
++
++/* ----------------------------------------------------------- dispatches */
++
++static void
++Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
++{
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++   Shader *pShader = pDevice->bound_cs;
++
++   if (!pShader || !pShader->handle) {
++      LOG_FEW("compute: a dispatch without a compute shader, nothing run\n");
++      return;
++   }
++   if (!CheckPredicate(pDevice))
++      return;
++
++   const Shader_cs_info *cs = &pShader->cs;
++   struct pipe_shader_buffer buffers[SHADER_CS_MAX_BUFFERS];
++   struct pipe_image_view images[SHADER_CS_MAX_UAVS];
++   const unsigned num_images = util_last_bit(cs->images);
++   unsigned writable = 0;
++
++   /* What is not bound, or is not the kind of view the shader declares,
++    * stays zero: reads give zero, writes nothing. */
++   memset(buffers, 0, sizeof buffers);
++   memset(images, 0, sizeof images);
++   for (unsigned i = 0; i < cs->num_buffers; i++) {
++      const unsigned index = cs->buffers[i].index;
++      struct pipe_shader_buffer *b = &buffers[i];
++
++      if (cs->buffers[i].kind == SHADER_CS_BUFFER_SRV) {
++         const ShaderResourceView *s = pDevice->bound_srvs[MESA_SHADER_COMPUTE][index];
++         if (s && s->buffer) {
++            b->buffer = s->buffer;
++            b->buffer_offset = s->buffer_offset;
++            b->buffer_size = s->buffer_size;
++         }
++         continue;
++      }
++
++      const UnorderedAccessView *v = pDevice->bound_uavs[index];
++      writable |= 1u << i;
++      if (!v || !v->resource)
++         continue;
++      if (cs->buffers[i].kind == SHADER_CS_BUFFER_COUNTER) {
++         b->buffer = v->counter;
++         b->buffer_size = v->counter ? 4 : 0;
++      } else if (v->bytes) {
++         b->buffer = v->resource->resource;
++         b->buffer_offset = v->offset;
++         b->buffer_size = v->size;
++      }
++   }
++   for (unsigned i = 0; i < num_images; i++) {
++      const UnorderedAccessView *v = pDevice->bound_uavs[i];
++      if ((cs->images & (1u << i)) && v && v->resource && !v->bytes) {
++         images[i] = v->image;
++         images[i].resource = v->resource->resource;
++      }
++   }
++
++   VideoNv12BeforeDraw(pDevice);
++
++   if (cs->num_buffers)
++      pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, cs->num_buffers, buffers, writable);
++   if (num_images)
++      pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, num_images, 0, images);
++
++   grid->work_dim = 3;
++   for (unsigned i = 0; i < 3; i++)
++      grid->block[i] = cs->block[i];
++
++   /* Direct3D orders a dispatch with everything around it. Panfrost flushes
++    * in launch_grid itself; softpipe has tile caches. */
++   if (pipe->memory_barrier)
++      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
++   pipe->launch_grid(pipe, grid);
++   if (pipe->memory_barrier)
++      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
++
++   /* Nothing stays bound: the views may be destroyed next. */
++   if (cs->num_buffers)
++      pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, cs->num_buffers, NULL, 0);
++   if (num_images)
++      pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, num_images, 0, NULL);
++}
++
++
++static VOID APIENTRY
++Dispatch(D3D10DDI_HDEVICE hDevice, UINT X, UINT Y, UINT Z)
++{
++   LOG_ENTRYPOINT();
++
++   struct pipe_grid_info grid;
++
++   if (!X || !Y || !Z)
++      return;
++   memset(&grid, 0, sizeof grid);
++   grid.grid[0] = X;
++   grid.grid[1] = Y;
++   grid.grid[2] = Z;
++   Launch(hDevice, &grid);
++}
++
++
++static VOID APIENTRY
++DispatchIndirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT Offset)
++{
++   LOG_ENTRYPOINT();
++
++   struct pipe_resource *args = CastPipeResource(hArgs);
++   struct pipe_grid_info grid;
++
++   if (!args || (Offset & 3) || Offset > args->width0 || args->width0 - Offset < 12) {
++      LOG_FEW("compute: DispatchIndirect without its three arguments, nothing run\n");
++      return;
++   }
++   memset(&grid, 0, sizeof grid);
++   grid.indirect = args;
++   grid.indirect_offset = Offset;
++   Launch(hDevice, &grid);
++}
++
++
++void
++ComputeFillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f)
++{
++   f->pfnCreateComputeShader = CreateComputeShader;
++   f->pfnCsSetShader = CsSetShader;
++   f->pfnCsSetShaderWithIfaces = CsSetShaderWithIfaces;
++   f->pfnCsSetShaderResources = CsSetShaderResources;
++   f->pfnCsSetSamplers = CsSetSamplers;
++   f->pfnCsSetConstantBuffers = CsSetConstantBuffers;
++   f->pfnCalcPrivateUnorderedAccessViewSize = CalcPrivateUnorderedAccessViewSize;
++   f->pfnCreateUnorderedAccessView = CreateUnorderedAccessView;
++   f->pfnDestroyUnorderedAccessView = DestroyUnorderedAccessView;
++   f->pfnClearUnorderedAccessViewUint = ClearUnorderedAccessViewUint;
++   f->pfnClearUnorderedAccessViewFloat = ClearUnorderedAccessViewFloat;
++   f->pfnCsSetUnorderedAccessViews = CsSetUnorderedAccessViews;
++   f->pfnDispatch = Dispatch;
++   f->pfnDispatchIndirect = DispatchIndirect;
++   f->pfnCopyStructureCount = CopyStructureCount;
++}
+diff --git a/src/gallium/frontends/d3d10umd/Compute.h b/src/gallium/frontends/d3d10umd/Compute.h
+new file mode 100644
+index 0000000..74fd264
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/Compute.h
+@@ -0,0 +1,26 @@
++/*
++ * Compute.h --
++ *    Compute shaders and unordered access views of the D3D11.1 interface.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef COMPUTE_H
++#define COMPUTE_H
++
++#include "DriverIncludes.h"
++
++struct Device;
++
++/* The compute entry points in place of D3D11.cpp's, which do nothing. */
++void
++ComputeFillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *pFuncs);
++
++/* Where the bytes of a raw or structured shader resource view are, when it
++ * is one: a view of BufferEx with the raw flag, or of a structured buffer. */
++bool
++ComputeBufferView(const D3D11DDIARG_CREATESHADERRESOURCEVIEW *pCreate,
++                  struct pipe_resource **pBuffer, unsigned *pOffset, unsigned *pSize);
++
++#endif /* COMPUTE_H */
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+index 408d745..6f22719 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "DriverIncludes.h"
+ #include "D3D11.h"
++#include "Compute.h"
+ #include "Draw.h"
+ #include "DxgiFns.h"
+ #include "InputAssembly.h"
+@@ -117,10 +118,13 @@ CreateResource11(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *p,
+                  D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRTResource)
+ {
+    CreateResource(hDevice, (const D3D10DDIARG_CREATERESOURCE *)p, hResource, hRTResource);
++   if (p->MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED)
++      CastResource(hResource)->byte_stride = p->ByteStride;
+ }
+ 
+ /* D3D10_1DDIARG_CREATESHADERRESOURCEVIEW is the start of the D3D11 form,
+- * whose union only adds BufferEx (raw buffers, not below 11_0). */
++ * whose union only adds BufferEx (not below 11_0). A raw or structured
++ * view is no sampler view: only compute shaders read one (Compute.cpp). */
+ static SIZE_T APIENTRY
+ CalcPrivateShaderResourceViewSize11(D3D10DDI_HDEVICE hDevice,
+                                     const D3D11DDIARG_CREATESHADERRESOURCEVIEW *p)
+@@ -133,6 +137,29 @@ static VOID APIENTRY
+ CreateShaderResourceView11(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATESHADERRESOURCEVIEW *p,
+                            D3D10DDI_HSHADERRESOURCEVIEW h, D3D10DDI_HRTSHADERRESOURCEVIEW hrt)
+ {
++   struct pipe_resource *buffer;
++   unsigned offset, size;
++
++   if (ComputeBufferView(p, &buffer, &offset, &size)) {
++      ShaderResourceView *v = CastShaderResourceView(h);
++      memset(v, 0, sizeof *v);
++      v->buffer = buffer;
++      v->buffer_offset = offset;
++      v->buffer_size = size;
++      return;
++   }
++   if (p->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
++      /* a typed view: the D3D10 form says the same */
++      D3D10_1DDIARG_CREATESHADERRESOURCEVIEW o;
++      memset(&o, 0, sizeof o);
++      o.hDrvResource = p->hDrvResource;
++      o.Format = p->Format;
++      o.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
++      o.Buffer.FirstElement = p->BufferEx.FirstElement;
++      o.Buffer.NumElements = p->BufferEx.NumElements;
++      CreateShaderResourceView1(hDevice, &o, h, hrt);
++      return;
++   }
+    CreateShaderResourceView1(hDevice, (const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW *)p, h, hrt);
+ }
+ 
+@@ -329,8 +356,9 @@ CreateGeometryShaderWithStreamOutput11(D3D10DDI_HDEVICE hDevice,
+ 
+ /* ------------------------------------- what feature level 10_x has not */
+ 
+-/* No compute shader can be created (NoCreateComputeShader), so none is
+- * bound and a dispatch, direct or indirect, has nothing to run. */
++/* The compute entry points without Adapter::compute (Compute.cpp has the
++ * others). No compute shader can be created (NoCreateComputeShader), so
++ * none is bound and a dispatch, direct or indirect, has nothing to run. */
+ static VOID APIENTRY
+ NoDispatchIndirect(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT)
+ {
+@@ -665,6 +693,9 @@ D3D11FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f, const D3D11DeviceStatics *s)
+    f->pfnDynamicConstantBufferMapNoOverwrite = ResourceMap;
+    f->pfnCheckDirectFlipSupport = CheckDirectFlipSupport11;
+    f->pfnClearView = ClearView11;
++
++   if (s->compute)
++      ComputeFillDeviceFuncs(f);
+ }
+ 
+ /* DXGI 1.2: the 1.0 entry points, and the new ones in their plainest form. */
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.h b/src/gallium/frontends/d3d10umd/D3D11.h
+index 9ba64e1..ee8ab81 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.h
++++ b/src/gallium/frontends/d3d10umd/D3D11.h
+@@ -11,13 +11,14 @@
+ 
+ #include "DriverIncludes.h"
+ 
+-/* Entry points Device.cpp keeps static. */
++/* Entry points Device.cpp keeps static, and what the device offers. */
+ struct D3D11DeviceStatics {
+    void (APIENTRY *DestroyDevice)(D3D10DDI_HDEVICE);
+    void (APIENTRY *Flush)(D3D10DDI_HDEVICE);
+    void (APIENTRY *CheckFormatSupport)(D3D10DDI_HDEVICE, DXGI_FORMAT, UINT *);
+    void (APIENTRY *CheckMultisampleQualityLevels)(D3D10DDI_HDEVICE, DXGI_FORMAT, UINT, UINT *);
+    void (APIENTRY *SetTextFilterSize)(D3D10DDI_HDEVICE, UINT, UINT);
++   bool compute;     /* Device::compute: the entry points of Compute.cpp */
+ };
+ 
+ void D3D11FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f, const D3D11DeviceStatics *statics);
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 343efda..839e35b 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -209,6 +209,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+    pDevice->video = pAdapter->video;
+    pDevice->ddi11_1 = pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION;
+    pDevice->fl11 = pAdapter->fl11;
++   pDevice->compute = pAdapter->compute && pDevice->ddi11_1 && screen->caps.compute;
+    pDevice->caps_logged = 0;
+    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
+    /* The first draw binds the vertex elements, even if IaSetInputLayout
+@@ -260,13 +261,14 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+       statics.CheckFormatSupport = CheckFormatSupport;
+       statics.CheckMultisampleQualityLevels = CheckMultisampleQualityLevels;
+       statics.SetTextFilterSize = SetTextFilterSize;
++      statics.compute = pDevice->compute;
+       D3D11FillDeviceFuncs(pCreateData->p11_1DeviceFuncs, &statics);
+       if (pCreateData->ppfnRetrieveSubObject)
+          *pCreateData->ppfnRetrieveSubObject = VideoRetrieveSubObject;
+       D3D11FillDxgi12Funcs(pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions3);
+-      DebugPrintf("CreateDevice: D3D11.1 interface, video %u, fl11 %u, flags 0x%x"
++      DebugPrintf("CreateDevice: D3D11.1 interface, video %u, fl11 %u, compute %u, flags 0x%x"
+                   " (pipeline level %u)\n", pDevice->video, pDevice->fl11 ? 1u : 0u,
+-                  pCreateData->Flags,
++                  pDevice->compute ? 1u : 0u, pCreateData->Flags,
+                   (unsigned)D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags));
+       return CreateDeviceResult(pAdapter);
+    }
+@@ -525,6 +527,11 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
+                            PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
+    pipe->set_sampler_views(pipe, MESA_SHADER_GEOMETRY, 0,
+                            PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
++   if (pDevice->compute) {
++      pipe->bind_compute_state(pipe, NULL);
++      pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0,
++                              PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
++   }
+ 
+    pipe->destroy(pipe);
+    pDevice->screen->destroy(pDevice->screen);
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 0208815..1aab29f 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -620,6 +620,19 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+       pResource->nv12_luma_height = pCreateResource->pMipInfoList[0].TexelHeight;
+    }
+ 
++   /* Unordered access, where this device carries it out (Compute.cpp). A
++    * device at 11_0 without it can be asked for it too, since the runtime
++    * passes the application's flags on, and keeps the layouts it had. A
++    * format that cannot be written still makes the texture; its view is
++    * refused. */
++   if ((pCreateResource->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) && !nv12 &&
++       CastDevice(hDevice)->compute &&
++       (templat.target == PIPE_BUFFER ||
++        screen->is_format_supported(screen, templat.format, templat.target, templat.nr_samples,
++                                    templat.nr_storage_samples,
++                                    templat.bind | PIPE_BIND_SHADER_IMAGE)))
++      templat.bind |= PIPE_BIND_SHADER_IMAGE;
++
+    if (templat.target != PIPE_BUFFER) {
+       if (!screen->is_format_supported(screen,
+                                        templat.format,
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index 7eab4f3..6296005 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -324,6 +324,25 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
+ }
+ 
+ 
++/* The compute stage's, for Compute.cpp. */
++
++void APIENTRY
++CsSetShaderResources(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
++                     const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
++{
++   LOG_ENTRYPOINT();
++   SetShaderResources(MESA_SHADER_COMPUTE, hDevice, Offset, NumViews, phShaderResourceViews);
++}
++
++void APIENTRY
++CsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
++              const D3D10DDI_HSAMPLER *phSamplers)
++{
++   LOG_ENTRYPOINT();
++   SetSamplers(MESA_SHADER_COMPUTE, hDevice, Offset, NumSamplers, phSamplers);
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -379,6 +398,9 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
+          if (pipe->delete_gs_state)
+             pipe->delete_gs_state(pipe, pShader->handle);
+          break;
++      case MESA_SHADER_COMPUTE:
++         pipe->delete_compute_state(pipe, pShader->handle);
++         break;
+       default:
+          assert(0);
+       }
+@@ -1311,6 +1333,7 @@ CreateShaderResourceView(
+    pSRView->owner = NULL;
+    pSRView->next = NULL;
+    pSRView->nv12 = NULL;
++   pSRView->buffer = NULL;
+ 
+    struct pipe_sampler_view desc;
+    memset(&desc, 0, sizeof desc);
+@@ -1403,6 +1426,8 @@ CreateShaderResourceView1(
+ 
+    pSRView->owner = NULL;
+    pSRView->next = NULL;
++   pSRView->nv12 = NULL;
++   pSRView->buffer = NULL;
+ 
+    struct pipe_sampler_view desc;
+    memset(&desc, 0, sizeof desc);
+@@ -1528,8 +1553,10 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
+       pSRView->next = NULL;
+    }
+ 
+-   pipe->sampler_view_release(pipe, pSRView->handle);
++   if (pSRView->handle)
++      pipe->sampler_view_release(pipe, pSRView->handle);
+    pSRView->handle = NULL;
++   pSRView->buffer = NULL;
+ }
+ 
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Shader.h b/src/gallium/frontends/d3d10umd/Shader.h
+index 72d78f3..3b9d38a 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.h
++++ b/src/gallium/frontends/d3d10umd/Shader.h
+@@ -135,6 +135,13 @@ void APIENTRY PsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, U
+ void APIENTRY PsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+                    __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers);
+ 
++void APIENTRY CsSetShaderResources(
++   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
++   __in_ecount (NumViews) const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews);
++
++void APIENTRY CsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
++                   __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers);
++
+ void APIENTRY ShaderResourceViewReadAfterWriteHazard(
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView,
+    D3D10DDI_HRESOURCE hResource);
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 5b0be1c..caf1f73 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -35,6 +35,8 @@
+ #include "util/u_hash_table.h"
+ #include "cso_cache/cso_context.h"
+ 
++#include "ShaderParse.h"
++
+ #define SUPPORT_MSAA 0
+ /* The D3D10.1 DDI is compiled in; whether it is offered is decided per
+  * adapter at OpenAdapter (Adapter::ddi, from maliwddm's UmdDdi setting).
+@@ -72,6 +74,9 @@ struct Adapter
+     * EffectiveFl11): Chromium's GPU process gets the D3D11.1 interface at
+     * feature level 11_0. */
+    bool fl11;
++   /* maliwddm's UmdCompute, where fl11 is set (Adapter.cpp): compute
++    * shaders and unordered access views are carried out (Compute.cpp). */
++   bool compute;
+    /* maliwddm answered the adapter query (false: the software driver path). */
+    bool kmd;
+ };
+@@ -90,6 +95,7 @@ struct Shader
+    struct pipe_shader_state state;
+    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
+    bool output_resolved;
++   struct Shader_cs_info cs;     /* a compute shader's resources */
+ };
+ 
+ struct Query;
+@@ -103,6 +109,7 @@ struct Device
+    unsigned video;              /* the adapter's (Adapter::video) */
+    bool ddi11_1;                /* created on the D3D11.1 interface */
+    bool fl11;                   /* the adapter's (Adapter::fl11) */
++   bool compute;                /* the adapter's (Adapter::compute) */
+    unsigned caps_logged;        /* format answers logged so far (Device.cpp, LogCaps) */
+    unsigned errors_logged;      /* errors reported to the runtime so far (SetError) */
+    unsigned stilldrawing_logged; /* of them DXGI_DDI_ERR_WASSTILLDRAWING, an answer */
+@@ -136,6 +143,10 @@ struct Device
+    Shader *bound_empty_gs;
+    Shader *bound_vs;
+ 
++   /* The compute stage (Compute.cpp). */
++   Shader *bound_cs;
++   struct UnorderedAccessView *bound_uavs[SHADER_CS_MAX_UAVS];
++
+    /* Whether the screen has a geometry shader stage (create/bind/delete_gs_state
+     * and shader caps for it). Without one, stream output has nowhere to come
+     * from either: d3d10umd does pass-through SO with an empty geometry shader.
+@@ -326,6 +337,7 @@ struct Resource
+    UINT MipLevels;
+    UINT NumSubResources;
+    bool buffer;
++   unsigned byte_stride;         /* a structured buffer's, else 0 */
+    struct pipe_resource *resource;
+    struct pipe_transfer **transfers;
+    struct pipe_stream_output_target *so_target;
+@@ -616,6 +628,9 @@ CastPipeSamplerState(D3D10DDI_HSAMPLER hSampler)
+ struct ShaderResourceView
+ {
+    struct pipe_sampler_view *handle;
++   /* A raw or structured view has no sampler view: these bytes. */
++   struct pipe_resource *buffer;
++   unsigned buffer_offset, buffer_size;
+    /* On a primary: that resource, and its next view. */
+    Resource *owner;
+    ShaderResourceView *next;
+diff --git a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+index 6c52756..8ac7eb6 100644
+--- a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
++++ b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+@@ -1105,7 +1105,7 @@ void
+ VideoNv12BeforeDraw(Device *pDevice)
+ {
+    static const mesa_shader_stage stages[] = { MESA_SHADER_VERTEX, MESA_SHADER_GEOMETRY,
+-                                               MESA_SHADER_FRAGMENT };
++                                               MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE };
+ 
+    if (!pDevice->nv12_stale)
+       return;
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index 23acd4c..1f98492 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -25,6 +25,7 @@ libd3d10umd = static_library(
+     'ShaderTGSI.c',
+     'D3DKMT.cpp',
+     'D3D11.cpp',
++    'Compute.cpp',
+     'Video.cpp',
+     'VideoProcessor.cpp',
+     'VideoShaders.c',

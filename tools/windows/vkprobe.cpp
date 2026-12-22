@@ -13,7 +13,7 @@
 // adapter's key, or VK_DRIVER_FILES). Without an argument: malivk_arm64.dll
 // next to the tool, else "loader".
 //
-// panvk turns the G52 (Bifrost v7) down unless
+// panvk turns the G52 (Bifrost v7), and on Windows the G610, down unless
 // PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set; the tool sets it in its own
 // environment before the driver is loaded.
 //
@@ -28,7 +28,15 @@
 //     driver too);
 //   - a fill and a copy of a buffer, checked on the CPU;
 //   - a render pass that clears a 256x256 image, copied to a buffer and
-//     checked;
+//     checked: tiled, linear, and with a square drawn on top (the clear
+//     needs the fragment queue only, the square the vertex/tiler queue and
+//     the tiler heap too). Each image is read twice, in the command buffer
+//     that drew it and in one of its own after the fence: only the first
+//     wrong is a wait that got lost, both wrong is a draw that never
+//     reached memory. A first round without the subpass dependency such a
+//     copy needs is printed and not judged;
+//   - 32 compute dispatches in 32 submits, each reading what the one before
+//     wrote and held back only by a semaphore, checked at the end;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
 //     the rate.
@@ -96,6 +104,7 @@ DFN(vkCmdPipelineBarrier);
 DFN(vkCmdBeginRenderPass);
 DFN(vkCmdEndRenderPass);
 DFN(vkCmdCopyImageToBuffer);
+DFN(vkCmdClearAttachments);
 DFN(vkQueueSubmit);
 DFN(vkQueueWaitIdle);
 DFN(vkCreateFence);
@@ -119,6 +128,19 @@ DFN(vkGetSwapchainImagesKHR);
 DFN(vkAcquireNextImageKHR);
 DFN(vkQueuePresentKHR);
 DFN(vkDeviceWaitIdle);
+DFN(vkCreateShaderModule);
+DFN(vkCreateDescriptorSetLayout);
+DFN(vkCreatePipelineLayout);
+DFN(vkCreateComputePipelines);
+DFN(vkCreateDescriptorPool);
+DFN(vkAllocateDescriptorSets);
+DFN(vkUpdateDescriptorSets);
+DFN(vkCmdBindPipeline);
+DFN(vkCmdBindDescriptorSets);
+DFN(vkCmdPushConstants);
+DFN(vkCmdDispatch);
+DFN(vkDestroyPipeline);
+DFN(vkDestroyShaderModule);
 DFN(vkDestroySwapchainKHR);
 DFN(vkDestroyDevice);
 
@@ -173,6 +195,7 @@ load_device_fns(VkDevice d)
    L(vkCmdBeginRenderPass);
    L(vkCmdEndRenderPass);
    L(vkCmdCopyImageToBuffer);
+   L(vkCmdClearAttachments);
    L(vkQueueSubmit);
    L(vkQueueWaitIdle);
    L(vkCreateFence);
@@ -190,6 +213,19 @@ load_device_fns(VkDevice d)
    L(vkCreateRenderPass);
    L(vkCreateFramebuffer);
    L(vkResetCommandBuffer);
+   L(vkCreateShaderModule);
+   L(vkCreateDescriptorSetLayout);
+   L(vkCreatePipelineLayout);
+   L(vkCreateComputePipelines);
+   L(vkCreateDescriptorPool);
+   L(vkAllocateDescriptorSets);
+   L(vkUpdateDescriptorSets);
+   L(vkCmdBindPipeline);
+   L(vkCmdBindDescriptorSets);
+   L(vkCmdPushConstants);
+   L(vkCmdDispatch);
+   L(vkDestroyPipeline);
+   L(vkDestroyShaderModule);
    L(vkCreateSemaphore);
    L(vkDeviceWaitIdle);
    L(vkDestroyDevice);
@@ -439,7 +475,7 @@ has_device_ext(VkPhysicalDevice pd, const char *name)
 }
 
 static VkRenderPass
-clear_pass(VkFormat fmt, VkImageLayout final_layout)
+clear_pass(VkFormat fmt, VkImageLayout final_layout, bool copied_after)
 {
    VkAttachmentDescription a = {};
    a.format = fmt;
@@ -460,6 +496,19 @@ clear_pass(VkFormat fmt, VkImageLayout final_layout)
    ci.pAttachments = &a;
    ci.subpassCount = 1;
    ci.pSubpasses = &sp;
+   // A copy in the same command buffer has to wait for the pass. Without a
+   // dependency the implicit one applies, and its dstStageMask is
+   // BOTTOM_OF_PIPE: nothing waits. Queues that run in order hide that (the
+   // G52); panvk copies on the G610's compute queue, beside the fragment one.
+   VkSubpassDependency sd = {};
+   sd.srcSubpass = 0;
+   sd.dstSubpass = VK_SUBPASS_EXTERNAL;
+   sd.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+   sd.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+   sd.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+   sd.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+   ci.dependencyCount = copied_after ? 1 : 0;
+   ci.pDependencies = &sd;
    VkRenderPass rp;
    CHECK(pvkCreateRenderPass(dev, &ci, NULL, &rp));
    return rp;
@@ -478,6 +527,294 @@ view_of(VkImage img, VkFormat fmt)
    VkImageView v;
    CHECK(pvkCreateImageView(dev, &vi, NULL, &v));
    return v;
+}
+
+// #version 450
+// layout(local_size_x = 64) in;
+// layout(set = 0, binding = 0) readonly buffer In { uint a[]; };
+// layout(set = 0, binding = 1) writeonly buffer Out { uint b[]; };
+// layout(push_constant) uniform Pc { uint k; };
+// void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] * k + i; }
+static const uint32_t compute_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x0000002c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+   0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+   0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+   0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x0000000b, 0x0000000b, 0x0000001c,
+   0x00040047, 0x00000010, 0x00000006, 0x00000004, 0x00030047, 0x00000011, 0x00000003, 0x00040048,
+   0x00000011, 0x00000000, 0x00000019, 0x00050048, 0x00000011, 0x00000000, 0x00000023, 0x00000000,
+   0x00030047, 0x00000013, 0x00000019, 0x00040047, 0x00000013, 0x00000021, 0x00000001, 0x00040047,
+   0x00000013, 0x00000022, 0x00000000, 0x00040047, 0x00000017, 0x00000006, 0x00000004, 0x00030047,
+   0x00000018, 0x00000003, 0x00040048, 0x00000018, 0x00000000, 0x00000018, 0x00050048, 0x00000018,
+   0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000001a, 0x00000018, 0x00040047, 0x0000001a,
+   0x00000021, 0x00000000, 0x00040047, 0x0000001a, 0x00000022, 0x00000000, 0x00030047, 0x0000001f,
+   0x00000002, 0x00050048, 0x0000001f, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000002b,
+   0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
+   0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000009, 0x00000006, 0x00000003, 0x00040020,
+   0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b,
+   0x00000006, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x0003001d,
+   0x00000010, 0x00000006, 0x0003001e, 0x00000011, 0x00000010, 0x00040020, 0x00000012, 0x00000002,
+   0x00000011, 0x0004003b, 0x00000012, 0x00000013, 0x00000002, 0x00040015, 0x00000014, 0x00000020,
+   0x00000001, 0x0004002b, 0x00000014, 0x00000015, 0x00000000, 0x0003001d, 0x00000017, 0x00000006,
+   0x0003001e, 0x00000018, 0x00000017, 0x00040020, 0x00000019, 0x00000002, 0x00000018, 0x0004003b,
+   0x00000019, 0x0000001a, 0x00000002, 0x00040020, 0x0000001c, 0x00000002, 0x00000006, 0x0003001e,
+   0x0000001f, 0x00000006, 0x00040020, 0x00000020, 0x00000009, 0x0000001f, 0x0004003b, 0x00000020,
+   0x00000021, 0x00000009, 0x00040020, 0x00000022, 0x00000009, 0x00000006, 0x0004002b, 0x00000006,
+   0x00000029, 0x00000040, 0x0004002b, 0x00000006, 0x0000002a, 0x00000001, 0x0006002c, 0x00000009,
+   0x0000002b, 0x00000029, 0x0000002a, 0x0000002a, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+   0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c,
+   0x0004003d, 0x00000006, 0x0000000f, 0x0000000e, 0x00060041, 0x0000001c, 0x0000001d, 0x0000001a,
+   0x00000015, 0x0000000f, 0x0004003d, 0x00000006, 0x0000001e, 0x0000001d, 0x00050041, 0x00000022,
+   0x00000023, 0x00000021, 0x00000015, 0x0004003d, 0x00000006, 0x00000024, 0x00000023, 0x00050084,
+   0x00000006, 0x00000025, 0x0000001e, 0x00000024, 0x00050080, 0x00000006, 0x00000027, 0x00000025,
+   0x0000000f, 0x00060041, 0x0000001c, 0x00000028, 0x00000013, 0x00000015, 0x0000000f, 0x0003003e,
+   0x00000028, 0x00000027, 0x000100fd, 0x00010038,
+};
+
+// x = x * k + i, 32 times over a buffer pair. Every step is a submit of its
+// own that waits for the step before by a binary semaphore alone, so a wait
+// the driver loses shows in the result. 1 if the result is wrong.
+static int
+compute_test(VkFence fence)
+{
+   const uint32_t words = 64 * 1024, steps = 32;
+   hbuf b[2];
+   for (int i = 0; i < 2; i++) {
+      b[i] = host_buffer(words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      for (uint32_t w = 0; w < words; w++)
+         ((uint32_t *)b[i].map)[w] = i ? 0 : w ^ 0x5a5a;
+   }
+   VkDescriptorSetLayoutBinding lb[2] = {};
+   for (uint32_t i = 0; i < 2; i++) {
+      lb[i].binding = i;
+      lb[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      lb[i].descriptorCount = 1;
+      lb[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+   }
+   VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+   li.bindingCount = 2;
+   li.pBindings = lb;
+   VkDescriptorSetLayout dsl;
+   CHECK(pvkCreateDescriptorSetLayout(dev, &li, NULL, &dsl));
+   VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+   VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &dsl;
+   pli.pushConstantRangeCount = 1;
+   pli.pPushConstantRanges = &pr;
+   VkPipelineLayout pl;
+   CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &pl));
+   VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+   smi.codeSize = sizeof(compute_spv);
+   smi.pCode = compute_spv;
+   VkShaderModule sm;
+   CHECK(pvkCreateShaderModule(dev, &smi, NULL, &sm));
+   VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+   cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   cpi.stage.module = sm;
+   cpi.stage.pName = "main";
+   cpi.layout = pl;
+   VkPipeline pipe;
+   CHECK(pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
+   VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+   VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+   dpi.maxSets = 2;
+   dpi.poolSizeCount = 1;
+   dpi.pPoolSizes = &ps;
+   VkDescriptorPool dp;
+   CHECK(pvkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+   VkDescriptorSet set[2];
+   for (int i = 0; i < 2; i++) {
+      VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      dai.descriptorPool = dp;
+      dai.descriptorSetCount = 1;
+      dai.pSetLayouts = &dsl;
+      CHECK(pvkAllocateDescriptorSets(dev, &dai, &set[i]));
+      VkDescriptorBufferInfo bi[2] = {{b[i].buf, 0, VK_WHOLE_SIZE}, {b[!i].buf, 0, VK_WHOLE_SIZE}};
+      VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      wr.dstSet = set[i];
+      wr.descriptorCount = 2;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wr.pBufferInfo = bi;
+      pvkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+   }
+   VkSemaphore sem[32];
+   VkSemaphoreCreateInfo semi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+   for (uint32_t s = 0; s < steps; s++)
+      CHECK(pvkCreateSemaphore(dev, &semi, NULL, &sem[s]));
+
+   LARGE_INTEGER freq, t0, t;
+   QueryPerformanceFrequency(&freq);
+   QueryPerformanceCounter(&t0);
+   for (uint32_t s = 0; s < steps; s++) {
+      const uint32_t k = 3 + 2 * s;
+      VkCommandBuffer cb = begin_cmd();
+      pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set[s & 1], 0, NULL);
+      pvkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &k);
+      pvkCmdDispatch(cb, words / 64, 1, 1);
+      if (s == steps - 1) {
+         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                               &mb, 0, NULL, 0, NULL);
+      }
+      CHECK(pvkEndCommandBuffer(cb));
+      const VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      si.waitSemaphoreCount = s ? 1 : 0;
+      si.pWaitSemaphores = s ? &sem[s - 1] : NULL;
+      si.pWaitDstStageMask = &ws;
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cb;
+      si.signalSemaphoreCount = 1;
+      si.pSignalSemaphores = &sem[s];
+      CHECK(pvkQueueSubmit(queue, 1, &si, s == steps - 1 ? fence : VK_NULL_HANDLE));
+   }
+   CHECK(pvkWaitForFences(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
+   CHECK(pvkResetFences(dev, 1, &fence));
+   QueryPerformanceCounter(&t);
+   pvkDestroyPipeline(dev, pipe, NULL);
+   pvkDestroyShaderModule(dev, sm, NULL);
+
+   const uint32_t *got = (const uint32_t *)b[steps & 1].map;
+   uint32_t bad = 0, first = UINT32_MAX;
+   for (uint32_t w = 0; w < words; w++) {
+      uint32_t x = w ^ 0x5a5a;
+      for (uint32_t s = 0; s < steps; s++)
+         x = x * (3 + 2 * s) + w;
+      if (got[w] != x && bad++ == 0)
+         first = w;
+   }
+   printf("compute, %u chained submits: %s (%u of %u words wrong, first %d; %.1f ms)%s\n", steps,
+          bad ? "WRONG" : "ok", bad, words, (int)first,
+          (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart,
+          emulated && bad ? ", not judged: emulated" : "");
+   return bad && !emulated;
+}
+
+static void
+copy_image(VkCommandBuffer cb, VkImage img, const hbuf *rb, uint32_t size)
+{
+   VkBufferImageCopy bic = {};
+   bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+   bic.imageSubresource.layerCount = 1;
+   bic.imageExtent = {size, size, 1};
+   pvkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb->buf, 1, &bic);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, NULL, 0, NULL);
+}
+
+// A render pass that clears an image, and with square draws a green one in
+// its middle (vkCmdClearAttachments inside a pass is a real draw in panvk),
+// read back through a buffer. 1 if a judged result is wrong.
+static int
+clear_test(const char *what, VkImageTiling tiling, bool dependency, bool square, VkFence fence)
+{
+   const uint32_t size = 256, lo = 64, hi = 192;
+   const VkFormat f = VK_FORMAT_R8G8B8A8_UNORM;
+   VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+   ii.imageType = VK_IMAGE_TYPE_2D;
+   ii.format = f;
+   ii.extent = {size, size, 1};
+   ii.mipLevels = 1;
+   ii.arrayLayers = 1;
+   ii.samples = VK_SAMPLE_COUNT_1_BIT;
+   ii.tiling = tiling;
+   ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   VkImage img;
+   CHECK(pvkCreateImage(dev, &ii, NULL, &img));
+   VkMemoryRequirements req;
+   pvkGetImageMemoryRequirements(dev, img, &req);
+   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+   ai.allocationSize = req.size;
+   ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   VkDeviceMemory im;
+   CHECK(pvkAllocateMemory(dev, &ai, NULL, &im));
+   CHECK(pvkBindImageMemory(dev, img, im, 0));
+   VkRenderPass rp = clear_pass(f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dependency);
+   VkImageView v = view_of(img, f);
+   VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+   fi.renderPass = rp;
+   fi.attachmentCount = 1;
+   fi.pAttachments = &v;
+   fi.width = size;
+   fi.height = size;
+   fi.layers = 1;
+   VkFramebuffer fb;
+   CHECK(pvkCreateFramebuffer(dev, &fi, NULL, &fb));
+   hbuf rb[2];
+   for (int i = 0; i < 2; i++) {
+      rb[i] = host_buffer((VkDeviceSize)size * size * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      memset(rb[i].map, 0x55, (size_t)size * size * 4);
+   }
+
+   VkCommandBuffer cb = begin_cmd();
+   VkClearValue cv;
+   cv.color.float32[0] = 1.0f;
+   cv.color.float32[1] = 0.5f;
+   cv.color.float32[2] = 0.0f;
+   cv.color.float32[3] = 1.0f;
+   VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+   rbi.renderPass = rp;
+   rbi.framebuffer = fb;
+   rbi.renderArea.extent = {size, size};
+   rbi.clearValueCount = 1;
+   rbi.pClearValues = &cv;
+   pvkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+   if (square) {
+      VkClearAttachment ca = {};
+      ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      ca.clearValue.color.float32[1] = 1.0f;
+      ca.clearValue.color.float32[3] = 1.0f;
+      VkClearRect cr = {};
+      cr.rect.offset = {(int32_t)lo, (int32_t)lo};
+      cr.rect.extent = {hi - lo, hi - lo};
+      cr.layerCount = 1;
+      pvkCmdClearAttachments(cb, 1, &ca, 1, &cr);
+   }
+   pvkCmdEndRenderPass(cb);
+   copy_image(cb, img, &rb[0], size);
+   submit_wait(cb, fence);
+   CHECK(pvkResetFences(dev, 1, &fence));
+
+   cb = begin_cmd();
+   copy_image(cb, img, &rb[1], size);
+   submit_wait(cb, fence);
+   CHECK(pvkResetFences(dev, 1, &fence));
+
+   const uint32_t want = 0xff0080ffu;   // R 255, G 128, B 0, A 255, little-endian RGBA
+   const uint32_t green = 0xff00ff00u;
+   uint32_t bad[2] = {}, bad_square[2] = {};
+   for (int k = 0; k < 2; k++) {
+      const uint32_t *px = (const uint32_t *)rb[k].map;
+      for (uint32_t i = 0; i < size * size; i++) {
+         uint32_t x = i % size, y = i / size, p = px[i], g = (p >> 8) & 0xff;
+         if (square && x >= lo && x < hi && y >= lo && y < hi)
+            bad_square[k] += p != green;
+         else if ((p & 0xff) != 0xff || (g != 0x7f && g != 0x80) || ((p >> 16) & 0xff) || (p >> 24) != 0xff)
+            bad[k]++;
+      }
+   }
+   const bool judged = dependency && !emulated;
+   const int wrong = bad[0] || bad[1] || bad_square[0] || bad_square[1];
+   const char *note = !wrong || judged ? "" : emulated ? ", not judged: emulated" : ", not judged";
+   for (int k = 0; k < 2; k++) {
+      const uint32_t *px = (const uint32_t *)rb[k].map;
+      printf("%s, %s: %s (%u of %u pixels wrong; pixel 0 = 0x%08x, want about 0x%08x", what,
+             k ? "read again after the fence" : "copied in the same command buffer",
+             bad[k] || bad_square[k] ? "WRONG" : "ok", bad[k] + bad_square[k], size * size, px[0],
+             want);
+      if (square)
+         printf("; %u of them in the square, its middle = 0x%08x, want 0x%08x", bad_square[k],
+                px[size / 2 * size + size / 2], green);
+      printf(")%s\n", note);
+   }
+   return wrong && judged;
 }
 
 static LRESULT CALLBACK
@@ -564,7 +901,7 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
    printf("window: swap chain %ux%u, %u images, format %d\n", ext.width, ext.height, ni,
           fmt.format);
 
-   VkRenderPass rp = clear_pass(fmt.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+   VkRenderPass rp = clear_pass(fmt.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false);
    VkFramebuffer fbs[8];
    for (uint32_t i = 0; i < ni; i++) {
       VkImageView v = view_of(imgs[i], fmt.format);
@@ -905,79 +1242,13 @@ main(int argc, char **argv)
          gpu_bad = 1;
    }
 
-   // A render pass clearing an image, read back through a buffer.
-   {
-      const uint32_t w = 256, h = 256;
-      const VkFormat f = VK_FORMAT_R8G8B8A8_UNORM;
-      VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-      ii.imageType = VK_IMAGE_TYPE_2D;
-      ii.format = f;
-      ii.extent = {w, h, 1};
-      ii.mipLevels = 1;
-      ii.arrayLayers = 1;
-      ii.samples = VK_SAMPLE_COUNT_1_BIT;
-      ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-      ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-      VkImage img;
-      CHECK(pvkCreateImage(dev, &ii, NULL, &img));
-      VkMemoryRequirements req;
-      pvkGetImageMemoryRequirements(dev, img, &req);
-      VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-      ai.allocationSize = req.size;
-      ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-      VkDeviceMemory im;
-      CHECK(pvkAllocateMemory(dev, &ai, NULL, &im));
-      CHECK(pvkBindImageMemory(dev, img, im, 0));
-      VkRenderPass rp = clear_pass(f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-      VkImageView v = view_of(img, f);
-      VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-      fi.renderPass = rp;
-      fi.attachmentCount = 1;
-      fi.pAttachments = &v;
-      fi.width = w;
-      fi.height = h;
-      fi.layers = 1;
-      VkFramebuffer fb;
-      CHECK(pvkCreateFramebuffer(dev, &fi, NULL, &fb));
-      hbuf rb = host_buffer((VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-      memset(rb.map, 0, (size_t)w * h * 4);
-      cb = begin_cmd();
-      VkClearValue cv;
-      cv.color.float32[0] = 1.0f;
-      cv.color.float32[1] = 0.5f;
-      cv.color.float32[2] = 0.0f;
-      cv.color.float32[3] = 1.0f;
-      VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-      rbi.renderPass = rp;
-      rbi.framebuffer = fb;
-      rbi.renderArea.extent = {w, h};
-      rbi.clearValueCount = 1;
-      rbi.pClearValues = &cv;
-      pvkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-      pvkCmdEndRenderPass(cb);
-      VkBufferImageCopy bic = {};
-      bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      bic.imageSubresource.layerCount = 1;
-      bic.imageExtent = {w, h, 1};
-      pvkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &bic);
-      pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                            &mb, 0, NULL, 0, NULL);
-      submit_wait(cb, fence);
-      CHECK(pvkResetFences(dev, 1, &fence));
-      const uint32_t *px = (const uint32_t *)rb.map;
-      const uint32_t want = 0xff0080ffu;   // R 255, G 128, B 0, A 255, little-endian RGBA
-      uint32_t bad = 0;
-      for (uint32_t i = 0; i < w * h; i++) {
-         uint32_t p = px[i], g = (p >> 8) & 0xff;
-         if ((p & 0xff) != 0xff || (g != 0x7f && g != 0x80) || ((p >> 16) & 0xff) || (p >> 24) != 0xff)
-            bad++;
-      }
-      printf("clear 256x256: %s (%u of %u pixels wrong; pixel 0 = 0x%08x, want about 0x%08x)%s\n",
-             bad ? "WRONG" : "ok", bad, w * h, px[0], want,
-             emulated && bad ? ", not judged: emulated" : "");
-      if (bad && !emulated)
-         gpu_bad = 1;
-   }
+   // Not judged: what the copy sees without a dependency is undefined.
+   clear_test("clear, no dependency", VK_IMAGE_TILING_OPTIMAL, false, false, fence);
+   gpu_bad |= clear_test("clear 256x256", VK_IMAGE_TILING_OPTIMAL, true, false, fence);
+   gpu_bad |= clear_test("clear, linear", VK_IMAGE_TILING_LINEAR, true, false, fence);
+   gpu_bad |= clear_test("clear + square", VK_IMAGE_TILING_OPTIMAL, true, true, fence);
+
+   gpu_bad |= compute_test(fence);
 
    int win = 0;
    if (window_s > 0) {

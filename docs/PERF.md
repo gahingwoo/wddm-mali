@@ -329,6 +329,7 @@ them submits GPU work.
 | `m5test clk <parent> <div> [keep]` | set the clock (parent 0 GPLL, 1 CPLL, 3 SPLL); `keep` stores it as `GpuClk`; `m5test clk 0 2 keep` is 594 MHz, `m5test clk 3 1` is 702 MHz; `m5test clk forget` deletes the stored value |
 | `m5test mem` | GPU memory maliwddm allocated, total and per process, resident share, next to Windows' working set and private bytes |
 | `m5test scan [n]` | scan-out state; n is 0, 1 or 2 as in "Stage 2" |
+| `m5test hitch [n]` | what the driver recorded around long waits of dwm's; see [Hitches](#hitches) |
 | `m5test temp [s]` | the performance data dxgkrnl gets ([PERFDATA.md](PERFDATA.md)) |
 
 What to read first in `m5test prof`: `collected by` (if the poll timer
@@ -340,9 +341,49 @@ the GPU clock is the limit, below 20% the CPU side is); `renders` and the
 The UMD writes `perf:` lines (microseconds per stage per present, every
 5 s, including `bo-wait`) to its log when `C:\mali\log` exists.
 
+### Hitches
+
+A rare hitch of the desktop (a DwmFlush of 60 ms and more, every few
+minutes) needs a record of what went on around it. The recorder keeps
+events in memory and never writes the registry; off, it allocates nothing.
+
+In the desktop's session, with the screen on:
+
+    powershell -ExecutionPolicy Bypass -File C:\mali\hitch.ps1 -Runs 5
+
+It times DwmFlush at rest and under FurMark, prints each long wait with
+what may have caused it and the timeline of the longest, and writes the
+same to `C:\mali\hitch-<date>.txt`. By hand:
+
+| Command | What it does |
+|---|---|
+| `m5test hitch on [ms]`, `off`, `clear` | record waits of `ms` (60) and more until the next start; the setting `HitchMs` does it from every start |
+| `m5test hitch watch [s [ms [nowindow]]]` | times DwmFlush with a small window moving, and has the driver keep every gap of `ms` or more |
+| `m5test hitch` | a summary of each of the eight longest, and the timeline of the longest; `sum`: no timeline, `all`: every one, a number: that one |
+
+Without `watch` the driver captures by itself: a DMA buffer of dwm's from
+its submission to its fence, a flip to the vsync that reports it, a gap
+between vsyncs. How to read the lines after `->`:
+
+| It says | Look at |
+|---|---|
+| the worker was ready and not run | processor time; `CsfWorkerPrio`; the trace value `CsfWakeMaxUs` has the longest since the start |
+| flushes of the SYSTEM hive | who flushed; `TraceFlush` 0 and 2 to compare |
+| its fence waited for another program's | one node, one order: `G610Csg` 1 runs dwm's work earlier but reports it after the older buffers; `G610Csg` 3 gives dwm's work a node of its own |
+| dwm's buffer waited for the GPU or ran on it | another program's long buffers; the clock |
+| dwm submitted nothing | above this driver: the slow-operation log of dwm.exe (below), dwm's own processor time |
+| paging calls | VidMm mapping or trimming: `m5test mem`, free memory |
+| no vsync for half of it | `VSYNC` lines (ControlInterrupt), a processor busy at DISPATCH_LEVEL |
+| the watching thread was late | nothing: the desktop went on |
+
+These are places to look, not proof. An event line's time is when it
+ended. With `G610Csg` 3 the desktop node's fences have bit 31 set
+(0x80000000 and up): each node numbers its own, and dwm's buffers are all
+on that node.
+
 ### The slow-operation log
 
-For hitches. `mkdir C:\mali\slow`, optionally `echo 20 > C:\mali\slow-ms`
+For hitches inside a program. `mkdir C:\mali\slow`, optionally `echo 20 > C:\mali\slow-ms`
 (threshold, default 20 ms). Each process with the UMD writes
 `C:\mali\slow\<exe>-<pid>.txt`; a running dwm.exe notices the directory
 within 10 s. A file named `off` in it, or removing it, stops the log. For

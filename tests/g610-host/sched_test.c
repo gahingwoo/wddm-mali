@@ -754,6 +754,24 @@ static void test_isolate_lanes(void)
     CHECK_EQ(csf_wddm_gen(&t.w, &dev_d), 2);
     CHECK_EQ(csf_wddm_gen(&t.w, &dev_b), 1);
     CHECK_EQ(t.w.reset_gen, 0);
+    /* b's job hangs, dwm's is running: b's packet is named, both start again. */
+    gated.gen = 1 + 1;
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 13, 0, &dev_b, NULL, &gated, 1), 0);
+    gated.gen = 2 + 1;
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 14, 1, &dev_d, NULL, &gated, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 1000), 0);
+    CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+    CHECK_EQ(aborted, 13);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_b), 2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_d), 3);
+    CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), 1);
+    CHECK_EQ(t.w.reset_gen, 0);
+    /* dwm's packet as dxgkrnl submits it again: stale, it runs nothing. */
+    word[1] = 0;
+    word[8] = 2;
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 15, 1, &dev_d, NULL, &gated, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 1000), 15);
+    CHECK_EQ(word[1], 0);
     alloc_free(&t, &cs);
     alloc_free(&t, &data);
     stop(&t);
@@ -920,6 +938,233 @@ static void test_preempt_exits(void)
     }
 }
 
+/* What poll and recover reported, node by node: the newest done fence of
+ * each since the last call, in fence[], bit n of the result node n. */
+static u32 nodes_for(struct wctx *t, u32 rounds, u32 us, u32 fence[CSF_WDDM_NODES])
+{
+    u32 f = 0, mask = 0;
+
+    for (u32 i = 0; i < rounds; i++) {
+        (void)csf_wddm_poll(&t->w, &f);
+        mask |= t->w.done_mask;
+        if (t->w.state & CSF_WDDM_HUNG) {
+            (void)csf_wddm_recover(&t->w, &f);
+            mask |= t->w.done_mask;
+        }
+        t->h.os.wait(&t->h, us);
+    }
+    for (u32 k = 0; k < CSF_WDDM_NODES; k++)
+        if (mask & (1u << k))
+            fence[k] = t->w.node_completed[k];
+    return mask;
+}
+
+/*
+ * G610Csg 3: the high lane behind a node of its own. dxgkrnl's fences are
+ * per node, so dwm's complete when its group is done, not after an earlier
+ * one of another program (the hitch recorder, 2026-12-22: dwm's job done
+ * 23 to 63 ms before its fence, behind FurMark's on the one node).
+ */
+static void test_nodes(void)
+{
+    static int dev_a, dev_b, dev_d;
+    struct wctx t;
+    struct alloc cs, data;
+    struct csf_wddm_cmd gated, gated2, sa, sd, fatal;
+    struct sim_cfg cfg = good_cfg();
+    u32 fence[CSF_WDDM_NODES] = {0}, aborted = 0, *word;
+    int iso;
+
+    puts("== csf_sched nodes: dwm's node completes on its own, each node in its own order");
+    cfg.bad_opcode = 13 + 1;
+    CHECK_EQ(start(&t, cfg), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 1, 1, 0, NULL, NULL, NULL, 0), -MK_EINVAL);     /* one node */
+    CHECK_EQ(csf_wddm_set_lanes(&t.w, 2), 0);
+    CHECK_EQ(csf_wddm_set_nodes(&t.w, 2), 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    word = data.mem.kva;
+    gated = gcmd(VA_STREAM + 0x100, stream_gated_store(&cs, 0x100, VA_DATA + 0x20, VA_DATA + 4, 1), 1);
+    gated2 = gcmd(VA_STREAM + 0x600, stream_gated_store(&cs, 0x600, VA_DATA + 0x28, VA_DATA + 20, 6), 1);
+    sa = gcmd(VA_STREAM + 0x200, stream_store(&cs, 0x200, VA_DATA + 8, 2), 1);
+    sd = gcmd(VA_STREAM + 0x300, stream_store(&cs, 0x300, VA_DATA + 12, 3), 1);
+    fatal = gcmd(VA_STREAM + 0x400, stream_fatal(&cs, 0x400), 1);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 10, 0, 0, &dev_a, NULL, &gated, 1), 0);     /* FurMark's, long */
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 11, 0, 0, &dev_a, NULL, &sa, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 20, 1, 0, &dev_d, NULL, &sd, 1), 0);        /* dwm's */
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 21, 1, 0, &dev_d, NULL, NULL, 0), 0);       /* its present */
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+    CHECK_EQ(fence[1], 21);
+    CHECK_EQ(word[3], 3);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 2);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 0);
+    CHECK_EQ(csf_wddm_busy(&t.w), 2);
+    CHECK_EQ(t.w.lane_jobs[CSF_WDDM_LANE_HIGH], 1);
+    /* In order within a node: dwm's second job waits for its first. */
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 22, 1, 0, &dev_d, NULL, &gated2, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 23, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 0);
+    word[10] = 2;                                       /* dwm's gate */
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+    CHECK_EQ(fence[1], 23);
+    word[8] = 2;                                        /* FurMark's */
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 1);
+    CHECK_EQ(fence[0], 11);
+    CHECK_EQ(t.w.last_completed, 11);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(t.w.count, 0);
+
+    for (iso = 0; iso <= 1; iso++) {
+        u32 gd, ga;
+
+        t.w.isolate = (u32)iso;
+        printf("== csf_sched nodes (CsfIsolate %d): an engine reset of dwm's node leaves node 0 running\n", iso);
+        word[8] = word[10] = 0;
+        word[1] = word[2] = word[5] = 0;
+        gated.gen = csf_wddm_gen(&t.w, &dev_a) + 1;
+        gated2.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+        gd = csf_wddm_gen(&t.w, &dev_d);
+        ga = csf_wddm_gen(&t.w, &dev_a);
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 30 + iso * 100, 0, 0, &dev_a, NULL, &gated, 1), 0);
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 40 + iso * 100, 1, 0, &dev_d, NULL, &gated2, 1), 0);
+        CHECK_EQ(nodes_for(&t, 2, 1000, fence), 0);
+        CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 1, &aborted), 0);
+        CHECK_EQ(aborted, 40 + iso * 100);
+        CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 0);
+        CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 1);
+        CHECK_EQ(csf_wddm_gen(&t.w, &dev_d), gd + 1);
+        CHECK_EQ(csf_wddm_gen(&t.w, &dev_a), ga);
+        word[10] = 2;
+        word[8] = 2;
+        CHECK_EQ(nodes_for(&t, 4, 1000, fence), 1);     /* node 0's ran on */
+        CHECK_EQ(fence[0], 30 + iso * 100);
+        CHECK_EQ(word[1], 1);
+        CHECK_EQ(word[5], 0);                           /* dwm's never ran */
+        /* dwm's new contexts work on the new high group. */
+        sd.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+        word[3] = 0;
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 41 + iso * 100, 1, 0, &dev_d, NULL, &sd, 1), 0);
+        CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+        CHECK_EQ(fence[1], 41 + iso * 100);
+        CHECK_EQ(word[3], 3);
+
+        printf("== csf_sched nodes (CsfIsolate %d): an engine reset of node 0 leaves dwm's node running\n", iso);
+        word[8] = word[10] = 0;
+        word[1] = word[5] = 0;
+        gated.gen = csf_wddm_gen(&t.w, &dev_a) + 1;
+        gated2.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+        gd = csf_wddm_gen(&t.w, &dev_d);
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 50 + iso * 100, 0, 0, &dev_a, NULL, &gated, 1), 0);
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 51 + iso * 100, 0, 0, &dev_b, NULL, &sa, 1), 0);
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 60 + iso * 100, 1, 0, &dev_d, NULL, &gated2, 1), 0);
+        CHECK_EQ(nodes_for(&t, 2, 1000, fence), 0);
+        CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 0, &aborted), 0);
+        CHECK_EQ(aborted, 50 + iso * 100);
+        CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 0);
+        CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 1);
+        CHECK_EQ(csf_wddm_gen(&t.w, &dev_d), gd);
+        word[10] = 2;
+        CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+        CHECK_EQ(fence[1], 60 + iso * 100);
+        CHECK_EQ(word[5], 6);
+        CHECK_EQ(word[1], 0);                           /* the aborted one never ran on */
+    }
+
+    puts("== csf_sched nodes (CsfIsolate 1): a fault on dwm's node: node 0 is untouched, dwm's fences complete");
+    word[8] = 0;
+    word[1] = word[3] = 0;
+    gated.gen = csf_wddm_gen(&t.w, &dev_a) + 1;
+    fatal.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+    sd.gen = fatal.gen;
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 200, 0, 0, &dev_a, NULL, &gated, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 300, 1, 0, &dev_d, NULL, &fatal, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 301, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);         /* recovered in the same rounds */
+    CHECK_EQ(fence[1], 301);
+    CHECK_EQ(word[3], 0);                               /* stale: dwm starts again */
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 1);
+    word[8] = 2;
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 1);
+    CHECK_EQ(fence[0], 200);
+    CHECK_EQ(word[1], 1);
+
+    puts("== csf_sched nodes (CsfIsolate 0): a fault ends everything; both nodes' fences complete");
+    t.w.isolate = 0;
+    word[8] = 0;
+    gated.gen = csf_wddm_gen(&t.w, &dev_a) + 1;
+    fatal.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 210, 0, 0, &dev_a, NULL, &gated, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 211, 0, 0, &dev_b, NULL, NULL, 0), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 310, 1, 0, &dev_d, NULL, &fatal, 1), 0);
+    fence[0] = fence[1] = 0;
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 3);
+    CHECK_EQ(fence[0], 211);
+    CHECK_EQ(fence[1], 310);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+
+    /* The board (2026-12-22, f528a7f, hang.ps1 -Mode hangdev): every hang
+     * on node 0 brought a second engine reset, of dwm's node. The TDR
+     * test's job pinned every later DMA buffer, node 2's too (pin, the one
+     * node's "everything after it waits"): dwm's presents and renders
+     * waited for a job that never ends. A pin is node 0's only. */
+    puts("== csf_sched nodes: the TDR test's job on node 0 holds node 0 only; dwm's node goes on");
+    t.w.isolate = 1;
+    word[3] = 0;
+    sd.gen = csf_wddm_gen(&t.w, &dev_d) + 1;
+    sa.gen = csf_wddm_gen(&t.w, &dev_b) + 1;
+    CHECK_EQ(csf_wddm_hang(&t.w), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 230, 0, 0, &dev_b, NULL, &sa, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 231, 0, 0, &dev_b, NULL, NULL, 0), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 330, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 331, 1, 0, &dev_d, NULL, NULL, 0), 0);
+    fence[0] = fence[1] = 0;
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);         /* node 0 waits behind the hang */
+    CHECK_EQ(fence[1], 331);
+    CHECK_EQ(word[3], 3);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 2);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 0);
+    CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 0, &aborted), 0);
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 0), 0);
+    sd.gen = csf_wddm_gen(&t.w, &dev_d) + 1;            /* dwm was not blamed */
+    CHECK_EQ(sd.gen, csf_wddm_gen(&t.w, &dev_d) + 1);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 332, 1, 0, &dev_d, NULL, &sd, 1), 0);
+    CHECK_EQ(nodes_for(&t, 4, 1000, fence), 2);
+    CHECK_EQ(fence[1], 332);
+
+    /* The board (2026-12-22, 2038fcb): still a reset of node 2 for two of
+     * three hangs, with CsfInRefused 3. Node 2's buffers done behind node
+     * 0's hung one stayed in the ring (reported, waiting for the ones
+     * before them to go) and filled it: the 65th was refused and its
+     * fence never completed. Reported ones leave the ring at once now. */
+    puts("== csf_sched nodes: a hang on node 0 for a long time: dwm's node does not fill the ring");
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    sd.gen = sa.gen = 0;
+    CHECK_EQ(csf_wddm_hang(&t.w), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 240, 0, 0, &dev_b, NULL, &sa, 1), 0);
+    for (u32 k = 0; k < 3 * CSF_WDDM_DEPTH; k++) {
+        CHECK_EQ(csf_wddm_submit_node(&t.w, 400 + k, 1, 0, &dev_d, NULL, (k & 1) ? NULL : &sd, (k & 1) ? 0 : 1), 0);
+        if ((k & 7) == 7) {
+            fence[1] = 0;
+            CHECK_EQ(nodes_for(&t, 2, 100, fence), 2);
+            CHECK_EQ(fence[1], 400 + k);
+        }
+    }
+    CHECK_EQ(csf_wddm_busy_node(&t.w, 1), 0);
+    CHECK(t.w.count <= 2);
+    CHECK_EQ(csf_wddm_reset_engine_node(&t.w, 0, &aborted), 0);
+
+    puts("== csf_sched nodes: stopping with both nodes' work outstanding");
+    word[8] = word[10] = 0;
+    gated.gen = gated2.gen = 0;
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 220, 0, 0, &dev_a, NULL, &gated, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 320, 1, 0, &dev_d, NULL, &gated2, 1), 0);
+    CHECK_EQ(csf_wddm_submit_node(&t.w, 321, 1, 0, &dev_d, NULL, NULL, 0), 0);
+    CHECK_EQ(nodes_for(&t, 2, 1000, fence), 0);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    stop(&t);
+}
+
 static u8 *slurp(const char *path, usize *size)
 {
     FILE *f = fopen(path, "rb");
@@ -955,6 +1200,7 @@ int main(int argc, char **argv)
     test_preempt();
     test_isolate_lanes();
     test_preempt_exits();
+    test_nodes();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

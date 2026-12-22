@@ -37,6 +37,21 @@
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
 
+  <!-- One version for the INF and the .sys. From interface 0x6000 (WDDM 2.1) on,
+       dxgkrnl compares DriverVer's version with the .sys file version at
+       AddDevice and fails the add with 0xC0000182 when they differ (a .sys
+       without a version resource reads as 0.0.0.0); 2.0 is not checked.
+       The value is stampinf's "*": the UTC time of the build, H.m.s.ms, so
+       packages still rank by date, then build time (wddm2plan.h Mw2FileVersionChecked). -->
+  <PropertyGroup>
+    <MwNow>$([System.DateTime]::UtcNow.ToString("HHmmssfff"))</MwNow>
+    <MwVer1>$([System.Int32]::Parse($(MwNow.Substring(0, 2))))</MwVer1>
+    <MwVer2>$([System.Int32]::Parse($(MwNow.Substring(2, 2))))</MwVer2>
+    <MwVer3>$([System.Int32]::Parse($(MwNow.Substring(4, 2))))</MwVer3>
+    <MwVer4>$([System.Int32]::Parse($(MwNow.Substring(6, 3))))</MwVer4>
+    <MwVersion>$(MwVer1).$(MwVer2).$(MwVer3).$(MwVer4)</MwVersion>
+  </PropertyGroup>
+
 
   <ItemDefinitionGroup>
     <ClCompile>
@@ -50,6 +65,7 @@
     </ClCompile>
     <ResourceCompile>
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>MW_VER1=$(MwVer1);MW_VER2=$(MwVer2);MW_VER3=$(MwVer3);MW_VER4=$(MwVer4);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ResourceCompile>
     <!-- The "RK3576 GPU" performance counters, as the WDK's Kcs sample builds them. -->
     <Ctrpp>
@@ -65,6 +81,7 @@
     <Inf>
       <SpecifyArchitecture>true</SpecifyArchitecture>
       <Architecture>arm64</Architecture>
+      <TimeStamp>$(MwVersion)</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 
@@ -73,6 +90,7 @@
     <ClCompile Include="display.c" />
     <ClCompile Include="memory.c" />
     <ClCompile Include="command.c" />
+    <ClCompile Include="hitch.c" />
     <ClCompile Include="scanout.c" />
     <ClCompile Include="rk356x.c" />
     <ClCompile Include="backlight.c" />

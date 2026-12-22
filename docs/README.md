@@ -7,6 +7,7 @@
 | [M5.2-PLAN.md](M5.2-PLAN.md) | `maliwddm`'s memory and submission model |
 | [WDDM2.md](WDDM2.md) | WDDM 2.0: how it works, the fallback to 1.3, debugging a failed start |
 | [D3D11-UMD.md](D3D11-UMD.md) | What the Direct3D UMD offers and how the KMD tells it |
+| [D3D11-FL11.md](D3D11-FL11.md) | What feature level 11_0 still needs, in order, and the compute shaders behind `UmdCompute` |
 | [PERF.md](PERF.md) | The present path, the GPU clock, the thermal guard, TDRs |
 | [PERFDATA.md](PERFDATA.md) | GPU temperature and clock in Task Manager, the "RK3576 GPU" counters |
 | [HDMI-HPD.md](HDMI-HPD.md) | HDMI hot-plug, the driver's mode set, HDMI audio, trace values |
@@ -23,5 +24,5 @@
 | [EDGE-PRESENT.md](EDGE-PRESENT.md) | Edge and Chrome presenting; the UMD log |
 | [VIDEO-DECODE.md](VIDEO-DECODE.md) | D3D11 video decode on the VDPU383 |
 | [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) | What Chrome and Edge need for hardware decode |
-| [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results |
+| [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results on the G52, the Mali-G610 |
 | [OPENCL.md](OPENCL.md) | OpenCL through rusticl on Panfrost: the ICD, board results |

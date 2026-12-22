@@ -67,7 +67,35 @@ the one memory segment is an aperture segment.
 `WddmProbe` 0x2400 (interface 0x9006) uses the same arming and one-shot
 fallback as 2.0 ([WDDM2.md](WDDM2.md) 16.13 and 16.14). It adds only what
 dxgkrnl asks at 2.4: queries 26 and 27 at start, and the performance data
-through `D3DKMTQueryStatistics`. Task Manager does not need it.
+through `D3DKMTQueryStatistics`. Task Manager on 22621 does not need
+it; on 26100 and later it does (QAI 26, below).
+
+From interface 0x6000 (2.1) on, dxgkrnl checks at AddDevice that the
+.sys file version equals the INF's DriverVer, and fails the add with
+0xC0000182 (Code 31, StartDevice never called) when they differ. Until
+2026-12-22 maliwddm.sys had no version resource, which reads as 0.0.0.0:
+the first 2.4 probe on the TaishanPi 4M was refused this way. The build
+now stamps both from one value (`MwVersion`, maliwddm.vcxproj), and the
+package job fails if they differ.
+
+With that fixed (2026-12-22, 26300), dxgkrnl started the 4M at 2.4 and
+asked QAI 26 and 27, then removed the adapter about 0.5 s later, after
+the panel's descriptors, QAI 20 and 19 and RecommendMonitorModes, before
+any VidPN call. The cause is not found yet. dxgkrnl decides QAI 26 on
+`DXGK_DRIVERCAPS.WDDMVersion` (2.4 and up), the file version check and
+the DDI table on the DDI interface. `wddm-probe set 2000 caps2400`
+(`WddmProbeCaps`) reports 2.4 in the caps over the 2.0 interface: if
+that boot keeps its desktop, Task Manager gets the temperature without
+2.4's DDI table, and the teardown is on the interface side. It did not
+(2026-12-22): the teardown follows the reported version. dxgkrnl 28000
+switches to its newer display state synchronization from a reported 2.3
+(`DXGADAPTER::IsLegacyDisplayStateSynchronization`), and QAI 26 needs
+2.4, so no reported version gives the temperature without it. Making
+the display path work under that model is open and not planned for the
+temperature alone.
+
+On the RK3588 a refused probe now falls back to the default 2.0
+(`WddmFellToDefault` 1), not to 1.3, which gives a black desktop there.
 
 What dxgkrnl checks differently at 2.4 and the driver already handles:
 `DXGK_NODEMETADATA.Flags` reserved bits must be clear (the driver zeroes

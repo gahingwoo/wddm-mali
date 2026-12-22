@@ -43,6 +43,36 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
     return Rk3588 ? MW2_WDDM_DEFAULT_RK3588 : MW2_WDDM_DEFAULT;
 }
 
+/* Where a refused explicit WddmProbe lands. Elsewhere 1.3, as always. On
+ * the RK3588 1.3 is no fallback at all (a black desktop: the G610's path
+ * was only ever brought up at 2.0, 2026-12-22), so any explicit 2.x probe
+ * falls back to the default, armed and judged as the default; an explicit
+ * 2.0 too, since it may carry WddmProbeCaps (which the fallback removes:
+ * `set 2000 caps2400` fell back to 1.3 on the 4M, 2026-12-22). */
+static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned Default)
+{
+    return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Default >= MW2_WDDM_2_0;
+}
+
+/* WddmProbeCaps: DXGK_DRIVERCAPS.WDDMVersion of its own, with the DDI
+ * interface of WddmProbe's version. dxgkrnl keys its checks on either:
+ * the file version check and the DRIVER_INITIALIZATION_DATA size on the
+ * interface; the performance caps (QAI 26, "D3DKMT version 2400",
+ * ADAPTER_RENDER::Initialize) and the colorimetry query (QAI 19, 0x2200)
+ * on the caps. WddmProbe 0x2000 with WddmProbeCaps 0x2400 asks dxgkrnl
+ * for the temperature caps with the 2.0 DDI table, which is how the two
+ * are told apart on the board. Taken only with an explicit WddmProbe, only
+ * above the interface's own version and at most 2.5 (dxgkrnl 28000 refuses
+ * caps above 2.5 with an interface up to 0xA00B). 0: no override. */
+static __inline unsigned Mw2CapsOverride(unsigned Want, unsigned WantCaps, unsigned LevelCaps)
+{
+    if (Want == 0 || WantCaps == 0 || WantCaps <= LevelCaps || WantCaps > 0x2500u)
+        return 0;
+    if ((WantCaps & 0xFFu) != 0 || (WantCaps >> 12) != 2u)
+        return 0;                   /* 0x2100, 0x2200, ... 0x2500 */
+    return WantCaps;
+}
+
 #define MW2_RESULT_NONE         0   /* 1.3 is the version wanted (WddmProbe 0x1300, or a 1.3 default) */
 #define MW2_RESULT_ACTIVE       1   /* a 2.x version in effect, WddmProbe's or the default */
 #define MW2_RESULT_FELL_BACK    2   /* the last boot with it never confirmed: 1.3 */
@@ -259,7 +289,8 @@ static __inline unsigned Mw2StageNow(unsigned Recorded, unsigned Presents, unsig
 
 #define MW2_NODE_3D         0u
 #define MW2_NODE_COPY       1u
-#define MW2_MAX_NODES       2u
+#define MW2_NODE_DESKTOP    2u  /* G610Csg 3: a second 3D node, the Mali-G610's high-priority group */
+#define MW2_MAX_NODES       3u
 
 typedef struct {
     unsigned Nodes;                 /* DRIVERCAPS.GpuEngineTopology, PHYSICALADAPTERCAPS.NumExecutionNodes */
@@ -430,6 +461,24 @@ static __inline unsigned Mw2NeedsPowerDdis(unsigned DdiInterface)
     return DdiInterface >= MW2_DDI_WDDM2_0_M2_2_1;
 }
 
+/* ---- the file version: DriverVer's, from 2.1 on ----
+ * dxgkrnl 10.0.28000.3779 (amd64, public symbols), at AddDevice, before
+ * the miniport is asked for any interface (DpiFdoInitializeFdo): from
+ * interface 0x6000 on, for a full (not compute-only) adapter, it reads the
+ * .sys file's VS_FIXEDFILEINFO (DxgkpGetFileVersion; a .sys without a
+ * version resource reads as 0) and compares FileVersionMS/LS with the
+ * four numbers of the INF's DriverVer. A difference fails the add with
+ * STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182, CM_PROB_FAILED_ADD), after
+ * a 0x193 live dump. 2.0's 0x5023 is below it, which is why 2.0 started
+ * and the 2.4 probe never reached StartDevice on the TaishanPi 4M
+ * (2026-12-22). maliwddm.vcxproj stamps both from one MwVersion. */
+#define MW2_DDI_FILE_VERSION_CHECKED  0x6000u
+
+static __inline unsigned Mw2FileVersionChecked(unsigned DdiInterface)
+{
+    return DdiInterface >= MW2_DDI_FILE_VERSION_CHECKED;
+}
+
 /* ---- path-independent rotation: the Offset bits of a path ----
  * From interface 0x4003 (DXGKDDI_INTERFACE_VERSION_WDDM1_3_PATH_INDEPENDENT_
  * ROTATION) on, a present path's RotationSupport also carries Offset0..270,
@@ -458,6 +507,22 @@ static __inline unsigned Mw2RotationSupportFault(unsigned Bits, unsigned Primary
     if (PrimaryClonePath)
         return !(Bits & 0x10u) ? 1u : (Bits & 0xE0u) ? 2u : 0u;
     return (Bits & 0xF0u) ? 0u : 3u;    /* dxgkrnl's P3 0, shifted so 0 means none */
+}
+
+
+/* G610Csg 3 (docs/G610-M4.md): a third node, a 3D engine of its own for
+ * dwm's contexts, so that their fences complete apart from node 0's. Only
+ * on a 2.x plan with the copy node (2 nodes); the paging node stays. 1 if
+ * the node was added (or was there). */
+static __inline int Mw2PlanDesktopNode(MW2_PLAN *P)
+{
+    if (P->Nodes == 3 && P->Engine[MW2_NODE_DESKTOP] == MW2_ENGINE_3D)
+        return 1;
+    if (P->Nodes != 2 || P->Engine[MW2_NODE_COPY] != MW2_ENGINE_COPY)
+        return 0;
+    P->Engine[MW2_NODE_DESKTOP] = MW2_ENGINE_3D;
+    P->Nodes = 3;
+    return 1;
 }
 
 /* ---- DXGKQAITYPE_QUERYSEGMENT4: which of the two calls this is ----
