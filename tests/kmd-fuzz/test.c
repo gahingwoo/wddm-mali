@@ -202,6 +202,17 @@ static void test_bind(void)
         ((struct csf_vm_bind_args *)(void *)raw)->ops.count = 1;
         (void)call(MALIKM_NR_PANTHOR_VM_BIND, raw, sizeof(raw));
     }
+
+    /* Hours, page by page. */
+    puts("== VM_BIND: the whole range unmapped at once");
+    memset(&m.op[0], 0, sizeof(m.op[0]));
+    m.a.ops.count = 1;
+    m.op[0].flags = CSF_BIND_TYPE_UNMAP;
+    m.op[0].size = vm.user_va_range;
+    CHECK(vm.user_va_range >> 32 != 0);
+    CHECK(csf_vm_get(&f, vm.id)->nmaps != 0);
+    CHECK(call(MALIKM_NR_PANTHOR_VM_BIND, &m, sizeof(m)) == 0);
+    CHECK(csf_vm_get(&f, vm.id)->nmaps == 0);
     close_file();
 }
 

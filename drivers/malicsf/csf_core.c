@@ -378,18 +378,31 @@ static int pt_map(struct csf_dev *d, struct csf_vm *vm, u64 va, const u64 *pa, u
     return 0;
 }
 
-static void pt_unmap(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 pages)
+/* Where a table is missing, all it would cover is passed at once: a program
+ * may unmap its whole range, which page by page takes hours. */
+static void pt_unmap(struct csf_vm *vm, u64 va, u64 pages)
 {
-    struct csf_ptn *leaf = NULL;
-    u64 i;
+    u64 page = va >> 12;
 
-    for (i = 0; i < pages; i++) {
-        u64 a = va + i * 4096;
+    while (pages) {
+        struct csf_ptn *n = &vm->root;
+        u32 lvl;
+        u64 step;
 
-        if (!leaf || !(a & 0x1fffff))
-            leaf = pt_leaf(d, vm, a, 0);
-        if (leaf)
-            leaf->kva[(a >> 12) & 0x1ff] = 0;
+        for (lvl = vm->start_level; n && lvl < 3; lvl++) {
+            n = n->child[(page >> (lvl_shift(lvl) - 12)) & 0x1ff];
+            if (!n)
+                break;
+        }
+        /* The pages up to the end of the entry this one is in. */
+        step = 1ull << (lvl_shift(lvl) - 12);
+        step -= page & (step - 1);
+        if (n)
+            n->kva[page & 0x1ff] = 0;
+        if (step > pages)
+            step = pages;
+        page += step;
+        pages -= step;
     }
 }
 
@@ -573,7 +586,7 @@ s32 csf_vm_destroy(struct csf_dev *d, struct csf_file *f, u32 id)
         }
         /* Whether the MMU answers or not: the memory goes. */
         (void)vm_update_begin(d, vm, m->va, m->size);
-        pt_unmap(d, vm, m->va, m->size / 4096);
+        pt_unmap(vm, m->va, m->size / 4096);
         (void)vm_update_end(d, vm);
         bo_unref(d, m->bo);
         vma_remove(vm->maps, &vm->nmaps, i);
@@ -618,7 +631,7 @@ void csf_vm_kunmap(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size)
 
     /* As csf_vm_unmap_pages: the caller frees the memory next. */
     (void)vm_update_begin(d, vm, va, size);
-    pt_unmap(d, vm, va, size / 4096);
+    pt_unmap(vm, va, size / 4096);
     (void)vm_update_end(d, vm);
     if (i < vm->nmaps && vm->maps[i].va == va && !vm->maps[i].bo)
         vma_remove(vm->maps, &vm->nmaps, i);
@@ -652,7 +665,7 @@ static int vm_unmap_range(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size
     ret = vm_update_begin(d, vm, va, size);
     if (ret)
         return ret;
-    pt_unmap(d, vm, va, size / 4096);
+    pt_unmap(vm, va, size / 4096);
     i = vma_lower(vm->maps, vm->nmaps, va);
     while (i < vm->nmaps && vm->maps[i].va < va + size) {
         struct csf_vma *m = &vm->maps[i];
@@ -1502,10 +1515,10 @@ int csf_vm_map_pages(struct csf_dev *d, struct csf_vm *vm, u64 va, const u64 *pa
         return ret;
     ret = pt_map(d, vm, va, pa, pages, flags);
     if (ret)
-        pt_unmap(d, vm, va, pages);
+        pt_unmap(vm, va, pages);
     if (vm_update_end(d, vm) && !ret) {
         /* The caller forgets a mapping that failed: so must the tables. */
-        pt_unmap(d, vm, va, pages);
+        pt_unmap(vm, va, pages);
         d->os->p.barrier(CTX(d));
         ret = -MK_EIO;
     }
@@ -1528,6 +1541,6 @@ void csf_vm_unmap_pages(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 pages)
     if (!pages || (va & 4095) || va < vm->user_start || pages > (vm->user_end - va) / 4096)
         return;
     (void)vm_update_begin(d, vm, va, pages * 4096);
-    pt_unmap(d, vm, va, pages);
+    pt_unmap(vm, va, pages);
     (void)vm_update_end(d, vm);
 }
