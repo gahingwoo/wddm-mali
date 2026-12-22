@@ -707,6 +707,10 @@ static int vm_unmap_range(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size
     if (ret)
         return ret;
     pt_unmap(vm, va, size / 4096);
+    /* The TLB and the caches first: the last reference to a BO may go
+     * below, and its pages with it. */
+    if (vm_update_end(d, vm))
+        ret = -MK_EIO;
     i = vma_lower(vm->maps, vm->nmaps, va);
     while (i < vm->nmaps && vm->maps[i].va < va + size) {
         struct csf_vma *m = &vm->maps[i];
@@ -743,8 +747,6 @@ static int vm_unmap_range(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size
             vma_remove(vm->maps, &vm->nmaps, i);
         }
     }
-    if (vm_update_end(d, vm) && !ret)
-        ret = -MK_EIO;
     return ret;
 }
 
