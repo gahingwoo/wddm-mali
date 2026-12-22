@@ -491,7 +491,7 @@ int main(void)
     CHECK(Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_2_0), "RK3588: 2.4 falls back to 2.0");
     CHECK(Mw2ProbeFallsToDefault(1, 0x2100u, MW2_WDDM_2_0), "RK3588: 2.1 falls back to 2.0");
     CHECK(!Mw2ProbeFallsToDefault(0, 0x2400u, MW2_WDDM_2_0), "RK3576: 2.4 falls back to 1.3 as before");
-    CHECK(!Mw2ProbeFallsToDefault(1, 0x2000u, MW2_WDDM_2_0), "RK3588: an explicit 2.0 is the default itself");
+    CHECK(Mw2ProbeFallsToDefault(1, 0x2000u, MW2_WDDM_2_0), "RK3588: an explicit 2.0 (caps2400) falls back to the plain default");
     CHECK(!Mw2ProbeFallsToDefault(1, 0x1300u, MW2_WDDM_2_0), "RK3588: 0x1300 asks for 1.3");
     CHECK(!Mw2ProbeFallsToDefault(1, 0, MW2_WDDM_2_0), "RK3588: the default is not a probe");
     CHECK(!Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_1_3), "no 2.x default: nothing to land on");

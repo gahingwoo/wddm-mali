@@ -45,11 +45,13 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
 
 /* Where a refused explicit WddmProbe lands. Elsewhere 1.3, as always. On
  * the RK3588 1.3 is no fallback at all (a black desktop: the G610's path
- * was only ever brought up at 2.0, 2026-12-22), so a probe other than the
- * default falls back to the default, armed and judged as the default. */
+ * was only ever brought up at 2.0, 2026-12-22), so any explicit 2.x probe
+ * falls back to the default, armed and judged as the default; an explicit
+ * 2.0 too, since it may carry WddmProbeCaps (which the fallback removes:
+ * `set 2000 caps2400` fell back to 1.3 on the 4M, 2026-12-22). */
 static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned Default)
 {
-    return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Want != Default && Default >= MW2_WDDM_2_0;
+    return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Default >= MW2_WDDM_2_0;
 }
 
 /* WddmProbeCaps: DXGK_DRIVERCAPS.WDDMVersion of its own, with the DDI

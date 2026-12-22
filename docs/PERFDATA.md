@@ -86,7 +86,13 @@ any VidPN call. The cause is not found yet. dxgkrnl decides QAI 26 on
 the DDI table on the DDI interface. `wddm-probe set 2000 caps2400`
 (`WddmProbeCaps`) reports 2.4 in the caps over the 2.0 interface: if
 that boot keeps its desktop, Task Manager gets the temperature without
-2.4's DDI table, and the teardown is on the interface side.
+2.4's DDI table, and the teardown is on the interface side. It did not
+(2026-12-22): the teardown follows the reported version. dxgkrnl 28000
+switches to its newer display state synchronization from a reported 2.3
+(`DXGADAPTER::IsLegacyDisplayStateSynchronization`), and QAI 26 needs
+2.4, so no reported version gives the temperature without it. Making
+the display path work under that model is open and not planned for the
+temperature alone.
 
 On the RK3588 a refused probe now falls back to the default 2.0
 (`WddmFellToDefault` 1), not to 1.3, which gives a black desktop there.
