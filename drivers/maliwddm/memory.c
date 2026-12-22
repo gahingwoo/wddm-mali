@@ -350,8 +350,9 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     /* G610ProcessAs: no process has it open any more, whatever dxgkrnl
      * closed, before the address is another allocation's. */
     if (Alloc->GpuVa != 0) {
-        MW_CSF *c = MwCsfGet(A);
-        MwCsfForget(c, Alloc->GpuVa);
+        MW_CSF *c = MwCsfGet(A);    /* NULL: the GPU has stopped */
+        if (c != NULL)
+            MwCsfForget(c, Alloc->GpuVa);
         MwCsfPut(A, c);
     }
     if (Alloc->GpuVa != 0 && A->GpuUp)
@@ -619,7 +620,7 @@ static NTSTATUS SpaceOpen(MW_DEVICE *Dev, MW_ALLOCATION *Alloc, BOOLEAN Open)
     if (Alloc == NULL)
         return STATUS_SUCCESS;
     c = MwCsfGet(Dev->Adapter);
-    if (MwCsfProcessAs(c) && MwAllocPinLive(Dev->Adapter, Alloc)) {
+    if (c != NULL && MwCsfProcessAs(c) && MwAllocPinLive(Dev->Adapter, Alloc)) {
         if (Alloc->GpuVa != 0) {
             if (Open)
                 st = MwCsfOpen(c, Dev, Alloc->GpuVa);

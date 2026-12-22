@@ -2209,6 +2209,8 @@ static int space_start(struct csf_wddm *w, struct csf_wddm_space *sp)
     if (r)
         return r;
     vm = csf_vm_get(&w->f, a.id);
+    if (!vm)
+        return -MK_ENOMEM;
     for (i = 0; i < sp->nviews; i++) {
         k = map_find(w, sp->views[i].va);
         if (k == w->nmaps || w->maps[k].va != sp->views[i].va)
@@ -2476,8 +2478,10 @@ static void space_free(struct csf_wddm *w, struct csf_wddm_space *sp)
     struct csf_wddm_space **p;
     u32 i;
 
-    for (p = &w->spaces; *p != sp; p = &(*p)->next)
+    for (p = &w->spaces; *p && *p != sp; p = &(*p)->next)
         ;
+    if (!*p)
+        return;
     *p = sp->next;
     for (i = 0; i < w->count; i++) {
         struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];

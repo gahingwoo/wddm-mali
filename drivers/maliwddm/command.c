@@ -193,7 +193,7 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
     /* G610ProcessAs: the address space of that process. */
     {
         MW_CSF *c = MwCsfGet(dev->Adapter);
-        NTSTATUS st = MwCsfJoin(c, dev, dev->Pid);
+        NTSTATUS st = c != NULL ? MwCsfJoin(c, dev, dev->Pid) : STATUS_SUCCESS;
         MwCsfPut(dev->Adapter, c);
         if (!NT_SUCCESS(st)) {
             ExFreePoolWithTag(dev, MW_TAG);
