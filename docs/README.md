@@ -15,6 +15,7 @@
 | [DISPLAY-MODES.md](DISPLAY-MODES.md) | Resolutions and refresh rates |
 | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) | Panel and HDMI at once (`HdmiExtend`); board test in [Chinese](DUAL-DISPLAY-TEST.zh.md) |
 | [ESCAPES.md](ESCAPES.md) | Every request a program can send the kernel drivers: who, checks, effect; the fuzzers |
+| [GPU-ISOLATION.md](GPU-ISOLATION.md) | Can one program reach another's GPU memory, by chip and setting; `isotest` |
 | [RESTART-LEAK.md](RESTART-LEAK.md) | Does a restart of the adapter leave memory behind; `restart-leak.ps1` |
 | [G610-M4.md](G610-M4.md) | The RK3588's Mali-G610 under `maliwddm` (M4): design, settings, board test |
 | [G610-M6.md](G610-M6.md) | The RK3588's display (M6): scan-out through the VOP2's IOMMU, then mode set and hot-plug |

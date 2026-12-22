@@ -120,6 +120,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'm5test build failed' }
           .\out\m5test.exe
           if ($LASTEXITCODE -ne 1) { throw "m5test: unexpected exit code $LASTEXITCODE" }
+          # isotest: one program's GPU work against another's memory. No
+          # maliwddm adapter here, so it must exit 3.
+          cl /nologo /W4 /WX /O2 /I include tools\windows\isotest.c gdi32.lib advapi32.lib /Fe:out\isotest.exe
+          if ($LASTEXITCODE) { throw 'isotest build failed' }
+          .\out\isotest.exe
+          if ($LASTEXITCODE -ne 3) { throw "isotest: unexpected exit code $LASTEXITCODE" }
           # d3dprobe: what Direct3D offers a browser on each adapter. The
           # runner has no Mali; it must still run through and exit 0.
           cl /nologo /W4 /WX /O2 /EHsc tools\windows\d3dprobe.cpp d3d11.lib dxgi.lib user32.lib /Fe:out\d3dprobe.exe
@@ -147,6 +153,7 @@ jobs:
           path: |
             out/m3test.exe
             out/m5test.exe
+            out/isotest.exe
             out/etwrec.exe
             out/d3dprobe.exe
             out/ccdtest.exe
