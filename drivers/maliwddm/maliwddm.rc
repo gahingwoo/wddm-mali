@@ -3,3 +3,42 @@
 // performance counters, which ctrpp generates from maliwddm.man. PDH reads
 // them from this file (the manifest's applicationIdentity).
 #include "maliwddmCounters.rc"
+
+// The file version, the same four numbers as the INF's DriverVer
+// (maliwddm.vcxproj, MwVersion): dxgkrnl refuses a WDDM 2.1 or later
+// adapter whose .sys version differs from DriverVer.
+#ifndef MW_VER1
+#define MW_VER1 0
+#define MW_VER2 0
+#define MW_VER3 0
+#define MW_VER4 0
+#endif
+
+// winver.h's values, spelled out: VS_VERSION_INFO 1, VS_FFI_FILEFLAGSMASK
+// 0x3F, VOS_NT_WINDOWS32 0x40004, VFT_DRV 3, VFT2_DRV_DISPLAY 4.
+1 VERSIONINFO
+FILEVERSION     MW_VER1, MW_VER2, MW_VER3, MW_VER4
+PRODUCTVERSION  MW_VER1, MW_VER2, MW_VER3, MW_VER4
+FILEFLAGSMASK   0x3FL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x3L
+FILESUBTYPE     0x4L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "gahingwoo"
+            VALUE "FileDescription", "Mali GPU WDDM display miniport"
+            VALUE "InternalName", "maliwddm.sys"
+            VALUE "LegalCopyright", "GPL-2.0"
+            VALUE "OriginalFilename", "maliwddm.sys"
+            VALUE "ProductName", "wddm-mali"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

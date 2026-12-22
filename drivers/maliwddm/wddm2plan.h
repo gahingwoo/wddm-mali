@@ -43,6 +43,36 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
     return Rk3588 ? MW2_WDDM_DEFAULT_RK3588 : MW2_WDDM_DEFAULT;
 }
 
+/* Where a refused explicit WddmProbe lands. Elsewhere 1.3, as always. On
+ * the RK3588 1.3 is no fallback at all (a black desktop: the G610's path
+ * was only ever brought up at 2.0, 2026-12-22), so any explicit 2.x probe
+ * falls back to the default, armed and judged as the default; an explicit
+ * 2.0 too, since it may carry WddmProbeCaps (which the fallback removes:
+ * `set 2000 caps2400` fell back to 1.3 on the 4M, 2026-12-22). */
+static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned Default)
+{
+    return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Default >= MW2_WDDM_2_0;
+}
+
+/* WddmProbeCaps: DXGK_DRIVERCAPS.WDDMVersion of its own, with the DDI
+ * interface of WddmProbe's version. dxgkrnl keys its checks on either:
+ * the file version check and the DRIVER_INITIALIZATION_DATA size on the
+ * interface; the performance caps (QAI 26, "D3DKMT version 2400",
+ * ADAPTER_RENDER::Initialize) and the colorimetry query (QAI 19, 0x2200)
+ * on the caps. WddmProbe 0x2000 with WddmProbeCaps 0x2400 asks dxgkrnl
+ * for the temperature caps with the 2.0 DDI table, which is how the two
+ * are told apart on the board. Taken only with an explicit WddmProbe, only
+ * above the interface's own version and at most 2.5 (dxgkrnl 28000 refuses
+ * caps above 2.5 with an interface up to 0xA00B). 0: no override. */
+static __inline unsigned Mw2CapsOverride(unsigned Want, unsigned WantCaps, unsigned LevelCaps)
+{
+    if (Want == 0 || WantCaps == 0 || WantCaps <= LevelCaps || WantCaps > 0x2500u)
+        return 0;
+    if ((WantCaps & 0xFFu) != 0 || (WantCaps >> 12) != 2u)
+        return 0;                   /* 0x2100, 0x2200, ... 0x2500 */
+    return WantCaps;
+}
+
 #define MW2_RESULT_NONE         0   /* 1.3 is the version wanted (WddmProbe 0x1300, or a 1.3 default) */
 #define MW2_RESULT_ACTIVE       1   /* a 2.x version in effect, WddmProbe's or the default */
 #define MW2_RESULT_FELL_BACK    2   /* the last boot with it never confirmed: 1.3 */
@@ -429,6 +459,24 @@ static __inline void Mw2Plan(unsigned Wddm, unsigned Shape, unsigned Budget, MW2
 static __inline unsigned Mw2NeedsPowerDdis(unsigned DdiInterface)
 {
     return DdiInterface >= MW2_DDI_WDDM2_0_M2_2_1;
+}
+
+/* ---- the file version: DriverVer's, from 2.1 on ----
+ * dxgkrnl 10.0.28000.3779 (amd64, public symbols), at AddDevice, before
+ * the miniport is asked for any interface (DpiFdoInitializeFdo): from
+ * interface 0x6000 on, for a full (not compute-only) adapter, it reads the
+ * .sys file's VS_FIXEDFILEINFO (DxgkpGetFileVersion; a .sys without a
+ * version resource reads as 0) and compares FileVersionMS/LS with the
+ * four numbers of the INF's DriverVer. A difference fails the add with
+ * STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182, CM_PROB_FAILED_ADD), after
+ * a 0x193 live dump. 2.0's 0x5023 is below it, which is why 2.0 started
+ * and the 2.4 probe never reached StartDevice on the TaishanPi 4M
+ * (2026-12-22). maliwddm.vcxproj stamps both from one MwVersion. */
+#define MW2_DDI_FILE_VERSION_CHECKED  0x6000u
+
+static __inline unsigned Mw2FileVersionChecked(unsigned DdiInterface)
+{
+    return DdiInterface >= MW2_DDI_FILE_VERSION_CHECKED;
 }
 
 /* ---- path-independent rotation: the Offset bits of a path ----
