@@ -2897,6 +2897,16 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             panelDeg = use[i].Deg;
         }
     }
+    /* One rotation for the fit, the bind and the copies (MwDualCloneDeg):
+     * the panel path's alone missed one Windows gave the primary clone
+     * path, and one not given had the window scaled for the desktop
+     * unturned while A->RotDeg, which the copies go by, stayed. */
+    if (clone && n == 2) {
+        ULONG k = use[0].Clone ? 1u : 0u;       /* the panel's path */
+
+        panelDeg = MwDualCloneDeg(use[k].Deg, use[k ^ 1].Deg, k == 1, A->RotDeg);
+        use[k].Deg = panelDeg;
+    }
     /* HdmiDuplicate: refused before anything is touched when the window
      * cannot scale the panel's desktop to that timing. */
     if (clone && (cloneT == NULL || !CloneFits(A, cloneTgt, panelW, panelH, panelDeg, cloneT, &scl)))

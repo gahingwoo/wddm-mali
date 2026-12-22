@@ -181,6 +181,24 @@ MW_HC_INLINE unsigned MwDualSupportUpdate(int ScalingUnpinned, unsigned Rotation
     return u;
 }
 
+/* The rotation (degrees, MW_DUAL_DEG_NONE for a path that gives none) a
+ * clone's commit is for. The driver has one for the source. With Offset0
+ * alone offered dxgkrnl turns both paths together, so the two should agree;
+ * where they do not, the primary clone path's, the first in the topology,
+ * is what the source's content follows (Microsoft, "Supporting Rotation in
+ * a Display Miniport Driver"), which is also the path
+ * QueryVidPnHWCapability answers for (display.c VidPnDegrees). A path
+ * that gives none leaves it to the other, and both to Cur, the rotation
+ * there is now. */
+#define MW_DUAL_DEG_NONE        0xFFFFFFFFu
+
+MW_HC_INLINE unsigned MwDualCloneDeg(unsigned Panel, unsigned Other, int OtherFirst, unsigned Cur)
+{
+    unsigned a = OtherFirst ? Other : Panel, b = OtherFirst ? Panel : Other;
+
+    return a != MW_DUAL_DEG_NONE ? a : b != MW_DUAL_DEG_NONE ? b : Cur;
+}
+
 /* ---- the topologies Windows asks about, for the trace ----
  *
  * One word per IsSupportedVidPn or CommitVidPn (hpd.c Dual_SupRing*,

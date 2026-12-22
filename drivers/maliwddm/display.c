@@ -1036,6 +1036,11 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
     }
     if (MwSrcIn(dev, Arg->VidPnPresentPathInfo.VidPnSourceId) != 0)
         return STATUS_SUCCESS;          /* the panel's source is the driver's 0 wherever Windows put it */
+    if (deg == ~0u && r != D3DKMDT_VPPR_UNINITIALIZED && r != D3DKMDT_VPPR_NOTSPECIFIED &&
+        r != D3DKMDT_VPPR_UNPINNED) {
+        MwLog(dev, L"Fail_UpdatePathRotation", (ULONG)r);
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    }
     /* HdmiDuplicate: the source's picture follows the primary clone path,
      * which is the second display's (the first path of the clone; "the
      * content in the video present source will always match the
@@ -1050,11 +1055,6 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
         SetRotation(dev, deg, L"UpdatePathRotation");
         MwHpdCloneRotated(dev);
         return STATUS_SUCCESS;
-    }
-    if (deg == ~0u && r != D3DKMDT_VPPR_UNINITIALIZED && r != D3DKMDT_VPPR_NOTSPECIFIED &&
-        r != D3DKMDT_VPPR_UNPINNED) {
-        MwLog(dev, L"Fail_UpdatePathRotation", (ULONG)r);
-        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
     /* The scaling of a smaller source mode can change here too. */
     if (!dev->Hdmi.Switch && !IsNative(dev, dev->SrcWidth, dev->SrcHeight)) {

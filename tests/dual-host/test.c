@@ -502,6 +502,22 @@ static void test_support_update(void)
     CHECK(MwDualSupportUpdate(0, 255, 0, 0, 1) == 0, "not specified: left alone");
 }
 
+/* The clone's one rotation from its two paths. */
+static void test_clone_deg(void)
+{
+    const unsigned N = MW_DUAL_DEG_NONE;
+
+    for (unsigned d = 0; d < 360; d += 90)
+        for (int first = 0; first <= 1; first++) {
+            CHECK(MwDualCloneDeg(d, d, first, 0) == d, "both %u", d);
+            CHECK(MwDualCloneDeg(d, N, first, 180) == d, "the panel's path alone gives %u", d);
+            CHECK(MwDualCloneDeg(N, d, first, 180) == d, "the other path alone gives %u", d);
+            CHECK(MwDualCloneDeg(N, N, first, d) == d, "none given: %u stays", d);
+        }
+    CHECK(MwDualCloneDeg(0, 90, 1, 0) == 90, "they differ: the primary clone path's, the other's here");
+    CHECK(MwDualCloneDeg(0, 90, 0, 0) == 0, "the panel's when that is first");
+}
+
 static void test_source_of(void)
 {
     MW_DUAL_SRCSIZE s[2] = { { 1, 800, 1280 }, { 1, 2560, 1440 } };
@@ -795,6 +811,7 @@ int main(void)
     test_rk3588_topologies();
     test_clone();
     test_support_update();
+    test_clone_deg();
     test_panel_alone_any_source();
     test_sup_word();
     test_source_of();
