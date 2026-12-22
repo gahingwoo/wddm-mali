@@ -29,6 +29,8 @@ permissions:
 
 env:
   VULKAN_TOOLS: 286299bb6b732e4b22771cfb9d7d421542d40501   # vulkan-sdk-1.4.357.0
+  VULKAN_HEADERS: e3b1eec08173d6b825cd3ac88c885a63b621504a # v1.4.357
+  VULKAN_LOADER: 5f157b62e333c63260d05d81bf66faa216ab0fb8  # v1.4.357
   LLAMA_CPP: 3f463db4e79139350ce5ab235de63bcc4bb5efdd      # b13595
   # Both models are Apache-2.0.
   MODEL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf
@@ -57,34 +59,32 @@ jobs:
             git -C $dir checkout -q FETCH_HEAD
             Write-Host "$dir $(git -C $dir log -1 --format='%H %cs %s')"
           }
+          Get-Source vh https://github.com/KhronosGroup/Vulkan-Headers.git $env:VULKAN_HEADERS
+          Get-Source vl https://github.com/KhronosGroup/Vulkan-Loader.git $env:VULKAN_LOADER
           Get-Source vt https://github.com/KhronosGroup/Vulkan-Tools.git $env:VULKAN_TOOLS
           Get-Source llama https://github.com/ggml-org/llama.cpp.git $env:LLAMA_CPP
 
       - name: Vulkan-Tools
         run: |
-          # UPDATE_DEPS builds the headers and the loader that
-          # scripts/known_good.json names (v1.4.357). The loader is for the
-          # link and for the test below; the board has its own vulkan-1.dll.
-          cmake -S vt -B vt/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-            -DUPDATE_DEPS=ON -DBUILD_ICD=OFF -DBUILD_TESTS=OFF
-          if ($LASTEXITCODE) { throw 'configure failed' }
-          cmake --build vt/build
-          if ($LASTEXITCODE) { throw 'build failed' }
-          New-Item -ItemType Directory -Force out, sdk\Include, sdk\Lib, loader | Out-Null
-          foreach ($n in 'vkcube.exe', 'vkcubepp.exe', 'vulkaninfo.exe') {
-            $f = Get-ChildItem vt\build -Recurse -Filter $n | Select-Object -First 1
-            if (-not $f) { throw "$n was not built" }
-            Copy-Item $f.FullName out\
+          # The headers and the loader. The loader is for the link and for the
+          # tests below; the board has its own vulkan-1.dll. USE_MASM=OFF: its
+          # ARM64 assembly needs the preprocessor, which Ninja does not run.
+          # UNSAFE_FILE_SEARCH: the runner is an administrator, and the loader
+          # ignores VK_DRIVER_FILES for one otherwise.
+          $sdk = "$pwd/sdk" -replace '\\', '/'
+          function Build($dir) {
+            cmake -S $dir -B "$dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release `
+              -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+              "-DCMAKE_INSTALL_PREFIX=$sdk" "-DCMAKE_PREFIX_PATH=$sdk" -DBUILD_TESTS=OFF @args
+            if ($LASTEXITCODE) { throw "$dir configure failed" }
+            cmake --build "$dir/build" --target install
+            if ($LASTEXITCODE) { throw "$dir build failed" }
           }
-          # The parts of an SDK that llama.cpp's find_package(Vulkan) wants.
-          $h = Get-ChildItem vt -Recurse -Filter vulkan.hpp | Where-Object { $_.FullName -match 'install' } | Select-Object -First 1
-          Copy-Item -Recurse "$($h.Directory.Parent.FullName)\*" sdk\Include\
-          foreach ($p in @('vulkan-1.lib', 'sdk\Lib'), @('vulkan-1.dll', 'loader')) {
-            $f = Get-ChildItem vt -Recurse -Filter $p[0] | Where-Object { $_.FullName -match 'install' } | Select-Object -First 1
-            if (-not $f) { throw "$($p[0]) not found" }
-            Copy-Item $f.FullName $p[1]
-          }
+          Build vh
+          Build vl -DUSE_MASM=OFF -DLOADER_USE_UNSAFE_FILE_SEARCH=ON
+          Build vt -DBUILD_ICD=OFF
+          New-Item -ItemType Directory -Force out | Out-Null
+          foreach ($n in 'vkcube.exe', 'vkcubepp.exe', 'vulkaninfo.exe') { Copy-Item "sdk\bin\$n" out\ }
 
       - name: llama.cpp
         run: |
@@ -100,7 +100,7 @@ jobs:
             "-DCMAKE_C_FLAGS=$t" "-DCMAKE_CXX_FLAGS=$t" `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_SHARED_LIBS=OFF `
             -DGGML_NATIVE=OFF '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16' -DGGML_OPENMP=OFF `
-            -DGGML_VULKAN=ON "-DVulkan_INCLUDE_DIR=$sdk/Include" "-DVulkan_LIBRARY=$sdk/Lib/vulkan-1.lib" `
+            -DGGML_VULKAN=ON "-DVulkan_INCLUDE_DIR=$sdk/include" "-DVulkan_LIBRARY=$sdk/lib/vulkan-1.lib" `
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF `
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
           if ($LASTEXITCODE) { throw 'configure failed' }
@@ -138,7 +138,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'model download failed' }
           if ((Get-FileHash model.gguf -Algorithm SHA256).Hash -ne $env:MODEL_SHA256) { throw 'model checksum' }
           New-Item -ItemType Directory -Force logs | Out-Null
-          Copy-Item loader\vulkan-1.dll out\   # after the upload: not shipped
+          Copy-Item sdk\bin\vulkan-1.dll out\   # after the upload: not shipped
           function Run($tag, $exe, $sec) {
             $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
                    -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput NUL
