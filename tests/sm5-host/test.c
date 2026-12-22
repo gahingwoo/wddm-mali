@@ -263,6 +263,24 @@ image_dims(const struct tgsi_image *i, const struct tgsi_image_params *p, int di
    dims[2] = dims[3] = 0;
 }
 
+/* A gather as the samplers see it: what they were given, not a texture. */
+static void
+sample(struct tgsi_sampler *smp, const unsigned view, const unsigned sampler, const float s[4],
+       const float t[4], const float r[4], const float c0[4], const float c1[4],
+       float derivs[3][2][4], const int8_t offset[3], enum tgsi_sampler_control control,
+       float rgba[4][4])
+{
+   if (control != TGSI_SAMPLER_GATHER)
+      abort();
+   for (int j = 0; j < 4; j++) {
+      rgba[0][j] = s[j];
+      rgba[1][j] = offset[0];
+      rgba[2][j] = offset[1];
+      rgba[3][j] = r[j] * 100 + ((const unsigned *)c1)[j];
+   }
+}
+
+static struct tgsi_sampler sampler = { sample };
 static struct tgsi_buffer buffer = { lookup };
 static struct tgsi_image image = { image_load, image_store, image_op, image_dims };
 
@@ -297,7 +315,7 @@ dispatch(unsigned gx, unsigned gy, unsigned gz)
             m[idx]->LocalMem = local;
             m[idx]->LocalMemSize = info.shared_size;
             m[idx]->NonHelperMask = (1 << (bw - x < 4 ? bw - x : 4)) - 1;
-            tgsi_exec_machine_bind_shader(m[idx], tokens, NULL, &image, &buffer);
+            tgsi_exec_machine_bind_shader(m[idx], tokens, &sampler, &image, &buffer);
             int sv = m[idx]->SysSemanticToIndex[TGSI_SEMANTIC_THREAD_ID];
             for (int j = 0; j < 4 && sv != -1; j++) {
                m[idx]->SystemValue[sv].xyzw[0].i[j] = x + j;
@@ -741,6 +759,43 @@ test_half(void)
    flags = 0;
 }
 
+/* Gather with an offset in a register: each thread's own, six bits signed. */
+static void
+test_gather(void)
+{
+   unsigned want[32];
+   for (int compare = 0; compare < 2; compare++) {
+      reset();
+      flags = SHADER_XLATE_SM5;
+      op(D3D10_SB_OPCODE_DCL_RESOURCE, ENCODE_D3D10_SB_RESOURCE_DIMENSION(D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D));
+      dst(T_SRV, 0, 0); dword(D3D10_SB_RETURN_TYPE_FLOAT * 0x1111); end();
+      op(D3D10_SB_OPCODE_DCL_SAMPLER, 0); dst(D3D10_SB_OPERAND_TYPE_SAMPLER, 0, 0); end();
+      uav_raw(0); input(T_ID, 1); temps(3); group(8, 1, 1);
+      op(D3D10_SB_OPCODE_UTOF, 0); dst(T_TEMP, 0, 15); src(T_ID, -1, SWZ(X, X, X, X)); end();
+      op(D3D10_SB_OPCODE_IMUL, 0); dword(operand(D3D10_SB_OPERAND_TYPE_NULL, D3D10_SB_OPERAND_INDEX_0D));
+      dst(T_TEMP, 1, 3); src(T_ID, -1, SWZ(X, X, X, X)); imm4(3, 65, 0, 0); end();
+      op(D3D10_SB_OPCODE_IADD, 0); dst(T_TEMP, 1, 3); src(T_TEMP, 1, NOSWZ); imm4(-11, -4, 0, 0); end();
+      op(compare ? D3D11_SB_OPCODE_GATHER4_PO_C : D3D11_SB_OPCODE_GATHER4_PO, 0);
+      dst(T_TEMP, 1, 15); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 1, NOSWZ); src(T_SRV, 0, NOSWZ);
+      src(D3D10_SB_OPERAND_TYPE_SAMPLER, 0, compare ? SWZ(X, X, X, X) : SWZ(Z, Z, Z, Z));
+      if (compare) src(T_TEMP, 0, SWZ(X, X, X, X));
+      end();
+      op(D3D10_SB_OPCODE_FTOI, 0); dst(T_TEMP, 1, 15); src(T_TEMP, 1, NOSWZ); end();
+      op(D3D10_SB_OPCODE_ISHL, 0); dst(T_TEMP, 0, 1); src(T_ID, -1, SWZ(X, X, X, X)); imm1(4); end();
+      op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 15); src(T_TEMP, 0, SWZ(X, X, X, X)); src(T_TEMP, 1, NOSWZ); end();
+      check_that("gather: translated", dispatch(1, 1, 1));
+      for (int i = 0; i < 8; i++) {
+         want[i * 4] = i;
+         want[i * 4 + 1] = i * 3 - 11;
+         want[i * 4 + 2] = i - 4;
+         want[i * 4 + 3] = compare ? i * 100 : 2;
+      }
+      check(compare ? "GatherCmp: each thread's own offset" : "Gather: each thread's own offset, the component",
+            mem_u[0], want, 32);
+   }
+   flags = 0;
+}
+
 static void
 test_refused(void)
 {
@@ -786,6 +841,7 @@ main(int argc, char **argv)
    test_branches();
    test_switch();
    test_half();
+   test_gather();
    test_refused();
    printf("%s\n", failed ? "FAILED" : "PASS");
    return failed != 0;

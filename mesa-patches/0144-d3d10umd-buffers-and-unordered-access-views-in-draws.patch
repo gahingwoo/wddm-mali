@@ -14,10 +14,10 @@ those bound read only, which a vertex shader needs too.
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
-index 97121bc..095b1be 100644
+index 6f3ee72..57f7704 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -1280,10 +1280,14 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
+@@ -1284,10 +1284,14 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
     struct panfrost_resource *rsrc = pan_resource(sb.buffer);
     struct panfrost_bo *bo = rsrc->bo;
  
@@ -36,7 +36,7 @@ index 97121bc..095b1be 100644
  
     /* Upload address and size as sysval */
     uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
-@@ -1569,10 +1573,13 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
+@@ -1573,10 +1577,13 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
        struct panfrost_resource *rsrc = pan_resource(sb.buffer);
        struct panfrost_bo *bo = rsrc->bo;
  
@@ -55,7 +55,7 @@ index 97121bc..095b1be 100644
           cfg.size = sb.buffer_size;
           cfg.address = bo->ptr.gpu + sb.buffer_offset;
 diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
-index c77739b..c24488a 100644
+index aab467c..5f1132c 100644
 --- a/src/gallium/drivers/panfrost/pan_context.c
 +++ b/src/gallium/drivers/panfrost/pan_context.c
 @@ -439,6 +439,8 @@ panfrost_set_shader_buffers(struct pipe_context *pctx,
@@ -68,7 +68,7 @@ index c77739b..c24488a 100644
     ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_SSBO;
  }
 diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
-index 2675c58..61eb867 100644
+index b65bea4..86e9c6c 100644
 --- a/src/gallium/drivers/panfrost/pan_context.h
 +++ b/src/gallium/drivers/panfrost/pan_context.h
 @@ -191,6 +191,7 @@ struct panfrost_context {
@@ -346,7 +346,7 @@ index 4f616fc..2ea5fe9 100644
   * component, and an empty list of rectangles is the whole view. */
  void
 diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
-index 5d9c854..8dd9fc4 100644
+index ef8c7e5..b2ed683 100644
 --- a/src/gallium/frontends/d3d10umd/D3D11.cpp
 +++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
 @@ -86,10 +86,13 @@ NoSetConstantBuffers11(D3D10DDI_HDEVICE, UINT, UINT, const D3D10DDI_HRESOURCE *,
@@ -365,7 +365,7 @@ index 5d9c854..8dd9fc4 100644
  
  static BOOL APIENTRY
 diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
-index ebafbd3..82634b0 100644
+index 530ef15..dd7d4be 100644
 --- a/src/gallium/frontends/d3d10umd/Draw.cpp
 +++ b/src/gallium/frontends/d3d10umd/Draw.cpp
 @@ -32,6 +32,7 @@
@@ -393,7 +393,7 @@ index ebafbd3..82634b0 100644
  }
  
  
-@@ -221,6 +232,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+@@ -223,6 +234,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
                      pDevice->primitive,
                      StartVertexLocation,
                      VertexCount);
@@ -401,7 +401,7 @@ index ebafbd3..82634b0 100644
  }
  
  
-@@ -277,6 +289,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+@@ -281,6 +293,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
     info.restart_index = restart_index;
  
     pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
@@ -409,7 +409,7 @@ index ebafbd3..82634b0 100644
  
     if (null_ib) {
        pipe_resource_reference(&null_ib, NULL);
-@@ -323,6 +336,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+@@ -327,6 +340,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
                                VertexCountPerInstance,
                                StartInstanceLocation,
                                InstanceCount);
@@ -417,7 +417,7 @@ index ebafbd3..82634b0 100644
  }
  
  
-@@ -388,6 +402,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+@@ -394,6 +408,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
     info.restart_index = restart_index;
  
     pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
@@ -425,7 +425,7 @@ index ebafbd3..82634b0 100644
  
     if (null_ib) {
        pipe_resource_reference(&null_ib, NULL);
-@@ -455,6 +470,7 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
+@@ -461,6 +476,7 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
     memset(&draw, 0, sizeof draw);
  
     pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
@@ -433,7 +433,7 @@ index ebafbd3..82634b0 100644
  }
  
  
-@@ -581,6 +597,7 @@ DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+@@ -587,6 +603,7 @@ DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
     memset(&draw, 0, sizeof draw);
  
     pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
@@ -441,7 +441,7 @@ index ebafbd3..82634b0 100644
  }
  
  void APIENTRY
-@@ -628,4 +645,5 @@ DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+@@ -634,4 +651,5 @@ DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
     memset(&draw, 0, sizeof draw);
  
     pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
@@ -464,7 +464,7 @@ index 39554c6..b95c842 100644
        const D3D10_DDI_VIEWPORT *pViewport = &pViewports[i];
        float width = pViewport->Width;
 diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
-index b061f87..0b9231a 100644
+index a3728ab..bdb9863 100644
 --- a/src/gallium/frontends/d3d10umd/Shader.cpp
 +++ b/src/gallium/frontends/d3d10umd/Shader.cpp
 @@ -32,6 +32,7 @@
@@ -517,7 +517,7 @@ index b061f87..0b9231a 100644
  /*
   * A screen without a geometry shader stage (Panfrost) has no
   * create_gs_state, and d3d10umd's stream output without a geometry shader
-@@ -386,6 +408,12 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
+@@ -387,6 +409,12 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
  
     struct pipe_context *pipe = CastPipeContext(hDevice);
     Shader *pShader = CastShader(hShader);
@@ -530,7 +530,7 @@ index b061f87..0b9231a 100644
  
     if (pShader->handle) {
        switch (pShader->type) {
-@@ -641,8 +669,9 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
+@@ -642,8 +670,9 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
     pShader->output_resolved = true;
  
     memset(&pShader->state, 0, sizeof pShader->state);
@@ -542,7 +542,7 @@ index b061f87..0b9231a 100644
        pShader->handle = NULL;
        SetError(hDevice, E_OUTOFMEMORY);
        return;
-@@ -1142,8 +1171,9 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
+@@ -1143,8 +1172,9 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
  
     memset(&pShader->state, 0, sizeof pShader->state);
     pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pShaderCode,
@@ -554,7 +554,7 @@ index b061f87..0b9231a 100644
        pShader->handle = NULL;
        SetError(hDevice, E_OUTOFMEMORY);
        return;
-@@ -1179,6 +1209,7 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
+@@ -1180,6 +1210,7 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
        state = pDevice->empty_fs;
     }
  
@@ -653,7 +653,7 @@ index 61f03b5..fc5ca0f 100644
        FREE(sxp);
        return NULL;
 diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
-index d947768..3817ab2 100644
+index b0fb2db..f7f3664 100644
 --- a/src/gallium/frontends/d3d10umd/State.h
 +++ b/src/gallium/frontends/d3d10umd/State.h
 @@ -31,6 +31,8 @@
