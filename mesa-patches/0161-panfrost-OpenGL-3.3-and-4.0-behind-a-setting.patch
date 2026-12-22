@@ -1,0 +1,473 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: OpenGL 3.3 and 4.0 behind PAN_MESA_DEBUG=gl33 and gl40
+
+Hook u_geom.h up: grids inside a render pass with a barrier after each, and
+draws whose vertex shader reads buffers by address. gl40 adds tessellation,
+doubles by Mesa's software and textureQueryLod on Bifrost.
+
+Without the two settings nothing changes, and without
+-Dpanfrost-geometry=true neither is there.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/meson.build b/src/gallium/drivers/panfrost/meson.build
+index 4118b24..e78ee82 100644
+--- a/src/gallium/drivers/panfrost/meson.build
++++ b/src/gallium/drivers/panfrost/meson.build
+@@ -63,6 +63,15 @@ idep_panfrost_tracepoints = declare_dependency(
+   sources: panfrost_tracepoints,
+ )
+ 
++# Geometry and tessellation shaders by compute (u_geom.h), behind
++# PAN_MESA_DEBUG=gl33 and gl40.
++panfrost_geom_args = []
++panfrost_geom_link = []
++if get_option('panfrost-geometry')
++  panfrost_geom_args += '-DPANFROST_GEOMETRY'
++  panfrost_geom_link += libgallium_geom
++endif
++
+ panfrost_deps = [
+   dep_thread,
+   dep_libdrm,
+@@ -102,7 +111,7 @@ foreach ver : panfrost_versions
+   libpanfrost_versions += static_library(
+     'panfrost-v' + ver, files_panfrost_vx,
+     include_directories : panfrost_includes,
+-    c_args : ['-DPAN_ARCH=' + ver],
++    c_args : ['-DPAN_ARCH=' + ver, panfrost_geom_args],
+     gnu_symbol_visibility : 'hidden',
+     dependencies : [idep_pan_packers, idep_nir, dep_libdrm, idep_mesautil,
+                     idep_libpan_per_arch[ver], idep_u_tracepoints,
+@@ -115,10 +124,10 @@ libpanfrost = static_library(
+   files_panfrost,
+   dependencies: panfrost_deps,
+   include_directories : panfrost_includes,
+-  c_args : [c_msvc_compat_args, compile_args_panfrost],
++  c_args : [c_msvc_compat_args, compile_args_panfrost, panfrost_geom_args],
+   cpp_args : [panfrost_cpp_args],
+   gnu_symbol_visibility : 'hidden',
+-  link_with: [libpanfrost_versions],
++  link_with: [libpanfrost_versions, panfrost_geom_link],
+ )
+ 
+ driver_panfrost = declare_dependency(
+diff --git a/src/gallium/drivers/panfrost/pan_blit.c b/src/gallium/drivers/panfrost/pan_blit.c
+index 17b1f26..2ec3c10 100644
+--- a/src/gallium/drivers/panfrost/pan_blit.c
++++ b/src/gallium/drivers/panfrost/pan_blit.c
+@@ -10,6 +10,10 @@
+ #include "pan_trace.h"
+ #include "pan_util.h"
+ 
++#ifdef PANFROST_GEOMETRY
++#include "geom/u_geom.h"
++#endif
++
+ void
+ panfrost_blitter_save(struct panfrost_context *ctx,
+                       const enum panfrost_blitter_op blitter_op)
+@@ -57,6 +61,10 @@ panfrost_blitter_save(struct panfrost_context *ctx,
+                                          (struct pipe_query *)ctx->cond_query,
+                                          ctx->cond_cond, ctx->cond_mode);
+    }
++
++#ifdef PANFROST_GEOMETRY
++   u_geom_blitter_save(&ctx->base, blitter);
++#endif
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 57f7704..44131c8 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -24,6 +24,12 @@
+ 
+ #include "genxml/gen_macros.h"
+ 
++#ifdef PANFROST_GEOMETRY
++#include "geom/u_geom.h"
++#if PAN_ARCH >= 10
++#include "genxml/cs_builder.h"
++#endif
++#endif
+ #include "pan_afbc.h"
+ #include "pan_mod_conv_cso.h"
+ #include "pan_blend.h"
+@@ -3658,6 +3664,33 @@ panfrost_compatible_batch_state(struct panfrost_batch *batch,
+       return u_tristate_set(&batch->first_provoking_vertex, first);
+ }
+ 
++#ifdef PANFROST_GEOMETRY
++static void
++panfrost_batch_add_geom_buffers(struct panfrost_batch *batch)
++{
++   struct panfrost_context *ctx = batch->ctx;
++
++   for (unsigned i = 0; i < ctx->geom_buffer_count; ++i) {
++      const struct u_geom_buffer *b = &ctx->geom_buffers[i];
++      struct panfrost_resource *rsrc = pan_resource(b->resource);
++
++      switch (b->use) {
++      case U_GEOM_READ:
++         panfrost_batch_read_rsrc(batch, rsrc, MESA_SHADER_VERTEX);
++         break;
++      case U_GEOM_WRITE:
++         panfrost_batch_write_rsrc(batch, rsrc, MESA_SHADER_VERTEX);
++         util_range_add(&rsrc->base, &rsrc->valid_buffer_range, 0,
++                        rsrc->base.width0);
++         break;
++      case U_GEOM_SCRATCH:
++         panfrost_batch_add_bo(batch, rsrc->bo, MESA_SHADER_VERTEX);
++         break;
++      }
++   }
++}
++#endif
++
+ static struct panfrost_batch *
+ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
+ {
+@@ -3706,6 +3739,10 @@ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
+    /* Conservatively assume draw parameters always change */
+    ctx->dirty |= PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID;
+ 
++#ifdef PANFROST_GEOMETRY
++   panfrost_batch_add_geom_buffers(batch);
++#endif
++
+    return batch;
+ }
+ 
+@@ -3938,6 +3975,106 @@ panfrost_launch_grid(struct pipe_context *pipe,
+    panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
+ }
+ 
++#ifdef PANFROST_GEOMETRY
++static uint64_t
++panfrost_geom_address(struct pipe_context *pipe, struct pipe_resource *res)
++{
++   return pan_resource(res)->plane.base;
++}
++
++/*
++ * A grid in the middle of the draws of a batch. panfrost_launch_grid() ends
++ * the batch before and after, and with it the render pass.
++ */
++static void
++panfrost_geom_launch_grid(struct pipe_context *pipe,
++                          const struct pipe_grid_info *info,
++                          const struct u_geom_buffer *buffers, unsigned count)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (!batch)
++      return;
++
++   /* Job indices have 16 bits, and a draw of ours takes up to ten */
++   if (batch->compute_count > 5000) {
++      batch = panfrost_get_fresh_batch_for_fbo(ctx, "Too many grids");
++      if (!batch)
++         return;
++   }
++
++   ctx->geom_buffers = buffers;
++   ctx->geom_buffer_count = count;
++   panfrost_batch_add_geom_buffers(batch);
++   ctx->geom_buffer_count = 0;
++
++   /* Binding a compute shader marks nothing: a grid has a batch of its own
++    * otherwise. */
++   ctx->dirty_shader[MESA_SHADER_COMPUTE] = ~0;
++
++#if PAN_ARCH >= 10
++   /* Earlier draws may still read what this writes */
++   struct cs_builder *b = batch->csf.cs.builder;
++   cs_wait_slot(b, PANFROST_SB_RENDER);
++#endif
++
++   panfrost_launch_grid_on_batch(pipe, batch, info);
++
++#if PAN_ARCH >= 10
++   /* What it wrote is for other shader cores and the index fetch. */
++   cs_wait_slot(b, PANFROST_SB_COMPUTE);
++   struct cs_index flush_id = cs_reg32(b, 74);
++   cs_move32_to(b, flush_id, 0);
++   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN,
++                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
++                   cs_defer(0, 0));
++   cs_wait_slot(b, PANFROST_SB_LS);
++#else
++   /* The job has its barrier bit set: it waited for all before it. */
++   batch->jm.geom_dep = batch->jm.jobs.vtc_jc.job_index;
++#endif
++}
++
++static void
++panfrost_geom_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
++                   unsigned drawid_offset,
++                   const struct pipe_draw_indirect_info *indirect,
++                   const struct pipe_draw_start_count_bias *draws,
++                   unsigned num_draws, const struct u_geom_buffer *buffers,
++                   unsigned count)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++
++   ctx->geom_buffers = buffers;
++   ctx->geom_buffer_count = count;
++
++   /* The varyings are described with the fragment shader, by the layout of
++    * the vertex shader. */
++   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
++   panfrost_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
++   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
++
++   ctx->geom_buffer_count = 0;
++#if PAN_ARCH < 10
++   if (ctx->batch)
++      ctx->batch->jm.geom_dep = 0;
++#endif
++}
++
++static bool
++panfrost_install_geometry(struct pipe_context *pipe)
++{
++   const struct u_geom_driver driver = {
++      .ubo = PAN_MAX_CONST_BUFFERS - 1,
++      .address = panfrost_geom_address,
++      .launch_grid = panfrost_geom_launch_grid,
++      .draw = panfrost_geom_draw,
++   };
++   return u_geom_install(pipe, &driver);
++}
++#endif
++
+ #define AFBC_BLOCK_ALIGN 16
+ 
+ static void
+@@ -4936,6 +5073,9 @@ GENX(panfrost_cmdstream_screen_init)(struct panfrost_screen *screen)
+    screen->vtbl.prepare_shader = prepare_shader;
+    screen->vtbl.screen_destroy = screen_destroy;
+    screen->vtbl.context_populate_vtbl = context_populate_vtbl;
++#ifdef PANFROST_GEOMETRY
++   screen->vtbl.install_geometry = panfrost_install_geometry;
++#endif
+    screen->vtbl.context_init = JOBX(init_context);
+    screen->vtbl.context_cleanup = JOBX(cleanup_context);
+    screen->vtbl.init_batch = JOBX(init_batch);
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index 5f1132c..edf86a6 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -10,6 +10,9 @@
+ #include <poll.h>
+ 
+ #include "pan_bo.h"
++#ifdef PANFROST_GEOMETRY
++#include "geom/u_geom.h"
++#endif
+ #include "pan_context.h"
+ #include "pan_minmax_cache.h"
+ 
+@@ -648,6 +651,10 @@ panfrost_destroy(struct pipe_context *pipe)
+    if (panfrost->blitter)
+       util_blitter_destroy(panfrost->blitter);
+ 
++#ifdef PANFROST_GEOMETRY
++   u_geom_destroy(pipe);
++#endif
++
+    util_unreference_framebuffer_state(&panfrost->pipe_framebuffer);
+    if (pipe->stream_uploader)
+       u_upload_destroy(pipe->stream_uploader);
+@@ -1215,6 +1222,12 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+       goto failed;
+    }
+ 
++#ifdef PANFROST_GEOMETRY
++   if (dev->arch >= 7 && (dev->debug & (PAN_DBG_GL33 | PAN_DBG_GL40)) &&
++       !pan_screen(screen)->vtbl.install_geometry(gallium))
++      goto failed;
++#endif
++
+    ctx->blitter = util_blitter_create(gallium);
+ 
+    ctx->writers = _mesa_hash_table_create(gallium, _mesa_hash_pointer,
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 86e9c6c..978224f 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -113,6 +113,8 @@ struct panfrost_streamout {
+    unsigned num_targets;
+ };
+ 
++struct u_geom_buffer;
++
+ struct panfrost_context {
+    /* Gallium context */
+    struct pipe_context base;
+@@ -189,6 +191,10 @@ struct panfrost_context {
+    /* Bound CL global buffers */
+    struct util_dynarray global_buffers;
+ 
++   /* Within a call from u_geom: buffers the shaders reach by address */
++   const struct u_geom_buffer *geom_buffers;
++   unsigned geom_buffer_count;
++
+    struct pipe_shader_buffer ssbo[MESA_SHADER_STAGES][PIPE_MAX_SHADER_BUFFERS];
+    uint32_t ssbo_mask[MESA_SHADER_STAGES];
+    uint32_t ssbo_writable[MESA_SHADER_STAGES];
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index 34c239c..665402d 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -61,6 +61,10 @@ extern "C" {
+ 
+ struct panfrost_precomp_cache;
+ 
++/* PAN_MESA_DEBUG: OpenGL 3.3 and 4.0 on u_geom.h */
++#define PAN_DBG_GL33 0x100000
++#define PAN_DBG_GL40 0x200000
++
+ struct panfrost_device {
+    /* For ralloc */
+    void *memctx;
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index cb3d7f3..3d87f28 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -946,7 +946,7 @@ jm_push_vertex_tiler_jobs(struct panfrost_batch *batch,
+ {
+    unsigned vertex =
+       pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_VERTEX, false, false,
+-                     0, 0, vertex_job, false);
++                     batch->jm.geom_dep, 0, vertex_job, false);
+ 
+    pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_TILER, false, false,
+                   vertex, 0, tiler_job, false);
+@@ -1023,7 +1023,7 @@ GENX(jm_launch_draw)(struct panfrost_batch *batch,
+          batch, pan_section_ptr(tiler.cpu, INDEXED_VERTEX_JOB, VERTEX_DRAW));
+ 
+       pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX,
+-                     false, false, 0, 0, &tiler, false);
++                     false, false, batch->jm.geom_dep, 0, &tiler, false);
+ #endif
+    } else {
+       jm_emit_vertex_job(batch, info, &invocation, vertex.cpu);
+diff --git a/src/gallium/drivers/panfrost/pan_jm.h b/src/gallium/drivers/panfrost/pan_jm.h
+index 46b833a..430dca3 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.h
++++ b/src/gallium/drivers/panfrost/pan_jm.h
+@@ -21,6 +21,9 @@ struct panfrost_jm_batch {
+       /* Fragment job, only one per batch. */
+       uint64_t frag;
+    } jobs;
++
++   /* The last grid of a draw that u_geom makes: the draw waits for it */
++   unsigned geom_dep;
+ };
+ 
+ #if defined(PAN_ARCH) && PAN_ARCH < 10
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 23659ae..fb16bb5 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -41,6 +41,11 @@
+ #include "pan_context.h"
+ #include "panfrost_perfetto.h"
+ 
++#ifdef PANFROST_GEOMETRY
++#include "geom/u_geom.h"
++#include "util/simple_mtx.h"
++#endif
++
+ #define DEFAULT_MAX_AFBC_PACKING_RATIO 90
+ 
+ /* clang-format off */
+@@ -63,6 +68,10 @@ static const struct debug_named_value panfrost_debug_options[] = {
+    {"yuv",        PAN_DBG_YUV,        "Tint YUV textures with blue for 1-plane and green for 2-plane"},
+    {"forcepack",  PAN_DBG_FORCE_PACK, "Pack AFBC textures progressively in the background"},
+    {"cs",         PAN_DBG_CS,         "Enable extra checks in command stream"},
++#ifdef PANFROST_GEOMETRY
++   {"gl33",       PAN_DBG_GL33,       "OpenGL 3.3, geometry shaders by compute"},
++   {"gl40",       PAN_DBG_GL40,       "OpenGL 4.0, tessellation by compute too"},
++#endif
+    DEBUG_NAMED_VALUE_END
+ };
+ /* clang-format on */
+@@ -928,6 +937,48 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+    caps->prefer_persp = true;
+ }
+ 
++#ifdef PANFROST_GEOMETRY
++/*
++ * What PAN_MESA_DEBUG=gl33 and gl40 change. Mesa works the version out of
++ * the extensions and the GLSL level. Without them nothing here runs.
++ */
++static void
++panfrost_init_geometry(struct panfrost_screen *screen)
++{
++   struct panfrost_device *dev = &screen->dev;
++   struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
++   const bool gl40 = dev->debug & PAN_DBG_GL40;
++
++   if (dev->arch < 7 || !(dev->debug & (PAN_DBG_GL33 | PAN_DBG_GL40)))
++      return;
++
++   u_geom_init_caps(&screen->base, gl40);
++   caps->glsl_feature_level = gl40 ? 400 : 330;
++   caps->glsl_feature_level_compatibility = caps->glsl_feature_level;
++   if (!gl40)
++      return;
++
++   /* The Bifrost compiler has the instruction as well */
++   caps->texture_query_lod = true;
++
++   /* No doubles in the hardware: Mesa's software ones */
++   static nir_shader_compiler_options options[MESA_SHADER_COMPUTE + 1];
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++
++   simple_mtx_lock(&lock);
++   for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++) {
++      nir_shader_compiler_options o = *screen->base.nir_options[i];
++      o.lower_doubles_options = nir_lower_fp64_full_software;
++      o.max_unroll_iterations_fp64 = 32;
++      if (memcmp(&options[i], &o, sizeof(o)))
++         options[i] = o;
++      screen->base.nir_options[i] = &options[i];
++   }
++   simple_mtx_unlock(&lock);
++   caps->doubles = true;
++}
++#endif
++
+ static void
+ panfrost_destroy_screen(struct pipe_screen *pscreen)
+ {
+@@ -1143,6 +1194,10 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+       screen->base.nir_options[i] =
+          pan_get_nir_shader_compiler_options(dev->arch, i, false);
+ 
++#ifdef PANFROST_GEOMETRY
++   panfrost_init_geometry(screen);
++#endif
++
+    switch (dev->arch) {
+    case 4:
+       panfrost_cmdstream_screen_init_v4(screen);
+diff --git a/src/gallium/drivers/panfrost/pan_screen.h b/src/gallium/drivers/panfrost/pan_screen.h
+index 88382a1..71edfdd 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.h
++++ b/src/gallium/drivers/panfrost/pan_screen.h
+@@ -47,6 +47,9 @@ struct panfrost_vtable {
+    /* Populate context vtable */
+    void (*context_populate_vtbl)(struct pipe_context *pipe);
+ 
++   /* Put u_geom.h between the frontend and the context */
++   bool (*install_geometry)(struct pipe_context *pipe);
++
+    /* Initialize/cleanup a Gallium context */
+    int (*context_init)(struct panfrost_context *ctx);
+    void (*context_cleanup)(struct panfrost_context *ctx);
