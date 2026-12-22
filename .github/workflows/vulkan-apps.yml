@@ -48,6 +48,9 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: arm64
@@ -65,6 +68,10 @@ jobs:
           Get-Source vl https://github.com/KhronosGroup/Vulkan-Loader.git $env:VULKAN_LOADER
           Get-Source vt https://github.com/KhronosGroup/Vulkan-Tools.git $env:VULKAN_TOOLS
           Get-Source llama https://github.com/ggml-org/llama.cpp.git $env:LLAMA_CPP
+          # GGML_VK_DUMP_DIR: writes each pipeline to a file and says how long
+          # the driver compiled it. Does nothing when the variable is not set.
+          git -C llama apply --whitespace=nowarn "$pwd\repo\.github\vulkan-apps\llama-dump-pipelines.patch"
+          if ($LASTEXITCODE) { throw 'llama-dump-pipelines.patch does not apply' }
 
       - name: Vulkan-Tools
         run: |
@@ -160,7 +167,7 @@ jobs:
             $line = "== ${tag}: exit $code, peak $([long]($peak / 1MB)) MiB private"
             Write-Host $line; Add-Content logs\summary.txt $line
             Get-Content "logs\$tag.out" -TotalCount 60 | Out-Host
-            Get-Content "logs\$tag.err" | Where-Object { $_ -notmatch 'malikm-fake: submit' } | Select-Object -Last 30 | ForEach-Object { "stderr: $_" } | Out-Host
+            Get-Content "logs\$tag.err" | Where-Object { $_ -notmatch 'malikm-fake: submit' } | Select-Object -Last 80 | ForEach-Object { "stderr: $_" } | Out-Host
             $script:code = $code
           }
           '@ | Set-Content run.ps1
@@ -205,6 +212,14 @@ jobs:
           Run 'fake-cli' 'llama-cli.exe' 600 @gpu -fit off -c 512 -b 2 -ub 2 -n 16 --temp 0 --seed 1 -st --simple-io -p '"What is the capital of Germany? Answer in one sentence."'
           Run 'fake-bench' 'llama-bench.exe' 300 @gpu -b 2 -ub 2 -p 32 -n 32
           Run 'fake-small' 'llama-bench.exe' 300 -m small.gguf -ngl 99 -b 2 -ub 2 -p 32 -n 32
+          # Memory and compile times per batch size. GPU buffers are private
+          # memory here, so a peak over 1 GB would not fit on the board.
+          foreach ($ub in 1, 2, 4, 8, 16, 32, 64, 128) {
+            $env:GGML_VK_DUMP_DIR = "$pwd\logs\pipelines-ub$ub"
+            New-Item -ItemType Directory -Force $env:GGML_VK_DUMP_DIR | Out-Null
+            Run "fake-ub$ub" 'llama-bench.exe' 180 @gpu -b $ub -ub $ub -p $ub -n 0 -r 1 --no-warmup
+          }
+          Remove-Item Env:GGML_VK_DUMP_DIR
           # Not a check: nothing is computed here, and reading back zeros on
           # both sides counts as OK in this tool. Only its options are tried.
           Run 'fake-ops' 'test-backend-ops.exe' 600 test -b Vulkan0 -o 'ADD,MUL' -p 'type=f32,ne=\[10,5,4,3\]'
