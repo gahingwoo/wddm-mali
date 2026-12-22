@@ -14,6 +14,7 @@
 | [HDMI-HPD.md](HDMI-HPD.md) | HDMI hot-plug, the driver's mode set, HDMI audio, trace values |
 | [DISPLAY-MODES.md](DISPLAY-MODES.md) | Resolutions and refresh rates |
 | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) | Panel and HDMI at once (`HdmiExtend`); board test in [Chinese](DUAL-DISPLAY-TEST.zh.md) |
+| [GPU-ISOLATION.md](GPU-ISOLATION.md) | Can one program reach another's GPU memory, by chip and setting; `isotest` |
 | [G610-M4.md](G610-M4.md) | The RK3588's Mali-G610 under `maliwddm` (M4): design, settings, board test |
 | [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md) | One GPU address space per process (`G610ProcessAs`): design, limits |
 | [G610-M6.md](G610-M6.md) | The RK3588's display (M6): scan-out through the VOP2's IOMMU, then mode set and hot-plug |
