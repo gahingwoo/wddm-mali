@@ -138,10 +138,11 @@ jobs:
           if ($LASTEXITCODE) { throw 'model download failed' }
           if ((Get-FileHash model.gguf -Algorithm SHA256).Hash -ne $env:MODEL_SHA256) { throw 'model checksum' }
           New-Item -ItemType Directory -Force logs | Out-Null
+          New-Item -ItemType File -Force empty.txt | Out-Null
           Copy-Item sdk\bin\vulkan-1.dll out\   # after the upload: not shipped
           function Run($tag, $exe, $sec) {
             $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
-                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput NUL
+                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput empty.txt
             $null = $p.Handle
             $code = if ($p.WaitForExit($sec * 1000)) { $p.ExitCode } else { $p.Kill(); 'timeout' }
             Write-Host "== ${tag}: exit $code"
@@ -174,7 +175,7 @@ jobs:
           $env:MALIKM_FAKE_GPU = 'g610'
           function Run($tag, $exe, $sec) {
             $p = Start-Process "out\$exe" -ArgumentList $args -NoNewWindow -PassThru `
-                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput NUL
+                   -RedirectStandardOutput "logs\$tag.out" -RedirectStandardError "logs\$tag.err" -RedirectStandardInput empty.txt
             $null = $p.Handle
             $code = if ($p.WaitForExit($sec * 1000)) { $p.ExitCode } else { $p.Kill(); 'timeout' }
             Write-Host "== ${tag}: exit $code"
@@ -187,6 +188,7 @@ jobs:
           Run 'fake-devices' 'llama-bench.exe' 120 --list-devices
           Run 'fake-completion' 'llama-completion.exe' 600 -m model.gguf -ngl 99 -fit off -c 1024 -b 128 -ub 128 -n 4 --temp 0 --seed 1 -no-cnv -v -p '"The capital of France is Paris. The capital of Germany is"'
           Run 'fake-bench' 'llama-bench.exe' 600 -m model.gguf -ngl 99 -b 128 -ub 128 -p 128 -n 4 -r 1 -v
+          Run 'fake-ops' 'test-backend-ops.exe' 300 test -b Vulkan0 -o 'ADD,MUL_MAT' -p 'type_a=q4_0.*n=1,|type=f32,ne=\[10'
           exit 0
 
       - uses: actions/upload-artifact@v4
