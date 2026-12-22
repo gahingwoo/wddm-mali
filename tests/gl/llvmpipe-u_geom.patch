@@ -1,0 +1,241 @@
+diff --git a/src/gallium/drivers/llvmpipe/lp_context.c b/src/gallium/drivers/llvmpipe/lp_context.c
+index ecec702..c4b92cc 100644
+--- a/src/gallium/drivers/llvmpipe/lp_context.c
++++ b/src/gallium/drivers/llvmpipe/lp_context.c
+@@ -41,6 +41,7 @@
+ #include "util/list.h"
+ #include "util/u_upload_mgr.h"
+ #include "lp_clear.h"
++#include "lp_geom.h"
+ #include "lp_context.h"
+ #include "lp_flush.h"
+ #include "lp_perf.h"
+@@ -75,6 +76,7 @@ llvmpipe_destroy(struct pipe_context *pipe)
+    if (llvmpipe->blitter) {
+       util_blitter_destroy(llvmpipe->blitter);
+    }
++   u_geom_destroy(pipe);
+ 
+    if (llvmpipe->pipe.stream_uploader)
+       u_upload_destroy(llvmpipe->pipe.stream_uploader);
+@@ -364,6 +366,9 @@ llvmpipe_create_context(struct pipe_screen *screen, void *priv,
+ 
+    llvmpipe->pipe.const_uploader = llvmpipe->pipe.stream_uploader;
+ 
++   if (lp_geom_wanted())
++      lp_geom_install(&llvmpipe->pipe);
++
+    llvmpipe->blitter = util_blitter_create(&llvmpipe->pipe);
+    if (!llvmpipe->blitter) {
+       goto fail;
+diff --git a/src/gallium/drivers/llvmpipe/lp_geom.c b/src/gallium/drivers/llvmpipe/lp_geom.c
+new file mode 100644
+index 0000000..478dbbe
+--- /dev/null
++++ b/src/gallium/drivers/llvmpipe/lp_geom.c
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Test only, never in a build that ships: with GEOM_TEST=33 or 40 llvmpipe
++ * plays a GPU without geometry and tessellation stages, stream output and
++ * layered rendering, and u_geom.h supplies them, as it does for Panfrost.
++ * Doubles are lowered as for Panfrost too. The rest of llvmpipe is as ever,
++ * so a test that passes without and fails with GEOM_TEST is a bug in u_geom.
++ */
++
++#include "lp_geom.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "compiler/nir/nir.h"
++#include "lp_texture.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "util/os_misc.h"
++#include "util/u_atomic.h"
++
++static uint32_t grids, draws;
++
++static int
++version(void)
++{
++   const char *s = os_get_option("GEOM_TEST");
++   return s ? atoi(s) : 0;
++}
++
++bool
++lp_geom_wanted(void)
++{
++   return version() != 0;
++}
++
++static void
++report(void)
++{
++   if (getenv("GEOM_TEST_REPORT"))
++      fprintf(stderr, "u_geom: %u grids, %u draws\n", grids, draws);
++}
++
++void
++lp_geom_init_screen(struct pipe_screen *screen)
++{
++   static nir_shader_compiler_options options;
++   struct pipe_caps *caps = (struct pipe_caps *)&screen->caps;
++   const bool gl40 = version() >= 40;
++
++   u_geom_init_caps(screen, gl40);
++   caps->glsl_feature_level = gl40 ? 400 : 330;
++   caps->glsl_feature_level_compatibility = caps->glsl_feature_level;
++   memset((void *)&screen->shader_caps[MESA_SHADER_TASK], 0,
++          sizeof(screen->shader_caps[0]));
++   memset((void *)&screen->shader_caps[MESA_SHADER_MESH], 0,
++          sizeof(screen->shader_caps[0]));
++
++   options = *screen->nir_options[MESA_SHADER_VERTEX];
++   options.lower_doubles_options = nir_lower_fp64_full_software;
++   options.max_unroll_iterations_fp64 = 32;
++   if (gl40) {
++      for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; ++i)
++         screen->nir_options[i] = &options;
++   } else {
++      caps->doubles = false;
++   }
++   atexit(report);
++}
++
++static uint64_t
++address(struct pipe_context *pipe, struct pipe_resource *res)
++{
++   return (uintptr_t)llvmpipe_resource_data(res);
++}
++
++static void
++launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info,
++            const struct u_geom_buffer *buffers, unsigned count)
++{
++   p_atomic_inc(&grids);
++   pipe->launch_grid(pipe, info);
++}
++
++static pipe_draw_func driver_draw;
++
++static void
++draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
++     unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
++     const struct pipe_draw_start_count_bias *ranges, unsigned num_draws,
++     const struct u_geom_buffer *buffers, unsigned count)
++{
++   p_atomic_inc(&draws);
++   /* util_draw_indirect() would come back to u_geom */
++   if (indirect && indirect->buffer) {
++      const uint32_t *cmd =
++         (const uint32_t *)((char *)llvmpipe_resource_data(indirect->buffer) +
++                            indirect->offset);
++      struct pipe_draw_info direct = *info;
++      const struct pipe_draw_start_count_bias range = {
++         .count = cmd[0],
++         .start = cmd[2],
++         .index_bias = cmd[3],
++      };
++      direct.instance_count = cmd[1];
++      driver_draw(pipe, &direct, drawid_offset, NULL, &range, 1);
++      return;
++   }
++   driver_draw(pipe, info, drawid_offset, indirect, ranges, num_draws);
++}
++
++bool
++lp_geom_install(struct pipe_context *pipe)
++{
++   const struct u_geom_driver driver = {
++      .ubo = 15,
++      .address = address,
++      .launch_grid = launch_grid,
++      .draw = draw,
++   };
++   driver_draw = pipe->draw_vbo;
++   return u_geom_install(pipe, &driver);
++}
+diff --git a/src/gallium/drivers/llvmpipe/lp_geom.h b/src/gallium/drivers/llvmpipe/lp_geom.h
+new file mode 100644
+index 0000000..bab4133
+--- /dev/null
++++ b/src/gallium/drivers/llvmpipe/lp_geom.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: MIT */
++/* Test only: u_geom.h in place of llvmpipe's own geometry stages. */
++#ifndef LP_GEOM_H
++#define LP_GEOM_H
++
++#include "geom/u_geom.h"
++
++bool lp_geom_wanted(void);
++void lp_geom_init_screen(struct pipe_screen *screen);
++bool lp_geom_install(struct pipe_context *pipe);
++
++#endif
+diff --git a/src/gallium/drivers/llvmpipe/lp_screen.c b/src/gallium/drivers/llvmpipe/lp_screen.c
+index 80f60f1..76814f6 100644
+--- a/src/gallium/drivers/llvmpipe/lp_screen.c
++++ b/src/gallium/drivers/llvmpipe/lp_screen.c
+@@ -50,6 +50,7 @@
+ #include "lp_fence.h"
+ #include "lp_jit.h"
+ #include "lp_screen.h"
++#include "lp_geom.h"
+ #include "lp_context.h"
+ #include "lp_debug.h"
+ #include "lp_public.h"
+@@ -1119,6 +1120,8 @@ llvmpipe_create_screen(struct sw_winsys *winsys)
+    llvmpipe_init_shader_caps(&screen->base);
+    llvmpipe_init_compute_caps(&screen->base);
+    llvmpipe_init_screen_caps(&screen->base);
++   if (lp_geom_wanted())
++      lp_geom_init_screen(&screen->base);
+ 
+    return &screen->base;
+ }
+diff --git a/src/gallium/drivers/llvmpipe/lp_surface.c b/src/gallium/drivers/llvmpipe/lp_surface.c
+index 0f19ea7..0f3b376 100644
+--- a/src/gallium/drivers/llvmpipe/lp_surface.c
++++ b/src/gallium/drivers/llvmpipe/lp_surface.c
+@@ -28,6 +28,7 @@
+ #include "util/u_rect.h"
+ #include "util/u_surface.h"
+ #include "util/u_memset.h"
++#include "lp_geom.h"
+ #include "lp_context.h"
+ #include "lp_flush.h"
+ #include "lp_limits.h"
+@@ -193,6 +194,8 @@ lp_blit(struct pipe_context *pipe,
+                                       lp->render_cond_cond,
+                                       lp->render_cond_mode);
+ 
++   u_geom_blitter_save(pipe, lp->blitter);
++
+    void *render_cond_buffer = lp->render_cond_buffer;
+    if (!blit_info->render_condition_enable)
+       lp->render_cond_buffer = NULL;
+diff --git a/src/gallium/drivers/llvmpipe/meson.build b/src/gallium/drivers/llvmpipe/meson.build
+index e71eea2..f05600c 100644
+--- a/src/gallium/drivers/llvmpipe/meson.build
++++ b/src/gallium/drivers/llvmpipe/meson.build
+@@ -21,6 +21,8 @@ files_llvmpipe = files(
+   'lp_debug.h',
+   'lp_draw_arrays.c',
+   'lp_fence.c',
++  'lp_geom.c',
++  'lp_geom.h',
+   'lp_fence.h',
+   'lp_flush.c',
+   'lp_flush.h',
+@@ -107,7 +109,7 @@ libllvmpipe = static_library(
+ 
+ driver_llvmpipe = declare_dependency(
+   compile_args : '-DGALLIUM_LLVMPIPE',
+-  link_with : libllvmpipe,
++  link_with : [libllvmpipe, libgallium_geom],
+   dependencies : [dep_llvm, idep_mesautil],
+ )
+ 

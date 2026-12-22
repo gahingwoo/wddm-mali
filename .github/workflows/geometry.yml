@@ -1,16 +1,16 @@
 name: Geometry shaders
 
-# mesa-patches/0160: geometry shaders lowered to compute, checked without a
-# Mali. tests/geom-host draws with the lowered shaders on llvmpipe, compares
-# with llvmpipe's own geometry stage, and compiles them for the G52 and the
-# G610. See docs/GEOMETRY-TESSELLATION.md.
+# mesa-patches/0160 and 0161: geometry shaders, tessellation and stream output
+# by compute (u_geom.h), without a Mali. The same code sits in llvmpipe here
+# (tests/gl/llvmpipe-u_geom.patch), and piglit runs on it and on llvmpipe's
+# own stages. See docs/GEOMETRY-TESSELLATION.md.
 
 on:
   push:
     paths:
       - '.github/workflows/geometry.yml'
       - 'mesa-patches/*.patch'
-      - 'tests/geom-host/**'
+      - 'tests/gl/**'
   workflow_dispatch:
 
 permissions:
@@ -19,10 +19,45 @@ permissions:
 env:
   MESA_TAG: mesa-26.2.0
   MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
+  PIGLIT_URL: https://gitlab.freedesktop.org/mesa/piglit.git
+  PIGLIT_REV: b862d63d9ef0665490412d26e9ced28e4202d7d2
 
 jobs:
-  geom-host:
-    name: The lowering on llvmpipe, and compiled for the G52 and G610 (Linux)
+  piglit-build:
+    name: piglit (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: piglit.tar.zst
+          key: piglit-${{ env.PIGLIT_REV }}-1
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build \
+            libwaffle-dev libgl-dev libegl-dev libgles-dev libpng-dev \
+            python3-mako python3-numpy zstd
+          git init -q piglit && git -C piglit fetch -q --depth 1 "$PIGLIT_URL" "$PIGLIT_REV" && git -C piglit checkout -q FETCH_HEAD
+          cmake -S piglit -B piglit -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPIGLIT_BUILD_GLX_TESTS=OFF -DPIGLIT_BUILD_CL_TESTS=OFF \
+            -DPIGLIT_BUILD_VK_TESTS=OFF -DPIGLIT_BUILD_GLES1_TESTS=OFF \
+            -DPIGLIT_BUILD_GLES2_TESTS=OFF -DPIGLIT_BUILD_GLES3_TESTS=OFF \
+            -DPIGLIT_USE_WAFFLE=ON
+          ninja -C piglit
+          rm -rf piglit/.git
+          tar -c piglit --exclude='*.o' --exclude='*.a' | zstd -T0 -6 -o piglit.tar.zst
+          ls -la piglit.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piglit
+          path: piglit.tar.zst
+          retention-days: 2
+
+  mesa-build:
+    name: Mesa with u_geom in llvmpipe and Panfrost (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -33,7 +68,7 @@ jobs:
             llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
             libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
             python3-mako python3-yaml python3-packaging bison flex pkg-config \
-            libexpat1-dev zlib1g-dev ninja-build
+            libexpat1-dev zlib1g-dev ninja-build libglvnd-dev zstd
           python3 -m pip install --break-system-packages meson
       - uses: actions/checkout@v4
         with:
@@ -41,27 +76,167 @@ jobs:
       - name: Mesa source
         run: |
           git clone --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
-          for p in repo/mesa-patches/*.patch; do echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
-          cp -r repo/tests/geom-host mesa/src/gallium/geom-host
-          echo "subdir('geom-host')" >> mesa/src/gallium/meson.build
+          for p in repo/mesa-patches/*.patch repo/tests/gl/*.patch; do echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
       - name: Configure
         run: |
           # Not a release build: Mesa's assertions and the NIR validator run.
-          meson setup build mesa -Dbuildtype=debugoptimized \
+          meson setup build mesa --prefix="$PWD/install" --libdir=lib \
+            -Dbuildtype=debugoptimized \
             -Dgallium-drivers=llvmpipe,panfrost -Dvulkan-drivers= -Dplatforms= \
-            -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dglx=disabled -Degl=enabled -Dgbm=enabled -Dglvnd=enabled \
+            -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dtools=drm-shim \
             -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
             -Dpanfrost-geometry=true \
             || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
       - name: Build
-        run: ninja -C build src/gallium/geom-host/geom-host
-      - name: geom-host
         run: |
-          set -o pipefail
-          build/src/gallium/geom-host/geom-host 2>&1 | tee geom-host.txt
+          ninja -C build -k 0 install > build.log 2>&1 || { grep -a -E "error:|undefined reference|FAILED:|warning:.*(u_geom|geom_nir)" build.log | cut -c1-400 | head -80; exit 1; }
+          grep -a -A3 -E "(u_geom|geom_nir|lp_geom|geom.cl).*warning" build.log | head -40 || true
+          find install -name '*.so*' -type f | xargs strip --strip-debug
+          tar -c install | zstd -T0 -6 -o install.tar.zst
+          ls -la install.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-install
+          path: install.tar.zst
+          retention-days: 2
+
+  piglit-run:
+    name: piglit, ${{ matrix.name }}
+    needs: [piglit-build, mesa-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: OpenGL 3.3
+            version: 33
+            profile: quick_gl quick_shader
+            filter: >-
+              glsl-1.50|glsl-3.30|gl-3.[0-3]|ext_transform_feedback@|arb_blend_func_extended|arb_provoking_vertex|arb_depth_clamp|arb_seamless|arb_sync|arb_texture_multisample|arb_instanced|arb_sampler_objects|arb_timer_query|arb_occlusion_query2|arb_draw_elements_base_vertex|nv_primitive_restart|nv_conditional_render
+          - name: OpenGL 4.0
+            version: 40
+            profile: quick_gl quick_shader
+            filter: >-
+              arb_tessellation_shader|arb_gpu_shader5|arb_transform_feedback[23]|arb_texture_gather|arb_texture_query_lod|arb_texture_cube_map_array|arb_shader_subroutine|arb_sample_shading|arb_draw_indirect|arb_draw_buffers_blend|arb_texture_buffer_object_rgb32|glsl-1.50@execution@geometry|gl-4.0|glsl-4.00@execution@(tess|geometry)
+          - name: doubles
+            version: 40
+            profile: quick_shader
+            filter: >-
+              arb_gpu_shader_fp64@(execution|preprocessor|linker|uniform_buffers|shader_storage)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - uses: actions/download-artifact@v4
+        with:
+          name: piglit
+      - uses: actions/download-artifact@v4
+        with:
+          name: mesa-install
+      - name: Set up
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 \
+            libgl1 libegl1 libopengl0 libgles2 libdrm2 python3-mako python3-numpy zstd
+          tar -xf piglit.tar.zst; tar -xf install.tar.zst
+          { echo "LD_LIBRARY_PATH=$PWD/install/lib"
+            echo "LIBGL_DRIVERS_PATH=$PWD/install/lib/dri"
+            echo "GBM_BACKENDS_PATH=$PWD/install/lib/gbm"
+            echo "__EGL_VENDOR_LIBRARY_FILENAMES=$(ls $PWD/install/share/glvnd/egl_vendor.d/*.json)"
+            echo "LIBGL_ALWAYS_SOFTWARE=1"; echo "GALLIUM_DRIVER=llvmpipe"
+            echo "PIGLIT_PLATFORM=surfaceless_egl"; echo "MESA_SHADER_CACHE_DISABLE=true"
+            echo "LP_NUM_THREADS=1"; } >> "$GITHUB_ENV"
+      - name: The version each reports
+        run: |
+          cd piglit
+          for v in "" 33 40; do echo "== GEOM_TEST=$v"; GEOM_TEST=$v ./bin/glinfo 2>&1 | head -8 || GEOM_TEST=$v ./bin/gl-3.2-minmax -auto -fbo 2>&1 | tail -3 || true; done
+          GEOM_TEST=33 GEOM_TEST_REPORT=1 ./bin/shader_runner tests/spec/glsl-1.50/execution/geometry/core-inputs.shader_test -auto -fbo 2>&1 | tail -5 || true
+          GEOM_TEST=40 GEOM_TEST_REPORT=1 ./bin/shader_runner tests/spec/arb_tessellation_shader/execution/sanity.shader_test -auto -fbo 2>&1 | tail -5 || true
+      - name: Run
+        run: |
+          cd piglit
+          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout 90 -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
+          run ../native
+          GEOM_TEST=${{ matrix.version }} run ../geom
+      - name: Compare
+        run: |
+          python3 repo/tests/gl/compare.py native.csv geom.csv --known repo/tests/gl/known-${{ matrix.version }}.txt --title '${{ matrix.name }}' | tee compare.txt
+          exit "${PIPESTATUS[0]}"
+      - name: What the failures say
+        if: always()
+        run: |
+          python3 repo/tests/gl/messages.py geom compare.txt | tee messages.txt || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: geom-host
-          path: geom-host.txt
-          if-no-files-found: ignore
+          name: piglit-${{ matrix.name }}
+          path: |
+            compare.txt
+            messages.txt
+            native.csv
+            geom.csv
+
+  noop-gpu:
+    # Panfrost on a kernel driver that runs nothing: every shader is compiled
+    # and every job is built. No pixel is right, so only crashes count.
+    name: Panfrost builds the work, ${{ matrix.gpu }}
+    needs: [piglit-build, mesa-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - gpu: G52
+            id: '7402'
+          - gpu: G610
+            id: a867
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - uses: actions/download-artifact@v4
+        with:
+          name: piglit
+      - uses: actions/download-artifact@v4
+        with:
+          name: mesa-install
+      - name: Set up
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 \
+            libgl1 libegl1 libopengl0 libgles2 libdrm2 python3-mako python3-numpy zstd
+          tar -xf piglit.tar.zst; tar -xf install.tar.zst
+          { echo "LD_LIBRARY_PATH=$PWD/install/lib"
+            echo "LIBGL_DRIVERS_PATH=$PWD/install/lib/dri"
+            echo "GBM_BACKENDS_PATH=$PWD/install/lib/gbm"
+            echo "__EGL_VENDOR_LIBRARY_FILENAMES=$(ls $PWD/install/share/glvnd/egl_vendor.d/*.json)"
+            echo "PIGLIT_PLATFORM=surfaceless_egl"; echo "MESA_SHADER_CACHE_DISABLE=true"
+            echo "SHIM=$(ls $PWD/install/lib/libpanfrost_noop_drm_shim.so)"
+            echo "PAN_GPU_ID=${{ matrix.id }}"; } >> "$GITHUB_ENV"
+      - name: The version it reports
+        run: |
+          cd piglit
+          for v in "" gl33 gl40; do echo "== PAN_MESA_DEBUG=$v"; LD_PRELOAD=$SHIM PAN_MESA_DEBUG=$v ./bin/glinfo 2>&1 | head -8 || true; done
+      - name: Run
+        run: |
+          cd piglit
+          cat > ../wrap.sh <<'X'
+          #!/bin/sh
+          LD_PRELOAD="$SHIM" exec "$@"
+          X
+          chmod +x ../wrap.sh
+          LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 ./piglit run quick_gl quick_shader ../noop -j "$(nproc)" --timeout 90 -l quiet \
+            -t 'glsl-1.50@execution@geometry|arb_tessellation_shader@execution|ext_transform_feedback@|arb_transform_feedback[23]|arb_gpu_shader5@|gl-3.2' > noop.log 2>&1 || tail -30 noop.log
+          ./piglit summary csv ../noop > ../noop.csv
+          ./piglit summary console -s ../noop | tail -16
+          python3 ../repo/tests/gl/messages.py ../noop --crashes | tee ../crashes.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: noop-${{ matrix.gpu }}
+          path: |
+            crashes.txt
+            noop.csv
