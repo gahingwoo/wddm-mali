@@ -469,17 +469,17 @@ static void PutString(HANDLE Key, PCWSTR Name, PCWSTR Value)
 
 static volatile ULONG *Uart;
 
-static void UartPutsTo(volatile ULONG *Uart, const char *S)
+static void UartPutsTo(volatile ULONG *Port, const char *S)
 {
-    if (Uart == NULL)
+    if (Port == NULL)
         return;
     for (; *S; S++) {
         ULONG spin = 0;
-        while ((READ_REGISTER_ULONG((PULONG)((PUCHAR)Uart + UART_LSR)) & UART_THRE) == 0 && ++spin < 100000)
+        while ((READ_REGISTER_ULONG((PULONG)((PUCHAR)Port + UART_LSR)) & UART_THRE) == 0 && ++spin < 100000)
             ;
         if (*S == '\n')
-            WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Uart + UART_THR), '\r');
-        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Uart + UART_THR), (ULONG)(UCHAR)*S);
+            WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Port + UART_THR), '\r');
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Port + UART_THR), (ULONG)(UCHAR)*S);
     }
 }
 
