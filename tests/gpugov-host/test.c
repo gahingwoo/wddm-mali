@@ -242,6 +242,33 @@ static void bursts_after_idle(void)
     CHECK(s88[r3.MaxStep].Hz <= 600000000ul, "quiet never above 594 MHz");
 }
 
+/* What a TaishanPi 4M with nothing set does (GpuDvfs 1 and its preset), as
+ * the fixed 750 MHz's replacement: no slow start of a drag, whatever the
+ * top GpuClkR88 gives; idle at the bottom; small work once a second (a
+ * clock, a caret) without a stream of switches. */
+static void r88_default(void)
+{
+    unsigned full = n88;
+
+    CHECK(MW_DV_MODE_R88_DEFAULT == MW_DV_MODE_ONDEMAND, "the governor is on by default");
+    Bursts(&tr, 1000000, 1, 30, 4500, 0, 1000000);
+    Run(&tr, MW_DV_PRESET_R88_DEFAULT, 0, 0, &r0);
+    CHECK(r0.FirstHighUs <= 1000 && r0.Missed <= 1, "a drag after idle: high after %llu us, %u late",
+          r0.FirstHighUs, r0.Missed);
+    CHECK(r0.FinalStep == 0, "and idle again after it");
+    Bursts(&tr, 1000000, 1, 30, 9000, 0, 1000000);
+    for (n88 = 1; n88 <= full; n88++) {
+        Run(&tr, MW_DV_PRESET_R88_DEFAULT, 0, 0, &r0);
+        CHECK(r0.MaxStep == n88 - 1, "a top of %lu Hz: reached and not passed (step %u)", s88[n88 - 1].Hz,
+              r0.MaxStep);
+    }
+    n88 = full;
+    /* 1 ms at 750 MHz once a second for 20 s. */
+    Bursts(&tr, 500000, 20, 1, 750, 983333, 0);
+    Run(&tr, MW_DV_PRESET_R88_DEFAULT, 0, 0, &r0);
+    CHECK(r0.Switches <= 2 * 20, "small work once a second: %u switches in 20 s", r0.Switches);
+}
+
 /* The same burst, begun just after a clock interrupt, with the worker woken
  * by it: with interrupt time the boost waits for the next interrupt, most
  * of a frame; with the precise time it is there at once. And a job shorter
@@ -403,6 +430,7 @@ int main(void)
     CHECK(n88 == 5, "the 4M's five steps");
     legacy_is_preset0();
     bursts_after_idle();
+    r88_default();
     time_source();
     scrolling();
     video();

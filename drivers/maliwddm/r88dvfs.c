@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * The RK3588's GPU clock at run time: the setting GpuDvfs (Device
- * Parameters, default 0). The decisions are r88dvfs_calc.h's.
+ * Parameters, default 1). The decisions are r88dvfs_calc.h's.
  *
- *   0  as before: R88GpuClock (adapter.c) sets GpuClkR88 (750 MHz) before
+ *   0  a fixed clock: R88GpuClock (adapter.c) sets GpuClkR88 (750 MHz) before
  *      the MCU boots, the thermal monitor drops it to 594 at 85 C once.
  *   1  load governor: every 50 ms the busy share since the last sample
  *      picks a step (panthor_devfreq.c, simple_ondemand), under the
@@ -107,15 +107,15 @@ void MwR88DvfsStart(MW_ADAPTER *A)
         D->OffReason = DV_OFF_NOT_RK3588;
         return;                 /* nothing in the RK3588's trace to say */
     }
-    D->Mode = MwSetting(A, L"GpuDvfs", MW_DV_MODE_OFF);
+    D->Mode = MwSetting(A, L"GpuDvfs", MW_DV_MODE_R88_DEFAULT);
     if (D->Mode > MW_DV_MODE_CAPS)
         D->Mode = MW_DV_MODE_OFF;
     MwLog(A, L"GpuDvfs", D->Mode);
     /* GpuDvfsPreset (gpugov_calc.h): 0 is simple_ondemand as GpuDvfs 1
-     * shipped; 1 performance, 2 balanced, 3 quiet. */
-    D->Preset = MwSetting(A, L"GpuDvfsPreset", MW_DV_PRESET_LEGACY);
+     * first had it; 1 performance, 2 balanced (the default here), 3 quiet. */
+    D->Preset = MwSetting(A, L"GpuDvfsPreset", MW_DV_PRESET_R88_DEFAULT);
     if (D->Preset > MW_DV_PRESET_QUIET)
-        D->Preset = MW_DV_PRESET_LEGACY;
+        D->Preset = MW_DV_PRESET_R88_DEFAULT;
     MwDvPreset(D->Preset, &D->Params);
     MwLog(A, L"GpuDvfsPreset", D->Preset);
     if (D->Mode == MW_DV_MODE_OFF) {
@@ -399,7 +399,7 @@ NTSTATUS MwR88DvfsQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi)
         RtlCompareMemory(Qi->InterfaceType, &DvCoolingGuid, sizeof(GUID)) != sizeof(GUID))
         return STATUS_NOT_SUPPORTED;
     if (A->Gpu.Soc == NULL || A->Gpu.Soc->Id != MK_SOC_RK3588 ||
-        MwSetting(A, L"GpuDvfs", MW_DV_MODE_OFF) == MW_DV_MODE_OFF) {
+        MwSetting(A, L"GpuDvfs", MW_DV_MODE_R88_DEFAULT) == MW_DV_MODE_OFF) {
         MwLog(A, L"GpuDvfsCoolingRefused", 1);
         return STATUS_NOT_SUPPORTED;
     }

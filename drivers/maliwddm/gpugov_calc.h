@@ -7,8 +7,8 @@
  *
  * The base is r88dvfs_calc.h's MwDvOndemand: devfreq's simple_ondemand
  * (governor_simpleondemand.c) with the thresholds panthor_devfreq.c uses,
- * judged once a period over the busy share of that period. Preset 0
- * (GpuDvfsPreset absent) is exactly that, as GpuDvfs 1 shipped.
+ * judged once a period over the busy share of that period. Preset 0 is
+ * exactly that, as GpuDvfs 1 first had it.
  *
  * What it is weak at, on desktop work (window drags, scrolling, video,
  * Edge): the work comes in bursts of a frame or a few, after idle.
@@ -58,6 +58,10 @@ typedef struct {
 #define MW_DV_PRESET_PERF       1u
 #define MW_DV_PRESET_BALANCED   2u
 #define MW_DV_PRESET_QUIET      3u
+/* Not set, on the RK3588, where the governor is on by default: the fixed
+ * 750 MHz it replaces had no slow start, and preset 0 leaves 198 MHz some
+ * 60 ms into a drag. The RK3576 stays at 0, its GpuDvfs being off. */
+#define MW_DV_PRESET_R88_DEFAULT MW_DV_PRESET_BALANCED
 
 MW_DV_INLINE void MwDvPreset(unsigned Preset, MW_DV_PARAMS *P)
 {

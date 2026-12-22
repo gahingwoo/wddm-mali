@@ -28,7 +28,7 @@ boards see [below](#other-rk3588-boards).
 |---|---|---|
 | Desktop, Direct3D 10_1 and OpenGL 3.1 on the GPU, 750 MHz | board-tested | [G610-M4.md](docs/G610-M4.md), [G610-M6.md](docs/G610-M6.md) |
 | HDMI hot-plug, both ports | board-tested | [HDMI-HPD.md](docs/HDMI-HPD.md) |
-| GPU clock by load, 198 to 750 MHz (`GpuDvfs` 1) | board-tested, off by default | [G610-M4.md](docs/G610-M4.md) |
+| GPU clock by load, 198 to 750 MHz (`GpuDvfs`) | on by default; board-tested with `GpuDvfsPreset` 0, the default preset not yet | [G610-M4.md](docs/G610-M4.md) |
 | DSI screen and HDMI as an extended desktop, touch on the screen | board-tested | [DUAL-DISPLAY.md](docs/DUAL-DISPLAY.md) |
 | Screen rotation, also with a second display on | board-tested | [DUAL-DISPLAY.md](docs/DUAL-DISPLAY.md) |
 | Duplicate with the screen (`HdmiDuplicate` 1) | board-tested, off by default | [DUAL-DISPLAY.md](docs/DUAL-DISPLAY.md) |
