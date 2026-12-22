@@ -1587,6 +1587,36 @@ ptw_escape(uint32_t op, uint32_t nr, uint8_t *b, uint32_t len, MW_ESCAPE_CSF_DAT
    return r;
 }
 
+/*
+ * Were all the current device's groups made before the KMD's last reset of
+ * it? What it rendered for them does not run (the KMD drops it by its
+ * generation), and a completion event that has not come by now may never:
+ * dxgkrnl discards what a device it blamed still has queued. Of the
+ * runtime's devices (Direct3D's) the shim cannot ask dxgkrnl for that
+ * (w_device_state). A group made since: its work is waited for as ever.
+ */
+static int
+ptw_reset_since(void)
+{
+   const unsigned dev = (unsigned)(wactive - wdevs);
+   MW_ESCAPE_CSF_DATA info = {0};
+   uint32_t old = 0;
+
+   for (uint32_t i = 0; i < PTW_GROUPS; i++) {
+      if (!ptw_groups[i].used || !ptw_groups[i].gen_ok || ptw_groups[i].kmd_dev != dev)
+         continue;
+      if (!info.Code && ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info))
+         return 0;
+      if (info.ResetGen == ptw_groups[i].gen)
+         return 0;
+      old++;
+   }
+   if (old)
+      DebugPrintf("panthor-wddm: device %u was reset (now %u) and its events did not come:"
+                  " nothing is waited for\n", dev, info.ResetGen);
+   return old != 0;
+}
+
 /* Up to MW_MAX_CSF_COMMANDS streams in one render; every live buffer in the
  * allocation list but the runtime's resources, as Panfrost's submissions on
  * maliwddm (wsubmit): a stream names no buffers, and at WDDM 1.3 VidMm pages

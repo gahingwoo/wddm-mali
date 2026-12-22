@@ -174,6 +174,7 @@ k_call(const char *name, int close)
 /* What was submitted runs, unless the adapter is gone. */
 static int k_state = 1;                 /* D3DKMTGetDeviceState: 1 active, 2 reset */
 static ULONGLONG k_busy_until;          /* the GPU is on something long */
+static uint32_t k_gen;                  /* the KMD's reset generation */
 static void
 k_run(void)
 {
@@ -327,7 +328,7 @@ k_escape(void *data, UINT size)
       return 0;
    case MW_ESCAPE_CSF: {
       MW_ESCAPE_CSF_DATA *d = data;
-      d->ResetGen = 0;
+      d->ResetGen = k_gen;
       d->State = MW_CSF_STATE_UP | MW_CSF_STATE_GROUPS;
       d->Result = 0;
       if (d->Op == MW_CSF_OP_DRM && d->Nr == MALIKM_NR_PANTHOR_TILER_HEAP_CREATE) {
@@ -1145,6 +1146,51 @@ t_vk_wait(void)
    CHECK(kmt_devices == 1);
 }
 
+/* An engine reset that Direct3D's device is blamed for: dxgkrnl throws away
+ * what it had queued, the events never come and the kernel answers as ever.
+ * The wait ends, the next submission is refused, and with a new group the
+ * device draws again. */
+static void
+t_d3d_reset(void)
+{
+   void *rt = RT_DEVICE(1);
+   struct dev d = {.fd = -1, .i = 1};
+   ULONGLONG t0;
+
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   CHECK(draw(&d) == 0 && wait_buf(&d, &d.b[1], INT64_MAX) == 0);
+   if (k.g610) {
+      /* Only slow: the wait is as long as the work, no reset seen. */
+      t0 = now_ms;
+      k_busy_until = now_ms + 3000;
+      CHECK(draw(&d) == 0 && wait_buf(&d, &d.b[1], INT64_MAX) == 0);
+      CHECK(now_ms - t0 >= 3000 && now_ms - t0 < 4000);
+      CHECK(draw(&d) == 0);
+      k_state = 2;
+      k_gen++;
+      t0 = now_ms;
+      CHECK(wait_buf(&d, &d.b[1], INT64_MAX) == 0);
+      CHECK(now_ms - t0 <= 1000);
+      CHECK(!malikm_device_lost(rt));
+      CHECK(draw(&d) == EINVAL && group_reset(&d));
+      k_state = 1;
+      context_down(&d);
+      CHECK(context_up(&d) == 0);
+      /* The new group's work is waited for again. */
+      t0 = now_ms;
+      k_busy_until = now_ms + 1500;
+      CHECK(draw(&d) == 0 && wait_buf(&d, &d.b[1], INT64_MAX) == 0);
+      CHECK(now_ms - t0 >= 1500 && now_ms - t0 < 2500);
+   }
+   malikm_bind_done();
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+}
+
 /* The VkInstance's own device is lost too, and made again. */
 static void
 t_vk_instance(void)
@@ -1406,7 +1452,8 @@ main(int argc, char **argv)
 {
    static const struct { const char *name; void (*f)(void); int each; } s[] = {
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"vk", s_vk, 1},
-      {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"vk-instance", t_vk_instance, 0},
+      {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
+      {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},
    };
