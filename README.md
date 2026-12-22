@@ -35,7 +35,7 @@ boards see [below](#other-rk3588-boards).
 | DisplayPort over USB-C (`UsbcDp`), hot-plug with woa-rockchip's `rkusbcpd` | board-tested, off by default; use two displays at most | [USBC-DP.md](docs/USBC-DP.md) |
 | Video decode in Edge, Chrome and ffmpeg: H.264, HEVC, VP9, AV1 | board-tested; needs the firmware option "Video decoder (experimental)", and for AV1 firmware newer than v1.1-tspi4m.1 | [VIDEO-DECODE.md](docs/VIDEO-DECODE.md) |
 | 10-bit video: HEVC Main 10, VP9 profile 2, AV1 (`UmdVideo10Bit` 1) | board-tested, off by default | [VIDEO-DECODE.md](docs/VIDEO-DECODE.md) |
-| A GPU hang or fault resets only the program that caused it (`CsfIsolate` 1) | board-tested, off by default | [G610-M4.md](docs/G610-M4.md) |
+| A GPU hang or fault resets only the program that caused it (`CsfIsolate`) | board-tested, on by default | [G610-M4.md](docs/G610-M4.md) |
 | OpenCL (rusticl): 15.2 GFLOP/s in SGEMM 1024, 14.4 GB/s in vecadd | board-tested, ARM64 programs only | [OPENCL.md](docs/OPENCL.md) |
 | Desktop at a higher GPU priority than programs (`G610Csg` 1) | board-tested, off by default | [G610-M4.md](docs/G610-M4.md) |
 | Vulkan 1.4 (panvk, not conformant, `G610Vulkan`) | off by default, first board tests pass; ARM64 programs only | [VULKAN.md](docs/VULKAN.md) |
