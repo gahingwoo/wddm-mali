@@ -484,8 +484,7 @@ Display events 4101.
 4. `vulkaninfo --summary` through the loader: GPU0 is the Mali-G610 with
    driver panvk. A full `vulkaninfo` ends without an error.
 5. `vkcube --c 600`: the cube turns, no torn or missing faces, exit 0.
-6. A compute program in an ARM64 build: `vkpeak`, or llama.cpp's Vulkan build with a small
-   model (`llama-bench -ngl 99`). It ends, and the text makes sense.
+6. llama.cpp's Vulkan backend, as in "Programs that are not ours" below.
 7. `vkcube` next to FurMark and Edge for five minutes: no TDR, no black
    window.
 8. Isolation: with `CsfHangTest` 1 and `vkcube` running, `m5test csf
@@ -497,3 +496,30 @@ Display events 4101.
    `GpuDvfsMHz` goes up under `vkcube` and down after it.
 
 Back out: `G610Vulkan` 0 and a reboot.
+
+### Programs that are not ours
+
+`vulkan-apps.yml` builds vkcube, vulkaninfo and llama.cpp for ARM64 (artifact
+`vulkan-apps-arm64`). It is started by hand:
+`gh workflow run vulkan-apps.yml --ref <branch>`.
+
+Use this build of llama.cpp, not its own Windows ARM64 release: that one is
+compiled for ARMv8.7, and the RK3588 is ARMv8.2.
+
+llama.cpp on this driver needs two options:
+
+- `-b 2 -ub 2`. panvk allocates a shader's shared memory again for every
+  dispatch (`cmd_dispatch_prepare_tls`), so a larger prompt batch needs more
+  than the 1 GB there is. A batch of 8 also stops panvk's compiler for
+  minutes or for good, in `bi_register_allocate`.
+- `-fit off` (not in `llama-bench`). Otherwise llama.cpp keeps 1 GB free and
+  puts nothing on the GPU.
+
+```
+llama-completion -m model.gguf -ngl 99 -fit off -c 512 -b 2 -ub 2 -n 48 --temp 0 --seed 1 -no-cnv -p "The capital of France is Paris. The capital of Germany is"
+```
+
+The same line with `-dev none` in place of `-ngl 99 -fit off` runs on the CPU.
+The GPU's text must begin like the CPU's. `test-backend-ops` compares single
+operations with the CPU, but it also says OK when only zeros come back, so it
+does not replace the text.
