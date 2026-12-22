@@ -511,7 +511,8 @@ llama.cpp on this driver needs two options:
 - `-b 2 -ub 2`. panvk allocates a shader's shared memory again for every
   dispatch (`cmd_dispatch_prepare_tls`), so a larger prompt batch needs more
   than the 1 GB there is. A batch of 8 also stops panvk's compiler for
-  minutes or for good, in `bi_register_allocate`.
+  minutes or for good, in `bi_register_allocate`. If the program runs out of
+  device memory, use `-b 1 -ub 1`.
 - `-fit off` (not in `llama-bench`). Otherwise llama.cpp keeps 1 GB free and
   puts nothing on the GPU.
 
