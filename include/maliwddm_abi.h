@@ -384,6 +384,12 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * patch 0124, docs/D3D11-FL11.md); 0 none
                                          * (default 0) */
 } MW_UMD_ADAPTER_INFO;
+/* The UMD reads 16 words and the last two by number (Mesa patches 0124 and
+ * 0141, Adapter.cpp); adapter.c checks where they are. */
+typedef char mw_umd_info_size[sizeof(MW_UMD_ADAPTER_INFO) == 16 * sizeof(mw_u32) ? 1 : -1];
+/* MW_UMD_ADAPTER_INFO.Fixes: all of them, and those ignored without Compute. */
+#define MW_UMD_FIX_ALL              0x1Fu
+#define MW_UMD_FIX_NEED_COMPUTE     0x18u
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0
  * the KMD adds, from Device Parameters (Mesa patch 0081, Video.cpp):

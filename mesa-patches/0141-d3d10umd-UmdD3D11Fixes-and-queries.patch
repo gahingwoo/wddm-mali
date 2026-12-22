@@ -16,20 +16,26 @@ is a mask of corrections, 0 by default. This is the mask and its first bit:
   UmdCompute is 1 too. Not for the shell's processes, and without the video
   interface.
 
+Without UmdCompute, 8 and 16 are ignored: no application gets 11_0 without
+compute shaders. Chromium's GPU process can (UmdReportFL11), and is still told
+of shader 4.x compute: the runtime makes no 11_0 device without that answer.
+
 Any bit gives d3d11gaps.exe, the test, 11_0 when UmdCompute is 1.
 
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
-index ec05e2c..f624572 100644
+index 0187fea..a758cd3 100644
 --- a/src/gallium/frontends/d3d10umd/Adapter.cpp
 +++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
-@@ -87,24 +87,30 @@ struct MaliUmdInfo {
+@@ -87,24 +87,40 @@ struct MaliUmdInfo {
   * the reserved ones before it are still taken from the front. 0 from a KMD
   * that had a reserved word here. */
  #define MALI_UMD_INFO_COMPUTE 15
 +/* MW_UMD_ADAPTER_INFO.Fixes (UmdD3D11Fixes): the word before it. */
 +#define MALI_UMD_INFO_FIXES 14
++static_assert(offsetof(MaliUmdInfo, Reserved) <= MALI_UMD_INFO_FIXES * sizeof(UINT) &&
++              MALI_UMD_INFO_FIXES + 1 == MALI_UMD_INFO_COMPUTE, "MW_UMD_ADAPTER_INFO");
  
  /* Below: UmdMsaa and UmdReportFL11 as they apply to this process. */
  static unsigned EffectiveMsaa(unsigned setting);
@@ -40,6 +46,14 @@ index ec05e2c..f624572 100644
  
  static_assert(sizeof(MaliUmdInfo) == (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT), "MW_UMD_ADAPTER_INFO");
  
++/* UmdD3D11Fixes without UmdCompute: the two that need it are ignored, so no
++ * application is given 11_0 without compute shaders. */
++static unsigned
++FixesThatApply(unsigned fixes, bool compute)
++{
++   return compute ? fixes : fixes & ~(unsigned)(D3D11_FIX_MEMORY | D3D11_FIX_FL11_APPS);
++}
++
  static unsigned
  QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
              unsigned *pRedirect = NULL, unsigned *pVideo = NULL, bool *pFl11 = NULL,
@@ -57,14 +71,15 @@ index ec05e2c..f624572 100644
     if (pMsaa)
        *pMsaa = 0;
     if (pRedirect)
-@@ -139,12 +145,16 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -139,12 +155,17 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
        if (pFl11 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
            info.Size >= offsetof(MaliUmdInfo, ReportFl11) + sizeof(UINT))
           *pFl11 = EffectiveFl11(info.ReportFl11);
 +      /* UmdD3D11Fixes (0 by default): a mask, D3D11_FIX_* in State.h. */
 +      if (pFixes && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
 +          info.Size >= (MALI_UMD_INFO_FIXES + 1) * sizeof(UINT))
-+         *pFixes = fixes = ((const UINT *)&info)[MALI_UMD_INFO_FIXES];
++         *pFixes = fixes = FixesThatApply(((const UINT *)&info)[MALI_UMD_INFO_FIXES],
++                                          ((const UINT *)&info)[MALI_UMD_INFO_COMPUTE] == 1);
        /* UmdCompute (0 by default): compute shaders for the processes that
         * are at 11_0 already, and cstest.exe, the test of them, with them. */
        if (pFl11 && pCompute && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
@@ -75,7 +90,7 @@ index ec05e2c..f624572 100644
           *pCompute = *pFl11;
           DebugPrintf("OpenAdapter: UmdCompute 1, here %u\n", *pCompute ? 1u : 0u);
        }
-@@ -155,6 +165,17 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -155,6 +176,15 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
        if (pVideo && pFl11 && *pFl11 && *pVideo == 0 &&
            ((info.Video & 0xFF) == 1 || (info.Video & 0xFF) == 2))
           *pVideo = info.Video & 0xFF;
@@ -83,9 +98,7 @@ index ec05e2c..f624572 100644
 +       * the video DDI too. */
 +      if (pFl11 && pCompute && (fixes & D3D11_FIX_FL11_APPS) && !*pFl11 && !IsShellProcess()) {
 +         *pFl11 = true;
-+         *pCompute = SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
-+                     info.Size >= (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT) &&
-+                     ((const UINT *)&info)[MALI_UMD_INFO_COMPUTE] == 1;
++         *pCompute = true;      /* FixesThatApply */
 +      }
 +      if (fixes)
 +         DebugPrintf("OpenAdapter: UmdD3D11Fixes 0x%x, 11_0 here %u, compute here %u\n", fixes,
@@ -93,11 +106,12 @@ index ec05e2c..f624572 100644
        if (pVideo)
           DebugPrintf("OpenAdapter: UmdVideo %u, here %u\n", info.Video, *pVideo);
        if (pFl11)
-@@ -181,8 +202,11 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -181,8 +211,12 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
           *pVideo = VideoEffective((unsigned)debug_get_num_option("D3D10UMD_UMDVIDEO", 0));
        if (pFl11)
           *pFl11 = EffectiveFl11((unsigned)debug_get_num_option("D3D10UMD_UMDFL11", 0));
-+      fixes = (unsigned)debug_get_num_option("D3D10UMD_UMDFIXES", 0);
++      fixes = FixesThatApply((unsigned)debug_get_num_option("D3D10UMD_UMDFIXES", 0),
++                             debug_get_num_option("D3D10UMD_UMDCOMPUTE", 0) == 1);
 +      if (pFixes)
 +         *pFixes = fixes;
        if (pFl11 && pCompute && debug_get_num_option("D3D10UMD_UMDCOMPUTE", 0) == 1) {
@@ -106,18 +120,18 @@ index ec05e2c..f624572 100644
           *pCompute = *pFl11;
        }
        if (pVideo && pFl11 && *pFl11 && *pVideo == 0) {
-@@ -190,6 +214,10 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+@@ -190,6 +224,10 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
           if ((v & 0xFF) == 1 || (v & 0xFF) == 2)
              *pVideo = v & 0xFF;
        }
 +      if (pFl11 && pCompute && (fixes & D3D11_FIX_FL11_APPS) && !*pFl11 && !IsShellProcess()) {
 +         *pFl11 = true;
-+         *pCompute = debug_get_num_option("D3D10UMD_UMDCOMPUTE", 0) == 1;
++         *pCompute = true;      /* FixesThatApply */
 +      }
     }
     if (pKmd)
        *pKmd = kmd;
-@@ -291,10 +319,11 @@ EffectiveFl11(unsigned setting)
+@@ -291,10 +329,11 @@ EffectiveFl11(unsigned setting)
   *      which is Chromium's GPU process (UmdReportFL11). No other
   *      application is given 11_0 for it: hull and domain shaders and
   *      unordered access from pixel shaders are missing. The one exception
@@ -131,7 +145,7 @@ index ec05e2c..f624572 100644
  {
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
-@@ -305,7 +334,38 @@ IsComputeTest(void)
+@@ -305,7 +344,38 @@ IsComputeTest(void)
     for (const char *c = path; *c; c++)
        if (*c == '\\' || *c == '/')
           base = c + 1;
@@ -171,7 +185,7 @@ index ec05e2c..f624572 100644
  }
  
  static bool
-@@ -334,7 +394,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
+@@ -334,7 +404,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
     pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
     pAdaptor->ddi = QueryUmdDdi(pOpenData, &pAdaptor->msaa, &pAdaptor->redirect,
                                 &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
@@ -180,11 +194,21 @@ index ec05e2c..f624572 100644
     pOpenData->hAdapter.pDrvPrivate = pAdaptor;
  
     pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
+@@ -507,6 +577,9 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
+        * (mesa.yml runs 45537590835 and on). So the GPU process is told
+        * D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X,
+        * which says something only below 11_0, where the device is not.
++       * (It is not true there while UmdCompute is 0, but without it there
++       * is no 11_0 at all, which its video needs. No other process gets
++       * 11_0 without compute shaders: FixesThatApply, IsComputeTest.)
+        * Doubles stay off: ANGLE does not use them.
+        *
+        * On the software driver path only (no KMD: a CI runner),
 diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
-index 839e35b..fbf92f9 100644
+index 2dcd296..93690a7 100644
 --- a/src/gallium/frontends/d3d10umd/Device.cpp
 +++ b/src/gallium/frontends/d3d10umd/Device.cpp
-@@ -243,6 +243,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+@@ -285,6 +285,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
     pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
  
     pDevice->draw_so_target = NULL;
@@ -192,7 +216,7 @@ index 839e35b..fbf92f9 100644
  
     if (0) {
        DebugPrintf("pDevice = %p\n", pDevice);
-@@ -623,6 +624,7 @@ void APIENTRY
+@@ -665,6 +666,7 @@ void APIENTRY
  Flush(D3D10DDI_HDEVICE hDevice)  // IN
  {
     LOG_ENTRYPOINT();
@@ -201,7 +225,7 @@ index 839e35b..fbf92f9 100644
     struct pipe_context *pipe = CastPipeContext(hDevice);
  
 diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
-index 4826704..ebafbd3 100644
+index 2c5272c..530ef15 100644
 --- a/src/gallium/frontends/d3d10umd/Draw.cpp
 +++ b/src/gallium/frontends/d3d10umd/Draw.cpp
 @@ -33,6 +33,7 @@
@@ -212,7 +236,7 @@ index 4826704..ebafbd3 100644
  #include "Shader.h"
  #include "VideoProcessor.h"
  
-@@ -211,6 +212,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+@@ -213,6 +214,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
     LogDraw(pDevice, "Draw", VertexCount, 1, StartVertexLocation, 0, 0);
     if (SkipDrawForGs(pDevice, "Draw"))
        return;
@@ -220,7 +244,7 @@ index 4826704..ebafbd3 100644
  
     ResolveState(pDevice);
  
-@@ -244,6 +246,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+@@ -246,6 +248,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
     LogDraw(pDevice, "DrawIndexed", IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
     if (SkipDrawForGs(pDevice, "DrawIndexed"))
        return;
@@ -228,7 +252,7 @@ index 4826704..ebafbd3 100644
     struct pipe_draw_info info;
     struct pipe_draw_start_count_bias draw;
     struct pipe_resource *null_ib = NULL;
-@@ -305,6 +308,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+@@ -309,6 +312,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
     LogDraw(pDevice, "DrawInstanced", VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation);
     if (SkipDrawForGs(pDevice, "DrawInstanced"))
        return;
@@ -236,7 +260,7 @@ index 4826704..ebafbd3 100644
  
     if (!InstanceCount) {
        return;
-@@ -347,6 +351,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+@@ -351,6 +355,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
     LogDraw(pDevice, "DrawIndexedInstanced", IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
     if (SkipDrawForGs(pDevice, "DrawIndexedInstanced"))
        return;
@@ -245,7 +269,7 @@ index 4826704..ebafbd3 100644
     struct pipe_draw_start_count_bias draw;
     struct pipe_resource *null_ib = NULL;
 diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
-index bc1bcea..9b13531 100644
+index 8c284ec..4071657 100644
 --- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
 +++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
 @@ -71,6 +71,7 @@ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
@@ -257,7 +281,7 @@ index bc1bcea..9b13531 100644
  
     Resource *pDstResource = CastResource(pPresentData->hDstResource);
 diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
-index 665c25d..92eedc4 100644
+index 60b42fe..6bf06be 100644
 --- a/src/gallium/frontends/d3d10umd/Query.cpp
 +++ b/src/gallium/frontends/d3d10umd/Query.cpp
 @@ -36,6 +36,9 @@
@@ -491,7 +515,7 @@ index 665c25d..92eedc4 100644
  }
  
  
-@@ -255,6 +426,32 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+@@ -257,6 +428,32 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
        return;
     }
  
@@ -536,7 +560,7 @@ index d71c130..7eab1b0 100644
 +
  #endif   /* QUERY_H */
 diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
-index caf1f73..d947768 100644
+index 5675679..b0fb2db 100644
 --- a/src/gallium/frontends/d3d10umd/State.h
 +++ b/src/gallium/frontends/d3d10umd/State.h
 @@ -46,6 +46,18 @@
@@ -585,7 +609,7 @@ index caf1f73..d947768 100644
  
     Query *pPredicate;
     BOOL PredicateValue;
-@@ -665,6 +683,14 @@ struct Query
+@@ -690,6 +708,14 @@ struct Query
     INT SeqNo;
     UINT GetDataCount;
  

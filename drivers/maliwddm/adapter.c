@@ -2181,7 +2181,11 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     u.Compute = MwSetting(A, L"UmdCompute", 0) == 1 ? 1 : 0;
     /* UmdD3D11Fixes (default 0, not run on a board): a mask of D3D11
      * corrections in the UMD (docs/D3D11-FL11.md). */
-    u.Fixes = MwSetting(A, L"UmdD3D11Fixes", 0) & 0x1F;
+    u.Fixes = MwSetting(A, L"UmdD3D11Fixes", 0) & MW_UMD_FIX_ALL;
+    C_ASSERT(FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Fixes) == 14 * sizeof(mw_u32) &&
+             FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Compute) == 15 * sizeof(mw_u32));
+    if (u.Compute == 0)
+        u.Fixes &= ~MW_UMD_FIX_NEED_COMPUTE;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;

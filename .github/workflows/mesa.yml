@@ -1108,6 +1108,10 @@ jobs:
           $env:D3D10UMD_UMDDDI = '101'
           $env:D3D10UMD_KMT_WDDM = '1300'
           $r['warp'] = Run-Gap 'warp' 'd3d11gaps.exe' 'warp'
+          # Without UmdCompute, 16 (and 8) are ignored: no 11_0 without compute.
+          $env:D3D10UMD_UMDFIXES = '31'
+          $r['nocompute'] = Run-Gap 'nocompute' 'someapp.exe' "`"$dll`""
+          Remove-Item Env:D3D10UMD_UMDFIXES
           $env:D3D10UMD_UMDCOMPUTE = '1'
           # Off: 10_1, for this program too.
           $r['off'] = Run-Gap 'off' 'd3d11gaps.exe' "`"$dll`""
@@ -1128,7 +1132,7 @@ jobs:
           $t = @{}
           foreach ($k in $r.Keys) { $t[$k] = (Get-Content "gap-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }
           if ($r['warp'] -ne 0) { throw "d3d11gaps on WARP against WARP failed ($($r['warp'])): the test is wrong" }
-          foreach ($k in 'off', 'other') {
+          foreach ($k in 'off', 'other', 'nocompute') {
             if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "d3d11gaps ${k}: expected 10_1, exit 3 ($($r[$k]))" }
           }
           foreach ($k in 'app', 'softpipe', 'g52', 'g610') {
