@@ -1362,6 +1362,542 @@ static void test_after_fini(void)
     sim_free_all(&t.h.sim);
 }
 
+/* ---- an address space per process (G610ProcessAs) ---- */
+
+/* The same tests on the shared layout, where every isolation check must
+ * fail (`csf-wddm-host fw shared`): what they show is the setting's doing. */
+static int shared_layout;
+
+#define PROCS 10
+
+struct proc {
+    int dev;                            /* its address is the WDDM device */
+    struct alloc cs, data;
+    u32 fence;
+};
+
+static int proc_start(struct wctx *t, struct sim_cfg c, u32 lanes)
+{
+    int r = start(t, c);
+
+    if (r)
+        return r;
+    t->w.isolate = 1;
+    t->w.client_max = CSF_WDDM_CLIENTS;
+    if (lanes > 1)
+        CHECK_EQ(csf_wddm_set_lanes(&t->w, lanes), 0);
+    return shared_layout ? 0 : csf_wddm_set_process_as(&t->w);
+}
+
+/* Process i: a device, a stream page and a data page, open in it alone. */
+static void proc_make(struct wctx *t, struct proc *p, u32 i)
+{
+    memset(p, 0, sizeof(*p));
+    CHECK_EQ(csf_wddm_join(&t->w, &p->dev, p), 0);
+    /* Opened before VidMm maps it, and after. */
+    CHECK_EQ(csf_wddm_open(&t->w, &p->dev, VA_STREAM + i * 0x10000), 0);
+    CHECK_EQ(alloc_map(t, &p->cs, VA_STREAM + i * 0x10000, 0x1000), 0);
+    CHECK_EQ(alloc_map(t, &p->data, VA_DATA + i * 0x10000, 0x1000), 0);
+    CHECK_EQ(csf_wddm_open(&t->w, &p->dev, p->data.va), 0);
+}
+
+static void proc_free(struct wctx *t, struct proc *p)
+{
+    csf_wddm_forget(&t->w, p->cs.va);
+    csf_wddm_forget(&t->w, p->data.va);
+    alloc_free(t, &p->cs);
+    alloc_free(t, &p->data);
+}
+
+/* One DMA buffer of p's that stores v at va. */
+static int proc_store(struct wctx *t, struct proc *p, u32 fence, u32 prio, u64 va, u32 v)
+{
+    struct csf_wddm_cmd c = {0};
+
+    c.stream_addr = p->cs.va;
+    c.stream_size = stream_store(&p->cs, va, v);
+    c.gen = csf_wddm_gen(&t->w, &p->dev) + 1;
+    return csf_wddm_submit_full(&t->w, fence, prio, &p->dev, NULL, &c, 1);
+}
+
+static u32 word(const struct proc *p, u32 i)
+{
+    return ((volatile u32 *)p->data.mem.kva)[i];
+}
+
+/* The worker: poll, and recover what ended. The newest fence done. */
+static u32 work_for(struct wctx *t, u32 rounds)
+{
+    u32 f = 0, got = 0;
+
+    for (u32 i = 0; i < rounds; i++) {
+        if (csf_wddm_poll(&t->w, &f))
+            got = f;
+        if ((t->w.state & CSF_WDDM_HUNG) && csf_wddm_recover(&t->w, &f) && (t->w.done_mask & 1))
+            got = f;
+        t->h.os.wait(&t->h, 100);
+    }
+    return got;
+}
+
+static struct csf_vm *proc_vm(struct wctx *t, const struct proc *p)
+{
+    for (const struct csf_wddm_owner *o = t->w.owners; o; o = o->next)
+        if (o->owner == &p->dev)
+            return o->space->vm_id ? csf_vm_get(&t->w.f, o->space->vm_id) : NULL;
+    return csf_wddm_vm(&t->w);
+}
+
+static void test_process_isolation(void)
+{
+    struct wctx t;
+    struct proc a, b;
+    struct alloc surf;
+    int b2;
+    struct csf_heap_create_args hc;
+
+    puts("== process_as: a process's address does not resolve in another");
+    CHECK_EQ(proc_start(&t, good_cfg(), 1), 0);
+    proc_make(&t, &a, 0);
+    proc_make(&t, &b, 1);
+    CHECK_EQ(proc_store(&t, &a, 1, 0, a.data.va, 0xa1), 0);
+    CHECK_EQ(proc_store(&t, &b, 2, 0, b.data.va, 0xb1), 0);
+    CHECK_EQ(work_for(&t, 6), 2);
+    CHECK_EQ(word(&a, 0), 0xa1);
+    CHECK_EQ(word(&b, 0), 0xb1);
+    CHECK(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), a.data.va) != 0);
+    CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), a.data.va), 0);
+    CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), b.data.va), 0);
+    CHECK_EQ(proc_store(&t, &b, 3, 0, a.data.va, 0xbad), 0);
+    CHECK_EQ(work_for(&t, 6), 3);
+    CHECK_EQ(word(&a, 0), 0xa1);                        /* not written */
+    CHECK_EQ(csf_wddm_gen(&t.w, &b.dev), 1);            /* it faulted */
+    CHECK_EQ(csf_wddm_gen(&t.w, &a.dev), 0);
+
+    puts("== process_as: its rings, sync objects and tiler heaps are its own too");
+    memset(&hc, 0, sizeof(hc));
+    hc.initial_chunk_count = 1;
+    hc.chunk_size = 256 << 10;
+    hc.max_chunks = 4;
+    hc.target_in_flight = 1;
+    CHECK_EQ(csf_wddm_drm(&t.w, &a.dev, MALIKM_NR_PANTHOR_TILER_HEAP_CREATE, (u8 *)&hc, sizeof(hc)), 0);
+    CHECK(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), hc.tiler_heap_ctx_gpu_va) != 0);
+    CHECK(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), hc.tiler_heap_ctx_gpu_va) !=
+          csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), hc.tiler_heap_ctx_gpu_va));
+
+    puts("== process_as: a surface both open is in both, at one address; closed, it is gone from one");
+    CHECK_EQ(csf_wddm_open(&t.w, &a.dev, VA_DATA + 0x800000), 0);
+    CHECK_EQ(alloc_map(&t, &surf, VA_DATA + 0x800000, 0x1000), 0);
+    CHECK_EQ(csf_wddm_open(&t.w, &b.dev, surf.va), 0);
+    CHECK_EQ(proc_store(&t, &a, 4, 0, surf.va, 5), 0);
+    CHECK_EQ(proc_store(&t, &b, 5, 0, surf.va + 4, 6), 0);
+    CHECK_EQ(work_for(&t, 6), 5);
+    CHECK_EQ(((u32 *)surf.mem.kva)[0], 5);
+    CHECK_EQ(((u32 *)surf.mem.kva)[1], 6);
+    /* A second device of b's process: open twice, closed once, still there. */
+    CHECK_EQ(csf_wddm_join(&t.w, &b2, &b), 0);
+    CHECK_EQ(csf_wddm_open(&t.w, &b2, surf.va), 0);
+    csf_wddm_close(&t.w, &b2, surf.va);
+    CHECK(csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), surf.va) != 0);
+    csf_wddm_close(&t.w, &b.dev, surf.va);
+    CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), surf.va), 0);
+    CHECK(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), surf.va) != 0);
+    csf_wddm_owner_gone(&t.w, &b2);
+    CHECK(csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), b.data.va) != 0);
+
+    puts("== process_as: VidMm's unmap reaches every process; the address does not come back by itself");
+    CHECK_EQ(csf_wddm_open(&t.w, &b.dev, surf.va), 0);
+    csf_wddm_unmap(&t.w, surf.va);
+    CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), surf.va), 0);
+    CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), surf.va), 0);
+    csf_wddm_forget(&t.w, surf.va);
+    CHECK_EQ(csf_wddm_map(&t.w, surf.va, surf.mem.pa, 1, 0), 0);    /* another allocation's now */
+    CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &a), surf.va), 0);
+    alloc_free(&t, &surf);
+
+    if (!shared_layout) {
+        int nobody;
+        struct csf_wddm_cmd c = {0};
+
+        puts("== process_as: a device that was not announced runs nothing");
+        c.stream_addr = a.cs.va;
+        c.stream_size = stream_store(&a.cs, a.data.va, 0xbad);
+        CHECK_EQ(csf_wddm_submit_owned(&t.w, 6, &nobody, &c, 1), 0);
+        CHECK_EQ(work_for(&t, 2), 6);
+        CHECK_EQ(word(&a, 0), 0xa1);
+        CHECK_EQ(t.w.space_no_owner, 1);
+    }
+    csf_wddm_owner_gone(&t.w, &b.dev);
+    csf_wddm_owner_gone(&t.w, &a.dev);
+    if (!shared_layout)
+        CHECK_EQ(t.w.nspaces, 0);
+    proc_free(&t, &a);
+    proc_free(&t, &b);
+    stop(&t);
+}
+
+static void test_process_slots(void)
+{
+    struct wctx t;
+    struct proc p[PROCS];
+    struct csf_wddm_cmd c;
+    struct alloc vkcs;
+    struct strm s;
+    u32 fence = 0, vk = 0, order_ok = 1;
+
+    puts("== process_as: more processes than address spaces: all run, in order, the idle ones give way");
+    CHECK_EQ(proc_start(&t, good_cfg(), 2), 0);
+    for (u32 i = 0; i < PROCS; i++)
+        proc_make(&t, &p[i], i);
+    /* A Vulkan group of process 0, with state in its registers. */
+    CHECK_EQ(client_make(&t, &p[0].dev, 3, &vk), 0);
+    CHECK_EQ(csf_wddm_open(&t.w, &p[0].dev, VA_STREAM + 0x800000), 0);
+    CHECK_EQ(alloc_map(&t, &vkcs, VA_STREAM + 0x800000, 0x1000), 0);
+    s = strm_at(&vkcs, 0);
+    emit(&s, g610_cs_move48(80, p[0].data.va + 0x40));
+    emit(&s, g610_cs_move32(10, 0x77));
+    c = strm_cmd(&s, vk, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, ++fence, 0, &p[0].dev, NULL, &c, 1), 0);
+    CHECK_EQ(work_for(&t, 4), fence);
+    for (u32 round = 0; round < 3; round++) {
+        u32 first = fence;
+
+        for (u32 i = 0; i < PROCS; i++)
+            CHECK_EQ(proc_store(&t, &p[i], ++fence, i == 1, p[i].data.va, 0x100 * round + i), 0);
+        for (u32 n = 0; n < 60 && csf_wddm_busy(&t.w); n++) {
+            u32 f = work_for(&t, 1);
+
+            if (f && f < first)
+                order_ok = 0;
+        }
+        CHECK_EQ(csf_wddm_busy(&t.w), 0);
+        CHECK_EQ(t.w.last_completed, fence);
+        for (u32 i = 0; i < PROCS; i++)
+            CHECK_EQ(word(&p[i], 0), 0x100 * round + i);
+    }
+    CHECK(order_ok);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(t.h.dev.jobs_failed, 0);
+    CHECK_EQ(t.w.resets_group + t.w.resets_full, 0);
+    CHECK(t.w.nspaces == PROCS);
+    CHECK(t.w.space_evicts >= 6);
+    {
+        u32 owned = 0;
+
+        for (u32 as = 1; as < 8; as++)
+            owned += t.h.dev.as_owner[as] != NULL;
+        CHECK_EQ(owned, 7);
+    }
+    /* The Vulkan group was put off its slot on the way: its registers came back. */
+    CHECK(client_state(&t, &p[0].dev, vk) == 0);
+    s = strm_at(&vkcs, 0x200);
+    emit(&s, g610_cs_store_multiple(10, 80, 1, 0));
+    emit(&s, g610_cs_wait(1));
+    c = strm_cmd(&s, vk, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, ++fence, 0, &p[0].dev, NULL, &c, 1), 0);
+    CHECK_EQ(work_for(&t, 10), fence);
+    CHECK_EQ(word(&p[0], 0x10), 0x77);
+
+    puts("== process_as: a busy group keeps its slot; what does not fit waits its turn");
+    {
+        struct strm hold = strm_at(&vkcs, 0x400);
+
+        emit_wait(&hold, p[0].data.va + 0x80, 0);
+        emit_store(&hold, p[0].data.va + 0x84, 9);
+        c = strm_cmd(&hold, vk, 1, 0);
+        CHECK_EQ(csf_wddm_submit_full(&t.w, ++fence, 0, &p[0].dev, NULL, &c, 1), 0);
+        for (u32 i = 2; i < PROCS; i++)
+            CHECK_EQ(proc_store(&t, &p[i], ++fence, 0, p[i].data.va, 0x900 + i), 0);
+        CHECK_EQ(work_for(&t, 40), 0);              /* all behind the one that waits */
+        for (u32 i = 2; i < PROCS; i++)
+            CHECK_EQ(word(&p[i], 0), 0x900 + i);    /* and all ran */
+        ((volatile u32 *)p[0].data.mem.kva)[0x20] = 1;
+        CHECK_EQ(work_for(&t, 10), fence);
+        CHECK_EQ(word(&p[0], 0x21), 9);
+    }
+    puts("== process_as: stop with everything open");
+    alloc_free(&t, &vkcs);
+    for (u32 i = 0; i < PROCS; i++)
+        proc_free(&t, &p[i]);
+    stop(&t);
+}
+
+static void test_process_fault(void)
+{
+    struct wctx t;
+    struct proc a, b;
+    struct alloc vkcs;
+    struct csf_wddm_cmd c;
+    struct strm hold;
+    u32 vk = 0, vka = 0;
+
+    puts("== process_as: a fault in one process leaves the others' running work alone");
+    CHECK_EQ(proc_start(&t, good_cfg(), 2), 0);
+    proc_make(&t, &a, 0);
+    proc_make(&t, &b, 1);
+    CHECK_EQ(csf_wddm_open(&t.w, &b.dev, VA_STREAM + 0x800000), 0);
+    CHECK_EQ(alloc_map(&t, &vkcs, VA_STREAM + 0x800000, 0x1000), 0);
+    CHECK_EQ(client_make(&t, &b.dev, 3, &vk), 0);
+    CHECK_EQ(client_make(&t, &a.dev, 3, &vka), 0);
+    hold = strm_at(&vkcs, 0);
+    emit_wait(&hold, b.data.va + 0x80, 0);
+    emit_store(&hold, b.data.va + 0x84, 9);
+    c = strm_cmd(&hold, vk, 0, 0);
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 1, 0, &b.dev, NULL, &c, 1), 0);     /* running */
+    CHECK_EQ(proc_store(&t, &a, 2, 0, 0x7000000000ull, 1), 0);              /* nothing there */
+    CHECK_EQ(proc_store(&t, &b, 3, 0, b.data.va, 0xb3), 0);                 /* waits its turn */
+    CHECK_EQ(proc_store(&t, &b, 4, 1, b.data.va, 0xb3), 0);
+    (void)work_for(&t, 10);
+    CHECK_EQ(word(&b, 0), 0xb3);
+    CHECK_EQ(client_state(&t, &b.dev, vk), 0);
+    CHECK_EQ(csf_wddm_client_queues(&t.w, &a.dev, vka), 0);     /* its own went with it */
+    CHECK_EQ(csf_wddm_gen(&t.w, &a.dev), 2);                    /* the job, and the group */
+    CHECK_EQ(csf_wddm_gen(&t.w, &b.dev), 0);
+    CHECK_EQ(csf_wddm_busy(&t.w), 4);                           /* 1 still runs */
+    ((volatile u32 *)b.data.mem.kva)[0x20] = 1;
+    CHECK_EQ(work_for(&t, 6), 4);
+    CHECK_EQ(word(&b, 0x21), 9);
+    CHECK_EQ(t.h.dev.mmu_faults, 1);
+    CHECK_EQ(t.w.resets_full, 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    /* The process that faulted goes on, its page tables whole. */
+    CHECK_EQ(proc_store(&t, &a, 5, 0, a.data.va, 0xa5), 0);
+    CHECK_EQ(work_for(&t, 6), 5);
+    CHECK_EQ(word(&a, 0), 0xa5);
+
+    puts("== process_as: a Vulkan group's fault, with no lane on its process");
+    CHECK_EQ(client_make(&t, &a.dev, 3, &vka), 0);
+    CHECK_EQ(proc_store(&t, &b, 6, 0, b.data.va, 0xb6), 0);
+    CHECK_EQ(work_for(&t, 6), 6);
+    c.stream_addr = a.cs.va;
+    c.stream_size = stream_store(&a.cs, b.data.va, 0xbad);
+    c.client = vka;
+    c.queue = 0;
+    c.gen = csf_wddm_gen(&t.w, &a.dev) + 1;
+    c.after_all = 0;
+    CHECK_EQ(csf_wddm_submit_full(&t.w, 7, 0, &a.dev, NULL, &c, 1), 0);
+    CHECK_EQ(work_for(&t, 6), 7);
+    CHECK_EQ(word(&b, 0), 0xb6);
+    CHECK_EQ(client_state(&t, &b.dev, vk), 0);
+    CHECK_EQ(csf_wddm_gen(&t.w, &b.dev), 0);
+    CHECK_EQ(csf_wddm_gen(&t.w, &a.dev), 3);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    /* Its lane's idle group ended with it, and is made again. */
+    CHECK_EQ(proc_store(&t, &a, 70, 0, a.data.va, 0xa7), 0);
+    CHECK_EQ(work_for(&t, 6), 70);
+    CHECK_EQ(word(&a, 0), 0xa7);
+    CHECK_EQ(csf_wddm_gen(&t.w, &a.dev), 3);
+
+    puts("== process_as: the TDR test's job blames who asked; engine and adapter resets; an MCU reboot");
+    {
+        u32 aborted = 0, before = csf_wddm_gen(&t.w, &b.dev);
+
+        CHECK_EQ(csf_wddm_hang(&t.w), 0);
+        t.w.hang_owner = &a.dev;
+        CHECK_EQ(proc_store(&t, &b, 8, 0, b.data.va, 0xb8), 0);
+        CHECK_EQ(work_for(&t, 6), 0);
+        CHECK_EQ(csf_wddm_reset_engine(&t.w, &aborted), 0);
+        CHECK_EQ(csf_wddm_gen(&t.w, &b.dev), before);
+        CHECK_EQ(csf_wddm_busy(&t.w), 0);
+        CHECK_EQ(proc_store(&t, &b, 9, 0, b.data.va, 0xb9), 0);
+        CHECK_EQ(work_for(&t, 6), 9);
+        CHECK_EQ(word(&b, 0), 0xb9);
+        CHECK_EQ(csf_wddm_hang(&t.w), 0);
+        t.h.sim.cfg.csg_no_terminate_ack = 1;
+        CHECK_EQ(csf_wddm_reset(&t.w), 0);
+        t.h.sim.cfg.csg_no_terminate_ack = 0;
+        CHECK_EQ(t.w.resets_full, 1);
+        CHECK_EQ(proc_store(&t, &a, 10, 0, a.data.va, 0xaa), 0);
+        CHECK_EQ(proc_store(&t, &b, 11, 1, b.data.va, 0xbb), 0);
+        CHECK_EQ(work_for(&t, 8), 11);
+        CHECK_EQ(word(&a, 0), 0xaa);
+        CHECK_EQ(word(&b, 0), 0xbb);
+        CHECK_EQ(csf_vm_lookup(&t.h.dev, proc_vm(&t, &b), a.data.va), 0);
+    }
+    puts("== process_as: the write probe runs as a process that has the address");
+    {
+        struct csf_wddm_probe o;
+
+        CHECK_EQ(csf_wddm_probe(&t.w, a.data.va + 8, 0x1234, &o), 0);
+        (void)work_for(&t, 4);
+        CHECK_EQ(csf_wddm_probe_done(&t.w, &o), 1);
+        CHECK_EQ(o.control, ~0x1234u);
+        CHECK_EQ(word(&a, 2), 0x1234);
+        CHECK_EQ(csf_wddm_probe(&t.w, VA_DATA + 0x900000, 1, &o), -MK_EFAULT);
+    }
+    alloc_free(&t, &vkcs);
+    proc_free(&t, &a);
+    proc_free(&t, &b);
+    stop(&t);
+}
+
+static void test_process_exit(void)
+{
+    struct wctx t;
+    struct proc a, b;
+    struct alloc hang;
+    struct csf_wddm_cmd h = {0};
+    struct sim_cfg cfg = good_cfg();
+    int a2;
+    u32 gen;
+
+    puts("== process_as: a process goes with a job running and one waiting: its fences complete, others run");
+    cfg.stall_runs = 1;
+    CHECK_EQ(proc_start(&t, cfg, 1), 0);
+    proc_make(&t, &a, 0);
+    proc_make(&t, &b, 1);
+    CHECK_EQ(csf_wddm_open(&t.w, &a.dev, VA_STREAM + 0x800000), 0);
+    CHECK_EQ(alloc_map(&t, &hang, VA_STREAM + 0x800000, 0x1000), 0);
+    ((u64 *)hang.mem.kva)[0] = op(4);
+    h.stream_addr = hang.va;
+    h.stream_size = 8;
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 1, &a.dev, &h, 1), 0);
+    CHECK_EQ(proc_store(&t, &b, 2, 0, b.data.va, 0xb2), 0);
+    CHECK_EQ(proc_store(&t, &a, 3, 0, a.data.va, 0xa3), 0);
+    CHECK_EQ(work_for(&t, 4), 0);
+    csf_wddm_owner_gone(&t.w, &a.dev);
+    /* Its memory goes at once: the sim checks no live AS still maps it. */
+    proc_free(&t, &a);
+    alloc_free(&t, &hang);
+    CHECK_EQ(work_for(&t, 8), 3);
+    CHECK_EQ(word(&b, 0), 0xb2);
+    CHECK_EQ(csf_wddm_gen(&t.w, &b.dev), 0);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(t.w.resets_group + t.w.resets_full, 0);
+    if (!shared_layout)
+        CHECK_EQ(t.w.nspaces, 1);
+
+    puts("== process_as: one device of two goes: the other's queued work runs, the one cut short is told");
+    proc_make(&t, &a, 0);
+    CHECK_EQ(csf_wddm_join(&t.w, &a2, &a), 0);
+    CHECK_EQ(csf_wddm_open(&t.w, &a2, VA_STREAM + 0x800000), 0);
+    CHECK_EQ(alloc_map(&t, &hang, VA_STREAM + 0x800000, 0x1000), 0);
+    ((u64 *)hang.mem.kva)[0] = op(4);
+    gen = csf_wddm_gen(&t.w, &a.dev);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 10, &a2, &h, 1), 0);
+    CHECK_EQ(proc_store(&t, &a, 11, 0, a.data.va, 0xab), 0);
+    CHECK_EQ(work_for(&t, 4), 0);
+    csf_wddm_owner_gone(&t.w, &a2);
+    CHECK_EQ(work_for(&t, 8), 11);
+    CHECK_EQ(word(&a, 0), 0xab);
+    CHECK_EQ(csf_wddm_gen(&t.w, &a.dev), gen);
+
+    puts("== process_as: the same with the other's job running: it is cut short, and told");
+    CHECK_EQ(csf_wddm_join(&t.w, &a2, &a), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 12, &a.dev, &h, 1), 0);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 13, &a2, &h, 1), 0);
+    CHECK_EQ(proc_store(&t, &a, 14, 0, a.data.va, 0xac), 0);
+    CHECK_EQ(work_for(&t, 4), 0);
+    csf_wddm_owner_gone(&t.w, &a2);
+    CHECK_EQ(work_for(&t, 8), 14);
+    CHECK_EQ(csf_wddm_gen(&t.w, &a.dev), gen + 1);
+
+    puts("== process_as: the firmware keeps the group: its memory waits for the MCU's reboot");
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 20, &a.dev, &h, 1), 0);
+    CHECK_EQ(work_for(&t, 2), 0);
+    t.h.sim.cfg.csg_no_terminate_ack = 1;
+    csf_wddm_owner_gone(&t.w, &a.dev);
+    CHECK_EQ(t.w.full_next, 1);
+    CHECK_EQ(proc_store(&t, &b, 21, 0, b.data.va, 0xb5), 0);
+    (void)work_for(&t, 2);
+    t.h.sim.cfg.csg_no_terminate_ack = 0;
+    CHECK_EQ(t.w.resets_full, 1);
+    CHECK_EQ(csf_wddm_busy(&t.w), 0);
+    if (!shared_layout)
+        CHECK_EQ(t.w.nspaces, 1);
+    CHECK_EQ(proc_store(&t, &b, 22, 0, b.data.va, 0xb6), 0);
+    CHECK_EQ(work_for(&t, 6), 22);
+    CHECK_EQ(word(&b, 0), 0xb6);
+    csf_wddm_owner_gone(&t.w, &b.dev);
+    alloc_free(&t, &hang);
+    proc_free(&t, &a);
+    proc_free(&t, &b);
+    stop(&t);
+}
+
+/* Not only the CSG slots run out: group handles (64) and page tables (128). */
+static void test_process_many(void)
+{
+    enum { MANY = 134 };
+    static struct proc p[MANY];
+    struct wctx t;
+    u32 fence = 0, ran = 0, told = 0, i;
+
+    puts("== process_as: 134 processes: the ones without page tables are told, and hold nobody up");
+    CHECK_EQ(proc_start(&t, good_cfg(), 2), 0);
+    for (i = 0; i < MANY; i++) {
+        proc_make(&t, &p[i], i);
+        CHECK_EQ(proc_store(&t, &p[i], ++fence, 0, p[i].data.va, 0x500 + i), 0);
+        CHECK_EQ(proc_store(&t, &p[i], ++fence, 1, p[i].data.va + 4, 0x700 + i), 0);
+        (void)work_for(&t, 12);
+        CHECK_EQ(t.w.last_completed, fence);
+    }
+    for (i = 0; i < MANY; i++) {
+        int ok = word(&p[i], 0) == 0x500 + i && word(&p[i], 1) == 0x700 + i;
+
+        ran += ok;
+        told += csf_wddm_gen(&t.w, &p[i].dev) != 0;
+        CHECK(ok || (!word(&p[i], 0) && !word(&p[i], 1) && csf_wddm_gen(&t.w, &p[i].dev)));
+    }
+    CHECK_EQ(ran, CSF_FILE_VMS - 1);        /* the backend's own is one */
+    CHECK_EQ(told, MANY - ran);
+    CHECK_EQ(t.w.resets_group + t.w.resets_full, 0);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+
+    puts("== process_as: one goes, and the next has its place; one with many allocations");
+    csf_wddm_owner_gone(&t.w, &p[3].dev);
+    for (i = 0; i < 200; i++)
+        CHECK_EQ(csf_wddm_open(&t.w, &p[MANY - 1].dev, VA_DATA + 0x2000000 - i * 0x1000), 0);
+    CHECK_EQ(proc_store(&t, &p[MANY - 1], ++fence, 0, p[MANY - 1].data.va, 7), 0);
+    CHECK_EQ(work_for(&t, 12), fence);
+    CHECK_EQ(word(&p[MANY - 1], 0), 7);
+    for (i = 0; i < MANY; i++)
+        proc_free(&t, &p[i]);
+    stop(&t);
+}
+
+/* The firmware does not answer the SUSPEND of an eviction. */
+static void test_process_evict_fails(void)
+{
+    struct wctx t;
+    struct proc p[PROCS];
+    u32 fence = 0, i;
+
+    puts("== process_as: an idle group that will not suspend is terminated; its process goes on");
+    CHECK_EQ(proc_start(&t, good_cfg(), 1), 0);
+    for (i = 0; i < PROCS; i++)
+        proc_make(&t, &p[i], i);
+    t.h.sim.cfg.csg_no_suspend_ack = 1;
+    for (i = 0; i < 2 * PROCS; i++) {
+        CHECK_EQ(proc_store(&t, &p[i % PROCS], ++fence, 0, p[i % PROCS].data.va, 0x300 + i), 0);
+        CHECK_EQ(work_for(&t, 12), fence);
+        CHECK_EQ(word(&p[i % PROCS], 0), 0x300 + i);
+    }
+    CHECK_EQ(t.w.resets_full, 0);
+    for (i = 0; i < PROCS; i++)
+        CHECK_EQ(csf_wddm_gen(&t.w, &p[i].dev), 0);     /* a lane keeps nothing between jobs */
+
+    puts("== process_as: nor terminate: the MCU is rebooted, and every process goes on");
+    t.h.sim.cfg.csg_no_terminate_ack = 1;
+    for (i = 0; i < PROCS && !t.w.resets_full; i++) {
+        CHECK_EQ(proc_store(&t, &p[i], ++fence, 0, p[i].data.va, 0x400 + i), 0);
+        (void)work_for(&t, 4);
+    }
+    CHECK_EQ(t.w.resets_full, 1);
+    t.h.sim.cfg.csg_no_terminate_ack = t.h.sim.cfg.csg_no_suspend_ack = 0;
+    (void)work_for(&t, 8);
+    for (i = 0; i < PROCS; i++) {
+        CHECK_EQ(proc_store(&t, &p[i], ++fence, 0, p[i].data.va, 0x600 + i), 0);
+        CHECK_EQ(work_for(&t, 12), fence);
+        CHECK_EQ(word(&p[i], 0), 0x600 + i);
+    }
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    for (i = 0; i < PROCS; i++)
+        proc_free(&t, &p[i]);
+    stop(&t);
+}
+
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : getenv("G610_FW");
@@ -1369,6 +1905,16 @@ int main(int argc, char **argv)
     if (!path || !(fw = slurp(path, &fw_size))) {
         fprintf(stderr, "usage: %s path/to/arch10.8/mali_csffw.bin\n", argv[0]);
         return 2;
+    }
+    if (argc > 2 && !strcmp(argv[2], "shared")) {
+        void (*const t[])(void) = {test_process_isolation, test_process_slots, test_process_fault,
+                                   test_process_exit};
+        u32 i = (u32)atoi(argc > 3 ? argv[3] : "0");
+
+        shared_layout = 1;
+        t[i & 3]();
+        printf("%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
     }
     test_bringup_and_jobs();
     test_tdr();
@@ -1381,6 +1927,12 @@ int main(int argc, char **argv)
     test_client_groups();
     test_client_isolate();
     test_after_fini();
+    test_process_isolation();
+    test_process_slots();
+    test_process_fault();
+    test_process_exit();
+    test_process_many();
+    test_process_evict_fails();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

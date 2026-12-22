@@ -178,7 +178,7 @@ struct sim_heap {
 /* What a SUSPEND wrote into a group's suspend buffer: its streams, to be
  * RESUMEd on any slot (panthor binds a resumed group to whichever slot is
  * free). The firmware keeps this in the buffer; the sim beside it. */
-#define SIM_SAVED 16
+#define SIM_SAVED 128
 struct sim_saved {
     int live;
     u64 buf;                    /* the suspend buffer's MCU VA */

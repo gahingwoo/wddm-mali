@@ -471,6 +471,34 @@ static int corpus(const char *dir)
             add_step(&s, (u8)k, map, 1);
         add_step(&s, 4, map, 1);
         save(&s, dir, "wddm");
+
+        /* The same two devices with an address space each. */
+        {
+            u8 how[2] = { 4, 1 | 4 | 16 | 32 }, own[2] = { 0x90, 0 }, shut[2] = { 0xb0, 0 }, gone[2] = { 0xe1, 0 };
+
+            add(&s, how, 2);
+            add_step(&s, 3, map, sizeof(map));
+            add_step(&s, 13, own, 2);
+            add_step(&s, 0, &hp, sizeof(hp));
+            add_step(&s, 0x10, &grp, sizeof(grp));
+            sub.c.client = 0;
+            for (k = 0; k < 6; k++) {
+                sub.prio = k == 3;
+                add_step(&s, k & 1 ? 0x15 : 5, &sub, sizeof(sub));
+            }
+            sub.c.client = 4;
+            add_step(&s, 0x15, &sub, sizeof(sub));
+            add_step(&s, 15, seq, sizeof(seq));
+            add_step(&s, 8, map, 1);
+            add_step(&s, 0x1d, shut, 2);
+            add_step(&s, 0x1e, map, 1);
+            add_step(&s, 8, map, 1);
+            add_step(&s, 0x1d, gone, 2);
+            add_step(&s, 0x15, &sub, sizeof(sub));
+            for (k = 9; k < 12; k++)
+                add_step(&s, (u8)k, map, 1);
+            save(&s, dir, "processes");
+        }
     }
     return 0;
 }

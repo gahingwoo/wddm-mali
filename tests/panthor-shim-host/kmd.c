@@ -63,6 +63,9 @@ int kmd_start(const char *path, int client_groups)
     if (csf_wddm_init(&w, &host.dev, &host.os, fw, (usize)n))
         return -1;
     w.client_max = client_groups ? CSF_WDDM_CLIENTS : 0;
+    /* PROCESS_AS=1: the same calls with G610ProcessAs (memory.c, command.c) */
+    if (getenv("PROCESS_AS") && (csf_wddm_set_process_as(&w) || csf_wddm_join(&w, &device, &device)))
+        return -1;
     w.flush_mode = CSF_WDDM_FLUSH_NO_SKIP;
     memset(allocs, 0, sizeof(allocs));
     memset(&kmd_seen, 0, sizeof(kmd_seen));
@@ -98,6 +101,8 @@ uint32_t kmd_alloc(uint64_t size, uint32_t flags, uint64_t *va, void **cpu)
         ;
     if (i == ALLOCS || host.os.mem_alloc(&host, size, 0, &allocs[i].mem))
         return 0;
+    if (csf_wddm_open(&w, &device, next_va))
+        return 0;
     /* memory.c: MW_ALLOC_GPU_UNCACHED to csf_wddm_map */
     if (csf_wddm_map(&w, next_va, allocs[i].mem.pa, size / 4096,
                      (flags & MW_ALLOC_GPU_UNCACHED) ? CSF_BIND_MAP_UNCACHED : 0))
@@ -113,7 +118,9 @@ uint32_t kmd_alloc(uint64_t size, uint32_t flags, uint64_t *va, void **cpu)
 
 void kmd_free(uint32_t h)
 {
+    csf_wddm_close(&w, &device, allocs[h - 1].va);
     csf_wddm_unmap(&w, allocs[h - 1].va);
+    csf_wddm_forget(&w, allocs[h - 1].va);
     host.os.mem_free(&host, &allocs[h - 1].mem);
     memset(&allocs[h - 1], 0, sizeof(allocs[0]));
 }
