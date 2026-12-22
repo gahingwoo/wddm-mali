@@ -1,0 +1,36 @@
+name: Board test
+
+# tools/windows/board-test.ps1 on a pretend board, and the artifact to copy
+# to a real one (docs/BOARD-TEST.md).
+on:
+  push:
+    paths:
+      - 'tools/windows/board-test.ps1'
+      - 'tests/board-test/**'
+      - '.github/workflows/board-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  board-test:
+    name: Pretend board (ARM64)
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # Windows PowerShell 5.1, which is what the boards have.
+      - name: Test
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\board-test\run.ps1 -Work %RUNNER_TEMP%\bt
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out\clips | Out-Null
+          Copy-Item tools\windows\board-test.ps1 out
+          Copy-Item tests\data\* out\clips
+      - uses: actions/upload-artifact@v4
+        with:
+          name: board-test
+          path: out/

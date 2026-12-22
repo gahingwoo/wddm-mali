@@ -15,6 +15,7 @@ on another RK3588 board:
 - Say whether it was tested on a board: which board, which Windows build,
   what you ran and what you saw. "Not tested on a board" is fine, but write
   it down.
+- On a board, run the [board test](docs/BOARD-TEST.md) and attach its result.
 - If code or register values come from somewhere else (Linux, Mesa, a
   manual), name the source in the commit message.
 - Add new registry settings to [docs/SETTINGS.md](docs/SETTINGS.md). New

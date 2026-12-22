@@ -9,6 +9,7 @@
 | [D3D11-UMD.md](D3D11-UMD.md) | What the Direct3D UMD offers and how the KMD tells it |
 | [D3D11-FL11.md](D3D11-FL11.md) | What feature level 11_0 still needs, in order, and the compute shaders behind `UmdCompute` |
 | [PERF.md](PERF.md) | The present path, the GPU clock, the thermal guard, TDRs |
+| [BOARD-TEST.md](BOARD-TEST.md) | The unattended regression test for a board: running it, reading and comparing results |
 | [PERFDATA.md](PERFDATA.md) | GPU temperature and clock in Task Manager, the "RK3576 GPU" counters |
 | [HDMI-HPD.md](HDMI-HPD.md) | HDMI hot-plug, the driver's mode set, HDMI audio, trace values |
 | [DISPLAY-MODES.md](DISPLAY-MODES.md) | Resolutions and refresh rates |
