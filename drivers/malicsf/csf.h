@@ -145,6 +145,9 @@ struct csf_ptn {
 };
 
 #define CSF_HEAP_MAX            128     /* panthor's MAX_HEAPS_PER_POOL */
+/* A heap's chunks at its creation, and all it can grow to (locked memory). */
+#define CSF_HEAP_INITIAL_BYTES  (256u << 20)
+#define CSF_HEAP_BYTES          (1u << 30)
 #define CSF_HEAP_CTX_SIZE       32
 
 struct csf_chunk {

@@ -504,9 +504,45 @@ static void socs(void)
     CHECK(MkGpuInit(&dev.Gpu) == STATUS_DEVICE_CONFIGURATION_ERROR && sim.resets == 0, "G57 on the RK3566");
 }
 
+/* A map that runs out of page tables half way: nothing of the range stays,
+ * neither its own pages nor those of the map before it, and the GPU's TLB
+ * is told. */
+static void map_fails(void)
+{
+    extern int mock_contig_left;
+    const MK_SOC *soc = MkSocById(MK_SOC_RK3576);
+    PFN_NUMBER pfn[4] = { 0x100, 0x101, 0x102, 0x103 };
+    ULONG64 va = MK_VA_START + (1ull << 21) - 2 * PAGE_SIZE;    /* two tables */
+    ULONG flushes, left = 0;
+
+    printf("== MkMmuMapPages without memory for a page table\n");
+    memset(&dev, 0, sizeof(dev));
+    sim_reset_soc(soc->Id);
+    mock_log_reset();
+    dev.Gpu.Soc = soc;
+    dev.Gpu.Regs = sim_regs;
+    dev.Gpu.RegsLength = sizeof(sim_regs);
+    CHECK(MkMmuInit(&dev.Gpu) == STATUS_SUCCESS && MkGpuInit(&dev.Gpu) == STATUS_SUCCESS, "init");
+    CHECK(MkMmuMapPages(&dev.Gpu, va, pfn, 2, FALSE) == STATUS_SUCCESS, "the first map");
+    flushes = sim.flushes;
+    mock_contig_left = 0;
+    CHECK(MkMmuMapPages(&dev.Gpu, va, pfn, 4, FALSE) == STATUS_INSUFFICIENT_RESOURCES, "no table, no map");
+    for (ULONG i = 0; i < 4; i++) {
+        ULONG64 v = va + ((ULONG64)i << PAGE_SHIFT);
+        PULONG64 l3 = dev.Gpu.L3[(v >> 30) & 3][(v >> 21) & 511];
+        if (l3 != NULL && l3[(v >> 12) & 511] != 0)
+            left++;
+    }
+    CHECK(left == 0, "%u pages still mapped", left);
+    CHECK(sim.flushes > flushes, "the TLB was not flushed");
+    CHECK(MkMmuMapPages(&dev.Gpu, va, pfn, 4, FALSE) == STATUS_SUCCESS, "with memory again");
+    MkMmuFree(&dev.Gpu);
+}
+
 int main(void)
 {
     socs();
+    map_fails();
     suite(MkSocById(MK_SOC_RK3576));
     suite(MkSocById(MK_SOC_RK3566));
     printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");

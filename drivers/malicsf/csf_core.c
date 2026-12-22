@@ -571,10 +571,10 @@ s32 csf_vm_destroy(struct csf_dev *d, struct csf_file *f, u32 id)
             i++;
             continue;
         }
-        if (!vm_update_begin(d, vm, m->va, m->size)) {
-            pt_unmap(d, vm, m->va, m->size / 4096);
-            (void)vm_update_end(d, vm);
-        }
+        /* Whether the MMU answers or not: the memory goes. */
+        (void)vm_update_begin(d, vm, m->va, m->size);
+        pt_unmap(d, vm, m->va, m->size / 4096);
+        (void)vm_update_end(d, vm);
         bo_unref(d, m->bo);
         vma_remove(vm->maps, &vm->nmaps, i);
     }
@@ -616,10 +616,10 @@ void csf_vm_kunmap(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size)
 {
     u32 i = vma_lower(vm->maps, vm->nmaps, va);
 
-    if (!vm_update_begin(d, vm, va, size)) {
-        pt_unmap(d, vm, va, size / 4096);
-        (void)vm_update_end(d, vm);
-    }
+    /* As csf_vm_unmap_pages: the caller frees the memory next. */
+    (void)vm_update_begin(d, vm, va, size);
+    pt_unmap(d, vm, va, size / 4096);
+    (void)vm_update_end(d, vm);
     if (i < vm->nmaps && vm->maps[i].va == va && !vm->maps[i].bo)
         vma_remove(vm->maps, &vm->nmaps, i);
 }
@@ -901,22 +901,35 @@ static s32 bind_op(struct csf_dev *d, struct csf_file *f, struct csf_vm *vm, u8 
 
 s32 csf_vm_bind(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
 {
-    struct csf_vm_bind_args *a = (struct csf_vm_bind_args *)b;
+    struct csf_vm_bind_args a;
     struct csf_vm *vm;
     u32 i;
 
-    if (len < sizeof(*a) || (a->flags & ~CSF_VM_BIND_ASYNC))
+    /* Copies: an op's answer (its VA) goes back into the message, which may
+     * overlap the header or another op. What was checked is what is used. */
+    if (len < sizeof(a))
         return -MK_EINVAL;
-    vm = csf_vm_get(f, a->vm_id);
+    memcpy(&a, b, sizeof(a));
+    if (a.flags & ~CSF_VM_BIND_ASYNC)
+        return -MK_EINVAL;
+    vm = csf_vm_get(f, a.vm_id);
     if (!vm || vm->unusable)
         return -MK_EINVAL;
-    if (a->ops.count && (a->ops.stride < sizeof(struct csf_vm_bind_op) ||
-                         !csf_in_buf(len, a->ops.array, a->ops.count, a->ops.stride)))
+    if (a.ops.count && (a.ops.stride < sizeof(struct csf_vm_bind_op) ||
+                        !csf_in_buf(len, a.ops.array, a.ops.count, a.ops.stride)))
         return -MK_EINVAL;
     vm->refs++;     /* a wait may drop the lock */
-    for (i = 0; i < a->ops.count; i++) {
-        struct csf_vm_bind_op *op = (struct csf_vm_bind_op *)(b + a->ops.array + (usize)i * a->ops.stride);
-        s32 r = bind_op(d, f, vm, b, len, op, (a->flags & CSF_VM_BIND_ASYNC) != 0);
+    for (i = 0; i < a.ops.count; i++) {
+        u8 *at = b + a.ops.array + (usize)i * a.ops.stride;
+        struct csf_vm_bind_op op;
+        u64 va;
+        s32 r;
+
+        memcpy(&op, at, sizeof(op));
+        va = op.va;
+        r = bind_op(d, f, vm, b, len, &op, (a.flags & CSF_VM_BIND_ASYNC) != 0);
+        if (op.va != va)
+            memcpy(at + offsetof(struct csf_vm_bind_op, va), &op.va, sizeof(op.va));
 
         if (r) {
             csf_vm_put(d, vm);
@@ -1162,7 +1175,7 @@ s32 csf_heap_create(struct csf_dev *d, struct csf_file *f, u8 *b)
     struct csf_vm *vm = csf_vm_get(f, a->vm_id);
     struct csf_heap *h;
     struct csf_chunk *c = NULL;
-    u32 i;
+    u32 i, max_chunks;
     int ret;
 
     if (!vm || vm->unusable)
@@ -1170,6 +1183,11 @@ s32 csf_heap_create(struct csf_dev *d, struct csf_file *f, u8 *b)
     if (!a->initial_chunk_count || a->initial_chunk_count > a->max_chunks || (a->chunk_size & 4095) ||
         a->chunk_size < (128u << 10) || a->chunk_size > (8u << 20))
         return -MK_EINVAL;
+    /* The chunks are locked memory: what a heap starts with and what it may
+     * grow to are bounded, whatever was asked for. */
+    if ((u64)a->initial_chunk_count * a->chunk_size > CSF_HEAP_INITIAL_BYTES)
+        return -MK_ENOMEM;
+    max_chunks = CSF_MIN(a->max_chunks, CSF_HEAP_BYTES / a->chunk_size);
     if (!vm->heap_ctx.size) {
         u64 size = ((u64)CSF_HEAP_MAX * vm->heap_stride + 4095) & ~4095ull;
 
@@ -1189,7 +1207,7 @@ s32 csf_heap_create(struct csf_dev *d, struct csf_file *f, u8 *b)
     memset(h, 0, sizeof(*h));
     h->used = 1;
     h->chunk_size = a->chunk_size;
-    h->max_chunks = a->max_chunks;
+    h->max_chunks = max_chunks;
     h->target_in_flight = a->target_in_flight;
     /* Each initial chunk points at the one made before it. */
     for (u32 n = 0; n < a->initial_chunk_count; n++) {
@@ -1481,8 +1499,12 @@ int csf_vm_map_pages(struct csf_dev *d, struct csf_vm *vm, u64 va, const u64 *pa
     ret = pt_map(d, vm, va, pa, pages, flags);
     if (ret)
         pt_unmap(d, vm, va, pages);
-    if (vm_update_end(d, vm) && !ret)
+    if (vm_update_end(d, vm) && !ret) {
+        /* The caller forgets a mapping that failed: so must the tables. */
+        pt_unmap(d, vm, va, pages);
+        d->os->p.barrier(CTX(d));
         ret = -MK_EIO;
+    }
     return ret;
 }
 

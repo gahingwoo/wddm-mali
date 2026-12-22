@@ -1914,9 +1914,16 @@ s32 csf_wddm_drm(struct csf_wddm *w, const void *owner, u32 nr, u8 *b, usize len
     }
     case MALIKM_NR_PANTHOR_TILER_HEAP_CREATE: {
         struct csf_heap_create_args *a = (struct csf_heap_create_args *)b;
+        u32 mine = 0;
 
         if (len < sizeof(*a) || !owner)
             return -MK_EINVAL;
+        for (k = 0; k < CSF_HEAP_MAX; k++)
+            if (w->heaps[k].owner == owner)
+                mine++;
+        /* The table is everybody's: one device does not take all of it. */
+        if (mine >= CSF_WDDM_OWNER_HEAPS)
+            return -MK_ENOMEM;
         for (k = 0; k < CSF_HEAP_MAX && w->heaps[k].owner; k++)
             ;
         if (k == CSF_HEAP_MAX)
