@@ -927,7 +927,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
 
     /* A compressed primary (afbc.c) is not rows of pixels. This present is
      * dropped, and the primaries are linear from dwm's next swap chain on. */
-    if (Op->Kind == MW_PRESENT_BLT && Op->Src != NULL && (Op->Src->Flags & MW_ALLOC_AFBC)) {
+    if (Op->Kind == MW_PRESENT_BLT && (Op->Src->Flags & MW_ALLOC_AFBC)) {
         MwAfbcDeny(A, MW_AFBC_DENY_CPU);
         A->PresentSkips++;
         return;
