@@ -1,0 +1,115 @@
+# Accepted findings of the static analysis (static-analysis.yml). The format,
+# the classes and how to accept one: the top of analysis.py.
+# tool	rule	count	file	class	reason	source line
+codeql	cpp/drivers/current-function-type-not-correct	1	drivers/maliwddm/adapter.c	annotation	DriverEntry without DRIVER_INITIALIZE	NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+codeql	cpp/drivers/opaque-mdl-write	1	drivers/maliwddm/command.c	accepted	a partial MDL over pages VidMm keeps locked; Mm maps it only with the flag	mine->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+codeql	cpp/drivers/role-type-correctly-used	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED role type	KeInitializeDpc(&A->ThermDpc, ThermDpc, A);
+codeql	cpp/drivers/role-type-correctly-used	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED role type	KeInitializeDpc(&A->ThermDpc, ThermMonDpc, A);
+codeql	cpp/drivers/role-type-correctly-used	1	drivers/maliwddm/backlight.c	annotation	callback without its KDEFERRED role type	KeInitializeDpc(&A->BlDpc, BlRampDpc, A);
+codeql	cpp/drivers/role-type-correctly-used	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED role type	KeInitializeDpc(&A->PollDpc, PollDpc, A);
+codeql	cpp/drivers/role-type-correctly-used	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED role type	KeInitializeDpc(&A->VsyncDpc, VsyncDpc, A);
+codeql	cpp/integer-multiplication-cast-to-long	1	drivers/maliwddm/rk356x.c	noise	the size of a framebuffer, far below 4 GB	Rb(A, Prefix, L"FwFbLit", Lit(H->FwFbVa, H->FwFb.Pitch * H->FwFb.Height));
+codeql	cpp/microsoft/public/likely-bugs/unguardednullreturndereference	1	drivers/maliwddm/adapter.c	noise	the callee checks for NULL	ULONG id = MwCsfGpuId(c);
+codeql	cpp/microsoft/public/likely-bugs/unguardednullreturndereference	1	drivers/maliwddm/command.c	noise	the callee checks for NULL	MwCsfContextGone(c, ctx);
+codeql	cpp/microsoft/public/likely-bugs/unguardednullreturndereference	1	drivers/maliwddm/command.c	noise	the callee checks for NULL	MwCsfOwnerGone(c, dev);
+codeql	cpp/microsoft/public/likely-bugs/unguardednullreturndereference	1	drivers/maliwddm/command.c	noise	the callee checks for NULL	queues = MwCsfGroupQueues(csf, ctx->Device, group);
+codeql	cpp/offset-use-before-range-check	1	drivers/g610probe/g610_m2.c	noise	a terminated string, read at most up to its end	while (name[i] && i < 22) {
+codeql	cpp/offset-use-before-range-check	1	drivers/g610probe/g610_m2.c	noise	a terminated string, read at most up to its end	while (name[i] && i < 24) {
+codeql	cpp/offset-use-before-range-check	1	drivers/maliwddm/probe.c	noise	a terminated string, read at most up to its end	for (ULONG i = 0; Name != NULL && Name[i] != 0 && i < 48; i++) {
+codeql	cpp/paddingbyteinformationdisclosure	1	drivers/malidod/malidod.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	PMD_DEVICE dev = (PMD_DEVICE)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MD_DEVICE), MD_TAG);
+codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_CONTEXT *ctx = (MW_CONTEXT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), MW_TAG);
+codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_DEVICE *dev = (MW_DEVICE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*dev), MW_TAG);
+codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/vdecexport.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	n = (MW_VDEC_EXPORT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*n), MW_TAG);
+codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/wddm2x.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_PROCESS *p = (MW_PROCESS *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), MW_TAG);
+prefast	C26110	1	drivers/maliwddm/csfgpu.c	annotation	unlock helper: its caller holds the lock	ExReleaseResourceLite(&c->Lock);
+prefast	C26135	1	drivers/maliwddm/csfgpu.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	KeLeaveCriticalRegion();
+prefast	C26135	1	drivers/maliwddm/csfgpu.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	MwHx(MW_HX_LOCK, MW_HX_PID(), c->LockWaitUs, 0);
+prefast	C26135	1	drivers/maliwddm/csfgpu.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	return;
+prefast	C26135	1	drivers/maliwddm/hpd.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	KeReleaseMutex(M, FALSE);
+prefast	C26135	1	drivers/maliwddm/vop2x.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	KeReleaseMutex(&A->Hdmi.HwLock, FALSE);
+prefast	C26165	1	drivers/maliwddm/vop2x.c	noise	Hdmi.Switch, set once at start, decides both the lock and the unlock	if (A->Hdmi.Switch)
+prefast	C28023	1	drivers/malicsf/device.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Worker, c);
+prefast	C28023	1	drivers/malikm/gpu.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Worker, Dev);
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncNothing, A, 0, &ret);
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncThermDrop, a, 0, &ret);
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	IoQueueWorkItemEx(A->ClkLogItem, ClkLogWork, DelayedWorkQueue, A);
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	KeInitializeDpc(&A->ThermDpc, ThermDpc, A);
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	KeInitializeDpc(&A->ThermDpc, ThermMonDpc, A);
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (!NT_SUCCESS(A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncClkRequest, &req, 0, &ret)) &&
+prefast	C28023	1	drivers/maliwddm/adapter.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncThermRestore, a, 0, &ret)) && ret)
+prefast	C28023	1	drivers/maliwddm/backlight.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	KeInitializeDpc(&A->BlDpc, BlRampDpc, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, Node == MW_DESKTOP_NODE ? SyncDeskSubmitted : SyncCsfSubmitted, &sync);
+prefast	C28023	2	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncCsfEngineDone, &sync);
+prefast	C28023	2	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncCsfReset, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncDeskEngineDone, &d);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncDeskReset, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncNode0Reset, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncPerf, &p);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(A, SyncStopping, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncCsfCompleted, &sync);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncCsfIdle, a);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncCsfPreempt, &p);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncDeskCompleted, &d);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncDeskPreempt, &d);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncPreempt, &p);
+prefast	C28023	2	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncReset, a);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncSubmit, &sync);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(a, SyncTdrSnapOnly, a);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	(void)Synchronize(p.A, SyncCsfPreempted, &p);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	A->VsyncEx = ExAllocateTimer(VsyncExCallback, A, EX_TIMER_HIGH_RESOLUTION);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	KeInitializeDpc(&A->PollDpc, PollDpc, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	KeInitializeDpc(&A->VsyncDpc, VsyncDpc, A);
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, CopyThread, A))) {
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (Synchronize(a, SyncPoll, a)) {
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (Synchronize(a, SyncVsync, a))
+prefast	C28023	1	drivers/maliwddm/command.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	return Synchronize(A, SyncDeskCompleted, &d) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+prefast	C28023	1	drivers/maliwddm/csfgpu.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Tracer, c);
+prefast	C28023	1	drivers/maliwddm/csfgpu.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Worker, c);
+prefast	C28023	1	drivers/maliwddm/hpd.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, HpdThread, A))) {
+prefast	C28023	1	drivers/maliwddm/probe.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	if (!NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, WatchdogThread, w))) {
+prefast	C28023	1	drivers/maliwddm/usbcport.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	D->PortReg = ExRegisterCallback(D->PortObj, PortCallback, A);
+prefast	C28023	1	drivers/maliwddm/wddm2x.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	return A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncCopyDone, &c, 0, &ret);
+prefast	C28023	1	drivers/maliwddm/wddm2x.c	annotation	callback without its KDEFERRED/KSYNCHRONIZE/KSTART role type	return A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncCopyPreempt, &p, 0, &ret);
+prefast	C28101	1	drivers/maliwddm/adapter.c	annotation	DriverEntry without DRIVER_INITIALIZE	NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+prefast	C28112	1	drivers/maliwddm/hitch.c	accepted	a plain read of an aligned pointer or flag; the change itself is interlocked	MW_HITCH *h = Recorder;
+prefast	C28112	1	drivers/maliwddm/hitch.c	accepted	a plain read of an aligned pointer or flag; the change itself is interlocked	h = Recorder;
+prefast	C28112	1	drivers/maliwddm/memory.c	accepted	a plain read of an aligned pointer or flag; the change itself is interlocked	MwPlan.AcquireHandleData ? "AcquireHandleData" : "GetHandleData", unresolved, opens);
+prefast	C28112	1	drivers/maliwddm/version.c	accepted	a plain read of an aligned pointer or flag; the change itself is interlocked	if (MwWddmProbe == 0 || ProbeConfirmed || KeGetCurrentIrql() != PASSIVE_LEVEL)
+prefast	C28120	1	drivers/maliwddm/wddm2x.c	noise	MwSubmitCommand works at any IRQL up to DISPATCH_LEVEL	return MwSubmitCommand(hAdapter, &s);
+prefast	C28145	1	drivers/maliwddm/command.c	accepted	a partial MDL over pages VidMm keeps locked; Mm maps it only with the flag	mine->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+prefast	C28156	1	drivers/maliwddm/wddm2x.c	noise	MwSubmitCommand works at any IRQL up to DISPATCH_LEVEL	return MwSubmitCommand(hAdapter, &s);
+prefast	C28182	1	drivers/maliwddm/memory.c	noise	Mw2SegmentPass answers only when the pointer is there	d->BaseAddress.QuadPart = MK_VA_START;
+prefast	C6011	1	drivers/g610probe/g610_m2.c	noise	g610probe always sets d->p; the check is only a guard	MSG(d, "m2: M1 did not finish; not starting M2");
+prefast	C6011	1	drivers/malicsf/csf_core.c	noise	at least one chunk was made: the count is checked above	a->first_heap_chunk_gpu_va = h->chunks->va;
+prefast	C6011	1	drivers/maliwddm/command.c	noise	AllocationVa returned NULL already without a destination	dstW = (LONG)Op->Dst->Width;
+prefast	C6011	1	drivers/maliwddm/version.c	noise	only a known level gets the result ACTIVE	MwWddmVersion = level->Caps;
+prefast	C6262	1	drivers/g610probe/g610probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	static NTSTATUS LoadFirmware(PDEVICE_CONTEXT c)
+prefast	C6262	1	drivers/g610probe/g610probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	static void FindDriverDir(PUNICODE_STRING RegistryPath)
+prefast	C6262	1	drivers/malicsf/device.c	accepted	above the 1 KB guide, at a shallow place in the stack	static NTSTATUS LoadFirmware(PDEVICE_CONTEXT c)
+prefast	C6262	1	drivers/malicsf/device.c	accepted	above the 1 KB guide, at a shallow place in the stack	static void FindDriverDir(PUNICODE_STRING RegistryPath)
+prefast	C6262	1	drivers/maliwddm/adapter.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+prefast	C6262	1	drivers/maliwddm/display.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg)
+prefast	C6262	1	drivers/maliwddm/dp.c	accepted	above the 1 KB guide, at a shallow place in the stack	BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
+prefast	C6262	1	drivers/maliwddm/dp.c	accepted	above the 1 KB guide, at a shallow place in the stack	void MwDpReadbackLog(MW_ADAPTER *A)
+prefast	C6262	1	drivers/maliwddm/dp_calc.h	accepted	above the 1 KB guide, at a shallow place in the stack	MW_HC_INLINE mwh_u32 MwDpModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mwh_u32 MaxPixels,
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg)
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *Arg)
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdIsSupportedVidPn(MW_ADAPTER *A, DXGKARG_ISSUPPORTEDVIDPN *Arg)
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITORMODES *Arg)
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKARG_COMMITVIDPN *Arg)
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKARG_COMMITVIDPN *Arg)
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp,
+prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
+prefast	C6262	1	drivers/maliwddm/probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	static void BcWrite(BOOLEAN Flush, PCSTR Text)
+prefast	C6262	1	drivers/maliwddm/probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
+prefast	C6262	1	drivers/maliwddm/probe.c	accepted	above the 1 KB guide, at a shallow place in the stack	void MwBcInit(PUNICODE_STRING RegistryPath, ULONG BootNumber, ULONG Max)
+prefast	C6262	1	drivers/maliwddm/rk3588_dp_calc.h	accepted	above the 1 KB guide, at a shallow place in the stack	MW_HC_INLINE mwh_u32 MwR88DpModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mwh_u32 Lanes, mwh_u32 MaxPixels,
+prefast	C6297	1	drivers/g610probe/g610_m2.c	noise	the fields are masked before the shift	((other & 0xf) << 8) | ((lsc & 0xf) << 4) | (l2 & 0xf);
+prefast	C6297	1	drivers/g610probe/g610_m2.c	noise	the fields are masked before the shift	((u64)(wait_mask & 0xffff) << 16) | ((scope & 3) << 1) | (propagate_err ? 1u : 0u);
+prefast	C6385	1	drivers/maliwddm/command.c	noise	the node was checked against the node count	if (MwPlan.Engine[node] == MW2_ENGINE_COPY) {
+prefast	C6385	3	drivers/maliwddm/dp.c	noise	16 bytes were read; the extended caps only replace the first 14	RtlCopyMemory(D->Dpcd, dpcd, sizeof(D->Dpcd));
+prefast	C6385	1	drivers/maliwddm/dp.c	noise	the loop runs over the entries that were copied	if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"%ws_%ws", prefix, v[i].N)))
+prefast	C6386	1	drivers/malicsf/device.c	noise	the array has one entry per page of the allocation	M->pa[i] = (u64)pfn[i] << PAGE_SHIFT;
+prefast	C6386	1	drivers/maliwddm/csfgpu.c	noise	the array has one entry per page of the allocation	M->pa[i] = (u64)pfn[i] << PAGE_SHIFT;
+prefast	C6387	1	drivers/maliwddm/memory.c	noise	Mw2SegmentPass answers only when the pointer is there	RtlZeroMemory(out->pSegmentDescriptor, stride * p->NbSegment);
+prefast	C6387	1	drivers/maliwddm/vdecproxy.c	noise	the context is the event the caller waits on	KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
