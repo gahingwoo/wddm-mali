@@ -220,6 +220,11 @@ jobs:
           # The OpenGL forwarder is built after everything else in the run.
           ART: maligl-arm64x
         run: |
+          # 0.8.1 is 0.8.0 with a fixed kernel driver: take the very Mesa
+          # build that is in 0.8.0, not a later one of the same inputs.
+          echo "run_id=50410092998" >> "$GITHUB_OUTPUT"
+          echo "sha=39852e42c5b30654bdf02a9e6bb4b6c0437df224" >> "$GITHUB_OUTPUT"
+          exit 0
           # What the DLL is built from (mesa.yml copies include/,
           # win32-compat/ and video/ into Mesa, applies mesa-patches/, puts ci/ on PATH).
           # mesa.yml also runs on tests/**, which do not go into the DLL.
@@ -287,6 +292,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ART: malicl-arm64
         run: |
+          # 0.8.1 is 0.8.0 with a fixed kernel driver: take the very OpenCL
+          # build that is in 0.8.0, not a later one of the same inputs.
+          echo "run_id=50410092655" >> "$GITHUB_OUTPUT"
+          echo "sha=39852e42c5b30654bdf02a9e6bb4b6c0437df224" >> "$GITHUB_OUTPUT"
+          exit 0
           # Markdown files are docs, not inputs (see the Mesa step above).
           inputs=(.github/workflows/opencl.yml .github/opencl mesa-patches mesa-patches-cl win32-compat include video tools/windows/cltest ':(exclude)*.md')
           deadline=$(( $(date +%s) + 50 * 60 ))
