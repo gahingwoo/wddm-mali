@@ -176,7 +176,7 @@ void MwR88DvfsStart(MW_ADAPTER *A)
     D->Governor = D->Cur;
     MwDvGovInit(&D->Gov, D->Cur);
     D->Guarded = A->TsadcVa != NULL;
-    D->LastTick = D->LastTherm = D->LastTrace = KeQueryInterruptTime();
+    D->LastTick = D->LastTherm = D->LastTrace = MwCsfBusyNow();
     D->LastBusy = MwCsfBusyTime(A->Csf);
     D->OffReason = 0;
     MwLog(A, L"GpuDvfsGuarded", D->Guarded ? 1 : 0);
@@ -240,7 +240,7 @@ void MwR88DvfsTick(void *Owner, ULONG64 BusyTime)
 {
     MW_ADAPTER *A = (MW_ADAPTER *)Owner;
     MW_R88DVFS *D = &A->Dvfs;
-    ULONG64 now = KeQueryInterruptTime(), total, busy;
+    ULONG64 now = MwCsfBusyNow(), total, busy;  /* the busy time's clock */
     ULONG sel, next, pct;
     int hw;
 
