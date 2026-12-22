@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build \
-            libwaffle-dev libgl-dev libegl-dev libgles-dev libpng-dev \
+            libwaffle-dev libxkbcommon-dev libgl-dev libegl-dev libgles-dev libpng-dev \
             python3-mako python3-numpy zstd
           git init -q piglit && git -C piglit fetch -q --depth 1 "$PIGLIT_URL" "$PIGLIT_REV" && git -C piglit checkout -q FETCH_HEAD
           cmake -S piglit -B piglit -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -90,7 +90,7 @@ jobs:
             || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
       - name: Build
         run: |
-          ninja -C build -k 0 install > build.log 2>&1 || { grep -a -E "error:|undefined reference|FAILED:|warning:.*(u_geom|geom_nir)" build.log | cut -c1-400 | head -80; exit 1; }
+          ninja -C build -k 0 install > build.log 2>&1 || { grep -a -E "error:|undefined reference|FAILED:" build.log | cut -c1-400 | head -80; grep -a -A25 "FAILED:" build.log | grep -a -v "^\[" | cut -c1-300 | head -120; exit 1; }
           grep -a -A3 -E "(u_geom|geom_nir|lp_geom|geom.cl).*warning" build.log | head -40 || true
           find install -name '*.so*' -type f | xargs strip --strip-debug
           tar -c install | zstd -T0 -6 -o install.tar.zst
@@ -138,7 +138,7 @@ jobs:
       - name: Set up
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 \
+          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 libxkbcommon0 libwayland-client0 libwayland-egl1 \
             libgl1 libegl1 libopengl0 libgles2 libdrm2 python3-mako python3-numpy zstd
           tar -xf piglit.tar.zst; tar -xf install.tar.zst
           { echo "LD_LIBRARY_PATH=$PWD/install/lib"
@@ -206,7 +206,7 @@ jobs:
       - name: Set up
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 \
+          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 libxkbcommon0 libwayland-client0 libwayland-egl1 \
             libgl1 libegl1 libopengl0 libgles2 libdrm2 python3-mako python3-numpy zstd
           tar -xf piglit.tar.zst; tar -xf install.tar.zst
           { echo "LD_LIBRARY_PATH=$PWD/install/lib"
