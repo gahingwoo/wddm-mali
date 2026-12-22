@@ -8,6 +8,43 @@ test it only on the TaishanPi 4M (Windows 11 26H2). The Orange Pi 5 Pro was
 added to the firmware by a contributor, who reports it working on Windows 11
 25H2. Keep a backup and a way to reflash the firmware.
 
+## What to expect on your board
+
+Read from the firmware's source and the drivers, not tested: only the
+TaishanPi 4M has been run with all of this. If you try a board, a short
+[board report](https://github.com/gahingwoo/wddm-mali/issues/new?template=board_report.yml)
+helps, whether it works or not.
+
+On every board edk2-rk3588 builds:
+
+| Part | Driver |
+|---|---|
+| NVMe, SATA, USB 3 | Windows itself |
+| USB 2.0 ports | step 3, Windows 11 24H2 and later; before that, worproject's |
+| SD, eMMC, GPIO, I2C | [worproject's](https://github.com/worproject/Rockchip-Windows-Drivers) |
+| GPU | step 3, work in progress |
+| Video decoder, NPU | step 3, work in progress, after a firmware change (step 2) |
+| HDMI sound | the firmware offers it on the Orange Pi 5 Pro and TaishanPi 4M only |
+| Wi-Fi, Bluetooth | the card maker's ARM64 driver, if there is one |
+| Fan, keys, LEDs | no driver: the firmware does not describe them |
+
+These differ. "worproject" is its driver; "PCIe chip" needs the chip maker's
+ARM64 driver when Windows has none:
+
+| Board | Ethernet | Analog sound |
+|---|---|---|
+| AIO-3588Q, H88K, Orange Pi 5, R58X, ROC-RK3588S-PC, Station M3 | worproject | worproject |
+| ITX-3588J, NanoPi M6, R6C and R6S, PowerStation 6, R58 Mini | worproject | none |
+| ROCK 5A | worproject | no driver (ES8316) |
+| ROCK 5B, 5B+, 5 ITX | PCIe chip | no driver (ES8316) |
+| Orange Pi 5 Plus, Indiedroid Nova | PCIe chip | worproject |
+| Orange Pi 5 Pro, NanoPC-T6, CM3588 NAS, Blade 3 | PCIe chip | none |
+| Edge2 | none | no driver (ES8316) |
+| Fydetab Duo | none | worproject |
+
+The Fydetab Duo's screen is a compressed (DSC) panel, which this driver has
+never been run on. Have a way back (step 6) before you install it there.
+
 ## 1. What the firmware must provide
 
 | For | Needed | Without it |
@@ -123,8 +160,9 @@ shutdown /r /t 0
 
 It checks Windows and the firmware first. If something is missing, for
 example test signing, it prints what to do and changes nothing; do that and
-run it again. It installs the GPU, video decoder and NPU drivers and leaves
-worproject's drivers alone. A driver whose firmware option is off waits until
+run it again. It installs the GPU, video decoder and NPU drivers and those of
+the USB 2.0 ports (24H2 and later; before that only USB 1.1 devices work
+there), and leaves worproject's drivers alone. A driver whose firmware option is off waits until
 you turn it on.
 
 Do not use the `tspi4m` board id: that list is for the 4M's own hardware.
