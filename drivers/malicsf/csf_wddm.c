@@ -928,6 +928,27 @@ static int pop_done(struct csf_wddm *w)
         w->head = (w->head + 1) % CSF_WDDM_DEPTH;
         w->count--;
     }
+    /* A reported one behind another node's unfinished one leaves the ring
+     * too, the rest keeping their order: left there, the desktop node's
+     * filled the ring behind a hung job of node 0 (the board, 2026-12-22:
+     * CsfInRefused 3, and the refused fences timed node 2 out). */
+    if (w->nreported) {
+        u32 n = 0, count = w->count;
+
+        for (i = 0; i < count; i++) {
+            struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+            if (e->reported) {
+                e->reported = 0;
+                continue;
+            }
+            if (n != i)
+                w->q[(w->head + n) % CSF_WDDM_DEPTH] = *e;
+            n++;
+        }
+        w->count = n;
+        w->nreported = 0;
+    }
     return any;
 }
 
