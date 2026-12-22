@@ -1,0 +1,340 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: BC6H and BC7, format answers and ClearView
+
+Behind UmdD3D11Fixes 2.
+
+BC6H and BC7 had no gallium format, so textures of them could not be made,
+although feature level 11_0 requires them. Offer them where the driver
+samples them. CheckFormatSupport gives the vertex buffer, buffer, gather and
+unordered access bits, and no longer says that integer targets blend.
+
+ClearView with rectangles, or of a depth or unordered access view, did
+nothing at all. Clear the rectangles.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Compute.cpp b/src/gallium/frontends/d3d10umd/Compute.cpp
+index 88553aa..5b3bd11 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.cpp
++++ b/src/gallium/frontends/d3d10umd/Compute.cpp
+@@ -417,6 +417,66 @@ ClearUnorderedAccessViewFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCES
+ }
+ 
+ 
++/*
++ * D3D11.1's ClearView of an unordered access view: the values converted to
++ * the format, in rectangles of every slice or the whole view. (The runtime
++ * takes no raw or structured view; a rectangle of a buffer is in elements.)
++ */
++void
++ComputeClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView,
++                 const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
++{
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++   UnorderedAccessView *v = CastUnorderedAccessView(hView);
++   uint8_t texel[16] = {};
++
++   if (!v || v->bytes || !v->resource || !v->resource->resource)
++      return;
++   const enum pipe_format format = v->image.format;
++   if (util_format_is_pure_integer(format)) {
++      UINT n[4];
++      for (unsigned i = 0; i < 4; i++) {
++         if (util_format_is_pure_sint(format))
++            n[i] = (UINT)(INT)CLAMP(Color[i], -2147483648.0f, 2147483520.0f);
++         else
++            n[i] = (UINT)CLAMP(Color[i], 0.0f, 4294967040.0f);
++      }
++      PackBits(format, n, texel);
++   } else {
++      util_format_pack_rgba(format, texel, Color, 1);
++   }
++   const unsigned size = util_format_get_blocksize(format);
++   if (!NumRects) {
++      ClearUnorderedAccessView(hDevice, v, texel, size);
++      return;
++   }
++   if (!CheckPredicate(pDevice))
++      return;
++
++   struct pipe_resource *res = v->resource->resource;
++   const bool buffer = res->target == PIPE_BUFFER;
++   const struct pipe_image_view *image = &v->image;
++   const LONG width = buffer ? (LONG)(v->size / size) : (LONG)u_minify(res->width0, image->u.tex.level);
++   const LONG height = buffer ? 1 : (LONG)u_minify(res->height0, image->u.tex.level);
++   for (UINT i = 0; i < NumRects; i++) {
++      const LONG x0 = MAX2(pRects[i].left, 0), y0 = MAX2(pRects[i].top, 0);
++      const LONG x1 = MIN2(pRects[i].right, width), y1 = MIN2(pRects[i].bottom, height);
++      if (x1 <= x0 || y1 <= y0)
++         continue;
++      if (buffer) {
++         (pipe->clear_buffer ? pipe->clear_buffer : u_default_clear_buffer)
++            (pipe, res, v->offset + (unsigned)x0 * size, (unsigned)(x1 - x0) * size, texel, size);
++      } else {
++         struct pipe_box box;
++         u_box_3d(x0, y0, image->u.tex.first_layer, x1 - x0, y1 - y0,
++                  image->u.tex.last_layer - image->u.tex.first_layer + 1, &box);
++         pipe->clear_texture(pipe, res, image->u.tex.level, &box, texel);
++      }
++   }
++}
++
++
+ static VOID APIENTRY
+ CopyStructureCount(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT Offset,
+                    D3D11DDI_HUNORDEREDACCESSVIEW hSrc)
+diff --git a/src/gallium/frontends/d3d10umd/Compute.h b/src/gallium/frontends/d3d10umd/Compute.h
+index 74fd264..4f616fc 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.h
++++ b/src/gallium/frontends/d3d10umd/Compute.h
+@@ -23,4 +23,10 @@ bool
+ ComputeBufferView(const D3D11DDIARG_CREATESHADERRESOURCEVIEW *pCreate,
+                   struct pipe_resource **pBuffer, unsigned *pOffset, unsigned *pSize);
+ 
++/* ClearView of an unordered access view: the colour is a float for each
++ * component, and an empty list of rectangles is the whole view. */
++void
++ComputeClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView,
++                 const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects);
++
+ #endif /* COMPUTE_H */
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+index 6f22719..5d9c854 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -508,8 +508,31 @@ CheckDirectFlipSupport11(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURC
+ 
+ static VOID APIENTRY
+ ClearView11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE viewType, VOID *hView,
+-            const FLOAT Color[4], const D3D10_DDI_RECT *, UINT NumRects)
+-{
++            const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
++{
++   Device *pDevice = CastDevice(hDevice);
++
++   if (pDevice->fixes & D3D11_FIX_FORMATS) {
++      if (viewType == D3D10DDI_HT_RENDERTARGETVIEW) {
++         D3D10DDI_HRENDERTARGETVIEW h;
++         h.pDrvPrivate = hView;
++         ClearRenderTargetRects(hDevice, h, Color, pRects, NumRects);
++         return;
++      }
++      if (viewType == D3D10DDI_HT_DEPTHSTENCILVIEW) {
++         D3D10DDI_HDEPTHSTENCILVIEW h;
++         h.pDrvPrivate = hView;
++         ClearDepthRects(hDevice, h, Color[0], pRects, NumRects);
++         return;
++      }
++      if (viewType == D3D11DDI_HT_UNORDEREDACCESSVIEW && pDevice->compute) {
++         D3D11DDI_HUNORDEREDACCESSVIEW h;
++         h.pDrvPrivate = hView;
++         ComputeClearView(hDevice, h, Color, pRects, NumRects);
++         return;
++      }
++   }
++
+    /* A whole render target view only; rectangles and the other view
+     * kinds are left alone (logged). */
+    if (viewType == D3D10DDI_HT_RENDERTARGETVIEW && NumRects == 0) {
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index fbf92f9..9903130 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -800,6 +800,38 @@ LogCaps(Device *pDevice, const char *fmt, ...)
+ 
+ static void CheckFormatSupportImpl(Device *pDevice, DXGI_FORMAT Format, UINT *pFormatCaps);
+ 
++static bool
++FormatIsTypeless(DXGI_FORMAT Format)
++{
++   switch (Format) {
++   case DXGI_FORMAT_R32G32B32A32_TYPELESS:
++   case DXGI_FORMAT_R32G32B32_TYPELESS:
++   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
++   case DXGI_FORMAT_R32G32_TYPELESS:
++   case DXGI_FORMAT_R32G8X24_TYPELESS:
++   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
++   case DXGI_FORMAT_R8G8B8A8_TYPELESS:
++   case DXGI_FORMAT_R16G16_TYPELESS:
++   case DXGI_FORMAT_R32_TYPELESS:
++   case DXGI_FORMAT_R24G8_TYPELESS:
++   case DXGI_FORMAT_R8G8_TYPELESS:
++   case DXGI_FORMAT_R16_TYPELESS:
++   case DXGI_FORMAT_R8_TYPELESS:
++   case DXGI_FORMAT_BC1_TYPELESS:
++   case DXGI_FORMAT_BC2_TYPELESS:
++   case DXGI_FORMAT_BC3_TYPELESS:
++   case DXGI_FORMAT_BC4_TYPELESS:
++   case DXGI_FORMAT_BC5_TYPELESS:
++   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
++   case DXGI_FORMAT_BC6H_TYPELESS:
++   case DXGI_FORMAT_BC7_TYPELESS:
++      return true;
++   default:
++      return DepthPlaneView(Format);
++   }
++}
++
+ void APIENTRY
+ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
+                    DXGI_FORMAT Format,       // IN
+@@ -836,7 +868,11 @@ CheckFormatSupportImpl(Device *pDevice,         // IN
+    }
+ 
+    enum pipe_format format = FormatTranslate(Format, false);
+-   if (format == PIPE_FORMAT_NONE) {
++   if (format == PIPE_FORMAT_NONE ||
++       (Format >= DXGI_FORMAT_BC6H_TYPELESS && Format <= DXGI_FORMAT_BC7_UNORM_SRGB &&
++        (!(pDevice->fixes & D3D11_FIX_FORMATS) ||
++         !screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
++                                      PIPE_BIND_SAMPLER_VIEW)))) {
+       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
+       return;
+    }
+@@ -898,6 +934,31 @@ CheckFormatSupportImpl(Device *pDevice,         // IN
+          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+    }
+ 
++   if (pDevice->fixes & D3D11_FIX_FORMATS) {
++      /* No hardware blends integers, and Direct3D has no format of them
++       * that it does. */
++      if (util_format_is_pure_integer(format))
++         *pFormatCaps &= ~D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
++
++      /* What the D3D11.1 interface asks for besides, of the formats that
++       * have a type. */
++      if (pDevice->ddi11_1 && !FormatIsTypeless(Format)) {
++         if (screen->is_format_supported(screen, format, PIPE_BUFFER, 0, 0,
++                                         PIPE_BIND_VERTEX_BUFFER))
++            *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER;
++         if (screen->is_format_supported(screen, format, PIPE_BUFFER, 0, 0,
++                                         PIPE_BIND_SAMPLER_VIEW))
++            *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
++         if (pDevice->compute &&
++             screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
++                                         PIPE_BIND_SHADER_IMAGE))
++            *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
++         if ((pDevice->fixes & D3D11_FIX_SHADERS) &&
++             (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE))
++            *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
++      }
++   }
++
+    /* Video processor input and output (D3D11.1 with UmdVideo only). */
+    *pFormatCaps |= VideoFormatSupport(pDevice, Format);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Format.cpp b/src/gallium/frontends/d3d10umd/Format.cpp
+index 57076f2..f563a7a 100644
+--- a/src/gallium/frontends/d3d10umd/Format.cpp
++++ b/src/gallium/frontends/d3d10umd/Format.cpp
+@@ -240,6 +240,23 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
+    case DXGI_FORMAT_BC5_SNORM:
+       return PIPE_FORMAT_RGTC2_SNORM;
+ 
++   /* Answered only with D3D11_FIX_FORMATS (CheckFormatSupport), and no
++    * resource has a format that is not. */
++   case DXGI_FORMAT_BC6H_TYPELESS:
++   case DXGI_FORMAT_BC6H_UF16:
++      return PIPE_FORMAT_BPTC_RGB_UFLOAT;
++   case DXGI_FORMAT_BC6H_SF16:
++      return PIPE_FORMAT_BPTC_RGB_FLOAT;
++   case DXGI_FORMAT_BC7_TYPELESS:
++   case DXGI_FORMAT_BC7_UNORM:
++      return PIPE_FORMAT_BPTC_RGBA_UNORM;
++   case DXGI_FORMAT_BC7_UNORM_SRGB:
++#if HAVE_SRGB
++      return PIPE_FORMAT_BPTC_SRGBA;
++#else
++      return PIPE_FORMAT_BPTC_RGBA_UNORM;
++#endif
++
+    case DXGI_FORMAT_B5G6R5_UNORM:
+       return PIPE_FORMAT_B5G6R5_UNORM;
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index 2b8a34f..641820e 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -195,6 +195,49 @@ void APIENTRY
+ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+                       D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
+                       FLOAT pColorRGBA[4])                           // IN
++{
++   ClearRenderTargetRects(hDevice, hRenderTargetView, pColorRGBA, NULL, 0);
++}
++
++/* A rectangle within a view, from D3D11.1's ClearView; false when nothing
++ * of it is. */
++static bool
++ClipRect(const struct pipe_surface *surface, const D3D10_DDI_RECT *r, unsigned *x, unsigned *y,
++         unsigned *w, unsigned *h)
++{
++   const LONG width = (LONG)pipe_surface_width(surface), height = (LONG)pipe_surface_height(surface);
++   const LONG x0 = MAX2(r->left, 0), y0 = MAX2(r->top, 0);
++   const LONG x1 = MIN2(r->right, width), y1 = MIN2(r->bottom, height);
++
++   if (x1 <= x0 || y1 <= y0)
++      return false;
++   *x = (unsigned)x0;
++   *y = (unsigned)y0;
++   *w = (unsigned)(x1 - x0);
++   *h = (unsigned)(y1 - y0);
++   return true;
++}
++
++/* The depth of a view, in rectangles or whole (ClearView). */
++void
++ClearDepthRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HDEPTHSTENCILVIEW hView, FLOAT Depth,
++                const D3D10_DDI_RECT *pRects, UINT NumRects)
++{
++   struct pipe_context *pipe = CastPipeContext(hDevice);
++   struct pipe_surface *surface = CastPipeDepthStencilView(hView);
++   unsigned x, y, w, h;
++
++   if (!NumRects)
++      ClearDepthStencilView(hDevice, hView, D3D10_DDI_CLEAR_DEPTH, Depth, 0);
++   for (UINT i = 0; i < NumRects; i++)
++      if (ClipRect(surface, &pRects[i], &x, &y, &w, &h))
++         pipe->clear_depth_stencil(pipe, surface, PIPE_CLEAR_DEPTH, Depth, 0, x, y, w, h, true);
++}
++
++/* A render target view, in rectangles (ClearView) or whole. */
++void
++ClearRenderTargetRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
++                       const FLOAT pColorRGBA[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
+ {
+    LOG_ENTRYPOINT();
+ 
+@@ -253,6 +296,14 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+       clear_color.f[3] = pColorRGBA[3];
+    }
+ 
++   if (NumRects) {
++      unsigned x, y, w, h;
++      for (UINT i = 0; i < NumRects; i++)
++         if (ClipRect(surface, &pRects[i], &x, &y, &w, &h))
++            pipe->clear_render_target(pipe, surface, &clear_color, x, y, w, h, true);
++      return;
++   }
++
+    pipe->clear_render_target(pipe,
+                              surface,
+                              &clear_color,
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.h b/src/gallium/frontends/d3d10umd/OutputMerger.h
+index 381c49b..610432c 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.h
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.h
+@@ -111,4 +111,11 @@ void APIENTRY DestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,
+ void APIENTRY SetDepthStencilState(D3D10DDI_HDEVICE hDevice,
+                           D3D10DDI_HDEPTHSTENCILSTATE hState, UINT StencilRef);
+ 
++/* D3D11.1's ClearView (D3D11.cpp). */
++void ClearRenderTargetRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
++                            const FLOAT pColorRGBA[4], const D3D10_DDI_RECT *pRects, UINT NumRects);
++
++void ClearDepthRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HDEPTHSTENCILVIEW hView, FLOAT Depth,
++                     const D3D10_DDI_RECT *pRects, UINT NumRects);
++
+ #endif   /* OUTPUT_MERGER_H */

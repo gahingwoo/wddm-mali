@@ -41,9 +41,9 @@ Not implemented:
   Without it, windowed presents are read back on the CPU and blitted by
   the KMD ([PERF.md](PERF.md)). `UmdDxgi12` is reserved for it and not
   read by the UMD.
-- Shader model 4.1 opcodes `gather4`, `sample_pos` (and `lod`,
-  `sample_info`) are parsed and logged as unsupported. ES 3.0 shaders do
-  not use them.
+- Shader model 4.1 opcodes `gather4`, `sample_pos`, `lod` and
+  `sample_info` give zero outside compute shaders, unless `UmdD3D11Fixes`
+  has 4 set. ES 3.0 shaders do not use them.
 - The D3DWDDM2_0 interface (GPU virtual addresses, MakeResident with a
   paging fence, monitored fences). The UMD keeps the WDDM 1.3 submit path
   at WDDM 2.0 in physical mode ([WDDM2.md](WDDM2.md)).
@@ -97,7 +97,8 @@ started afterwards without a reboot or reinstall.
 | `Msaa` | `UmdMsaa` | who gets multisample answers ([EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md)) |
 | `Redirect` | `UmdRedirect` | who gets DXGI redirection: 1 none, 2 browsers, 3 all; default 3 at WDDM 2.x and 2 at 1.3; 0 from an older KMD ([EDGE-PRESENT.md](EDGE-PRESENT.md)) |
 | `ReportFl11` | `UmdReportFL11` | 1: feature level 11_0 for Chromium's GPU process |
-| `Reserved[3]` | | zero |
+| `Reserved[2]` | | zero |
+| `Fixes` | `UmdD3D11Fixes` | a mask of Direct3D 11 corrections ([D3D11-FL11.md](D3D11-FL11.md)) |
 | `Compute` | `UmdCompute` | 1: compute shaders where the UMD offers 11_0 ([D3D11-FL11.md](D3D11-FL11.md)) |
 
 A KMD that does not answer the query means `UmdDdi` 100, so a new UMD on

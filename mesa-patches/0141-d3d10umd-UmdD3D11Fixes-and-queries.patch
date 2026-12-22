@@ -1,0 +1,602 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: UmdD3D11Fixes, and queries that say when they are done
+
+UmdD3D11Fixes (word 14 of the KMD's answer, D3D10UMD_UMDFIXES without one)
+is a mask of corrections, 0 by default. This is the mask and its first bit:
+
+- 1, queries. An event query on Panfrost said "done, FALSE" at once; it now
+  answers from a fence. GetData without the result is WASSTILLDRAWING, not
+  a wait, and DONOTFLUSH is honoured. Timestamps are in nanoseconds and the
+  frequency now says so, where the raw timer's was given. Without a GPU
+  timer the time is the CPU's and Disjoint is TRUE. The D3D11 layout of the
+  pipeline statistics is filled; Panfrost has no counters for them, so
+  vertices and primitives are counted from the draws and pixel shader
+  invocations stay 0.
+- 16, feature level 11_0 with compute shaders for applications, when
+  UmdCompute is 1 too. Not for the shell's processes, and without the video
+  interface.
+
+Any bit gives d3d11gaps.exe, the test, 11_0 when UmdCompute is 1.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index ec05e2c..f624572 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -87,24 +87,30 @@ struct MaliUmdInfo {
+  * the reserved ones before it are still taken from the front. 0 from a KMD
+  * that had a reserved word here. */
+ #define MALI_UMD_INFO_COMPUTE 15
++/* MW_UMD_ADAPTER_INFO.Fixes (UmdD3D11Fixes): the word before it. */
++#define MALI_UMD_INFO_FIXES 14
+ 
+ /* Below: UmdMsaa and UmdReportFL11 as they apply to this process. */
+ static unsigned EffectiveMsaa(unsigned setting);
+ static bool EffectiveFl11(unsigned setting);
+-static bool IsComputeTest(void);
++static bool IsComputeTest(unsigned fixes);
++static bool IsShellProcess(void);
+ 
+ static_assert(sizeof(MaliUmdInfo) == (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT), "MW_UMD_ADAPTER_INFO");
+ 
+ static unsigned
+ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+             unsigned *pRedirect = NULL, unsigned *pVideo = NULL, bool *pFl11 = NULL,
+-            bool *pKmd = NULL, bool *pCompute = NULL)
++            bool *pKmd = NULL, bool *pCompute = NULL, unsigned *pFixes = NULL)
+ {
+    MaliUmdInfo info = {};
+    D3DDDICB_QUERYADAPTERINFO q = {};
+    unsigned ddi = 100;
+    bool kmd = false;
++   unsigned fixes = 0;
+ 
++   if (pFixes)
++      *pFixes = 0;
+    if (pMsaa)
+       *pMsaa = 0;
+    if (pRedirect)
+@@ -139,12 +145,16 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       if (pFl11 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= offsetof(MaliUmdInfo, ReportFl11) + sizeof(UINT))
+          *pFl11 = EffectiveFl11(info.ReportFl11);
++      /* UmdD3D11Fixes (0 by default): a mask, D3D11_FIX_* in State.h. */
++      if (pFixes && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
++          info.Size >= (MALI_UMD_INFO_FIXES + 1) * sizeof(UINT))
++         *pFixes = fixes = ((const UINT *)&info)[MALI_UMD_INFO_FIXES];
+       /* UmdCompute (0 by default): compute shaders for the processes that
+        * are at 11_0 already, and cstest.exe, the test of them, with them. */
+       if (pFl11 && pCompute && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT) &&
+           ((const UINT *)&info)[MALI_UMD_INFO_COMPUTE] == 1) {
+-         *pFl11 = *pFl11 || IsComputeTest();
++         *pFl11 = *pFl11 || IsComputeTest(fixes);
+          *pCompute = *pFl11;
+          DebugPrintf("OpenAdapter: UmdCompute 1, here %u\n", *pCompute ? 1u : 0u);
+       }
+@@ -155,6 +165,17 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       if (pVideo && pFl11 && *pFl11 && *pVideo == 0 &&
+           ((info.Video & 0xFF) == 1 || (info.Video & 0xFF) == 2))
+          *pVideo = info.Video & 0xFF;
++      /* After UmdVideo's: 11_0 for an application is no reason to give it
++       * the video DDI too. */
++      if (pFl11 && pCompute && (fixes & D3D11_FIX_FL11_APPS) && !*pFl11 && !IsShellProcess()) {
++         *pFl11 = true;
++         *pCompute = SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
++                     info.Size >= (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT) &&
++                     ((const UINT *)&info)[MALI_UMD_INFO_COMPUTE] == 1;
++      }
++      if (fixes)
++         DebugPrintf("OpenAdapter: UmdD3D11Fixes 0x%x, 11_0 here %u, compute here %u\n", fixes,
++                     pFl11 && *pFl11 ? 1u : 0u, pCompute && *pCompute ? 1u : 0u);
+       if (pVideo)
+          DebugPrintf("OpenAdapter: UmdVideo %u, here %u\n", info.Video, *pVideo);
+       if (pFl11)
+@@ -181,8 +202,11 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+          *pVideo = VideoEffective((unsigned)debug_get_num_option("D3D10UMD_UMDVIDEO", 0));
+       if (pFl11)
+          *pFl11 = EffectiveFl11((unsigned)debug_get_num_option("D3D10UMD_UMDFL11", 0));
++      fixes = (unsigned)debug_get_num_option("D3D10UMD_UMDFIXES", 0);
++      if (pFixes)
++         *pFixes = fixes;
+       if (pFl11 && pCompute && debug_get_num_option("D3D10UMD_UMDCOMPUTE", 0) == 1) {
+-         *pFl11 = *pFl11 || IsComputeTest();
++         *pFl11 = *pFl11 || IsComputeTest(fixes);
+          *pCompute = *pFl11;
+       }
+       if (pVideo && pFl11 && *pFl11 && *pVideo == 0) {
+@@ -190,6 +214,10 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+          if ((v & 0xFF) == 1 || (v & 0xFF) == 2)
+             *pVideo = v & 0xFF;
+       }
++      if (pFl11 && pCompute && (fixes & D3D11_FIX_FL11_APPS) && !*pFl11 && !IsShellProcess()) {
++         *pFl11 = true;
++         *pCompute = debug_get_num_option("D3D10UMD_UMDCOMPUTE", 0) == 1;
++      }
+    }
+    if (pKmd)
+       *pKmd = kmd;
+@@ -291,10 +319,11 @@ EffectiveFl11(unsigned setting)
+  *      which is Chromium's GPU process (UmdReportFL11). No other
+  *      application is given 11_0 for it: hull and domain shaders and
+  *      unordered access from pixel shaders are missing. The one exception
+- *      is this repository's test program, cstest.exe.
++ *      is this repository's test program, cstest.exe, and with a
++ *      UmdD3D11Fixes also d3d11gaps.exe, the test of those.
+  */
+ static bool
+-IsComputeTest(void)
++IsComputeTest(unsigned fixes)
+ {
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+@@ -305,7 +334,38 @@ IsComputeTest(void)
+    for (const char *c = path; *c; c++)
+       if (*c == '\\' || *c == '/')
+          base = c + 1;
+-   return _stricmp(base, "cstest.exe") == 0;
++   return _stricmp(base, "cstest.exe") == 0 ||
++          (fixes && _stricmp(base, "d3d11gaps.exe") == 0);
++}
++
++/*
++ * UmdD3D11Fixes' D3D11_FIX_FL11_APPS gives feature level 11_0 to every
++ * process but these: the desktop itself, which works at 10_1 and which a
++ * bad draw or a refused shader would take away with it. (Chromium's GPU
++ * process has UmdReportFL11.)
++ */
++static bool
++IsShellProcess(void)
++{
++   static const char *const names[] = {
++      "dwm.exe", "LogonUI.exe", "explorer.exe", "ShellHost.exe", "ShellExperienceHost.exe",
++      "StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe", "TextInputHost.exe",
++      "TabTip.exe", "LockApp.exe", "sihost.exe", "ApplicationFrameHost.exe", "winlogon.exe",
++      "consent.exe", "csrss.exe", "CredentialUIBroker.exe",
++   };
++   char path[MAX_PATH];
++   DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
++   const char *base = path;
++
++   if (n == 0 || n >= sizeof path)
++      return true;
++   for (const char *c = path; *c; c++)
++      if (*c == '\\' || *c == '/')
++         base = c + 1;
++   for (unsigned i = 0; i < ARRAYSIZE(names); i++)
++      if (_stricmp(base, names[i]) == 0)
++         return true;
++   return false;
+ }
+ 
+ static bool
+@@ -334,7 +394,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
+    pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
+    pAdaptor->ddi = QueryUmdDdi(pOpenData, &pAdaptor->msaa, &pAdaptor->redirect,
+                                &pAdaptor->video, &pAdaptor->fl11, &pAdaptor->kmd,
+-                               &pAdaptor->compute);
++                               &pAdaptor->compute, &pAdaptor->fixes);
+    pOpenData->hAdapter.pDrvPrivate = pAdaptor;
+ 
+    pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 839e35b..fbf92f9 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -243,6 +243,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+    pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
+ 
+    pDevice->draw_so_target = NULL;
++   pDevice->fixes = pAdapter->fixes;
+ 
+    if (0) {
+       DebugPrintf("pDevice = %p\n", pDevice);
+@@ -623,6 +624,7 @@ void APIENTRY
+ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+ {
+    LOG_ENTRYPOINT();
++   CastDevice(hDevice)->flush_count++;
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index 4826704..ebafbd3 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "Draw.h"
+ #include "State.h"
++#include "Query.h"
+ #include "Shader.h"
+ #include "VideoProcessor.h"
+ 
+@@ -211,6 +212,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+    LogDraw(pDevice, "Draw", VertexCount, 1, StartVertexLocation, 0, 0);
+    if (SkipDrawForGs(pDevice, "Draw"))
+       return;
++   QueryCountDraw(pDevice, VertexCount, 1);
+ 
+    ResolveState(pDevice);
+ 
+@@ -244,6 +246,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+    LogDraw(pDevice, "DrawIndexed", IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
+    if (SkipDrawForGs(pDevice, "DrawIndexed"))
+       return;
++   QueryCountDraw(pDevice, IndexCount, 1);
+    struct pipe_draw_info info;
+    struct pipe_draw_start_count_bias draw;
+    struct pipe_resource *null_ib = NULL;
+@@ -305,6 +308,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+    LogDraw(pDevice, "DrawInstanced", VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation);
+    if (SkipDrawForGs(pDevice, "DrawInstanced"))
+       return;
++   QueryCountDraw(pDevice, VertexCountPerInstance, InstanceCount);
+ 
+    if (!InstanceCount) {
+       return;
+@@ -347,6 +351,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+    LogDraw(pDevice, "DrawIndexedInstanced", IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+    if (SkipDrawForGs(pDevice, "DrawIndexedInstanced"))
+       return;
++   QueryCountDraw(pDevice, IndexCountPerInstance, InstanceCount);
+    struct pipe_draw_info info;
+    struct pipe_draw_start_count_bias draw;
+    struct pipe_resource *null_ib = NULL;
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index bc1bcea..9b13531 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -71,6 +71,7 @@ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
+    slow.b = pPresentData->FlipInterval;
+ 
+    struct Device *device = CastDevice(pPresentData->hDevice);
++   device->flush_count++;     /* below; Query.cpp */
+    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
+ 
+    Resource *pDstResource = CastResource(pPresentData->hDstResource);
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 665c25d..92eedc4 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -36,6 +36,9 @@
+ 
+ #include "Debug.h"
+ 
++#include "util/os_time.h"
++#include "util/u_prim.h"
++
+ 
+ /*
+  * ----------------------------------------------------------------------
+@@ -84,6 +87,81 @@ TranslateQueryType(D3D10DDI_QUERY query)
+    }
+ }
+ 
++/*
++ * The queries only a feature level 11_0 device has: the pipeline
++ * statistics with the hull, domain and compute counts, and the stream
++ * output ones of one stream. Returns the stream.
++ */
++static unsigned
++TranslateQueryType11(D3D10DDI_QUERY query, uint *pType)
++{
++   const int q = (int)query;
++
++   if (q == D3D11DDI_QUERY_PIPELINESTATS) {
++      *pType = PIPE_QUERY_PIPELINE_STATISTICS;
++   } else if (q >= D3D11DDI_QUERY_STREAMOUTPUTSTATS_STREAM0 &&
++              q <= D3D11DDI_QUERY_STREAMOUTPUTSTATS_STREAM3) {
++      *pType = PIPE_QUERY_SO_STATISTICS;
++      return q - D3D11DDI_QUERY_STREAMOUTPUTSTATS_STREAM0;
++   } else if (q >= D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM0 &&
++              q <= D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM3) {
++      *pType = PIPE_QUERY_SO_OVERFLOW_PREDICATE;
++      return q - D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM0;
++   }
++   return 0;
++}
++
++/*
++ * D3D11_FIX_QUERIES: whether the GPU is past everything that came before
++ * the query's End, without waiting. The first question submits what is
++ * recorded, unless the application asked with DO_NOT_FLUSH; then only
++ * what was submitted since the End counts. (An application that never
++ * submits and never lets GetData do it would ask for ever; after many
++ * times it is done for it, as other work would on most drivers.)
++ */
++static bool
++QueryFinished(Device *pDevice, Query *pQuery, bool flush)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_screen *screen = pDevice->screen;
++
++   if (pQuery->finished)
++      return true;
++   if (!pQuery->fence) {
++      if (!flush && pQuery->flush_count == pDevice->flush_count && ++pQuery->polls < 256)
++         return false;
++      pDevice->flush_count++;
++      pipe->flush(pipe, &pQuery->fence, 0);
++   }
++   /* No fence: nothing to wait for. */
++   if (pQuery->fence && !screen->fence_finish(screen, NULL, pQuery->fence, 0))
++      return false;
++   screen->fence_reference(screen, &pQuery->fence, NULL);
++   pQuery->finished = true;
++   return true;
++}
++
++/*
++ * What a draw adds to the pipeline statistics, for a driver that counts
++ * none (Panfrost). The vertex shader may run less often than this, with
++ * vertices reused, and which primitives the clipper drops and how many
++ * pixels are shaded is not known: PSInvocations stays zero.
++ */
++void
++QueryCountDraw(Device *pDevice, UINT Count, UINT Instances)
++{
++   const uint64_t vertices = (uint64_t)Count * Instances;
++   const uint64_t prims =
++      (uint64_t)u_decomposed_prims_for_vertices(pDevice->primitive, (int)MIN2(Count, 0x7fffffffu)) *
++      Instances;
++
++   pDevice->counted.ia_vertices += vertices;
++   pDevice->counted.ia_primitives += prims;
++   pDevice->counted.vs_invocations += vertices;
++   pDevice->counted.c_invocations += prims;
++   pDevice->counted.c_primitives += prims;
++}
++
+ 
+ /*
+  * ----------------------------------------------------------------------
+@@ -114,7 +192,14 @@ CreateQuery(D3D10DDI_HDEVICE hDevice,                          // IN
+    pQuery->Type = pCreateQuery->Query;
+    pQuery->Flags = pCreateQuery->MiscFlags;
+ 
+-   pQuery->pipe_type = TranslateQueryType(pCreateQuery->Query);
++   unsigned stream = 0;
++   if ((pDevice->fixes & D3D11_FIX_QUERIES) &&
++       (int)pCreateQuery->Query >= (int)D3D11DDI_QUERY_PIPELINESTATS) {
++      pQuery->pipe_type = PIPE_QUERY_TYPES;
++      stream = TranslateQueryType11(pCreateQuery->Query, &pQuery->pipe_type);
++   } else {
++      pQuery->pipe_type = TranslateQueryType(pCreateQuery->Query);
++   }
+    if (!pDevice->has_gs &&
+        (pCreateQuery->Query == D3D10DDI_QUERY_STREAMOUTPUTSTATS ||
+         pCreateQuery->Query == D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE)) {
+@@ -126,7 +211,7 @@ CreateQuery(D3D10DDI_HDEVICE hDevice,                          // IN
+                      "shaders; it will read zero\n", (unsigned)pCreateQuery->Query);
+    }
+    if (pQuery->pipe_type < PIPE_QUERY_TYPES) {
+-      pQuery->handle = pipe->create_query(pipe, pQuery->pipe_type, 0);
++      pQuery->handle = pipe->create_query(pipe, pQuery->pipe_type, stream);
+    }
+ }
+ 
+@@ -153,6 +238,7 @@ DestroyQuery(D3D10DDI_HDEVICE hDevice, // IN
+    if (pQuery->handle) {
+       pipe->destroy_query(pipe, pQuery->handle);
+    }
++   pipe->screen->fence_reference(pipe->screen, &pQuery->fence, NULL);
+ }
+ 
+ 
+@@ -179,12 +265,12 @@ QueryBegin(D3D10DDI_HDEVICE hDevice,   // IN
+ 
+    Query *pQuery = CastQuery(hQuery);
+    struct pipe_query *state = CastPipeQuery(hQuery);
+-   (void)pQuery; /* only read by assert(); MSVC's /we4189 trips on release builds */
+ 
+    if (state) {
+       assert(pQuery->pipe_type < PIPE_QUERY_TYPES);
+       pipe->begin_query(pipe, state);
+    }
++   pQuery->counted = pDevice->counted;
+ }
+ 
+ 
+@@ -217,6 +303,91 @@ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
+    if (state) {
+       pipe->end_query(pipe, state);
+    }
++
++   pipe->screen->fence_reference(pipe->screen, &pQuery->fence, NULL);
++   pQuery->finished = false;
++   pQuery->polls = 0;
++   pQuery->flush_count = pDevice->flush_count;
++   if (pQuery->pipe_type == PIPE_QUERY_TIMESTAMP)
++      pQuery->cpu_time = os_time_get_nano();
++   if (pQuery->pipe_type == PIPE_QUERY_PIPELINE_STATISTICS) {
++      const uint64_t *now = (const uint64_t *)&pDevice->counted;
++      uint64_t *n = (uint64_t *)&pQuery->counted;
++      for (unsigned i = 0; i < sizeof pQuery->counted / sizeof *n; i++)
++         n[i] = now[i] - n[i];
++   }
++}
++
++
++/*
++ * D3D11_FIX_QUERIES: the answer in the form of the query's type.
++ */
++static void
++WriteQueryData(Device *pDevice, Query *pQuery, union pipe_query_result *result, void *pData,
++               UINT DataSize)
++{
++   const struct pipe_caps *caps = &pDevice->screen->caps;
++
++   switch (pQuery->pipe_type) {
++   case PIPE_QUERY_GPU_FINISHED:
++      if (DataSize >= sizeof(BOOL))
++         *(BOOL *)pData = TRUE;
++      break;
++   case PIPE_QUERY_OCCLUSION_PREDICATE:
++   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
++      if (DataSize >= sizeof(BOOL))
++         *(BOOL *)pData = result->b ? TRUE : FALSE;
++      break;
++   case PIPE_QUERY_OCCLUSION_COUNTER:
++      if (DataSize >= sizeof(UINT64))
++         *(UINT64 *)pData = result->u64;
++      break;
++   case PIPE_QUERY_TIMESTAMP:
++      if (DataSize >= sizeof(UINT64))
++         *(UINT64 *)pData = caps->query_timestamp ? result->u64 : pQuery->cpu_time;
++      break;
++   case PIPE_QUERY_TIMESTAMP_DISJOINT:
++      if (DataSize >= sizeof(D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT)) {
++         /* Gallium's timestamps are nanoseconds whatever the GPU's timer
++          * counts in. With no timer they are the CPU's time at the End,
++          * which says nothing about the GPU: disjoint, so that they are
++          * thrown away. */
++         D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *p =
++            (D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *)pData;
++         p->Frequency = 1000000000ull;
++         p->Disjoint = !caps->query_timestamp || result->timestamp_disjoint.disjoint;
++      }
++      break;
++   case PIPE_QUERY_PIPELINE_STATISTICS: {
++      const struct pipe_query_data_pipeline_statistics *s =
++         caps->query_pipeline_statistics ? &result->pipeline_statistics : &pQuery->counted;
++      D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS p;
++      p.IAVertices = s->ia_vertices;
++      p.IAPrimitives = s->ia_primitives;
++      p.VSInvocations = s->vs_invocations;
++      p.GSInvocations = s->gs_invocations;
++      p.GSPrimitives = s->gs_primitives;
++      p.CInvocations = s->c_invocations;
++      p.CPrimitives = s->c_primitives;
++      p.PSInvocations = s->ps_invocations;
++      p.HSInvocations = s->hs_invocations;
++      p.DSInvocations = s->ds_invocations;
++      p.CSInvocations = s->cs_invocations;
++      /* The D3D10 form is the start of this one. */
++      memcpy(pData, &p, MIN2(DataSize, sizeof p));
++      break;
++   }
++   case PIPE_QUERY_SO_STATISTICS:
++      if (DataSize >= sizeof(D3D10_DDI_QUERY_DATA_SO_STATISTICS)) {
++         D3D10_DDI_QUERY_DATA_SO_STATISTICS *p = (D3D10_DDI_QUERY_DATA_SO_STATISTICS *)pData;
++         p->NumPrimitivesWritten = result->so_statistics.num_primitives_written;
++         p->PrimitivesStorageNeeded = result->so_statistics.primitives_storage_needed;
++      }
++      break;
++   default:
++      memset(pData, 0, DataSize);
++      break;
++   }
+ }
+ 
+ 
+@@ -255,6 +426,32 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+       return;
+    }
+ 
++   /*
++    * Without D3D11_FIX_QUERIES an event reads FALSE at once on Panfrost,
++    * which knows no PIPE_QUERY_GPU_FINISHED, a disjoint query gives the
++    * timer's frequency for timestamps that are nanoseconds, and every
++    * other result is waited for. With it a query is done when a fence
++    * after it is, and the results are read then.
++    */
++   if (pDevice->fixes & D3D11_FIX_QUERIES) {
++      union pipe_query_result r;
++
++      if (!QueryFinished(pDevice, pQuery, !(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH))) {
++         SetError(hDevice, DXGI_DDI_ERR_WASSTILLDRAWING);
++         return;
++      }
++      memset(&r, 0, sizeof r);
++      if (state && pQuery->pipe_type != PIPE_QUERY_GPU_FINISHED &&
++          (pQuery->pipe_type != PIPE_QUERY_TIMESTAMP || pDevice->screen->caps.query_timestamp))
++         pipe->get_query_result(pipe, state, true, &r);
++      if (pData && DataSize)
++         WriteQueryData(pDevice, pQuery, &r, pData, DataSize);
++      if ((pQuery->SeqNo - pDevice->LastFinishedQuerySeqNo) > 0)
++         pDevice->LastFinishedQuerySeqNo = pQuery->SeqNo;
++      pQuery->GetDataCount = 0x80000000;
++      return;
++   }
++
+    bool wait = !!(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+    union pipe_query_result result;
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Query.h b/src/gallium/frontends/d3d10umd/Query.h
+index d71c130..7eab1b0 100644
+--- a/src/gallium/frontends/d3d10umd/Query.h
++++ b/src/gallium/frontends/d3d10umd/Query.h
+@@ -73,4 +73,6 @@ void APIENTRY CheckCounter(D3D10DDI_HDEVICE hDevice,
+ 
+ BOOL CheckPredicate(Device *pDevice);
+ 
++void QueryCountDraw(Device *pDevice, UINT Count, UINT Instances);
++
+ #endif   /* QUERY_H */
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index caf1f73..d947768 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -46,6 +46,18 @@
+ #define SUPPORT_D3D11 0
+ 
+ 
++/*
++ * maliwddm's UmdD3D11Fixes (Adapter::fixes, default 0): what Direct3D 11
++ * programs need beyond what the desktop and the browsers were tested with,
++ * one bit each. docs/D3D11-FL11.md.
++ */
++#define D3D11_FIX_QUERIES     0x01  /* query results that are true (Query.cpp) */
++#define D3D11_FIX_FORMATS     0x02  /* format answers, BC6H and BC7, ClearView (Device.cpp, D3D11.cpp) */
++#define D3D11_FIX_SHADERS     0x04  /* gather4, half floats, switch, ld2dms, lod, x# writes (ShaderTGSI.c) */
++#define D3D11_FIX_MEMORY      0x08  /* raw and structured buffers in vertex and pixel shaders, unordered
++                                     * access views in pixel shaders (Compute.cpp); needs UmdCompute */
++#define D3D11_FIX_FL11_APPS   0x10  /* feature level 11_0 in every process but the shell (Adapter.cpp) */
++
+ struct Adapter
+ {
+    /* The runtime's adapter, for d3d10_bind_runtime(). The screen is the
+@@ -77,6 +89,7 @@ struct Adapter
+    /* maliwddm's UmdCompute, where fl11 is set (Adapter.cpp): compute
+     * shaders and unordered access views are carried out (Compute.cpp). */
+    bool compute;
++   unsigned fixes;               /* D3D11_FIX_* */
+    /* maliwddm answered the adapter query (false: the software driver path). */
+    bool kmd;
+ };
+@@ -110,6 +123,7 @@ struct Device
+    bool ddi11_1;                /* created on the D3D11.1 interface */
+    bool fl11;                   /* the adapter's (Adapter::fl11) */
+    bool compute;                /* the adapter's (Adapter::compute) */
++   unsigned fixes;              /* the adapter's (Adapter::fixes) */
+    unsigned caps_logged;        /* format answers logged so far (Device.cpp, LogCaps) */
+    unsigned errors_logged;      /* errors reported to the runtime so far (SetError) */
+    unsigned stilldrawing_logged; /* of them DXGI_DDI_ERR_WASSTILLDRAWING, an answer */
+@@ -169,6 +183,10 @@ struct Device
+ 
+    INT LastEmittedQuerySeqNo;
+    INT LastFinishedQuerySeqNo;
++   /* D3D11_FIX_QUERIES (Query.cpp): how often the commands so far were
++    * submitted, and what the draws of this device were made of. */
++   UINT flush_count;
++   struct pipe_query_data_pipeline_statistics counted;
+ 
+    Query *pPredicate;
+    BOOL PredicateValue;
+@@ -665,6 +683,14 @@ struct Query
+    INT SeqNo;
+    UINT GetDataCount;
+ 
++   /* D3D11_FIX_QUERIES (Query.cpp): what the GPU has passed when all that
++    * came before the End is done; Device::flush_count at the End. */
++   struct pipe_fence_handle *fence;
++   UINT flush_count, polls;
++   bool finished;
++   uint64_t cpu_time;
++   struct pipe_query_data_pipeline_statistics counted;
++
+    D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS Statistics;
+ };
+ 
