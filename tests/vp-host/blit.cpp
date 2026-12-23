@@ -1,5 +1,5 @@
 /*
- * vp-blit - the video processor's drawing (Mesa patch 0174, VideoBlit.cpp
+ * vp-blit - the video processor's drawing (Mesa patch 0176, VideoBlit.cpp
  * and VideoBlitShaders.c) on the host, without Direct3D and without a GPU:
  * the gallium calls it makes go to the few functions below, which run its
  * fragment shaders in Mesa's TGSI interpreter for every pixel. The same

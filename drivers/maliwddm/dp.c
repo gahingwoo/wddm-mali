@@ -551,6 +551,19 @@ BOOLEAN MwDpSinkThere(MW_ADAPTER *A)
     return !(D->Dpcd[5] & 1) || (c & 0xBF) != 0;
 }
 
+/* DisplayOffSignal, DP back on: is it another monitor than the one whose
+ * EDID Windows has (swapped behind the adapter meanwhile)? Block 0 decides;
+ * no answer, or nothing to compare with, is not another. HwLock held. */
+BOOLEAN MwDpOtherSink(MW_ADAPTER *A)
+{
+    MW_DP *D = &A->Hdmi.Dp;
+    UCHAR e[128];
+
+    if (!D->Present || D->EdidSize < 128 || !Powered(A) || !NT_SUCCESS(EdidBlock(D, 0, e)) || !EdidOk(e))
+        return FALSE;
+    return RtlCompareMemory(e, D->Edid, 128) != 128;
+}
+
 /* RK3588: why Powered() says no, a bit each: 1 PD_VO0 off, 2 pclk_vo0_root
  * gated, 4 pclk_dp0 gated, 8 PHY0's PMA in reset; 0 all fine. */
 ULONG MwDpPowerBits(MW_ADAPTER *A)

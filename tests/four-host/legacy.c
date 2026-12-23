@@ -24,12 +24,15 @@ ULONG MwSetting(MW_ADAPTER *a, PCWSTR n, ULONG d)
 /* The caller holds HwLock; hdmi.c takes no lock of its own. */
 NTSTATUS KeWaitForSingleObject(PVOID o, int r, int m, BOOLEAN a, PLARGE_INTEGER t) { NEED(!"a lock with one output"); return 0; }
 LONG KeReleaseMutex(KMUTEX *m, BOOLEAN w) { NEED(!"a lock with one output"); return 0; }
+void MwVxVpOff(MW_ADAPTER *a, ULONG Vp) { }
 void MwVxVpOn(MW_ADAPTER *a, ULONG Vp, ULONG D) { put('V', Vp, D, NULL); }
 void MwAfbcOff(MW_ADAPTER *a) { put('A', 0, 0, NULL); }
 void MwScanWin8(MW_ADAPTER *a) { put('8', 0, 0, NULL); }
 ULONG MwScanMmuStatus(MW_ADAPTER *a, ULONG i, ULONG *f) { *f = i; return 3; }
 ULONG MwScanDiag(MW_ADAPTER *a, ULONG v, ULONG *d0, ULONG *d1) { *d0 = *d1 = 1; return 2; }
 NTSTATUS MwR68Map(MW_ADAPTER *a) { return 0; }
+BOOLEAN MwR68CanSet(MW_ADAPTER *a, const MW_TIMING *T) { return 0; }
+NTSTATUS MwR68SignalOff(MW_ADAPTER *a) { return 0; }
 void MwR68Unmap(MW_ADAPTER *a) { }
 BOOLEAN MwR68Powered(MW_ADAPTER *a) { return 0; }
 BOOLEAN MwR68VopReadable(MW_ADAPTER *a) { return 0; }

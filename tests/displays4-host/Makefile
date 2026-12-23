@@ -35,8 +35,10 @@ run: $(OUT)/legacy $(OUT)/displays4-host
 	$(OUT)/legacy | diff legacy.txt - && echo "Displays4 0: every register write as before"
 	$(OUT)/displays4-host
 
-# legacy.txt again, from a tree of the driver before Displays4:
-#   git archive ed9929c drivers include video | tar x -C /tmp/base
+# legacy.txt again, from a tree of the driver before Displays4 and
+# DisplayOffSignal (a cmd.inc here would be taken instead of OUT's):
+#   make clean
+#   git archive 3fd04ff drivers include video | tar x -C /tmp/base
 #   make golden KMD=/tmp/base/drivers/maliwddm OUT=/tmp/base
 golden: $(OUT)/legacy
 	$(OUT)/legacy > legacy.txt

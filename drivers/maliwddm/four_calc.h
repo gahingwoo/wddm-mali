@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Displays4 (four.c, docs/FOUR-DISPLAYS.md): the arithmetic of up to four
+ * Displays4 (four.c, docs/dev/FOUR-DISPLAYS.md): the arithmetic of up to four
  * displays at once on the RK3588. Which port and window an output gets, the
  * overlay for that, what a set of modes may ask of the VOP2, and when each
  * source's emulated vsync is due. No register is touched here.

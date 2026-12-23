@@ -167,7 +167,7 @@ jobs:
         run: |
           make -C repo/tests/sm5-host header
           make -C repo/tests/sm5-host run MESA="$PWD/mesa"
-      - name: The video processor's drawing and its shaders (0174)
+      - name: The video processor's drawing and its shaders (0176)
         run: make -C repo/tests/vp-host run-blit MESA="$PWD/mesa"
       - name: The same through dxbc-spirv and NIR (0150)
         run: |
@@ -624,7 +624,7 @@ jobs:
           Remove-Item Env:D3D10UMD_VDEC_FAKE
           $env:D3D10UMD_UMDVIDEO = '2'
           $nodev = Run-Exe 'nodevice' 'vdectest.exe' "`"$dll`" --probe"
-          # 0174: UmdVideoProcessor (bit 23), with UmdVideo10Bit for P010:
+          # 0176: UmdVideoProcessor (bit 23), with UmdVideo10Bit for P010:
           # every sample of every blit against a reference calculation, and
           # decoding with it on.
           $env:D3D10UMD_UMDVIDEO = '12582914'

@@ -532,6 +532,59 @@ static void mismatch(void)
     what = "";
 }
 
+/* DisplayOffSignal. With Displays4 1 it is off, whatever the setting; with
+ * Displays4 0 each output of the panel, HDMI and DP goes and comes back
+ * alone, on the same framebuffer. */
+#define VPCTRL(v) (0xFDD90C00u + 0x100u * (v))
+#define STANDBY 0x80000000u
+static void signalOff(void)
+{
+    static const ULONG vp[3] = { 2, 0, 1 };             /* the panel, HDMI, DP */
+    TOPO t = { 3, { { 0, 0 }, { 1, 1 }, { 2, 2 } } };
+
+    what = "DisplayOffSignal";
+    SetSetting("DisplayOffSignal", 1);
+    if (start(BOOT_DSI_VP3, 1, 1, 1)) {
+        go(set(15, 0));
+        CHECK(!Ad->Hdmi.SigSetting && Trace("Sig_Setting") == 0, "on with Displays4");
+        HwLogReset();
+        for (int o = 1; o < 4; o++) {
+            CHECK(!MwHpdOutputPower(Ad, child(o), FALSE), "output %d taken", o);
+            MwHpdSourceVisible(Ad, o);
+        }
+        CHECK(HwLogN == 0, "%u registers written", HwLogN);
+        AdapterStop(0);
+    }
+    HwOnWrite = NULL; HwOnRead = NULL; HwOnDelay = NULL;
+    ForgetKept();
+    free(Ad); Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    HwReset(BOOT_DSI_VP2);
+    Bd.hpd[0] = Bd.dp = 1;
+    Bd.edid[0] = Bd.dpEdid = e1440; Bd.edidBlocks[0] = 2;
+    hpdPins();
+    ClearSettings(); SetSetting("DisplayOffSignal", 1); SetSetting("UsbcDp", 1);
+    CHECK(AdapterStart() && Ad->Hdmi.SigSetting && Ad->Hdmi.Sources == 3, "three displays without Displays4");
+    CHECK(Set(&t) == 0, "extended");
+    for (int o = 1; o < 3; o++) {
+        MW_SRC2 *s = &Ad->Hdmi.X[o - 1];
+        ULONG fb = s->FbPa.LowPart, other = HwRd(VPCTRL(vp[3 - o])), panel = HwRd(VPCTRL(2)), sets = Ad->Hdmi.Sig[o - 1].Tries;
+        CHECK(!(HwRd(VPCTRL(vp[o])) & STANDBY), "child %d is on", o);
+        CHECK(MwHpdOutputPower(Ad, o, FALSE), "child %d is ours", o);
+        CHECK(Ad->Hdmi.Sig[o - 1].Off && (HwRd(VPCTRL(vp[o])) & STANDBY), "child %d is off", o);
+        CHECK(HwRd(VPCTRL(vp[3 - o])) == other && HwRd(VPCTRL(2)) == panel, "child %d: another port written", o);
+        CHECK(s->Active && s->Target == (ULONG)o, "child %d keeps its source", o);
+        Pump(40);
+        CHECK(Ad->Hdmi.Sig[o - 1].Off, "child %d stays off", o);
+        CHECK(MwHpdOutputPower(Ad, o, TRUE), "child %d on again", o);
+        CHECK(!Ad->Hdmi.Sig[o - 1].Off && sets == 0 && !(HwRd(VPCTRL(vp[o])) & STANDBY), "child %d is on again", o);
+        CHECK(s->FbPa.LowPart == fb && HwRd(s->WinMst + 0xFDD90000u) == fb, "child %d on its framebuffer", o);
+        CHECK(HwRd(VPCTRL(vp[3 - o])) == other && HwRd(VPCTRL(2)) == panel, "child %d: another port written at the wake", o);
+    }
+    AdapterStop(1);
+    ClearSettings();
+}
+
 int main(void)
 {
     mon(e1080, &T1080, 1, 0); mon(e1440, &T1440, 2, 0); mon(e2160, &T2160, 3, 1); mon(eOther, &T1080, 9, 0);
@@ -542,7 +595,7 @@ int main(void)
     subsets(BOOT_F_HDMI0, "HDMI1 boot, four display firmware");
     subsets(BOOT_F_HDMI1, "HDMI2 boot, four display firmware");
     mismatch();
-    quiet(); plugOrders(); failing(); limits(); restart(); flips(); memory(); swap();
+    quiet(); plugOrders(); failing(); limits(); restart(); flips(); memory(); swap(); signalOff();
     printf("displays4-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

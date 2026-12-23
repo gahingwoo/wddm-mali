@@ -89,12 +89,15 @@ static int hw_mine(void) { return H->HwLock.Held && owner_of[0] == cur; }
 /* ---- the rest of the driver ---- */
 BOOLEAN MwFourFind(MW_ADAPTER *a) { return FALSE; }
 ULONG MwSetting(MW_ADAPTER *a, PCWSTR n, ULONG d) { return d; }
+void MwVxVpOff(MW_ADAPTER *a, ULONG Vp) { }
 void MwVxVpOn(MW_ADAPTER *a, ULONG Vp, ULONG D) { CHECK(hw_mine(), "MwVxVpOn without HwLock"); }
 void MwAfbcOff(MW_ADAPTER *a) { }
 void MwScanWin8(MW_ADAPTER *a) { }
 ULONG MwScanMmuStatus(MW_ADAPTER *a, ULONG i, ULONG *f) { return 0; }
 ULONG MwScanDiag(MW_ADAPTER *a, ULONG v, ULONG *d0, ULONG *d1) { return 0; }
 NTSTATUS MwR68Map(MW_ADAPTER *a) { return 0; }
+BOOLEAN MwR68CanSet(MW_ADAPTER *a, const MW_TIMING *T) { return 0; }
+NTSTATUS MwR68SignalOff(MW_ADAPTER *a) { return 0; }
 void MwR68Unmap(MW_ADAPTER *a) { }
 BOOLEAN MwR68Powered(MW_ADAPTER *a) { return 0; }
 BOOLEAN MwR68VopReadable(MW_ADAPTER *a) { return 0; }

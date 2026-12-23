@@ -214,7 +214,7 @@ jobs:
         run: make -C tests/vop2x-host run
       - name: maliwddm's 10-bit HDMI output, depth and rate by mode (deep_calc.h)
         run: make -C tests/deep-host run
-      - name: maliwddm's windows when primaries are released, 1 to 3 sources (scanout.c)
+      - name: maliwddm's windows when primaries are released (scanout.c), and the display off and on (DisplayOffSignal)
         run: make -C tests/scan-host run
       - name: maliwddm's HDMI outputs, one as before and two at once (hdmi.c, hdmiport.c)
         run: make -C tests/four-host run

@@ -2,7 +2,8 @@
 /*
  * Displays4 0: what the driver writes, scenario by scenario, as a hash of
  * every register write in order, against legacy.txt, which was made from
- * the driver before Displays4 (next-integration ed9929c; make golden).
+ * the driver before Displays4 and DisplayOffSignal (next-integration
+ * 3fd04ff; make golden).
  */
 #include "host.h"
 #include "edid.h"
@@ -29,6 +30,33 @@ static void draw(ULONG src, UINT w, UINT hh)
 }
 static void undraw(void) { for (int s = 0; s < 4; s++) for (int i = 0; i < 3; i++) if (cur[s][i]) { Unprimary(cur[s][i]); cur[s][i] = NULL; } took(); }
 static void vis(ULONG s, BOOLEAN on) { DXGKARG_SETVIDPNSOURCEVISIBILITY v = { s, on }; MwSetVidPnSourceVisibility(Ad, &v); took(); }
+/* adapter.c MwSetPowerState for a child; without DisplayOffSignal in the
+ * tree that made legacy.txt. */
+extern BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On) __attribute__((weak));
+static void power(ULONG uid, BOOLEAN on)
+{
+    if (!MwHpdOutputPower || !MwHpdOutputPower(Ad, uid, on)) {
+        if (Ad->Hdmi.R88 && MwDualOn(Ad)) MwHpdChildPower(Ad, uid, on);
+        else MwBacklightPower(Ad, on);
+    }
+    took();
+}
+/* The display timeout: the sources invisible, the monitors down, a minute,
+ * and back; then with the monitors' hot plug gone meanwhile. */
+static void timeout(ULONG hpd)
+{
+    ULONG n = Ad->Hdmi.Children;
+    for (int again = 0; again < 2; again++) {
+        for (ULONG s = 0; s < (n > 1 ? 2u : 1u); s++) vis(s, FALSE);
+        for (ULONG c = 0; c < n; c++) power(c, FALSE);
+        if (again) HwPut(0xFD58C384u, 0);
+        Pump(20); took();
+        if (again) HwPut(0xFD58C384u, hpd);
+        for (ULONG c = 0; c < n; c++) power(c, TRUE);
+        for (ULONG s = 0; s < (n > 1 ? 2u : 1u); s++) vis(s, TRUE);
+        Pump(20); took();
+    }
+}
 static void walk(int boot, int dp)
 {
     ULONG n;
@@ -69,6 +97,7 @@ static void run(const char *name, int boot, int p0, int p1, int dp)
         t = T(1, 0, 0, 0, 0, 0, 0); set(t); draw(0, Ad->Fb.Width, Ad->Fb.Height);
         t.p[0].w = 1280; t.p[0].h = 720; set(t); draw(0, 1280, 720);
     }
+    timeout((p0 ? 0x1Fu << 16 : 0) | (p1 ? 0x1Fu << 24 : 0));
     /* unplugged, the other port plugged, back */
     HwPut(0xFD58C384u, 0); Bd.hpd[0] = Bd.hpd[1] = 0; Pump(12); took();
     HwPut(0xFD58C384u, 0x1Fu << 16); Bd.hpd[0] = 1; Pump(12); took(); set(t);

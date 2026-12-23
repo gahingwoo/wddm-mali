@@ -9,7 +9,7 @@ CFLAGS = $(OPT) -std=gnu11 -w -D_KERNEL_MODE -DMW_NO_MEMCOUNT -I../../include -I
 KMD = ../../drivers/maliwddm
 CUT = ../kmd-fuzz/cut.py
 
-all: scan-host scan-old copy-host
+all: scan-host scan-old copy-host sig-host
 
 scan.inc: $(CUT) $(KMD)/scanout.c $(KMD)/hpd.c
 	python3 $(CUT) $(KMD)/scanout.c '#defines' W CfgDone Entry Table TableFor Enter Zap SlotLeft WinMoves WinShows AnyShows \
@@ -33,14 +33,30 @@ copy.inc: $(CUT) $(KMD)/command.c $(KMD)/hpd.c
 copy-host: copy.c copy.inc
 	$(CC) $(CFLAGS) -o $@ copy.c
 
-run: scan-host scan-old copy-host
+sig.inc: $(CUT) $(KMD)/hpd.c
+	python3 $(CUT) $(KMD)/hpd.c '#defines' Indicate DpHold DpBusy DpPoll HpdThread UseFb MwDualSrc BindX BindFb \
+	    MwHpdBaseline WireAgain Restore ApplyHdmi ApplyDp DualDp SigSrc SigRes SigOff SigOn SigWake MwHpdOutputPower \
+	    MwHpdSourceVisible SigPoll SigKeep > $@.new
+	mv $@.new $@
+
+sigoff.inc: $(CUT) $(KMD)/hdmi.c
+	python3 $(CUT) $(KMD)/hdmi.c '#defines' PhyW PhyRst PhyApbRst VopW VpStandby DclkToCru R88CfgDoneVp R88VpStandbyOn \
+	    R88DclkOn PhyDisable MwHdmiSignalOff > $@.new
+	mv $@.new $@
+
+# The display switched off and on, DisplayOffSignal.
+sig-host: sig.c sig.inc sigoff.inc $(KMD)/dispoff_calc.h
+	$(CC) $(CFLAGS) -o $@ sig.c
+
+run: scan-host scan-old copy-host sig-host
 	./copy-host
+	./sig-host
 	./scan-host
 	@if ./scan-old > scan-old.txt 2>&1; then cat scan-old.txt; echo "scan-old passed: the test does not see the bug"; exit 1; fi
 	@grep -m 3 FAIL scan-old.txt
 	@echo "scan-old fails, as it has to"
 
 clean:
-	rm -f scan-host scan-old copy-host scan.inc scan.inc.new copy.inc copy.inc.new scan-old.txt
+	rm -f scan-host scan-old copy-host sig-host sig.inc sig.inc.new sigoff.inc sigoff.inc.new scan.inc scan.inc.new copy.inc copy.inc.new scan-old.txt
 
 .PHONY: all run clean

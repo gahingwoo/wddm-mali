@@ -157,6 +157,15 @@ void MwHpdSettings(MW_ADAPTER *A)
     H->DupSetting = H->R88 && MwSetting(A, L"HdmiDuplicate", 0) != 0;
     MwLog(A, L"Dup_Setting", H->DupSetting);
     H->LastSup = H->LastEnum = 0xFFFFFFFFu;
+    /* DisplayOffSignal (docs/HDMI-HPD.md), off until board-tested, and
+     * DisplayOffHoldMs, how long after the wake a monitor may stay away.
+     * Not with Displays4: what follows knows the one HDMI output of hdmi.c,
+     * and four.c's ports have their own. Sig_Setting is then 0. */
+    H->SigSetting = !H->Four && MwSetting(A, L"DisplayOffSignal", 0) != 0;
+    H->SigHoldMs = MwSetting(A, L"DisplayOffHoldMs", 10000);
+    if (H->SigHoldMs > 60000)
+        H->SigHoldMs = 60000;
+    MwLog(A, L"Sig_Setting", H->SigSetting);
     /* UsbcDp (dp.c, docs/USBC-DP.md), off by default: on an HDMI boot whose
      * firmware entered DisplayPort Alt Mode, DP on VP1 as a second source;
      * on the RK3588 also a third one next to HdmiExtend's two. Like
@@ -423,6 +432,10 @@ static void ReadEdid(MW_ADAPTER *A)
 }
 
 /* ---- the poll thread ---- */
+
+static void SigPoll(MW_ADAPTER *A);
+static NTSTATUS SigOn(MW_ADAPTER *A, ULONG K);
+static BOOLEAN SigKeep(MW_ADAPTER *A, BOOLEAN Hpd);
 
 static void IndicateOne(MW_ADAPTER *A, ULONG Child, BOOLEAN Connected, PCWSTR Name)
 {
@@ -741,6 +754,10 @@ static void DpPoll(MW_ADAPTER *A)
     }
     if (++D->PollN % every != 0)
         return;
+    /* DisplayOffSignal: a sleeping sink is left alone, no AUX to it. That
+     * the plug itself went is known above (UsbcDp 2). */
+    if (D->Connected && H->Sig[MW_SIG_DP].Off && H->Sig[MW_SIG_DP].D3)
+        return;
     Lock(&H->HwLock);
     there = MwDpSinkThere(A);
     /* RK3588: the hardware's DP state again about 2 s after a mode set. */
@@ -748,6 +765,27 @@ static void DpPoll(MW_ADAPTER *A)
         MwDpReadback(A, L"DpRb2");
     Unlock(&H->HwLock);
     MwDpReadbackLog(A);         /* the trace written outside HwLock */
+    if (!there && D->Connected && MwSigHold(&H->Sig[MW_SIG_DP], KeQueryInterruptTime(), H->SigHoldMs)) {
+        D->Misses = 0;          /* still waking */
+        return;
+    }
+    if (there && D->Connected && H->Sig[MW_SIG_DP].Look && !H->Sig[MW_SIG_DP].Off) {
+        BOOLEAN other;
+
+        H->Sig[MW_SIG_DP].Look = 0;
+        Lock(&H->HwLock);
+        other = MwDpOtherSink(A);
+        if (other) {
+            (void)MwDpRefreshCaps(A);
+            (void)MwDpReadEdid(A);
+        }
+        Unlock(&H->HwLock);
+        MwLog(A, L"Sig_DpOther", other);
+        if (other) {
+            IndicateOne(A, H->Out[MW_OUT_DP].Child, FALSE, L"Dp_Indicate");
+            IndicateOne(A, H->Out[MW_OUT_DP].Child, TRUE, L"Dp_Indicate");
+        }
+    }
     if (there == D->Connected) {
         D->Misses = 0;
         /* RK3588, the sink gone: every 5 s without an AUX answer DP0 is
@@ -804,6 +842,9 @@ static void DpPoll(MW_ADAPTER *A)
         Unlock(&H->HwLock);
         MwLog(A, L"Dp_AuxResets", D->AuxResets);
         D->GoneMisses = 0;
+        /* DisplayOffSignal: gone at the wake, or no mode set worked. */
+        H->Sig[MW_SIG_DP].Tries = 0;
+        H->Sig[MW_SIG_DP].NextTry = KeQueryInterruptTime();
     }
     if (!there) {
         /* Gone: the per-poll trace above starts again from here. */
@@ -912,6 +953,7 @@ static VOID HpdThread(PVOID Context)
         MwAt(MW_ST_HPD, MW_AT_DP);
         if (H->Dp.On)
             DpPoll(a);
+        SigPoll(a);
         MwAt(MW_ST_HPD, MW_AT_R88);
         if (H->R88 && !H->Four)
             R88Select(a);
@@ -940,6 +982,8 @@ static VOID HpdThread(PVOID Context)
             continue;
         if (hpd)
             H->SeenHigh = TRUE;
+        if (SigKeep(a, hpd))
+            continue;
         if (hpd == H->Connected || (!hpd && !H->SeenHigh))
             continue;
         H->Changes++;
@@ -1094,6 +1138,7 @@ children:
     H->LastDualSup3 = 0xFFFFFFFFu;
     H->LastSup3W = H->LastSup3X = 0xFFFFFFFFu;
     H->LastSupRing = 0xFFFFFFFFu;
+    RtlZeroMemory(H->Sig, sizeof(H->Sig));
 
     if (H->Four)
         goto run;                       /* hdmiport.c has read both ports */
@@ -1152,6 +1197,14 @@ void MwHpdStop(MW_ADAPTER *A)
         ObDereferenceObject(H->Thread);
         H->Thread = NULL;
     }
+    /* Whoever has the screen next (Basic Display, the next start) finds
+     * the signal there. */
+    for (ULONG k = 0; k < MW_SIG_N; k++)
+        if (H->Sig[k].Off) {
+            H->Sig[k].D3 = 0;
+            (void)SigOn(A, k);
+        }
+    H->SigSetting = FALSE;
     MwSinkClose(A);
     MwLog(A, L"Hpd_ModeSets", H->ModeSets);
     MwLog(A, L"Hpd_ModeSetFails", H->ModeSetFails);
@@ -1945,6 +1998,31 @@ void MwHpdBaseline(MW_ADAPTER *A)
     H->BlackLogged = FALSE;
 }
 
+/* A timing that was on the wire as one that can be set, for its framebuffer
+ * (ours with Res, else the firmware's): Restore below, and SigOff. */
+static BOOLEAN WireAgain(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN Res, MW_TIMING *Back)
+{
+    MW_HDMI *H = &A->Hdmi;
+    BOOLEAN ok = Prev->Clock != 0;
+
+    *Back = *Prev;
+    if (ok && Prev->Fw) {
+        ok = FALSE;
+        Lock(&H->StateLock);
+        for (ULONG i = 0; i < H->ModeCount && !ok; i++)
+            if (!H->Modes[i].Fw && MwTimingEqual(&H->Modes[i], Prev)) {
+                *Back = H->Modes[i];
+                ok = TRUE;
+            }
+        Unlock(&H->StateLock);
+        if (!ok)
+            ok = MwKnownTiming(Prev, Back) != 0;
+    }
+    if (!ok)
+        return FALSE;
+    return Res ? H->ResVa != NULL && (SIZE_T)Back->HDisplay * 4 * Back->VDisplay <= H->ResBytes : H->FwFbVa != NULL;
+}
+
 /* After a failed mode set: the timing that was on the wire before, again,
  * with the window on the framebuffer it had (ours at that size, or the
  * firmware's). Prev may be the firmware's timing (Fw, syncs unknown): then
@@ -1955,24 +2033,10 @@ void MwHpdBaseline(MW_ADAPTER *A)
 static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG Src)
 {
     MW_HDMI *H = &A->Hdmi;
-    MW_TIMING back = *Prev;
+    MW_TIMING back;
     NTSTATUS st;
-    BOOLEAN ok = Prev->Clock != 0;
 
-    if (ok && back.Fw) {
-        ok = FALSE;
-        Lock(&H->StateLock);
-        for (ULONG i = 0; i < H->ModeCount && !ok; i++)
-            if (!H->Modes[i].Fw && MwTimingEqual(&H->Modes[i], Prev)) {
-                back = H->Modes[i];
-                ok = TRUE;
-            }
-        Unlock(&H->StateLock);
-        if (!ok)
-            ok = MwKnownTiming(Prev, &back) != 0;
-    }
-    if (!ok || (PrevRes && (H->ResVa == NULL || (SIZE_T)back.HDisplay * 4 * back.VDisplay > H->ResBytes)) ||
-        (!PrevRes && H->FwFbVa == NULL)) {
+    if (!WireAgain(A, Prev, PrevRes, &back)) {
         MwLog(A, L"Mset_Restore", 0xFFFFFFFFu);
         return;
     }
@@ -1992,6 +2056,7 @@ static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG
         /* The previous entry as Windows knows it (Fw included), so that a
          * commit of it again finds it already on the wire. */
         H->Wire = *Prev;
+        H->Sig[MW_SIG_HDMI].Off = 0;
         H->RestoreOks++;
         MwLog(A, L"Hpd_RestoreOk", H->RestoreOks);
     }
@@ -2038,13 +2103,19 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     MW_TIMING prev;
     ULONG prevKind = 0;
     BOOLEAN prevRes = FALSE;
+    MW_SIG *S = &H->Sig[MW_SIG_HDMI];
 
     RtlZeroMemory(&prev, sizeof(prev));
     /* Hdmi10Bit: the same timing to a sink that takes another depth (a
      * monitor swapped for another) is a mode set. Off, both are 8. */
     if (H->WireKind == MW_WIRE_HDMI && MwTimingEqual(&H->Wire, T) &&
-        (T->Fw || H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant))
+        (T->Fw || H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant)) {
+        /* DisplayOffSignal: this timing, but not on the wire now. It comes
+         * back with the monitor's power, or here if that failed. */
+        if (S->Off && !S->D3)
+            (void)SigOn(A, MW_SIG_HDMI);
         return STATUS_SUCCESS;
+    }
     if (T->Fw)                  /* the firmware's timing cannot be set again: its syncs are unknown */
         return STATUS_GRAPHICS_INVALID_VIDPN;
     /* What is on the wire now, for a restore if this mode set fails. */
@@ -2060,6 +2131,22 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
         Pattern(H->ResVa, T->HDisplay, T->VDisplay);
         InterlockedExchange(&H->Hold, 1);
     }
+    /* DisplayOffSignal, a commit while the monitor sleeps: the mode is kept
+     * for the wake (SigOn), a mode set now would wake it. */
+    if (S->Off && S->D3 && MwHdmiCanSet(A, T)) {
+        Lock(&H->HwLock);
+        InterlockedExchange(&H->Busy, 1);
+        H->ModeSets++;
+        if (Src != MW_CLONE_SRC)
+            BindFb(A, Src, TRUE, T->HDisplay, T->VDisplay);
+        H->WireKind = MW_WIRE_HDMI;
+        H->Wire = *T;
+        InterlockedExchange(&H->Busy, 0);
+        Unlock(&H->HwLock);
+        MwHpdBaseline(A);
+        MwLog(A, L"Sig_Defer", (ULONG)T->HDisplay << 16 | T->VDisplay);
+        return STATUS_SUCCESS;
+    }
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
     H->ModeSets++;
@@ -2071,6 +2158,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     if (NT_SUCCESS(st)) {
         H->WireKind = MW_WIRE_HDMI;
         H->Wire = *T;
+        S->Off = 0;
     } else {
         H->ModeSetFails++;
         if (st != STATUS_DEVICE_NOT_READY) {
@@ -2725,6 +2813,7 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
     MW_HDMI *H = &A->Hdmi;
     MW_DP *D = &H->Dp;
     SIZE_T bytes = (SIZE_T)T->HDisplay * 4 * T->VDisplay;
+    MW_SIG *S = &H->Sig[MW_SIG_DP];
     NTSTATUS st;
 
     if (D->Live && MwTimingEqual(&D->Wire, T))
@@ -2733,9 +2822,17 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
         return STATUS_GRAPHICS_INVALID_VIDPN;
     if (!(D->Live && D->Wire.HDisplay == T->HDisplay && D->Wire.VDisplay == T->VDisplay))
         RtlZeroMemory(D->ResVa, bytes);
+    /* DisplayOffSignal: kept for the wake, as ApplyHdmi does. */
+    if (S->Off && S->D3) {
+        S->T = *T;
+        MwLog(A, L"Sig_DpDefer", (ULONG)T->HDisplay << 16 | T->VDisplay);
+        return STATUS_SUCCESS;
+    }
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
     st = MwDpModeSet(A, T, D->ResPa.LowPart, (ULONG)T->HDisplay * 4);
+    if (NT_SUCCESS(st))
+        S->Off = 0;
     InterlockedExchange(&H->Busy, 0);
     Unlock(&H->HwLock);
     MwDpReadbackLog(A);         /* RK3588: the mode set's readback (DpRb), outside HwLock */
@@ -2758,6 +2855,7 @@ static NTSTATUS DualDp(MW_ADAPTER *A, const MW_TIMING *DpT)
     NTSTATUS st;
 
     if (DpT == NULL) {
+        H->Sig[MW_SIG_DP].Off = 0;      /* no path: nothing to come back with */
         if (D->Live) {
             Lock(&H->HwLock);
             InterlockedExchange(&H->Busy, 1);
@@ -2887,6 +2985,8 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
             MwLog(A, L"Dp_CommitStatus", (ULONG)st);
             return st;
         }
+    } else if (!H->R88 && dpT == NULL && !H->Dp.Live) {
+        H->Sig[MW_SIG_DP].Off = 0;
     } else if (!H->R88 && H->Dp.Live) {
         Lock(&H->HwLock);
         InterlockedExchange(&H->Busy, 1);
@@ -3234,6 +3334,8 @@ NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible)
     MW_SRC2 *s = MwDualSrc(A, Src);
 
     s->Visible = Visible;
+    if (Visible)
+        MwHpdSourceVisible(A, Src);
     if (!Visible) {
         s->VisOffs++;
         if (MwHpdFbEnter(A)) {
@@ -3721,4 +3823,297 @@ void MwHpdCloneCopy(MW_ADAPTER *A, struct _MW_ALLOCATION *P, const UCHAR *Src)
         MwRotCopy(inv, H->CloneVa, (long)H->CloneFbPitch, H->CloneW, H->CloneH, Src, (long)pitch, 0, 0, &l);
     }
     InterlockedIncrement(&H->CloneCopies);
+}
+
+/* ---- DisplayOffSignal: a monitor Windows powered down loses its signal ----
+ *
+ * Windows' display timeout makes the sources invisible and powers the
+ * monitors' children down (SetPowerState, D3). With the setting the output
+ * is then switched off as mainline's disable does it (hdmi.c
+ * MwHdmiSignalOff, dp.c MwDpPark), and the monitor sleeps. D0, or a source
+ * made visible, sets the whole mode again: infoframes, scrambling, audio,
+ * depth and gamma come from the ordinary mode set, the window from the next
+ * flip (MwRepaint). The poll thread repeats one that failed.
+ *
+ * Kept as they are: the path, the timing (Hdmi.Wire) and Connected, so
+ * Windows sees no change; the panel, whose child only ever has its
+ * backlight switched; the EDID the audio driver was given. Sound to HDMI
+ * goes with the signal, whose clock and packets it is part of: nothing here
+ * knows whether something plays, and most monitors say they take sound, so
+ * keeping the signal for it would leave them all awake. Windows keeps the
+ * endpoint and the stream runs on.
+ *
+ * Trace: Sig_Setting, Sig_Child (child << 8 | on), Sig_Offs, Sig_Ons,
+ * Sig_Fails, Sig_OffMs and Sig_OnMs (how long the last took), Sig_Why (an
+ * output left on: 1 the timing cannot be set again, 2 not ready), Sig_Defer,
+ * Sig_DpDefer (a mode committed while off), Sig_Held (times a lost hot plug
+ * was kept from Windows), Sig_Other, Sig_DpOther (another monitor after). */
+
+/* The driver's source on output K: MW_CLONE_SRC for a clone's second
+ * display, MW_DUAL_NONE without one. */
+static ULONG SigSrc(MW_ADAPTER *A, ULONG K)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG t = K == MW_SIG_DP ? H->Out[MW_OUT_DP].Child : H->Out[MW_OUT_HDMI0].Child;
+
+    if (H->Clone && H->CloneTgt == t)
+        return MW_CLONE_SRC;
+    /* With one source its framebuffer is the output's, path or not. */
+    if ((A->PathActive || !MwDualOn(A)) && H->ActiveTarget == t)
+        return 0;
+    for (ULONG s = 1; s < H->Sources; s++)
+        if (H->X[s - 1].Active && H->X[s - 1].Target == t)
+            return s;
+    return MW_DUAL_NONE;
+}
+
+/* Is HDMI's framebuffer the driver's own (with source Src on it)? */
+static BOOLEAN SigRes(MW_ADAPTER *A, ULONG Src)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    if (Src == MW_CLONE_SRC)
+        return TRUE;
+    if (Src == MW_DUAL_NONE)
+        return H->ModeSets != 0;
+    return Src == 0 ? H->OnRes : MwDualSrc(A, Src)->OnRes;
+}
+
+static void SigOff(MW_ADAPTER *A, ULONG K)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_SIG *S = &H->Sig[K];
+    ULONG64 t0 = KeQueryInterruptTime();
+    ULONG why = 0;
+    MW_TIMING back;
+
+    Lock(&H->HwLock);
+    if (S->Off) {
+        Unlock(&H->HwLock);
+        return;
+    }
+    InterlockedExchange(&H->Busy, 1);
+    if (K == MW_SIG_DP) {
+        if (H->Dp.Live) {
+            S->T = H->Dp.Wire;
+            MwDpPark(A);
+            if (H->Dp.Live) {
+                why = 2;
+            } else {
+                MwVxVpOff(A, 1);
+                S->Off = 1;
+            }
+        }
+    } else if (H->WireKind == MW_WIRE_HDMI) {
+        /* Only what can be set again: the firmware's own mode may not be. */
+        if (!WireAgain(A, &H->Wire, SigRes(A, SigSrc(A, K)), &back) || !MwHdmiCanSet(A, &back))
+            why = 1;
+        else if (!NT_SUCCESS(MwHdmiSignalOff(A)))
+            why = 2;
+        else
+            S->Off = 1;
+    }
+    InterlockedExchange(&H->Busy, 0);
+    Unlock(&H->HwLock);
+    if (why != 0)
+        MwLog(A, L"Sig_Why", K << 8 | why);
+    if (!S->Off)
+        return;
+    MwLog(A, L"Sig_Offs", ++H->SigOffs);
+    MwLog(A, L"Sig_OffMs", (ULONG)((KeQueryInterruptTime() - t0) / 10000));
+}
+
+/* The mode the output had, whole, with its source's picture. Off stays set
+ * when it fails, and SigPoll tries again. */
+static NTSTATUS SigOn(MW_ADAPTER *A, ULONG K)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_SIG *S = &H->Sig[K];
+    ULONG64 t0 = KeQueryInterruptTime();
+    ULONG src, wait;
+    BOOLEAN res = FALSE;
+    MW_TIMING t;
+    NTSTATUS st;
+
+    Lock(&H->HwLock);
+    /* Nothing of HDMI's on the port any more (the panel has it, or the
+     * RK3588 changed ports): the next commit sets a mode. */
+    if (S->Off && (K == MW_SIG_DP ? S->T.Clock == 0 : (H->WireKind != MW_WIRE_HDMI || H->Wire.Clock == 0)))
+        S->Off = 0;
+    if (!S->Off) {
+        Unlock(&H->HwLock);
+        return STATUS_SUCCESS;
+    }
+    src = SigSrc(A, K);
+    if (K == MW_SIG_DP) {
+        t = S->T;
+        st = H->Dp.Connected ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;    /* when it is plugged in again */
+    } else {
+        res = SigRes(A, src);
+        st = WireAgain(A, &H->Wire, res, &t) ? STATUS_SUCCESS : STATUS_GRAPHICS_INVALID_VIDPN;
+        if (src == MW_DUAL_NONE && res && NT_SUCCESS(st))
+            RtlZeroMemory(H->ResVa, (SIZE_T)t.HDisplay * 4 * t.VDisplay);
+    }
+    if (NT_SUCCESS(st)) {
+        InterlockedExchange(&H->Busy, 1);
+        if (K == MW_SIG_DP)
+            st = MwDpModeSet(A, &t, H->Dp.ResPa.LowPart, (ULONG)t.HDisplay * 4);
+        else if (res)
+            st = MwHdmiModeSet(A, &t, H->ResPa.LowPart, (ULONG)t.HDisplay * 4);
+        else
+            st = MwHdmiModeSet(A, &t, H->FwFb.PhysicAddress.LowPart, H->FwFb.Pitch);
+        /* The window is on the framebuffer now, whatever it showed. */
+        if (st != STATUS_DEVICE_NOT_READY && src != MW_CLONE_SRC && src != MW_DUAL_NONE)
+            BindFb(A, src, K == MW_SIG_DP ? MW_FB_DP : res ? MW_FB_RES : MW_FB_FW, t.HDisplay, t.VDisplay);
+        InterlockedExchange(&H->Busy, 0);
+    }
+    if (NT_SUCCESS(st)) {
+        S->Off = 0;
+        S->Tries = 0;
+        S->Look = K == MW_SIG_DP ? 1 : 0;
+    } else {
+        wait = MwSigRetryMs(++S->Tries);
+        S->NextTry = wait ? KeQueryInterruptTime() + (ULONG64)wait * 10000 : 0;
+    }
+    Unlock(&H->HwLock);
+    if (K == MW_SIG_DP)
+        MwDpReadbackLog(A);
+    if (!NT_SUCCESS(st)) {
+        MwLog(A, L"Sig_Fails", ++H->SigFails);
+        return st;
+    }
+    if (src == MW_CLONE_SRC)
+        CloneStart(A, H->CloneTgt, &H->CloneT, H->ClonePanelW, H->ClonePanelH, &H->CloneScl);
+    if (src != MW_DUAL_NONE)
+        MwRepaint(A, src == MW_CLONE_SRC ? 0 : src);
+    MwHpdBaseline(A);
+    MwLog(A, L"Sig_Ons", ++H->SigOns);
+    MwLog(A, L"Sig_OnMs", (ULONG)((KeQueryInterruptTime() - t0) / 10000));
+    return STATUS_SUCCESS;
+}
+
+/* Windows wants the monitor on again. */
+static void SigWake(MW_ADAPTER *A, ULONG K)
+{
+    MW_SIG *S = &A->Hdmi.Sig[K];
+
+    if (S->Off) {
+        S->OnAt = KeQueryInterruptTime();
+        S->Tries = 0;
+        S->NextTry = 0;
+    }
+    S->D3 = 0;
+    (void)SigOn(A, K);
+}
+
+BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG k;
+
+    if (!H->SigSetting || !H->Switch)
+        return FALSE;
+    if (H->Dsi && Uid == MW_DUAL_PANEL) {
+        /* The panel: its backlight, while it has a port. */
+        if (H->R88 && MwDualOn(A))
+            return FALSE;               /* MwHpdChildPower */
+        MwBacklightPower(A, On && (MwDualOn(A) ? H->PanelVp != MW_PANEL_OFF : H->WireKind == MW_WIRE_DSI));
+        return TRUE;
+    }
+    MwLog(A, L"Sig_Child", (Uid & 0xFFFFFF) << 8 | (On ? 1u : 0u));
+    if (Uid == H->Out[MW_OUT_HDMI0].Child)
+        k = MW_SIG_HDMI;
+    else if (H->Dp.On && Uid == H->Out[MW_OUT_DP].Child)
+        k = MW_SIG_DP;
+    else
+        return TRUE;
+    if (On) {
+        SigWake(A, k);
+    } else {
+        H->Sig[k].D3 = 1;
+        SigOff(A, k);
+    }
+    return TRUE;
+}
+
+/* A source is to be seen: its output must have a signal, whether or not
+ * D0 came first. */
+void MwHpdSourceVisible(MW_ADAPTER *A, ULONG Src)
+{
+    if (!A->Hdmi.SigSetting)
+        return;
+    for (ULONG k = 0; k < MW_SIG_N; k++) {
+        ULONG s = SigSrc(A, k);
+
+        if (A->Hdmi.Sig[k].Off && (s == Src || (s == MW_CLONE_SRC && Src == 0)))
+            SigWake(A, k);
+    }
+}
+
+/* The poll thread: the wakes that failed. */
+static void SigPoll(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    for (ULONG k = 0; k < MW_SIG_N; k++) {
+        MW_SIG *S = &H->Sig[k];
+
+        if (S->Off && !S->D3 && S->NextTry != 0 && (k != MW_SIG_DP || H->Dp.Connected) &&
+            KeQueryInterruptTime() >= S->NextTry)
+            (void)SigOn(A, k);
+    }
+}
+
+/* The poll thread, a settled HPD level while the monitor counts as
+ * connected. TRUE: nothing for Windows. Gone while asleep or waking: kept.
+ * Back: the same monitor is no news, but one that dropped HPD has forgotten
+ * its scrambling; another one (its EDID says so) is reported as an unplug
+ * and a plug. */
+static BOOLEAN SigKeep(MW_ADAPTER *A, BOOLEAN Hpd)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_SIG *S = &H->Sig[MW_SIG_HDMI];
+    ULONG64 now = KeQueryInterruptTime();
+    ULONG len = 0;
+    UCHAR *e;
+    BOOLEAN ok, same;
+
+    if (!H->Connected)
+        return FALSE;
+    if (!Hpd) {
+        if (!MwSigHold(S, now, H->SigHoldMs)) {
+            S->Lost = 0;
+            return FALSE;
+        }
+        if (!S->Lost) {
+            S->Lost = 1;
+            S->NextLook = 0;
+            MwLog(A, L"Sig_Held", ++H->SigHeld);
+        }
+        return TRUE;
+    }
+    if (!S->Lost || now < S->NextLook)
+        return FALSE;
+    S->NextLook = now + 2000ull * 10000;
+    S->Tries = 0;
+    S->NextTry = now;
+    e = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, MW_EDID_MAX, MW_TAG);
+    if (e == NULL)
+        return FALSE;
+    Lock(&H->HwLock);
+    ok = NT_SUCCESS(MwHdmiReadEdid(A, e, MW_EDID_MAX, &len)) && len >= 128;
+    Unlock(&H->HwLock);
+    if (ok) {
+        S->Lost = 0;
+        H->NextScrCheck = now;
+        same = len == H->EdidSize && RtlCompareMemory(e, H->Edid, len) == len;
+        MwLog(A, L"Sig_Other", !same);
+        if (!same) {
+            UpdateEdid(A, e, len);
+            Indicate(A, FALSE);
+            Indicate(A, TRUE);
+        }
+    }
+    ExFreePoolWithTag(e, MW_TAG);
+    return FALSE;
 }

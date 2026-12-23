@@ -657,6 +657,22 @@ void MwVxVpOn(MW_ADAPTER *A, ULONG Vp, ULONG DspCtrl)
     KeReleaseMutex(&X->Lock, FALSE);
 }
 
+/* Port Vp went into standby and stays there until its next mode set
+ * (DisplayOffSignal): a gamma change meanwhile writes VP_DSP_CTRL whole on
+ * the RK3576, and must not take the port out of it. The RK3588's is read
+ * back, STANDBY included. HwLock held. */
+void MwVxVpOff(MW_ADAPTER *A, ULONG Vp)
+{
+    MW_VX *X = &A->Vx;
+
+    if (!X->Soc || Vp > 2)
+        return;
+    KeWaitForSingleObject(&X->Lock, Executive, KernelMode, FALSE, NULL);
+    X->Base[Vp] = MW_VP_DSP_STANDBY;
+    X->BaseKnown[Vp] = TRUE;
+    KeReleaseMutex(&X->Lock, FALSE);
+}
+
 /* What the DDIs left Pending because HwLock was taken, from the HPD thread
  * (hpd.c) every HdmiHpdPollMs: the last pointer call may be the one that
  * hides it, and no other comes to repeat it. PASSIVE_LEVEL, nothing held. */

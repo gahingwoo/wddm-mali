@@ -2,7 +2,7 @@
 /*
  * Displays4 (RK3588): up to four displays at once, each connector an output
  * of its own with a VidPN source for it: the DSI panel, HDMI1 and HDMI2
- * (ports 0 and 1 here) and USB-C DisplayPort. docs/FOUR-DISPLAYS.md.
+ * (ports 0 and 1 here) and USB-C DisplayPort. docs/dev/FOUR-DISPLAYS.md.
  *
  * Hdmi.Out[] says for each output which child it is, which port and window
  * it is on now, its own framebuffer and the timing on the wire; Hdmi.Set is

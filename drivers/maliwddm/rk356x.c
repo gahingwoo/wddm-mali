@@ -633,6 +633,42 @@ static BOOLEAN Hpll(MW_ADAPTER *A, const MW_R68_PLL *P)
     return i < 100;
 }
 
+/* The HPLL is HDMI's alone: ACLK_VOP_PRE's parent (CLKSEL_CON38 7:6, 2 =
+ * HPLL) and the panel's DCLK (CLKSEL_CON39 + port, 11:10, 0 = HPLL)
+ * elsewhere. */
+static BOOLEAN HpllFree(MW_HDMI *H, ULONG *Aclk)
+{
+    ULONG panel = H->R68Dsi ? Rd(H->R68Cru, CRU_CLKSEL(39 + H->R68PanelVp)) : 0xFFFFFFFFu;
+
+    *Aclk = Rd(H->R68Cru, CRU_CLKSEL(38));
+    return ((*Aclk >> 6) & 3) != 2 && !(H->R68Dsi && ((panel >> 10) & 3) == 0);
+}
+
+/* DisplayOffSignal: MwR68ModeSet's own reasons to refuse T, asked before
+ * the signal is given up. */
+BOOLEAN MwR68CanSet(MW_ADAPTER *A, const MW_TIMING *T)
+{
+    MW_R68_PLL pll;
+    MW_R68_PHY phy;
+    ULONG aclk;
+
+    return MwR68Powered(A) && MwR68TimingOk(T) && MwR68Pll(T->Clock * 1000u, &pll) && MwR68Phy(T->Clock, &phy) &&
+           HpllFree(&A->Hdmi, &aclk);
+}
+
+/* DisplayOffSignal: mainline's order, the bridge (dw_hdmi_poweroff: the PHY,
+ * which has its own HPLL clock, not VP0's) and then the port
+ * (vop2_crtc_atomic_disable). HPD goes on working with the PHY powered
+ * down, as after MwR68DsiRestore. HwLock held. */
+NTSTATUS MwR68SignalOff(MW_ADAPTER *A)
+{
+    if (!MwR68Powered(A))
+        return STATUS_DEVICE_NOT_READY;
+    PhyOff(&A->Hdmi);
+    MwLog(A, L"R68_Hold", Vp0Standby(A));
+    return STATUS_SUCCESS;
+}
+
 /* HDMI on VP0 at T from FbAddr. STATUS_DEVICE_NOT_READY: refused before
  * any write (hpd.c then keeps everything as it was). */
 NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
@@ -641,7 +677,7 @@ NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pit
     MW_R68_PLL pll;
     MW_R68_VP r;
     MW_REGW w[MW_R68_WIN_WRITES];
-    ULONG n, b = R68_VP(0), aclk, dclkPanel;
+    ULONG n, b = R68_VP(0), aclk;
     NTSTATUS st;
 
     MwLog(A, L"R68_MsetClock", T->Clock);
@@ -650,12 +686,7 @@ NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pit
         MwLog(A, L"R68_MsetStatus", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
     }
-    /* The HPLL must be HDMI's alone: ACLK_VOP_PRE's parent (CLKSEL_CON38
-     * 7:6, 2 = HPLL) and the panel's DCLK (CLKSEL_CON39 + port, 11:10,
-     * 0 = HPLL) elsewhere. */
-    aclk = Rd(H->R68Cru, CRU_CLKSEL(38));
-    dclkPanel = H->R68Dsi ? Rd(H->R68Cru, CRU_CLKSEL(39 + H->R68PanelVp)) : 0xFFFFFFFFu;
-    if (((aclk >> 6) & 3) == 2 || (H->R68Dsi && ((dclkPanel >> 10) & 3) == 0)) {
+    if (!HpllFree(H, &aclk)) {
         MwLog(A, L"R68_HpllShared", aclk);
         MwLog(A, L"R68_MsetStatus", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;

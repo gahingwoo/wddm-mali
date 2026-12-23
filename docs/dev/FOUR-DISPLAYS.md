@@ -84,4 +84,4 @@ pretend board and a pretend dxgkrnl, with `tests/four-model` judging the
 registers: every set of outputs and every way between two sets, every order
 of plugging, a mode set that fails, the limits, restarts with four displays,
 flips during mode sets. It also compares every register write with
-`Displays4` 0 with the driver before this (`legacy.txt`).
+`Displays4` 0 with the driver before it and `DisplayOffSignal` (`legacy.txt`).

@@ -7,7 +7,7 @@ fragment shaders. It exists where the video interface does: in the
 processes `UmdVideo` names ([VIDEO-DECODE.md](VIDEO-DECODE.md)).
 
 There are two. `UmdVideoProcessor` 0, the default, is the first one (Mesa
-patch 0079). 1 is the one described here (Mesa patch 0174, `VideoBlit.cpp`).
+patch 0079). 1 is the one described here (Mesa patch 0176, `VideoBlit.cpp`).
 Not run on a board; it is to be the default once it has passed there.
 
 ## Turning it on
