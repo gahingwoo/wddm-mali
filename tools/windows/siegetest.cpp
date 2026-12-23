@@ -413,6 +413,18 @@ static unsigned tiles_off(const std::vector<u32> &px, u32 seed, u32 frame)
     return off;
 }
 
+// The window over ours at one of three points, or NULL.
+static HWND cover(HWND h, int x, int y)
+{
+    for (int i = 1; i < 4; i++) {
+        POINT p = {x + WIN / 4 * i, y + WIN / 4 * i};
+        HWND top = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        if (top && top != h)
+            return top;
+    }
+    return NULL;
+}
+
 static int victim_window(double seconds, u32 seed, unsigned brk, unsigned lose)
 {
     Gpu g;
@@ -455,12 +467,12 @@ static int victim_window(double seconds, u32 seed, unsigned brk, unsigned lose)
         !ok(f->CreateSwapChainForHwnd(g.d, h, &d, NULL, NULL, &sc), "CreateSwapChainForHwnd"))
         return 2;
     Times t;
-    unsigned frames = 0, bad = 0;
+    unsigned frames = 0, bad = 0, drawn = 0, covered = 0;
     bool lost = false;
     HRESULT why = S_OK;
     double start = now_ms();
     while (now_ms() - start < seconds * 1000 && !lost) {
-        u32 c[4] = {seed, frames, 0, 0};
+        u32 c[4] = {seed, drawn, 0, 0};
         ID3D11Texture2D *bb = NULL;
         ID3D11RenderTargetView *rtv = NULL;
         double t0 = now_ms();
@@ -494,33 +506,36 @@ static int victim_window(double seconds, u32 seed, unsigned brk, unsigned lose)
                 Sleep(15);
             if (grab(X, Y, px)) {
                 seen = true;
-                off = tiles_off(px, seed, frames);
+                off = tiles_off(px, seed, drawn);
             }
-            if (!off || now_ms() - t0 > 6000)
+            if (!off || now_ms() - t0 > 6000 || (now_ms() - t0 > 1000 && cover(h, X, Y)))
                 break;
         }
         if (!seen) {
             printf("the screen cannot be read here\n");
             return 2;
         }
+        drawn++;
+        // Another window on top (a notification): this one says nothing.
+        if (HWND top = off ? cover(h, X, Y) : NULL) {
+            char name[64] = "", title[64] = "";
+            GetClassNameA(top, name, sizeof(name));
+            GetWindowTextA(top, title, sizeof(title));
+            if (!covered++)
+                printf("the window is covered by %s '%s'\n", name, title);
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            Sleep(200);
+            continue;
+        }
         frames++;
         if (frames == brk)
             off++;
         if (off && !bad++) {
-            // Whose are they? Something on top, or nothing of ours at all.
             printf("picture %u: %u pixels on the screen are not the program's\n", frames, off);
-            for (int i = 0; i < 3; i++) {
-                int at = WIN / 4 * (i + 1);
-                POINT p = {X + at, Y + at};
-                HWND top = GetAncestor(WindowFromPoint(p), GA_ROOT);
-                char name[64] = "", title[64] = "";
-                u32 v = mix((u32)at / 16 + (u32)at / 16 * 64u + (frames - 1) * 4096u + seed * 16777216u);
-                if (top) {
-                    GetClassNameA(top, name, sizeof(name));
-                    GetWindowTextA(top, title, sizeof(title));
-                }
-                printf("  at %ld,%ld: %06x, not %06x; the window there is %s '%s'\n", p.x, p.y, px[(size_t)at * WIN + at] & 0xffffff,
-                       (v & 255) << 16 | (v & 0xff00) | (v >> 16 & 255), top == h ? "ours" : name, title);
+            for (u32 at = 64; at < WIN; at += 64) {
+                u32 v = mix(at / 16 + at / 16 * 64u + (drawn - 1) * 4096u + seed * 16777216u);
+                printf("  at %u,%u of the window: %06x, not %06x\n", at, at, px[at * WIN + at] & 0xffffff,
+                       (v & 255) << 16 | (v & 0xff00) | (v >> 16 & 255));
             }
         }
         t.v.push_back(now_ms() - t0);

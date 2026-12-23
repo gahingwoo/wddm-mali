@@ -475,6 +475,18 @@ if ($windows -and $Tools) {
     $siegetest = Join-Path $Tools 'siegetest.exe'; $isotest = Join-Path $Tools 'isotest.exe'
     function Invoke-Tool([string]$Exe, [string]$Arg, [int]$Sec) { $r = Invoke-Exe $Exe $Arg $Sec; Write-Host "          $Arg -> $($r.code)"; foreach ($l in "$($r.out)$($r.err)" -split "`r?`n") { if ($l.Trim()) { Write-Host "            $l" } }; $r }
 
+    # A fresh runner shows Windows' account set-up over every other window.
+    if ($env:GITHUB_ACTIONS) {
+        Add-Type -Namespace Ci -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);'
+        for ($i = 0; $i -lt 10; $i++) {
+            $h = [Ci.Win]::FindWindowW('Windows.UI.Core.CoreWindow', 'Microsoft account'); $id = [uint32]0
+            if ($h -eq [IntPtr]::Zero) { break }
+            [void][Ci.Win]::GetWindowThreadProcessId($h, [ref]$id)
+            Write-Host "closing $((Get-Process -Id $id -ErrorAction SilentlyContinue).Name), which covers the screen"
+            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+        }
+    }
+
     Test-Case 'windows: siegetest on WARP' {
         New-Board
         . $source
