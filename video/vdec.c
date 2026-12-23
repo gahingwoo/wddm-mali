@@ -84,6 +84,7 @@
 #define VDEC_MAX_SURFACES   128         /* DXVA Index7Bits */
 #define VDEC_MIN_STREAM     (4u << 20)
 #define VDEC_SLOTS          3
+#define VDEC_MAX_SIZE       8192        /* what the register builders take; sizes in bytes stay in 32 bits */
 
 typedef struct vdec_buf {
     unsigned dev;               /* 0: the VDPU383/VDPU381; 981: the RK3588's AV1 decoder */
@@ -1677,6 +1678,10 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         set_err(err, errlen, "no VDPU383 device (\\\\.\\VDPU383 did not open)", 0, 0);
         return NULL;
     }
+    if (width > VDEC_MAX_SIZE || height > VDEC_MAX_SIZE) {
+        set_err(err, errlen, "%ux%u is larger than the decoder takes", width, height);
+        return NULL;
+    }
     /* The RK3588's VDPU381: H.264, HEVC Main, VP9 profile 0; AV1 is
      * another block there. VP9 below V381_VP9_MIN_SIZE decodes wrong, so
      * such a decoder is refused and the player decodes in software. */
@@ -2210,6 +2215,10 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
         set_err(err, errlen, "scaling lists enabled and no matrix buffer", 0, 0);
         goto fail;
     }
+    if (v383_hevc_check_params(pp)) {
+        set_err(err, errlen, "sequence or picture parameters HEVC does not have", 0, 0);
+        goto fail;
+    }
     w = v383_hevc_width(pp);
     h = v383_hevc_height(pp);
     /* As vdpu383test: the co-located MV size from the minimum coding block. */
@@ -2413,12 +2422,13 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
     unsigned idx = pp->CurrPicTextureIndex, i, len = 0;
     int rc;
 
-    for (i = 0; i < num_tiles; i++)
+    for (i = 0; i < num_tiles; i++) {
+        if ((uint64_t)tiles[i].DataOffset + tiles[i].DataSize > data_len || !tiles[i].DataSize) {
+            set_err(err, errlen, "tile %u outside the bitstream (%u bytes)", i, data_len);
+            return -1;
+        }
         if (tiles[i].DataOffset + tiles[i].DataSize > len)
             len = tiles[i].DataOffset + tiles[i].DataSize;
-    if (len > data_len || !len) {
-        set_err(err, errlen, "tiles outside the bitstream (%u bytes)", data_len, 0);
-        return -1;
     }
     if (ensure_surface_981(d, idx, err, errlen))
         return -1;
@@ -2466,7 +2476,8 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
 {
     V383_Av1Input bi;
     V383_RegFile rf;
-    unsigned idx, i, need, len, sum = 0, hdr = d && d->opt.av1_synth ? 16 : 0, rcb;
+    uint64_t sum = 0;
+    unsigned idx, i, need, len, hdr = d && d->opt.av1_synth ? 16 : 0, rcb;
     int rc;
 
     prof_enter(d);
@@ -2499,7 +2510,13 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
             set_err(err, errlen, "tile %u outside the bitstream (%u bytes)", i, data_len);
             goto fail;
         }
-        sum += tiles[i].DataSize + 4;
+        sum += (uint64_t)tiles[i].DataSize + 4;
+    }
+    /* one per tile of the frame, none of the bytes twice: the stream made
+     * of them (v383_av1_synth_stream) is then as long as the data at most */
+    if (num_tiles != (unsigned)pp->tiles.cols * pp->tiles.rows || sum > (uint64_t)data_len + 4ull * num_tiles) {
+        set_err(err, errlen, "%u tiles for a frame of %u", num_tiles, (unsigned)pp->tiles.cols * pp->tiles.rows);
+        goto fail;
     }
     idx = pp->CurrPicTextureIndex;
     if (idx >= V383_AV1_MAX_SURFACES) {
@@ -2517,7 +2534,7 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
     /* frame_refs[i].Index is a slot of RefFrameMapTextureIndex, whose
      * surfaces are all there now. */
 
-    need = v383_av1_stream_read_len(sum + 16 + hdr) + 64;
+    need = v383_av1_stream_read_len((unsigned)sum + 16 + hdr) + 64;
     if (stream_room(d, need, 0, err, errlen))
         goto fail;
     len = v383_av1_synth_stream(pp, tiles, num_tiles, data, d->opt.av1_synth, hdr, d->strm.cpu, d->strm.size);
