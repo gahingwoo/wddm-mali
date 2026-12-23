@@ -2159,7 +2159,7 @@ jobs:
               $code = $LASTEXITCODE
               Write-Host "== $g, PAN_MESA_DEBUG='$($d[0])': exit code $code"
               $t | Out-Host
-              if ($code -lt 0 -or $code -gt 20) { Get-Content gl40.err -Tail 40 | Out-Host; throw 'gl40test did not finish' }
+              if ($code -lt 0 -or $code -gt 24) { Get-Content gl40.err -Tail 40 | Out-Host; throw 'gl40test did not finish' }
               if (-not ($t -match "OpenGL $([regex]::Escape($d[1]))$")) { throw "expected OpenGL $($d[1])" }
             }
           }

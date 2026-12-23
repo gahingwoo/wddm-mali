@@ -1,0 +1,1 @@
+# Conformance tests that pass on llvmpipe itself and not with u_geom, and why

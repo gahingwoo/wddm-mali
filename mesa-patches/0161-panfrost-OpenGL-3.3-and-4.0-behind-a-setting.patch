@@ -79,7 +79,7 @@ index 17b1f26..2ec3c10 100644
  
  void
 diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
-index 57f7704..1f8d487 100644
+index fdd046a..b479367 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
 @@ -24,6 +24,12 @@
@@ -95,7 +95,7 @@ index 57f7704..1f8d487 100644
  #include "pan_afbc.h"
  #include "pan_mod_conv_cso.h"
  #include "pan_blend.h"
-@@ -3658,6 +3664,33 @@ panfrost_compatible_batch_state(struct panfrost_batch *batch,
+@@ -3673,6 +3679,33 @@ panfrost_compatible_batch_state(struct panfrost_batch *batch,
        return u_tristate_set(&batch->first_provoking_vertex, first);
  }
  
@@ -129,7 +129,7 @@ index 57f7704..1f8d487 100644
  static struct panfrost_batch *
  prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
  {
-@@ -3706,6 +3739,10 @@ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
+@@ -3721,6 +3754,10 @@ prepare_draw(struct pipe_context *pipe, const struct pipe_draw_info *info)
     /* Conservatively assume draw parameters always change */
     ctx->dirty |= PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID;
  
@@ -140,7 +140,7 @@ index 57f7704..1f8d487 100644
     return batch;
  }
  
-@@ -3938,6 +3975,125 @@ panfrost_launch_grid(struct pipe_context *pipe,
+@@ -3953,6 +3990,125 @@ panfrost_launch_grid(struct pipe_context *pipe,
     panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
  }
  
@@ -266,7 +266,7 @@ index 57f7704..1f8d487 100644
  #define AFBC_BLOCK_ALIGN 16
  
  static void
-@@ -4936,6 +5092,9 @@ GENX(panfrost_cmdstream_screen_init)(struct panfrost_screen *screen)
+@@ -4951,6 +5107,9 @@ GENX(panfrost_cmdstream_screen_init)(struct panfrost_screen *screen)
     screen->vtbl.prepare_shader = prepare_shader;
     screen->vtbl.screen_destroy = screen_destroy;
     screen->vtbl.context_populate_vtbl = context_populate_vtbl;
@@ -379,7 +379,7 @@ index 5f1132c..4029e46 100644
  
     ctx->writers = _mesa_hash_table_create(gallium, _mesa_hash_pointer,
 diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
-index 86e9c6c..978224f 100644
+index 8060cc5..8a7790e 100644
 --- a/src/gallium/drivers/panfrost/pan_context.h
 +++ b/src/gallium/drivers/panfrost/pan_context.h
 @@ -113,6 +113,8 @@ struct panfrost_streamout {
@@ -391,7 +391,7 @@ index 86e9c6c..978224f 100644
  struct panfrost_context {
     /* Gallium context */
     struct pipe_context base;
-@@ -189,6 +191,10 @@ struct panfrost_context {
+@@ -190,6 +192,10 @@ struct panfrost_context {
     /* Bound CL global buffers */
     struct util_dynarray global_buffers;
  
@@ -403,10 +403,10 @@ index 86e9c6c..978224f 100644
     uint32_t ssbo_mask[MESA_SHADER_STAGES];
     uint32_t ssbo_writable[MESA_SHADER_STAGES];
 diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
-index 34c239c..ff38731 100644
+index f240596..f96c755 100644
 --- a/src/gallium/drivers/panfrost/pan_device.h
 +++ b/src/gallium/drivers/panfrost/pan_device.h
-@@ -61,6 +61,11 @@ extern "C" {
+@@ -62,6 +62,11 @@ extern "C" {
  
  struct panfrost_precomp_cache;
  
@@ -473,7 +473,7 @@ index cc926f1..7318d95 100644
           panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
                                    MESA_SHADER_VERTEX, "Thread local storage");
 diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
-index 23659ae..5212dda 100644
+index d2eaf1b..6713e07 100644
 --- a/src/gallium/drivers/panfrost/pan_screen.c
 +++ b/src/gallium/drivers/panfrost/pan_screen.c
 @@ -41,6 +41,11 @@
