@@ -419,8 +419,13 @@ static HWND cover(HWND h, int x, int y)
     for (int i = 1; i < 4; i++) {
         POINT p = {x + WIN / 4 * i, y + WIN / 4 * i};
         HWND top = GetAncestor(WindowFromPoint(p), GA_ROOT);
-        if (top && top != h)
-            return top;
+        DWORD cloaked = 0;
+        if (!top || top == h)
+            continue;
+        // There, but not shown: covers nothing.
+        if (SUCCEEDED(DwmGetWindowAttribute(top, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+            continue;
+        return top;
     }
     return NULL;
 }
@@ -439,7 +444,9 @@ static int victim_window(double seconds, u32 seed, unsigned brk, unsigned lose)
         return r;
     SetProcessDPIAware();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int X = wa.left + 40, Y = wa.top + 40;
+    // Somewhere else when another window is in the way: the corners.
+    const int xs[] = {wa.left + 40, wa.right - WIN - 40}, ys[] = {wa.top + 40, wa.bottom - WIN - 40};
+    int X = xs[0], Y = ys[0];
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"siegetest";
@@ -521,9 +528,11 @@ static int victim_window(double seconds, u32 seed, unsigned brk, unsigned lose)
             char name[64] = "", title[64] = "";
             GetClassNameA(top, name, sizeof(name));
             GetWindowTextA(top, title, sizeof(title));
-            if (!covered++)
+            if (++covered <= 4)
                 printf("the window is covered by %s '%s'\n", name, title);
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            X = xs[covered & 1];
+            Y = ys[covered >> 1 & 1];
+            SetWindowPos(h, HWND_TOPMOST, X, Y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             Sleep(200);
             continue;
         }

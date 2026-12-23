@@ -65,7 +65,7 @@ powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode isolation 
 About 17 minutes; `-Rounds 10` for more attacks of each kind. The screens go
 dark for a few seconds twice. In every siege three programs draw known
 pictures and compare every pixel, a fourth compares its window with what the
-desktop shows (a coloured square, top left: leave it uncovered), and the
+desktop shows (a coloured square in a corner: leave it uncovered), and the
 desktop's frames are timed.
 
 | Step | Passes when |

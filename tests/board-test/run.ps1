@@ -475,15 +475,27 @@ if ($windows -and $Tools) {
     $siegetest = Join-Path $Tools 'siegetest.exe'; $isotest = Join-Path $Tools 'isotest.exe'
     function Invoke-Tool([string]$Exe, [string]$Arg, [int]$Sec) { $r = Invoke-Exe $Exe $Arg $Sec; Write-Host "          $Arg -> $($r.code)"; foreach ($l in "$($r.out)$($r.err)" -split "`r?`n") { if ($l.Trim()) { Write-Host "            $l" } }; $r }
 
-    # A fresh runner shows Windows' account set-up over every other window.
+    # A fresh runner has Windows' account set-up or the Start menu over every
+    # other window: end what draws them.
     if ($env:GITHUB_ACTIONS) {
-        Add-Type -Namespace Ci -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);'
-        for ($i = 0; $i -lt 10; $i++) {
-            $h = [Ci.Win]::FindWindowW('Windows.UI.Core.CoreWindow', 'Microsoft account'); $id = [uint32]0
-            if ($h -eq [IntPtr]::Zero) { break }
-            [void][Ci.Win]::GetWindowThreadProcessId($h, [ref]$id)
-            Write-Host "closing $((Get-Process -Id $id -ErrorAction SilentlyContinue).Name), which covers the screen"
-            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+        Add-Type -Namespace Ci -Name Win -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct P { public int x, y; }
+[DllImport("user32.dll")] static extern IntPtr WindowFromPoint(P p);
+[DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+// The process of a shell window at x, y; 0 when none is there.
+public static int Shell(int x, int y) {
+    P p; p.x = x; p.y = y; IntPtr h = GetAncestor(WindowFromPoint(p), 2); uint id = 0;
+    var s = new System.Text.StringBuilder(64); GetClassNameW(h, s, 64);
+    if (s.ToString() == "Windows.UI.Core.CoreWindow") GetWindowThreadProcessId(h, out id);
+    return (int)id; }
+'@
+        for ($i = 0; $i -lt 15; $i++) {
+            $on = @(foreach ($x in 100, 170, 300, 600) { foreach ($y in 100, 170, 300, 500) { [Ci.Win]::Shell($x, $y) } }) | Where-Object { $_ } | Select-Object -Unique
+            if (-not $on) { break }
+            foreach ($o in $on) { Write-Host "closing $((Get-Process -Id $o -ErrorAction SilentlyContinue).Name), which covers the screen"; Stop-Process -Id $o -Force -ErrorAction SilentlyContinue }
+            Start-Sleep 2
         }
     }
 
