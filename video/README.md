@@ -43,7 +43,7 @@ board test are in [docs/dev/VIDEO-DECODE.md](../docs/dev/VIDEO-DECODE.md).
   tree); vdec.c sends AV1 there on the RK3588. The checks of
   the application's parameters (`v383_*_check_params()`) and what the
   builders do after a failed frame (`*_failed()`) are from woa-rockchip
-  cfe27bb. Keep the files identical to that tree; sha256 at the copy:
+  32bf66f. Keep the files identical to that tree; sha256 at the copy:
 
 ```
 27bd92dc0dc14c883c9ed948dab5f1ce671722f4a9c6bf244a53e9a1aa75e76a  lib/v383_dxva.h
@@ -75,7 +75,7 @@ eb608a3d7a834bded9899e55bd69cf18a35eb9392a2fa0d5e7dde82d0e01fecb  lib/vpu981_av1
 b9e25833c2fd27dca7b3b8eeeab9bac5bb0f0c9c13e8262e6b3055f3e91a2c41  lib/vpu981_av1_cdf.h
 f5046dd88aa77f67d742c84ffcb1656650c8aae9ad789df129afcae338be8d6f  lib/vpu981_av1_regs.h
 27ba85c115ecf370f5ce19b2ce93d75e631792f46d918cdf7e0501f8bfe9c25d  vdpu383_ioctl.h
-bb2828d4981301cbf6f8497e373932fc2690d9bcc0315af6edc94db69427f919  vdpu383_check.h
+3fa8c0e74b6d48c3520d1f1c9735f9f7ed6b65839e272363a789135b56c0c930  vdpu383_check.h
 fa934aab5719c7271eab227328871a62f1f8f735fb50560fc46d5cdb4c362760  vdpu383_import.h
 ```
 

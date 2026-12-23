@@ -40,6 +40,13 @@
  * for it. */
 #define V383_SESSION_TIMEOUT_MS 2000
 
+/* Decoder buffers one open handle may hold. A session is a process's, with
+ * every decoder in it (all tabs of a browser), so this has to hold two
+ * 3840x2160 AV1 decoders, or a 10-bit one, whose surfaces take 40 MiB each:
+ * 8 references, the current picture and those on their way to the screen
+ * (vdpu383test selftest). Imported textures do not count. */
+#define V383_MAX_PER_FILE   (1024u * 1024 * 1024)
+
 /* The address registers (MPP's vdpu383_com.h: Vdpu383RegCommonAddr,
  * the RCB offsets, Vdpu383RegH26xAddr and the VP9/AV1 forms of 170..185). */
 V383_INLINE int v383_is_addr_reg(unsigned r)

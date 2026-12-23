@@ -386,8 +386,9 @@ back-out.
   the builder; needs a board rerun.
 - The AV1 stream form the VDPU383 accepts is not known (`UmdAv1Synth` 0
   or 1). VP9 and AV1 have only MPP as a reference.
-- A 4K HEVC stream with 20 surfaces (about 19 MB each) is close to
-  vdpu383.sys's 384 MiB per handle.
+- vdpu383.sys gives a process 1 GiB of decoder buffers for all its
+  decoders (`V383_MAX_PER_FILE`; 384 MiB before): 13 surfaces of 3840x2160
+  AV1 on the RK3588 take 327 MiB, at 10 bit 520 MiB.
 - Zero copy: the VDPU383 has not written with a ver stride other than the
   16 or 64-aligned height MPP uses. If HEVC and AV1 (1152 rows) mismatch
   while H.264 and VP9 match, `target_fits` in `video/vdec.c` must require
