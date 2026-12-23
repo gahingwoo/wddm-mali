@@ -1120,6 +1120,37 @@ static const char *const hitch_kinds[4] = {
     "dwm's buffer, submitted to done", "a flip to its vsync", "a gap between vsyncs", "seen by m5test hitch watch",
 };
 
+/* MW_HXS_*, MW_HXP_*, MW_HB_* */
+static const char *const hitch_steps[MW_HXS_COUNT] = {
+    "waiting for the lock", "giving work to the GPU", "looking at the firmware", "recovery", "preemption",
+    "the clock", "telling dxgkrnl", "after the lock",
+};
+static const char *const hitch_parts[MW_HXP_COUNT] = {
+    "page tables or not running", "memory from Windows", "the firmware's answer", "the GPU's cache flush",
+};
+static const char *const hitch_guilty[MW_HB_COUNT] = {
+    "the worker waited for the core's lock", "the worker was ready and not run", "one slow round of the worker",
+    "dwm's work was done, its fence waited for an older one of another program",
+    "dwm's work on the GPU, together with another program's", "dwm's work alone on the GPU",
+    "submitted, not yet given to the GPU", "in dxgkrnl's queue, before SubmitCommand",
+    "done and reported, dxgkrnl's DPC not run", "no vsync, dwm waiting for it", "dwm silent, paging calls",
+    "dwm in a slow call into the driver", "dwm silent, the SYSTEM hive being flushed",
+    "dwm silent, for no reason in the driver",
+};
+
+static const char *hitch_op_name(unsigned op)
+{
+    static const char *const names[] = { "another call", "the worker", "a map", "an unmap", "a cache flush", "a reset",
+                                         "a device or context going", "a process's address space" };
+    static char text[40];
+
+    if (op & MW_HXO_DRM) {
+        sprintf_s(text, sizeof(text), "a program's request 0x%x", op & 0x7Fu);
+        return text;
+    }
+    return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
+}
+
 static void hitch_event(const MW_HITCH_EVENT *e, const MW_HITCH_INFO *in, unsigned long long hz)
 {
     double ms = e->Tick >= in->Start ? us_of(e->Tick - in->Start, hz) / 1000.0
@@ -1155,13 +1186,18 @@ static void hitch_event(const MW_HITCH_EVENT *e, const MW_HITCH_INFO *in, unsign
         printf("WORKER    was ready for %.2f ms and did not run\n", e->A / 1000.0);
         break;
     case MW_HX_ROUND:
-        printf("worker    a round of %.2f ms, %.2f of it waiting for the lock\n", e->A / 1000.0, (double)e->B / 1000.0);
+        printf("worker    a round of %.2f ms, %.2f of it waiting for the lock; longest step: %s, %.2f ms\n",
+               e->A / 1000.0, (double)(e->B & 0xFFFFFFFFu) / 1000.0, hitch_steps[(e->B >> 32) & 7],
+               (double)(e->B >> 40) / 1000.0);
         break;
     case MW_HX_LOCK:
-        printf("LOCK      waited %.2f ms for the GPU core, %s\n", e->A / 1000.0, hitch_pid(e->Pid));
+        printf("LOCK      waited %.2f ms for the GPU core, %s", e->A / 1000.0, hitch_pid(e->Pid));
+        printf("; %s had it, %s\n", hitch_op_name((unsigned)(e->B & 0xFFu)), hitch_pid((unsigned)(e->B >> 32)));
         break;
     case MW_HX_HELD:
-        printf("lock      held for %.2f ms, %s\n", e->A / 1000.0, hitch_pid(e->Pid));
+        printf("lock      held for %.2f ms by %s, %.2f ms of it %s, %s\n", e->A / 1000.0,
+               hitch_op_name((unsigned)(e->B & 0xFFu)), (double)(e->B >> 32) / 1000.0, hitch_parts[(e->B >> 8) & 3],
+               hitch_pid(e->Pid));
         break;
     case MW_HX_VSYNC:
         printf("vsync     %.2f ms after the last, %u flips so far\n", e->A / 1000.0, (unsigned)e->B);
@@ -1180,10 +1216,20 @@ static void hitch_event(const MW_HITCH_EVENT *e, const MW_HITCH_INFO *in, unsign
         printf("irq       job 0x%x mmu 0x%x gpu 0x%x\n", e->A, (unsigned)(e->B >> 32), (unsigned)e->B);
         break;
     case MW_HX_HEAP:
-        printf("HEAP      tiler heap chunks added so far: %u\n", e->A);
+        printf("HEAP      tiler heap chunks added so far: %u, %.2f ms for the memory\n", e->A, (double)e->B / 1000.0);
         break;
     case MW_HX_CLOCK:
         printf("CLOCK     %u MHz\n", e->A);
+        break;
+    case MW_HX_QUEUED:
+        printf("queued    fence %u was %.2f ms in dxgkrnl before it was submitted, %s\n", (unsigned)e->B, e->A / 1000.0,
+               hitch_pid(e->Pid));
+        break;
+    case MW_HX_DPC:
+        printf("DPC       a completion waited %.2f ms for it\n", e->A / 1000.0);
+        break;
+    case MW_HX_BELL:
+        printf("BELL      a job was not fetched for 100 ms, rung again (%u so far)\n", e->A);
         break;
     case MW_HX_MARK:
         printf("MARK      a DwmFlush of %.2f ms ended here\n", e->A / 1000.0);
@@ -1236,8 +1282,41 @@ static void hitch_summary(const MW_HITCH_INFO *in, const MW_HITCH_SUM *s)
         printf("  -> nothing stands out: read the timeline\n");
 }
 
+/* Where every ms of it went, the most first. */
+static void hitch_blame(const MW_HITCH_EVENT *ev, unsigned n, const MW_HITCH_INFO *in, unsigned long long hz)
+{
+    MW_HITCH_WORK *w = (MW_HITCH_WORK *)malloc(sizeof(*w));
+    MW_HITCH_BLAME b;
+    unsigned long long all = 0;
+
+    if (w == NULL)
+        return;
+    MwHxBlame(ev, n, in->Start, in->End, hz, w, &b);
+    free(w);
+    for (unsigned i = 0; i < MW_HB_COUNT; i++)
+        all += b.Us[i];
+    if (all == 0)
+        return;
+    printf("  GUILTY: %s, %.1f ms of %.1f\n", hitch_guilty[b.Guilty], b.Us[b.Guilty] / 1000.0, (double)all / 1000.0);
+    b.Us[b.Guilty] = 0;         /* said */
+    for (;;) {
+        unsigned most = 0;
+
+        for (unsigned i = 1; i < MW_HB_COUNT; i++)
+            if (b.Us[i] > b.Us[most])
+                most = i;
+        if (b.Us[most] < 1000)
+            break;
+        printf("    then %5.1f ms  %s\n", b.Us[most] / 1000.0, hitch_guilty[most]);
+        b.Us[most] = 0;
+    }
+    if (b.Held != 0)
+        printf("    dwm waited %u time(s) one after the other for an older fence (the last: %s)\n", b.Held,
+               b.HeldBy != 0 ? hitch_pid(b.HeldBy) : "not in the record");
+}
+
 /* Every capture's summary; the timeline of capture `which`, of the longest
- * with -1, of all with -2, of none with -3. */
+ * with -1, of all with -2, of none with -3; -4: the first line only. */
 static int hitch_list(D3DKMT_HANDLE adapter, int which)
 {
     MW_ESCAPE_HITCH_DATA *d = (MW_ESCAPE_HITCH_DATA *)calloc(1, sizeof(*d));
@@ -1263,7 +1342,7 @@ static int hitch_list(D3DKMT_HANDLE adapter, int which)
                d->Ms, d->Total, held, d->Lost);
     else
         printf("hitch recorder: off (m5test hitch on 60); %u captures kept\n", held);
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; which != -4 && pass < 2; pass++)
         for (unsigned i = 0; i < held; i++) {
             MW_HITCH_INFO in;
             MW_HITCH_SUM s;
@@ -1287,6 +1366,7 @@ static int hitch_list(D3DKMT_HANDLE adapter, int which)
             if (pass == 0) {
                 printf("\nhitch %u: %.1f ms, %.1f s after boot (%s)\n", i, s.LenUs / 1000.0,
                        us_of(in.Start, d->PerfHz) / 1e6, hitch_kinds[in.Kind & 3]);
+                hitch_blame(ev, n, &in, d->PerfHz);
                 hitch_summary(&in, &s);
                 if (in.End - in.Start > most) {
                     most = in.End - in.Start;
@@ -1459,6 +1539,8 @@ static int hitch(D3DKMT_HANDLE adapter, int argc, char **argv)
         return hitch_list(adapter, -2);
     if (strcmp(op, "sum") == 0)
         return hitch_list(adapter, -3);
+    if (strcmp(op, "count") == 0)
+        return hitch_list(adapter, -4);
     return hitch_list(adapter, op[0] >= '0' && op[0] <= '9' ? atoi(op) : -1);
 }
 

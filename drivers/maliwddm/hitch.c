@@ -18,13 +18,6 @@ MW_HITCH *volatile MwHitchOn;
 static MW_HITCH *volatile Recorder;     /* its memory, once there is any */
 static KSPIN_LOCK ReadLock;             /* zero is initialized: MwHxService, MwHxClear, Cap */
 
-ULONG64 MwHitchHz(void)
-{
-    MW_HITCH *h = MwHitchOn;
-
-    return h != NULL ? h->Hz : 0;
-}
-
 void MwHitchPut(MW_HITCH *H, ULONG64 Tick, ULONG Code, ULONG Pid, ULONG A, ULONG64 B)
 {
     MwHxPut(H, Tick, KeGetCurrentProcessorNumberEx(NULL), Code, Pid, A, B);

@@ -30,7 +30,6 @@ extern MW_HITCH *volatile MwHitchOn;
     } while (0)
 #define MW_HX_PID() HandleToULong(PsGetCurrentProcessId())
 
-ULONG64 MwHitchHz(void);                /* 0 while it is off */
 void MwHitchPut(MW_HITCH *H, ULONG64 Tick, ULONG Code, ULONG Pid, ULONG A, ULONG64 B);
 void MwHitchSince(MW_HITCH *H, ULONG Code, ULONG Pid, ULONG64 T0, ULONG AtLeast, ULONG64 B);
 
