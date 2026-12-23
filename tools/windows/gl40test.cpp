@@ -4,7 +4,9 @@
 // result. The expected values are computed here, not taken from a picture.
 //
 //   Windows: gl40test.exe [system | <path to an opengl32.dll>] [--no-speed]
-//   Linux:   gl40test [--no-speed]        (EGL, no window; CI runs this)
+//            gl40test.exe [...] --info           version, limits, extensions
+//            gl40test.exe [...] --demo [seconds] a tessellated ball in a window
+//   Linux:   gl40test [--no-speed | --info]      (EGL, no window; CI runs this)
 //
 // One line for each test: PASS, FAIL with what was found, or SKIP when the
 // context is too old. Then a few timings, in milliseconds a frame. Exit
@@ -75,7 +77,9 @@
     X(PATCHPARAMETERI, PatchParameteri) X(MINSAMPLESHADING, MinSampleShading)  \
     X(GETSUBROUTINEINDEX, GetSubroutineIndex)                                  \
     X(UNIFORMSUBROUTINESUIV, UniformSubroutinesuiv)                            \
-    X(PROVOKINGVERTEX, ProvokingVertex)
+    X(PROVOKINGVERTEX, ProvokingVertex) X(POLYGONMODE, PolygonMode)            \
+    X(CULLFACE, CullFace) X(VIEWPORTINDEXEDF, ViewportIndexedf)                \
+    X(GETSTRINGI, GetStringi) X(GETFLOATV, GetFloatv) X(UNIFORM1F, Uniform1f)
 
 #define DECLARE(T, n) static PFNGL##T##PROC gl##n;
 FUNCS(DECLARE)
@@ -204,6 +208,124 @@ static const char VS_FULL[] =
     " gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }";
 static const char FS_COLOR[] = "in vec3 c; out vec4 o; void main() { o = vec4(c, 1.0); }";
 
+static bool extension(const char *name)
+{
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++)
+        if (strcmp((const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i), name) == 0)
+            return true;
+    return false;
+}
+
+// The least that each version lets an implementation have, from the tables of
+// the specifications of OpenGL 3.2, 3.3 and 4.0.
+static const struct {
+    int version;
+    GLenum what;
+    const char *name;
+    int least;
+} limits[] = {
+#define L(v, n, l) {v, GL_##n, #n, l},
+    L(32, MAX_TEXTURE_SIZE, 1024) L(32, MAX_3D_TEXTURE_SIZE, 256)
+    L(32, MAX_ARRAY_TEXTURE_LAYERS, 256) L(32, MAX_CUBE_MAP_TEXTURE_SIZE, 1024)
+    L(32, MAX_TEXTURE_BUFFER_SIZE, 65536) L(32, MAX_RECTANGLE_TEXTURE_SIZE, 1024)
+    L(32, MAX_RENDERBUFFER_SIZE, 1024) L(32, MAX_DRAW_BUFFERS, 8)
+    L(32, MAX_COLOR_ATTACHMENTS, 8) L(32, MAX_CLIP_DISTANCES, 8)
+    L(32, MAX_VERTEX_ATTRIBS, 16) L(32, MAX_VERTEX_UNIFORM_COMPONENTS, 1024)
+    L(32, MAX_VERTEX_UNIFORM_BLOCKS, 12) L(32, MAX_VERTEX_OUTPUT_COMPONENTS, 64)
+    L(32, MAX_VERTEX_TEXTURE_IMAGE_UNITS, 16)
+    L(32, MAX_GEOMETRY_UNIFORM_BLOCKS, 12) L(32, MAX_GEOMETRY_INPUT_COMPONENTS, 64)
+    L(32, MAX_GEOMETRY_OUTPUT_COMPONENTS, 128) L(32, MAX_GEOMETRY_OUTPUT_VERTICES, 256)
+    L(32, MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS, 1024)
+    L(32, MAX_GEOMETRY_TEXTURE_IMAGE_UNITS, 16)
+    L(32, MAX_FRAGMENT_UNIFORM_COMPONENTS, 1024) L(32, MAX_FRAGMENT_UNIFORM_BLOCKS, 12)
+    L(32, MAX_FRAGMENT_INPUT_COMPONENTS, 128) L(32, MAX_TEXTURE_IMAGE_UNITS, 16)
+    L(32, MAX_COMBINED_TEXTURE_IMAGE_UNITS, 48) L(32, MAX_UNIFORM_BUFFER_BINDINGS, 36)
+    L(32, MAX_UNIFORM_BLOCK_SIZE, 16384) L(32, MAX_COMBINED_UNIFORM_BLOCKS, 36)
+    L(32, MAX_VARYING_COMPONENTS, 60) L(32, MAX_SAMPLE_MASK_WORDS, 1)
+    L(32, MAX_SAMPLES, 4) L(32, MAX_COLOR_TEXTURE_SAMPLES, 1)
+    L(32, MAX_DEPTH_TEXTURE_SAMPLES, 1) L(32, MAX_INTEGER_SAMPLES, 1)
+    L(32, MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS, 64)
+    L(32, MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, 4)
+    L(32, MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS, 4)
+    L(33, MAX_DUAL_SOURCE_DRAW_BUFFERS, 1)
+    L(40, MAX_TESS_GEN_LEVEL, 64) L(40, MAX_PATCH_VERTICES, 32)
+    L(40, MAX_TESS_CONTROL_UNIFORM_COMPONENTS, 1024)
+    L(40, MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS, 16)
+    L(40, MAX_TESS_CONTROL_OUTPUT_COMPONENTS, 128) L(40, MAX_TESS_PATCH_COMPONENTS, 120)
+    L(40, MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS, 4096)
+    L(40, MAX_TESS_CONTROL_INPUT_COMPONENTS, 128) L(40, MAX_TESS_CONTROL_UNIFORM_BLOCKS, 12)
+    L(40, MAX_TESS_EVALUATION_UNIFORM_COMPONENTS, 1024)
+    L(40, MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS, 16)
+    L(40, MAX_TESS_EVALUATION_OUTPUT_COMPONENTS, 128)
+    L(40, MAX_TESS_EVALUATION_INPUT_COMPONENTS, 128)
+    L(40, MAX_TESS_EVALUATION_UNIFORM_BLOCKS, 12)
+    L(40, MAX_COMBINED_TEXTURE_IMAGE_UNITS, 80) L(40, MAX_UNIFORM_BUFFER_BINDINGS, 60)
+    L(40, MAX_COMBINED_UNIFORM_BLOCKS, 60) L(40, MAX_GEOMETRY_SHADER_INVOCATIONS, 32)
+    L(40, MAX_VERTEX_STREAMS, 4) L(40, MAX_TRANSFORM_FEEDBACK_BUFFERS, 4)
+    L(40, MAX_PROGRAM_TEXTURE_GATHER_OFFSET, 7) L(40, FRAGMENT_INTERPOLATION_OFFSET_BITS, 4)
+#undef L
+};
+
+static bool t_limits()
+{
+    char w[sizeof why] = "";
+    for (const auto &l : limits) {
+        GLint v = -1;
+        glGetIntegerv(l.what, &v);
+        if (version >= l.version && v < l.least)
+            snprintf(w + strlen(w), sizeof w - strlen(w), "%s is %d, at least %d is asked for. ", l.name, v, l.least);
+    }
+    if (version >= 40) {
+        GLfloat lo = 0, hi = 0;
+        GLint off = 0;
+        glGetFloatv(GL_MIN_FRAGMENT_INTERPOLATION_OFFSET, &lo);
+        glGetFloatv(GL_MAX_FRAGMENT_INTERPOLATION_OFFSET, &hi);
+        glGetIntegerv(GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET, &off);
+        if (lo > -0.5f || hi < 0.4375f || off > -8)
+            snprintf(w + strlen(w), sizeof w - strlen(w), "interpolation offsets %g to %g, gather offset from %d", lo, hi, off);
+    }
+    return !w[0] || bad("%.599s", w);
+}
+
+// What Mesa asks for each version (compute_version), by its extensions
+static const struct {
+    int version;
+    const char *name;
+} wanted[] = {
+    {32, "GL_ARB_depth_clamp"}, {32, "GL_ARB_draw_elements_base_vertex"}, {32, "GL_ARB_fragment_coord_conventions"},
+    {32, "GL_ARB_provoking_vertex"}, {32, "GL_ARB_seamless_cube_map"}, {32, "GL_ARB_sync"},
+    {32, "GL_ARB_texture_multisample"}, {32, "GL_ARB_vertex_array_bgra"},
+    {33, "GL_ARB_blend_func_extended"}, {33, "GL_ARB_explicit_attrib_location"}, {33, "GL_ARB_instanced_arrays"},
+    {33, "GL_ARB_occlusion_query2"}, {33, "GL_ARB_sampler_objects"}, {33, "GL_ARB_shader_bit_encoding"},
+    {33, "GL_ARB_texture_rgb10_a2ui"}, {33, "GL_ARB_texture_swizzle"}, {33, "GL_ARB_timer_query"},
+    {33, "GL_ARB_vertex_type_2_10_10_10_rev"},
+    {40, "GL_ARB_draw_buffers_blend"}, {40, "GL_ARB_draw_indirect"}, {40, "GL_ARB_gpu_shader5"},
+    {40, "GL_ARB_gpu_shader_fp64"}, {40, "GL_ARB_sample_shading"}, {40, "GL_ARB_shader_subroutine"},
+    {40, "GL_ARB_tessellation_shader"}, {40, "GL_ARB_texture_buffer_object_rgb32"},
+    {40, "GL_ARB_texture_cube_map_array"}, {40, "GL_ARB_texture_gather"}, {40, "GL_ARB_texture_query_lod"},
+    {40, "GL_ARB_transform_feedback2"}, {40, "GL_ARB_transform_feedback3"},
+    {41, "GL_ARB_viewport_array"}, {41, "GL_ARB_vertex_attrib_64bit"}, {41, "GL_ARB_ES2_compatibility"},
+    {41, "GL_ARB_get_program_binary"}, {41, "GL_ARB_separate_shader_objects"},
+    {41, "GL_ARB_shader_precision"},
+};
+
+static void info()
+{
+    printf("GL_SHADING_LANGUAGE_VERSION: %s\n", (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+    for (const auto &w : wanted)
+        printf("  %d.%d %-40s %s\n", w.version / 10, w.version % 10, w.name, extension(w.name) ? "yes" : "NO");
+    for (const auto &l : limits) {
+        GLint v = -1;
+        while (glGetError() != GL_NO_ERROR)
+            ;
+        glGetIntegerv(l.what, &v);
+        if (glGetError() == GL_NO_ERROR)
+            printf("  %d.%d %-50s %10d  (at least %d)\n", l.version / 10, l.version % 10, l.name, v, l.least);
+    }
+}
+
 // ---- 3.2 ------------------------------------------------------------------
 
 // Four points, a quad of its own colour in each quarter from the GS.
@@ -327,6 +449,73 @@ static bool t_multisample_tex()
         return false;
     int e = px[(31 * S + 32) * 4];
     return (e > 20 && e < 235) || bad("the edge pixel is %d, expected a partly covered one", e);
+}
+
+static int lit(int x0, int y0, int x1, int y1)
+{
+    int n = 0;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            n += px[(y * S + x) * 4] > 40;
+    return n;
+}
+
+// Lines and points instead of filled triangles, with and without the stages
+// that make triangles, and with one side culled.
+static bool t_polygon_mode()
+{
+    static const char VS_TRI[] = "void main() { vec2 p[3] = vec2[3](vec2(-0.75, -0.75), vec2(0.75, -0.75), vec2(-0.75, 0.75));"
+                                 " gl_Position = vec4(p[gl_VertexID], 0.0, 1.0); }";
+    static const char FS_WHITE[] = "out vec4 o; void main() { o = vec4(1.0); }";
+    for (int gs = 0; gs < 2; gs++) {
+        GLuint p = gs ? program(G150, STAGES({GL_VERTEX_SHADER, VS_TRI},
+                                             {GL_GEOMETRY_SHADER, "layout(triangles) in; layout(triangle_strip, max_vertices = 3) out;"
+                                              "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }"},
+                                             {GL_FRAGMENT_SHADER, FS_WHITE}))
+                      : program(G150, STAGES({GL_VERTEX_SHADER, VS_TRI}, {GL_FRAGMENT_SHADER, FS_WHITE}));
+        if (!p)
+            return false;
+        for (int mode = 0; mode < 4; mode++) {
+            glPolygonMode(GL_FRONT_AND_BACK, mode == 0 ? GL_FILL : mode == 2 ? GL_POINT : GL_LINE);
+            if (mode == 3)
+                glEnable(GL_CULL_FACE); // the front, which this triangle shows
+            glCullFace(GL_FRONT);
+            target();
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glDisable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            read();
+            // The triangle covers 48 x 48 / 2 pixels from (8, 8), its outline
+            // about 3 x 48, its corners one each.
+            int n = lit(0, 0, S, S), in = lit(12, 12, 28, 28);
+            static const int lo[] = {1050, 120, 1, 0}, hi[] = {1250, 200, 12, 0};
+            if (n < lo[mode] || n > hi[mode] || in != (mode == 0 ? 256 : 0))
+                return bad("%s, %s: %d pixels, %d of 256 in the middle", gs ? "geometry shader" : "vertex shader",
+                           mode == 0 ? "filled" : mode == 1 ? "lines" : mode == 2 ? "points" : "lines, culled", n, in);
+        }
+    }
+    return true;
+}
+
+static bool t_viewports()
+{
+    if (!extension("GL_ARB_viewport_array"))
+        return bad("no GL_ARB_viewport_array, which 4.1 asks for");
+    if (!program(G150 "#extension GL_ARB_viewport_array : require\n", STAGES({GL_VERTEX_SHADER, "void main() { gl_Position = vec4(0.0); }"},
+        {GL_GEOMETRY_SHADER, "layout(points) in; layout(triangle_strip, max_vertices = 16) out; out vec3 c;"
+         "void main() { for (int v = 0; v < 4; v++) { for (int i = 0; i < 4; i++) { gl_ViewportIndex = v; c = vec3(v & 1, v >> 1, 1.0);"
+         " gl_Position = vec4(vec2(i & 1, i >> 1) * 2.0 - 1.0, 0.0, 1.0); EmitVertex(); } EndPrimitive(); } }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    target();
+    for (int v = 0; v < 4; v++)
+        glViewportIndexedf((GLuint)v, (GLfloat)(v & 1) * 32 + 4, (GLfloat)(v >> 1) * 32 + 4, 24, 24);
+    glDrawArrays(GL_POINTS, 0, 1);
+    glViewport(0, 0, S, S);
+    read();
+    return is(16, 16, 0, 0, 255) && is(48, 16, 255, 0, 255) && is(16, 48, 0, 255, 255) && is(48, 48, 255, 255, 255) &&
+           is(32, 32, 0, 0, 0) && is(1, 1, 0, 0, 0);
 }
 
 // ---- 3.3 ------------------------------------------------------------------
@@ -775,6 +964,73 @@ static bool t_blend_per_target()
     return is(32, 32, 32, 32, 32, 3);
 }
 
+// ---- The demo -------------------------------------------------------------
+
+// A ball from the eight triangles of an octahedron: the control shader sets
+// how fine, the evaluation shader makes it round and wavy, the geometry shader
+// gives each triangle its edges.
+static GLuint demo_program()
+{
+    return program(G400, STAGES({GL_VERTEX_SHADER,
+         "const vec3 p[6] = vec3[6](vec3(1, 0, 0), vec3(-1, 0, 0), vec3(0, 1, 0), vec3(0, -1, 0), vec3(0, 0, 1), vec3(0, 0, -1));"
+         "const int n[24] = int[24](0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5);"
+         "void main() { gl_Position = vec4(p[n[gl_VertexID]], 1.0); }"},
+        {GL_TESS_CONTROL_SHADER,
+         "layout(vertices = 3) out; uniform float level;"
+         "void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+         " gl_TessLevelOuter = float[4](level, level, level, level); gl_TessLevelInner = float[2](level, level); }"},
+        {GL_TESS_EVALUATION_SHADER,
+         "layout(triangles, fractional_odd_spacing, ccw) in; uniform float time, aspect; out vec3 normal_e;"
+         "void main() { vec3 q = normalize(gl_TessCoord.x * gl_in[0].gl_Position.xyz + gl_TessCoord.y * gl_in[1].gl_Position.xyz"
+         " + gl_TessCoord.z * gl_in[2].gl_Position.xyz);"
+         " float h = 1.0 + 0.06 * sin(9.0 * q.x + time * 2.0) * sin(9.0 * q.y) * sin(9.0 * q.z);"
+         " float a = time * 0.6, b = 0.5; mat3 r = mat3(1, 0, 0, 0, cos(b), sin(b), 0, -sin(b), cos(b)) * mat3(cos(a), 0, -sin(a), 0, 1, 0, sin(a), 0, cos(a));"
+         " vec3 w = r * q * h; normal_e = r * q; gl_Position = vec4(w.x * 0.8 / aspect, w.y * 0.8, -w.z * 0.5, 1.0); }"},
+        {GL_GEOMETRY_SHADER,
+         "layout(triangles) in; layout(triangle_strip, max_vertices = 3) out; in vec3 normal_e[]; out vec3 n, edge;"
+         "void main() { for (int i = 0; i < 3; i++) { n = normal_e[i]; edge = vec3(i == 0, i == 1, i == 2);"
+         " gl_Position = gl_in[i].gl_Position; EmitVertex(); } }"},
+        {GL_FRAGMENT_SHADER,
+         "in vec3 n, edge; out vec4 o; void main() { vec3 m = normalize(n); float l = 0.25 + 0.75 * max(dot(m, normalize(vec3(0.4, 0.6, 0.7))), 0.0);"
+         " vec3 e = edge / max(fwidth(edge), vec3(1e-5)); float line = clamp(min(e.x, min(e.y, e.z)), 0.0, 1.0);"
+         " o = vec4(mix(vec3(1.0), (0.5 + 0.5 * m) * l + 0.1, 0.35 + 0.65 * line), 1.0); }"}));
+}
+
+static void demo_draw(GLuint p, float time, float level, float aspect)
+{
+    glUseProgram(p);
+    glUniform1f(glGetUniformLocation(p, "time"), time);
+    glUniform1f(glGetUniformLocation(p, "level"), level);
+    glUniform1f(glGetUniformLocation(p, "aspect"), aspect);
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    glEnable(GL_CULL_FACE); // only the near half, so no depth buffer is needed
+    glDrawArrays(GL_PATCHES, 0, 24);
+    glDisable(GL_CULL_FACE);
+}
+
+static bool t_demo()
+{
+    GLuint p = demo_program();
+    if (!p)
+        return false;
+    static const float levels[] = {5, 23.5f, 64};
+    for (float level : levels) {
+        target();
+        demo_draw(p, 1.0f, level, 1.0f);
+        read();
+        // Everything well inside the ball is covered, nothing outside
+        for (int y = 0; y < S; y++)
+            for (int x = 0; x < S; x++) {
+                double r = hypot(x - 31.5, y - 31.5) / 32;
+                const uint8_t *c = px + (y * S + x) * 4;
+                bool on = c[0] + c[1] + c[2] > 0;
+                if ((r < 0.62 && !on) || (r > 0.9 && on))
+                    return bad("level %g: pixel %d,%d is %s", level, x, y, on ? "drawn" : "a hole");
+            }
+    }
+    return true;
+}
+
 // ---- Speed ----------------------------------------------------------------
 
 static void frames(const char *what, GLenum mode, int count, int instances)
@@ -833,9 +1089,12 @@ static const struct {
     const char *name;
     bool (*run)();
 } tests[] = {
+    {32, "limits: the least the version asks for", t_limits},
     {32, "geometry shader: points to quads", t_gs},
     {32, "geometry shader: varying output count", t_gs_dynamic},
     {32, "geometry shader: layered rendering", t_layered},
+    {32, "geometry shader: viewports (from 4.1)", t_viewports},
+    {32, "lines and points for triangles", t_polygon_mode},
     {32, "multisample textures", t_multisample_tex},
     {33, "dual source blending", t_dual_source},
     {33, "timer query", t_timer},
@@ -853,12 +1112,16 @@ static const struct {
     {40, "gather, offsets and bit operations", t_gpu_shader5},
     {40, "textureQueryLod", t_query_lod},
     {40, "blending set per target", t_blend_per_target},
+    {40, "tessellated ball, the demo", t_demo},
 };
+
+#define LOAD(T, n) gl##n = (PFNGL##T##PROC)glproc("gl" #n);
+#define LOADALL FUNCS(LOAD)
+static bool only_info;
 
 static int run_all()
 {
-#define LOAD(T, n) gl##n = (PFNGL##T##PROC)glproc("gl" #n);
-    FUNCS(LOAD)
+    LOADALL
     if (!glGetString || !glGetString(GL_VERSION)) {
         printf("FAIL no GL_VERSION\n");
         return 100;
@@ -869,6 +1132,10 @@ static int run_all()
     version = major * 10 + minor;
     printf("GL_RENDERER: %s\nGL_VERSION: %s\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
 
+    if (only_info) {
+        info();
+        return 0;
+    }
     if (version >= 31) {
         glGenVertexArrays(1, &vao);
         glBindVertexArray(vao);
@@ -919,12 +1186,17 @@ static anyproc glproc(const char *name)
 int main(int argc, char **argv)
 {
     const char *which = "system";
+    int demo = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "--no-speed") == 0)
             speed = false;
+        else if (strcmp(argv[i], "--info") == 0)
+            only_info = true;
+        else if (strcmp(argv[i], "--demo") == 0)
+            demo = i + 1 < argc && atoi(argv[i + 1]) > 0 ? atoi(argv[++i]) : 20;
         else
             which = argv[i];
     bool sys = _stricmp(which, "system") == 0;
@@ -954,7 +1226,7 @@ int main(int argc, char **argv)
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "mali-gl40test";
     RegisterClassA(&wc);
-    HWND w = CreateWindowA("mali-gl40test", "mali-gl40test", WS_OVERLAPPEDWINDOW, 40, 40, 200, 200, NULL, NULL, wc.hInstance, NULL);
+    HWND w = CreateWindowA("mali-gl40test", "mali-gl40test", WS_OVERLAPPEDWINDOW, 40, 40, demo ? 900 : 200, demo ? 700 : 200, NULL, NULL, wc.hInstance, NULL);
     HDC dc = GetDC(w);
     PIXELFORMATDESCRIPTOR pfd = {};
     pfd.nSize = sizeof(pfd);
@@ -979,6 +1251,55 @@ int main(int argc, char **argv)
         if (n && current(dc, n))
             break;
     }
+    if (demo) {
+        typedef BOOL(WINAPI * Swap)(HDC);
+        Swap swap = (Swap)(void *)GetProcAddress(gl, "wglSwapBuffers");
+        LOADALL
+        glGetIntegerv(GL_MAJOR_VERSION, &version);
+        if (version < 4) {
+            printf("FAIL the demo wants OpenGL 4.0, this is %s\n", (const char *)glGetString(GL_VERSION));
+            return 1;
+        }
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        GLuint p = demo_program();
+        if (!p) {
+            printf("FAIL %s\n", why);
+            return 1;
+        }
+        ShowWindow(w, SW_SHOW);
+        int n = 0;
+        double t0 = now_ms(), t = 0, shown = 0;
+        while (t < demo * 1000.0) {
+            MSG m;
+            while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageA(&m);
+            }
+            if (!IsWindow(w))
+                break;
+            RECT r;
+            GetClientRect(w, &r);
+            int cw = r.right > 0 ? r.right : 1, ch = r.bottom > 0 ? r.bottom : 1;
+            // From 1 to 40 and back every ten seconds
+            float level = 20.5f - 19.5f * (float)cos(t / 10000.0 * 6.2831853);
+            glViewport(0, 0, cw, ch);
+            glClearColor(0.05f, 0.06f, 0.09f, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            demo_draw(p, (float)(t / 1000.0), level, (float)cw / (float)ch);
+            sys ? SwapBuffers(dc) : swap(dc);
+            n++;
+            t = now_ms() - t0;
+            if (t - shown > 500) {
+                char title[120];
+                snprintf(title, sizeof title, "gl40test: tessellation level %.1f, %.1f frames a second", level, n * 1000.0 / t);
+                SetWindowTextA(w, title);
+                shown = t;
+            }
+        }
+        printf("DEMO %d frames, %.1f a second, GL error 0x%x\n", n, n * 1000.0 / t, glGetError());
+        return 0;
+    }
     int r = run_all();
     current(NULL, NULL);
     return r;
@@ -997,6 +1318,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "--no-speed") == 0)
             speed = false;
+        else if (strcmp(argv[i], "--info") == 0)
+            only_info = true;
     EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     if (!eglInitialize(d, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) {
         printf("FAIL EGL: 0x%x\n", eglGetError());

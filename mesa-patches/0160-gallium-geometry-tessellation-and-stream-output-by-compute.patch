@@ -202,10 +202,10 @@ index 0000000..5368eed
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
 new file mode 100644
-index 0000000..b8f3f32
+index 0000000..25cf62a
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,779 @@
+@@ -0,0 +1,1114 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -712,13 +712,236 @@ index 0000000..b8f3f32
 +      return true;
 +   }
 +
-+   /* One viewport */
-+   if (sem.location == VARYING_SLOT_VIEWPORT) {
-+      nir_instr_remove(&intr->instr);
-+      return true;
++   return false;
++}
++
++/* A passthrough shader has it as an input */
++static bool
++lower_primitive_id_input(nir_builder *b, nir_intrinsic_instr *intr,
++                         UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_input ||
++       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PRIMITIVE_ID)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, nir_load_primitive_id(b));
++   return true;
++}
++
++/*
++ * Triangles as lines or points, for hardware that only fills. The geometry
++ * shader keeps the last three vertices of its strip, and where it would have
++ * finished a triangle it emits the outline as a strip of its own, or the three
++ * corners.
++ */
++#define UNFILL_SLOTS 64
++
++struct unfill {
++   unsigned mode, ubo;
++   nir_variable *vertex[4][UNFILL_SLOTS]; /* three behind us, then this one */
++   nir_variable *count;
++   nir_io_semantics semantics[UNFILL_SLOTS];
++   nir_alu_type types[UNFILL_SLOTS];
++   uint8_t components[UNFILL_SLOTS];
++};
++
++static int
++unfill_slot(nir_intrinsic_instr *intr)
++{
++   nir_src *offset = nir_get_io_offset_src(intr);
++   if (!nir_src_is_const(*offset) || nir_src_bit_size(intr->src[0]) != 32)
++      return -1;
++
++   unsigned slot =
++      nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(*offset);
++   return slot < UNFILL_SLOTS ? (int)slot : -1;
++}
++
++/* A triangle on the side that is not drawn, from the sign of its area */
++static nir_def *
++unfill_culled(nir_builder *b, struct unfill *u, nir_def *odd)
++{
++   nir_def *x[3], *y[3], *w[3];
++   for (unsigned i = 0; i < 3; ++i) {
++      nir_def *pos = nir_load_var(b, u->vertex[i][VARYING_SLOT_POS]);
++      x[i] = nir_channel(b, pos, 0);
++      y[i] = nir_channel(b, pos, 1);
++      w[i] = nir_channel(b, pos, 3);
 +   }
 +
-+   return false;
++   nir_def *area = nir_imm_float(b, 0.0f);
++   for (unsigned i = 0; i < 3; ++i) {
++      const unsigned j = (i + 1) % 3, k = (i + 2) % 3;
++      nir_def *minor = nir_fsub(b, nir_fmul(b, y[j], w[k]),
++                                nir_fmul(b, y[k], w[j]));
++      area = nir_fadd(b, area, nir_fmul(b, x[i], minor));
++   }
++
++   nir_def *ccw = nir_ixor(b, nir_fgt_imm(b, area, 0.0), odd);
++   nir_def *front = (u->mode & GEOM_FRONT_CCW) ? ccw : nir_inot(b, ccw);
++   nir_def *culled = nir_imm_false(b);
++   if (u->mode & GEOM_CULL_FRONT)
++      culled = nir_ior(b, culled, front);
++   if (u->mode & GEOM_CULL_BACK)
++      culled = nir_ior(b, culled, nir_inot(b, front));
++   return culled;
++}
++
++static void
++unfill_emit(nir_builder *b, struct unfill *u, unsigned vertex)
++{
++   nir_def *flat = load_param(b, u->ubo, 64,
++                              offsetof(struct geom_ubo, flat_outputs));
++   nir_def *last = nir_ine_imm(
++      b, load_param(b, u->ubo, 32, offsetof(struct geom_ubo, provoking_last)),
++      0);
++
++   for (unsigned slot = 0; slot < UNFILL_SLOTS; ++slot) {
++      if (!u->components[slot])
++         continue;
++
++      /* Flat is the colour of the triangle, not of the edge */
++      nir_def *value = nir_load_var(b, u->vertex[vertex][slot]);
++      if (slot != VARYING_SLOT_POS && slot != VARYING_SLOT_PSIZ) {
++         nir_def *provoking =
++            nir_bcsel(b, last, nir_load_var(b, u->vertex[2][slot]),
++                      nir_load_var(b, u->vertex[0][slot]));
++         nir_def *is_flat = nir_ine_imm(
++            b, nir_iand_imm(b, flat, BITFIELD64_BIT(slot)), 0);
++         value = nir_bcsel(b, is_flat, provoking, value);
++      }
++
++      nir_store_output(b, value, nir_imm_int(b, 0),
++                       .write_mask = u->components[slot],
++                       .src_type = u->types[slot],
++                       .io_semantics = u->semantics[slot]);
++   }
++   nir_emit_vertex(b, 0);
++}
++
++static bool
++unfill_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct unfill *u = data;
++   b->cursor = nir_before_instr(&intr->instr);
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_store_output: {
++      const unsigned slot = unfill_slot(intr);
++      const unsigned first = nir_intrinsic_component(intr);
++      nir_def *value = intr->src[0].ssa, *comps[4];
++
++      for (unsigned i = 0; i < 4; ++i) {
++         comps[i] = i >= first && i - first < value->num_components
++                       ? nir_channel(b, value, i - first)
++                       : nir_undef(b, 1, 32);
++      }
++      nir_store_var(b, u->vertex[3][slot], nir_vec(b, comps, 4),
++                    (nir_intrinsic_write_mask(intr) << first) & 0xf);
++      break;
++   }
++
++   case nir_intrinsic_emit_vertex: {
++      if (nir_intrinsic_stream_id(intr) != 0)
++         break;
++
++      for (unsigned i = 0; i < 3; ++i) {
++         for (unsigned slot = 0; slot < UNFILL_SLOTS; ++slot) {
++            if (u->components[slot]) {
++               nir_store_var(b, u->vertex[i][slot],
++                             nir_load_var(b, u->vertex[i + 1][slot]), 0xf);
++            }
++         }
++      }
++
++      nir_def *count = nir_iadd_imm(b, nir_load_var(b, u->count), 1);
++      nir_store_var(b, u->count, count, 0x1);
++
++      nir_def *show = nir_uge_imm(b, count, 3);
++      if (u->mode & (GEOM_CULL_FRONT | GEOM_CULL_BACK)) {
++         nir_def *odd = nir_ieq_imm(b, nir_iand_imm(b, count, 1), 0);
++         show = nir_iand(b, show, nir_inot(b, unfill_culled(b, u, odd)));
++      }
++
++      nir_push_if(b, show);
++      {
++         const unsigned n = (u->mode & GEOM_UNFILL_POINTS) ? 3 : 4;
++         for (unsigned i = 0; i < n; ++i)
++            unfill_emit(b, u, i % 3);
++         nir_end_primitive(b, 0);
++      }
++      nir_pop_if(b, NULL);
++      break;
++   }
++
++   case nir_intrinsic_end_primitive:
++      if (nir_intrinsic_stream_id(intr) == 0)
++         nir_store_var(b, u->count, nir_imm_int(b, 0), 0x1);
++      break;
++
++   default:
++      return false;
++   }
++
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static void
++unfill_triangles(nir_shader *gs, unsigned mode, unsigned ubo)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
++   struct unfill u = {.mode = mode, .ubo = ubo};
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output)
++            continue;
++
++         const int slot = unfill_slot(intr);
++         if (slot < 0)
++            return; /* filled, then */
++
++         if (!u.components[slot]) {
++            u.types[slot] = nir_intrinsic_src_type(intr);
++            u.semantics[slot] = nir_intrinsic_io_semantics(intr);
++            u.semantics[slot].location = slot;
++            u.semantics[slot].num_slots = 1;
++         }
++         u.components[slot] |= (nir_intrinsic_write_mask(intr)
++                                << nir_intrinsic_component(intr)) & 0xf;
++      }
++   }
++   if (!u.components[VARYING_SLOT_POS])
++      return;
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   u.count = nir_local_variable_create(impl, glsl_uint_type(), "vertices");
++   nir_store_var(&b, u.count, nir_imm_int(&b, 0), 0x1);
++   for (unsigned i = 0; i < 4; ++i) {
++      for (unsigned slot = 0; slot < UNFILL_SLOTS; ++slot) {
++         if (u.components[slot]) {
++            u.vertex[i][slot] =
++               nir_local_variable_create(impl, glsl_uvec4_type(), "vertex");
++            nir_store_var(&b, u.vertex[i][slot], nir_imm_zero(&b, 4, 32), 0xf);
++         }
++      }
++   }
++   nir_shader_intrinsics_pass(gs, unfill_intrinsic, nir_metadata_none, &u);
++
++   const unsigned vertices = gs->info.gs.vertices_out;
++   const unsigned triangles = vertices > 2 ? vertices - 2 : 0;
++   const bool points = mode & GEOM_UNFILL_POINTS;
++   gs->info.gs.output_primitive = points ? MESA_PRIM_POINTS
++                                         : MESA_PRIM_LINE_STRIP;
++   gs->info.gs.vertices_out = MAX2(triangles, 1) * (points ? 3 : 4);
++   gs->info.gs.active_stream_mask = 1;
++   nir_validate_shader(gs, "after unfill_triangles");
 +}
 +
 +static bool
@@ -733,15 +956,16 @@ index 0000000..b8f3f32
 +}
 +
 +/*
-+ * The rasterizer has one layer at a time: u_geom.c draws once for each. Put
-+ * the vertices of other layers outside the clip volume. libpoly stores every
-+ * output once, at the end.
++ * The rasterizer has one layer and one viewport at a time: u_geom.c draws once
++ * for each. Put the vertices of the others outside the clip volume, and pass
++ * both on for a fragment shader that reads them. libpoly stores every output
++ * once, at the end.
 + */
-+static bool
-+lower_layer(nir_shader *nir, unsigned ubo)
++static unsigned
++lower_target(nir_shader *nir, unsigned ubo)
 +{
 +   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-+   nir_def *layer = NULL, *pos = NULL;
++   nir_def *layer = NULL, *viewport = NULL, *pos = NULL;
 +
 +   nir_foreach_block(block, impl) {
 +      nir_foreach_instr_safe(instr, block) {
@@ -755,6 +979,7 @@ index 0000000..b8f3f32
 +         nir_def **def;
 +         switch (nir_intrinsic_io_semantics(intr).location) {
 +         case VARYING_SLOT_LAYER: def = &layer; break;
++         case VARYING_SLOT_VIEWPORT: def = &viewport; break;
 +         case VARYING_SLOT_POS: def = &pos; break;
 +         default: continue;
 +         }
@@ -765,14 +990,42 @@ index 0000000..b8f3f32
 +   }
 +
 +   nir_builder b = nir_builder_at(nir_after_impl(impl));
++   const struct {
++      nir_def *value;
++      unsigned offset, slot, bit;
++   } targets[] = {
++      {layer, offsetof(struct geom_ubo, layer), GEOM_LAYER_SLOT,
++       GEOM_WRITES_LAYER},
++      {viewport, offsetof(struct geom_ubo, viewport), GEOM_VIEWPORT_SLOT,
++       GEOM_WRITES_VIEWPORT},
++   };
++   unsigned writes = 0;
 +
-+   if (pos && layer) {
-+      nir_def *current =
-+         load_param(&b, ubo, 32, offsetof(struct geom_ubo, layer));
-+      nir_def *ours = nir_ior(&b, nir_ieq_imm(&b, current, ~0),
-+                              nir_ieq(&b, current, nir_channel(&b, layer, 0)));
-+      pos = nir_pad_vector(&b, pos, 4);
-+      pos = nir_bcsel(&b, ours, pos, nir_imm_vec4(&b, 2.0, 2.0, 0.0, 1.0));
++   for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i) {
++      if (!targets[i].value)
++         continue;
++
++      nir_def *value = nir_channel(&b, targets[i].value, 0);
++      /* An index past the last viewport is the first one: Direct3D says so,
++       * OpenGL leaves it open. */
++      if (targets[i].bit == GEOM_WRITES_VIEWPORT) {
++         value = nir_bcsel(&b, nir_ult_imm(&b, value, PIPE_MAX_VIEWPORTS), value,
++                           nir_imm_int(&b, 0));
++      }
++
++      if (pos) {
++         nir_def *current = load_param(&b, ubo, 32, targets[i].offset);
++         nir_def *ours = nir_ior(&b, nir_ieq_imm(&b, current, ~0),
++                                 nir_ieq(&b, current, value));
++         pos = nir_pad_vector(&b, pos, 4);
++         pos = nir_bcsel(&b, ours, pos, nir_imm_vec4(&b, 2.0, 2.0, 0.0, 1.0));
++      }
++
++      nir_store_output(&b, value, nir_imm_int(&b, 0),
++                       .src_type = nir_type_uint32,
++                       .io_semantics.location = targets[i].slot,
++                       .io_semantics.num_slots = 1);
++      writes |= targets[i].bit;
 +   }
 +
 +   if (pos) {
@@ -783,7 +1036,7 @@ index 0000000..b8f3f32
 +   }
 +
 +   nir_progress(true, impl, nir_metadata_control_flow);
-+   return layer != NULL;
++   return writes;
 +}
 +
 +struct xfb_ids {
@@ -867,7 +1120,7 @@ index 0000000..b8f3f32
 +
 +bool
 +geom_build_gs(const nir_shader *source, unsigned ubo, bool after_tess,
-+              struct geom_gs_shaders *out)
++              unsigned unfill, struct geom_gs_shaders *out)
 +{
 +   memset(out, 0, sizeof(*out));
 +
@@ -879,6 +1132,12 @@ index 0000000..b8f3f32
 +
 +   NIR_PASS(_, gs, nir_shader_intrinsics_pass, prepare_gs_output,
 +            nir_metadata_control_flow, NULL);
++   NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_primitive_id_input,
++            nir_metadata_control_flow, NULL);
++   if (unfill) {
++      gs->xfb_info = NULL;
++      unfill_triangles(gs, unfill, ubo);
++   }
 +   if (gs->xfb_info) {
 +      for (unsigned i = 0; i < gs->xfb_info->output_count; ++i) {
 +         nir_xfb_output_info *output = &gs->xfb_info->outputs[i];
@@ -915,70 +1174,146 @@ index 0000000..b8f3f32
 +               nir_metadata_control_flow, &store_global);
 +   }
 +
-+   NIR_PASS(out->writes_layer, rast, lower_layer, ubo);
++   out->writes = lower_target(rast, ubo);
 +   out->rast = finish_vertex(rast, ubo);
 +   return true;
 +}
 +
 +/* -------------------------------------------------------------- fragment */
 +
++/* What a fragment shader reads and the hardware cannot tell it after our
++ * stages: each as an input, or as the intrinsic for it. */
++static const struct {
++   unsigned bit, slot, from;
++   nir_intrinsic_op op;
++} fs_reads[] = {
++   {GEOM_READS_PRIMITIVE_ID, VARYING_SLOT_PRIMITIVE_ID, GEOM_PRIMITIVE_ID_SLOT,
++    nir_intrinsic_load_primitive_id},
++   {GEOM_READS_LAYER, VARYING_SLOT_LAYER, GEOM_LAYER_SLOT,
++    nir_intrinsic_load_layer_id},
++   {GEOM_READS_VIEWPORT, VARYING_SLOT_VIEWPORT, GEOM_VIEWPORT_SLOT,
++    nir_num_intrinsics},
++};
++
 +static bool
-+is_primitive_id(const nir_intrinsic_instr *intr)
++is_read_of(const nir_intrinsic_instr *intr, unsigned i)
 +{
-+   if (intr->intrinsic == nir_intrinsic_load_primitive_id)
++   if (intr->intrinsic == fs_reads[i].op)
 +      return true;
 +
 +   return intr->intrinsic == nir_intrinsic_load_input &&
-+          nir_intrinsic_io_semantics(intr).location ==
-+             VARYING_SLOT_PRIMITIVE_ID;
++          nir_intrinsic_io_semantics(intr).location == fs_reads[i].slot;
 +}
 +
-+bool
-+geom_reads_primitive_id(const nir_shader *fs)
++uint64_t
++geom_fs_flat(const nir_shader *fs, uint64_t *shaded)
 +{
-+   nir_foreach_shader_in_variable(var, fs) {
-+      if (var->data.location == VARYING_SLOT_PRIMITIVE_ID)
-+         return true;
-+   }
++   uint64_t flat = 0;
 +
-+   nir_foreach_block(block, nir_shader_get_entrypoint((nir_shader *)fs)) {
-+      nir_foreach_instr(instr, block) {
-+         if (instr->type == nir_instr_type_intrinsic &&
-+             is_primitive_id(nir_instr_as_intrinsic(instr)))
-+            return true;
++   *shaded = 0;
++   nir_foreach_shader_in_variable(var, fs) {
++      const unsigned slot = var->data.location;
++      if (slot >= 64)
++         continue;
++
++      if (var->data.interpolation == INTERP_MODE_FLAT) {
++         const unsigned n = glsl_count_attribute_slots(var->type, false);
++         flat |= BITFIELD64_RANGE(slot, MIN2(n, 64 - slot));
++      } else if (var->data.interpolation == INTERP_MODE_NONE) {
++         /* gl_Color, from either side */
++         if (slot == VARYING_SLOT_COL0)
++            *shaded |= VARYING_BIT_COL0 | VARYING_BIT_BFC0;
++         else if (slot == VARYING_SLOT_COL1)
++            *shaded |= VARYING_BIT_COL1 | VARYING_BIT_BFC1;
 +      }
 +   }
-+   return false;
++   return flat;
 +}
 +
-+static bool
-+lower_fs_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++unsigned
++geom_fs_reads(const nir_shader *fs)
 +{
-+   nir_variable *var = data;
-+   if (!is_primitive_id(intr))
-+      return false;
++   unsigned reads = 0;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(fs_reads); ++i) {
++      nir_foreach_shader_in_variable(var, fs) {
++         if (var->data.location == fs_reads[i].slot)
++            reads |= fs_reads[i].bit;
++      }
++
++      nir_foreach_block(block, nir_shader_get_entrypoint((nir_shader *)fs)) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic &&
++                is_read_of(nir_instr_as_intrinsic(instr), i))
++               reads |= fs_reads[i].bit;
++         }
++      }
++   }
++   return reads;
++}
++
++struct fs_read {
++   unsigned which;
++   nir_variable *var; /* what to read instead, NULL for zero */
++};
++
++static bool
++lower_fs_read(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct fs_read *read = data;
++   nir_def *value;
++
++   if (!is_read_of(intr, read->which)) {
++      /* The input is a variable still, and there is nothing in it */
++      if (read->var || intr->intrinsic != nir_intrinsic_load_deref)
++         return false;
++
++      nir_variable *var = nir_intrinsic_get_var(intr, 0);
++      if (!var || var->data.mode != nir_var_shader_in ||
++          var->data.location != fs_reads[read->which].slot)
++         return false;
++   }
 +
 +   b->cursor = nir_before_instr(&intr->instr);
-+   nir_def_replace(&intr->def, nir_load_var(b, var));
++   value = read->var ? nir_load_var(b, read->var)
++                     : nir_imm_zero(b, intr->def.num_components, 32);
++   nir_def_replace(&intr->def, value);
 +   return true;
 +}
 +
 +nir_shader *
-+geom_build_fs(const nir_shader *fs)
++geom_build_fs(const nir_shader *fs, unsigned from_varyings, unsigned zero)
 +{
 +   nir_shader *nir = nir_shader_clone(NULL, fs);
-+   nir_variable *var = nir_find_variable_with_location(
-+      nir, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID);
 +
-+   if (var) {
-+      var->data.location = GEOM_PRIMITIVE_ID_SLOT;
-+      var->data.interpolation = INTERP_MODE_FLAT;
-+   } else {
-+      var = nir_create_variable_with_location(
-+         nir, nir_var_shader_in, GEOM_PRIMITIVE_ID_SLOT, glsl_uint_type());
-+      var->data.interpolation = INTERP_MODE_FLAT;
-+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_primitive_id,
-+               nir_metadata_control_flow, var);
++   for (unsigned i = 0; i < ARRAY_SIZE(fs_reads); ++i) {
++      nir_variable *var = nir_find_variable_with_location(
++         nir, nir_var_shader_in, fs_reads[i].slot);
++
++      if (from_varyings & fs_reads[i].bit) {
++         if (var) {
++            var->data.location = fs_reads[i].from;
++            var->data.interpolation = INTERP_MODE_FLAT;
++         } else {
++            var = nir_create_variable_with_location(
++               nir, nir_var_shader_in, fs_reads[i].from, glsl_uint_type());
++            var->data.interpolation = INTERP_MODE_FLAT;
++            struct fs_read read = {i, var};
++            NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_read,
++                     nir_metadata_control_flow, &read);
++         }
++      } else if (zero & fs_reads[i].bit) {
++         struct fs_read read = {i, NULL};
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_read,
++                  nir_metadata_control_flow, &read);
++         NIR_PASS(_, nir, nir_opt_dce);
++         if (var) {
++            var->data.mode = nir_var_shader_temp;
++            nir_fixup_deref_modes(nir);
++            NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_temp,
++                     NULL);
++         }
++      }
 +   }
 +
 +   nir_assign_io_var_locations(nir, nir_var_shader_in);
@@ -987,10 +1322,10 @@ index 0000000..b8f3f32
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.h b/src/gallium/auxiliary/geom/geom_nir.h
 new file mode 100644
-index 0000000..331ac32
+index 0000000..b9ac719
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,131 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1024,17 +1359,38 @@ index 0000000..331ac32
 +   uint64_t tess_params;     /* struct poly_tess_params */
 +   uint64_t zeroes;          /* reads as zero, never written */
 +   uint64_t scratch;         /* written to and never read */
++   uint64_t flat_outputs;    /* what the fragment shader does not interpolate */
 +   uint32_t first_vertex, base_vertex, base_instance, draw_id;
 +   uint32_t provoking_last;
 +   uint32_t layer; /* the layer drawn, ~0 for all */
 +   uint32_t first_index;
-+   uint32_t pad[1];
++   uint32_t viewport; /* the viewport drawn through, ~0 for all */
 +   struct geom_vb vb[PIPE_MAX_ATTRIBS];
 +};
 +
 +/* Where gl_PrimitiveID goes between a geometry (or evaluation) shader and the
 + * fragment shader: the hardware's own does not count what they made. */
 +#define GEOM_PRIMITIVE_ID_SLOT VARYING_SLOT_TEX7
++/* gl_Layer and gl_ViewportIndex, for the same reason */
++#define GEOM_LAYER_SLOT        VARYING_SLOT_TEX6
++#define GEOM_VIEWPORT_SLOT     VARYING_SLOT_TEX5
++
++/* geom_gs_shaders::writes */
++#define GEOM_WRITES_LAYER    0x1
++#define GEOM_WRITES_VIEWPORT 0x2
++
++/* geom_fs_reads(): the same two bits, and one more */
++#define GEOM_READS_LAYER        GEOM_WRITES_LAYER
++#define GEOM_READS_VIEWPORT     GEOM_WRITES_VIEWPORT
++#define GEOM_READS_PRIMITIVE_ID 0x4
++
++/* geom_build_gs(): the triangles it makes as their edges or corners. The
++ * rasterizer sees lines and points then, so culling is done here. */
++#define GEOM_UNFILL_LINES  0x1
++#define GEOM_UNFILL_POINTS 0x2
++#define GEOM_CULL_FRONT    0x4
++#define GEOM_CULL_BACK     0x8
++#define GEOM_FRONT_CCW     0x10 /* in clip space, y up */
 +
 +struct geom_tcs_info {
 +   unsigned stride_B;
@@ -1056,7 +1412,7 @@ index 0000000..331ac32
 +   /* The vertex shader that draws */
 +   nir_shader *rast;
 +
-+   bool writes_layer;
++   unsigned writes; /* GEOM_WRITES_* */
 +};
 +
 +/* Everything below takes a shader with I/O in variables or in intrinsics,
@@ -1074,12 +1430,19 @@ index 0000000..331ac32
 +nir_shader *geom_build_tes(const nir_shader *tes, unsigned ubo, bool compute,
 +                           bool primitive_id, uint64_t *outputs);
 +
++/* With unfill nothing is captured, and other streams are dropped */
 +bool geom_build_gs(const nir_shader *gs, unsigned ubo, bool after_tess,
-+                   struct geom_gs_shaders *out);
++                   unsigned unfill, struct geom_gs_shaders *out);
 +
-+/* A fragment shader that takes gl_PrimitiveID from GEOM_PRIMITIVE_ID_SLOT */
-+nir_shader *geom_build_fs(const nir_shader *fs);
-+bool geom_reads_primitive_id(const nir_shader *fs);
++/* The inputs that are not interpolated, and with flat shading *shaded too */
++uint64_t geom_fs_flat(const nir_shader *fs, uint64_t *shaded);
++
++/* GEOM_READS_* */
++unsigned geom_fs_reads(const nir_shader *fs);
++/* A fragment shader that takes some of them from the slots above, and zero for
++ * others, which nobody wrote */
++nir_shader *geom_build_fs(const nir_shader *fs, unsigned from_varyings,
++                          unsigned zero);
 +
 +nir_shader *geom_build_tessellator(const nir_shader_compiler_options *options,
 +                                   unsigned ubo, enum tess_primitive_mode domain,
@@ -1136,10 +1499,10 @@ index 0000000..c75969a
 +)
 diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
 new file mode 100644
-index 0000000..ed71caa
+index 0000000..5c95472
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2389 @@
+@@ -0,0 +1,2609 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1197,6 +1560,7 @@ index 0000000..ed71caa
 +
 +struct geom_rasterizer {
 +   void *cso;
++   void *filled; /* the same, for lines and points we make of triangles */
 +   struct pipe_rasterizer_state state;
 +};
 +
@@ -1208,11 +1572,13 @@ index 0000000..ed71caa
 +};
 +
 +struct geom_gs {
++   bool after_tess;
++   unsigned unfill; /* GEOM_UNFILL_* */
 +   struct poly_gs_info info;
 +   unsigned max_vertices;
 +   unsigned xfb_stride[PIPE_MAX_SO_BUFFERS];
 +   uint8_t xfb_buffers;
-+   bool writes_layer;
++   unsigned writes; /* GEOM_WRITES_* */
 +   void *count, *pre, *main, *xfb; /* compute */
 +   void *rast;                     /* vertex */
 +};
@@ -1239,19 +1605,21 @@ index 0000000..ed71caa
 +   uint64_t tes_outputs;
 +
 +   /* Geometry */
-+   struct geom_gs *gs[2]; /* [1]: after tessellation */
++   struct util_dynarray gs; /* struct geom_gs * */
 +   bool gs_failed;
 +
 +   /* Vertex and evaluation: the geometry shader that passes on what this one
-+    * writes, for each kind of primitive */
-+   struct geom_shader *passthrough_gs[MESA_PRIM_COUNT];
++    * writes, for each kind of primitive, and [1] with gl_PrimitiveID */
++   struct geom_shader *passthrough_gs[MESA_PRIM_COUNT][2];
 +
 +   /* Vertex: the control shader that does, for each patch size */
 +   struct geom_shader *passthrough_tcs[33];
 +
-+   /* Fragment: primitive ID from the stage before */
-+   bool reads_primitive_id;
-+   void *fs_primitive_id;
++   /* Fragment: GEOM_READS_*, and what draws after our stages, by which of
++    * them the stage before wrote */
++   unsigned reads;
++   void *fs_variants[8];
++   uint64_t flat, shaded; /* geom_fs_flat() */
 +};
 +
 +struct geom_block {
@@ -1319,6 +1687,10 @@ index 0000000..ed71caa
 +   struct pipe_framebuffer_state fb;
 +   unsigned layers, layer;
 +
++   /* The driver has the first of each */
++   struct pipe_viewport_state viewports[PIPE_MAX_VIEWPORTS];
++   struct pipe_scissor_state scissors[PIPE_MAX_VIEWPORTS];
++
 +   float outer[4], inner[2];
 +   unsigned patch_vertices;
 +
@@ -1340,6 +1712,9 @@ index 0000000..ed71caa
 +
 +   /* Quads taken apart to capture them: drawn afterwards, as they are */
 +   bool capture_only;
++
++   /* Quads as LINES_ADJACENCY, for their outline */
++   bool quad_outline;
 +
 +   /* In the driver's draw, which may come back to pipe_context::draw_vbo
 +    * (util_draw_indirect, the blitter) */
@@ -1643,22 +2018,31 @@ index 0000000..ed71caa
 +}
 +
 +static struct geom_gs *
-+get_gs(struct u_geom *g, struct geom_shader *shader, bool after_tess)
++get_gs(struct u_geom *g, struct geom_shader *shader, bool after_tess,
++       unsigned unfill)
 +{
-+   if (shader->gs[after_tess] || shader->gs_failed)
-+      return shader->gs[after_tess];
++   if (shader->gs_failed)
++      return NULL;
++
++   util_dynarray_foreach(&shader->gs, struct geom_gs *, v) {
++      if ((*v)->after_tess == after_tess && (*v)->unfill == unfill)
++         return *v;
++   }
 +
 +   struct geom_gs_shaders s;
 +   struct geom_gs *gs = CALLOC_STRUCT(geom_gs);
-+   if (!gs || !geom_build_gs(shader->nir, g->drv.ubo, after_tess, &s)) {
++   if (!gs || !geom_build_gs(shader->nir, g->drv.ubo, after_tess, unfill,
++                             &s)) {
 +      FREE(gs);
 +      shader->gs_failed = true;
 +      return NULL;
 +   }
 +
++   gs->after_tess = after_tess;
++   gs->unfill = unfill;
 +   gs->info = s.info;
 +   gs->max_vertices = s.max_vertices;
-+   gs->writes_layer = s.writes_layer;
++   gs->writes = s.writes;
 +   if (shader->nir->xfb_info) {
 +      gs->xfb_buffers = shader->nir->xfb_info->buffers_written;
 +      for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i)
@@ -1669,7 +2053,7 @@ index 0000000..ed71caa
 +   gs->main = s.main ? create_compute(g, s.main) : NULL;
 +   gs->xfb = s.xfb ? create_compute(g, s.xfb) : NULL;
 +   gs->rast = create_vertex(g, s.rast);
-+   shader->gs[after_tess] = gs;
++   util_dynarray_append(&shader->gs, gs);
 +   return gs;
 +}
 +
@@ -1686,31 +2070,40 @@ index 0000000..ed71caa
 +   s->nir = nir;
 +   s->xfb = nir->xfb_info && nir->xfb_info->output_count;
 +   util_dynarray_init(&s->variants, NULL);
++   util_dynarray_init(&s->gs, NULL);
 +   return s;
 +}
 +
-+/* A geometry shader that copies its input, to capture what `last` writes or
-+ * to drop adjacent vertices */
++/* A geometry shader that copies its input: to capture what `last` writes, to
++ * drop adjacent vertices, or to have one that draws outlines. For quads it does
++ * that by itself. */
 +static struct geom_shader *
 +get_passthrough_gs(struct u_geom *g, struct geom_shader *last,
 +                   enum mesa_prim prim)
 +{
 +   /* What the geometry shader sees */
-+   prim = u_decomposed_prim(prim);
++   const bool quads = prim == MESA_PRIM_QUADS;
++   if (!quads)
++      prim = u_decomposed_prim(prim);
 +   assert(prim < ARRAY_SIZE(last->passthrough_gs));
 +
-+   if (!last->passthrough_gs[prim]) {
++   const struct geom_shader *fs = g->shaders[MESA_SHADER_FRAGMENT];
++   const bool id = fs && (fs->reads & GEOM_READS_PRIMITIVE_ID);
++   struct geom_shader **gs = &last->passthrough_gs[prim][id];
++
++   if (!*gs) {
 +      nir_shader *source = nir_shader_clone(NULL, last->nir);
 +      if (source->info.io_lowered)
 +         NIR_PASS(_, source, nir_unlower_io_to_vars, false);
 +
 +      nir_shader *nir = nir_create_passthrough_gs(
 +         g->pipe->screen->nir_options[MESA_SHADER_GEOMETRY], source, prim,
-+         u_decomposed_prim(u_reduced_prim(prim)), false, false, false);
++         quads ? prim : u_decomposed_prim(u_reduced_prim(prim)), false, quads,
++         id);
 +      ralloc_free(source);
-+      last->passthrough_gs[prim] = new_shader(MESA_SHADER_GEOMETRY, nir);
++      *gs = new_shader(MESA_SHADER_GEOMETRY, nir);
 +   }
-+   return last->passthrough_gs[prim];
++   return *gs;
 +}
 +
 +static struct geom_shader *
@@ -1774,9 +2167,30 @@ index 0000000..ed71caa
 +   g->inside = false;
 +}
 +
-+/* The draw at the end, with a vertex shader of ours. */
++static void *
++create_fs(struct u_geom *g, nir_shader *nir)
++{
++   struct pipe_screen *screen = g->pipe->screen;
++   if (screen->finalize_nir)
++      screen->finalize_nir(screen, nir, false);
++   const struct pipe_shader_state state = {
++      .type = PIPE_SHADER_IR_NIR,
++      .ir.nir = nir,
++   };
++   return g->base.create_fs_state(g->pipe, &state);
++}
++
 +static void
-+rasterize(struct draw *d, void *vs, mesa_shader_stage from, bool layered,
++use_viewport(struct u_geom *g, unsigned i)
++{
++   g->base.set_viewport_states(g->pipe, 0, 1, &g->viewports[i]);
++   g->base.set_scissor_states(g->pipe, 0, 1, &g->scissors[i]);
++}
++
++/* The draw at the end, with a vertex shader of ours. writes: what it says of
++ * GEOM_READS_*. */
++static void
++rasterize(struct draw *d, void *vs, mesa_shader_stage from, unsigned writes,
 +          const struct pipe_draw_info *info,
 +          const struct pipe_draw_indirect_info *indirect,
 +          const struct pipe_draw_start_count_bias *range)
@@ -1788,33 +2202,44 @@ index 0000000..ed71caa
 +
 +   struct geom_shader *fs = g->shaders[MESA_SHADER_FRAGMENT];
 +   void *fs_cso = fs ? fs->cso : NULL;
-+   if (fs && fs->reads_primitive_id) {
-+      if (!fs->fs_primitive_id) {
-+         nir_shader *nir = geom_build_fs(fs->nir);
-+         struct pipe_screen *screen = g->pipe->screen;
-+         if (screen->finalize_nir)
-+            screen->finalize_nir(screen, nir, false);
-+         const struct pipe_shader_state state = {
-+            .type = PIPE_SHADER_IR_NIR,
-+            .ir.nir = nir,
-+         };
-+         fs->fs_primitive_id = g->base.create_fs_state(g->pipe, &state);
++   const unsigned passed = fs ? fs->reads & writes : 0;
++   if (passed) {
++      /* What it reads and nobody wrote is zero. */
++      if (!fs->fs_variants[passed]) {
++         fs->fs_variants[passed] = create_fs(
++            g, geom_build_fs(fs->nir, passed,
++                             (GEOM_READS_LAYER | GEOM_READS_VIEWPORT) & ~passed));
 +      }
-+      g->base.bind_fs_state(g->pipe, fs->fs_primitive_id);
++      g->base.bind_fs_state(g->pipe, fs->fs_variants[passed]);
 +   }
++
++   if (g->rasterizer->filled)
++      g->base.bind_rasterizer_state(g->pipe, g->rasterizer->filled);
 +
 +   bind_stage(g, from, MESA_SHADER_VERTEX);
 +   g->base.bind_vs_state(g->pipe, vs);
 +   g->base.bind_vertex_elements_state(g->pipe, g->no_velems->cso);
 +   d->vertex_used = true;
 +
-+   const unsigned layers = layered && g->layers > 1 ? g->layers : 1;
-+   for (unsigned i = 0; i < layers; ++i) {
-+      d->ubo.layer = layers > 1 ? i : ~0;
++   const unsigned layers =
++      (writes & GEOM_WRITES_LAYER) && g->layers > 1 ? g->layers : 1;
++   const unsigned viewports =
++      (writes & GEOM_WRITES_VIEWPORT) ? PIPE_MAX_VIEWPORTS : 1;
++   for (unsigned i = 0; i < layers * viewports; ++i) {
++      const unsigned viewport = i % viewports;
++      if (viewports > 1) {
++         /* One that was never set, or is empty, shows nothing */
++         const float *scale = g->viewports[viewport].scale;
++         if (scale[0] == 0.0f || scale[1] == 0.0f)
++            continue;
++         use_viewport(g, viewport);
++      }
++      d->ubo.layer = layers > 1 ? i / viewports : ~0;
++      d->ubo.viewport = viewports > 1 ? viewport : ~0;
 +      bind_ubo(d, MESA_SHADER_VERTEX);
 +      if (d->failed)
 +         break;
-+      set_layer(g, i);
++      set_layer(g, i / viewports);
 +      g->inside = true;
 +      g->drv.draw(g->pipe, info, 0, indirect, range, 1,
 +                  util_dynarray_begin(&d->buffers),
@@ -1822,8 +2247,12 @@ index 0000000..ed71caa
 +                                             struct u_geom_buffer));
 +      g->inside = false;
 +   }
++   if (viewports > 1)
++      use_viewport(g, 0);
 +
-+   if (fs && fs->reads_primitive_id)
++   if (g->rasterizer->filled)
++      g->base.bind_rasterizer_state(g->pipe, g->rasterizer->cso);
++   if (passed)
 +      g->base.bind_fs_state(g->pipe, fs_cso);
 +}
 +
@@ -1842,12 +2271,12 @@ index 0000000..ed71caa
 + * primitives of type prim.
 + */
 +static void
-+draw_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp,
-+        enum mesa_prim prim, unsigned count, unsigned instances, bool draws,
-+        bool after_tess)
++run_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp,
++       enum mesa_prim prim, unsigned count, unsigned instances, bool draws,
++       bool after_tess, unsigned unfill)
 +{
 +   struct u_geom *g = d->g;
-+   struct geom_gs *gs = get_gs(g, shader, after_tess);
++   struct geom_gs *gs = get_gs(g, shader, after_tess, unfill);
 +   if (!gs) {
 +      d->failed = true;
 +      return;
@@ -1872,11 +2301,11 @@ index 0000000..ed71caa
 +                                 count, instances);
 +
 +   const bool xfb = gs->xfb && g->nr_so;
-+   const bool count_prims = xfb || counting(g);
++   const bool count_prims = xfb || (counting(g) && !unfill);
 +
 +   /* What the pre-GS shader adds to */
 +   uint64_t counters = d->ubo.scratch;
-+   if (counting(g)) {
++   if (counting(g) && !unfill) {
 +      counters = g->drv.address(g->pipe, g->block->res) + g->block->offset;
 +      use(d, g->block->res, U_GEOM_WRITE);
 +   }
@@ -1938,9 +2367,8 @@ index 0000000..ed71caa
 +   }
 +   gp.output_index_buffer = indices.gpu;
 +
-+   /* Interpolation decides which outputs a passthrough shader takes from the
-+    * provoking vertex. Ours keep the kind of primitive and take none. */
-+   gp.flat_outputs = 0;
++   /* What the outline of a quad takes from its provoking vertex */
++   gp.flat_outputs = d->ubo.flat_outputs;
 +
 +   d->ubo.vertex_params = upload(d, vp, sizeof(*vp));
 +   d->ubo.geometry_params = upload(d, &gp, sizeof(gp));
@@ -1991,7 +2419,51 @@ index 0000000..ed71caa
 +      range.start = indices.offset / index_size;
 +   }
 +
-+   rasterize(d, gs->rast, from, gs->writes_layer, &out, NULL, &range);
++   rasterize(d, gs->rast, from, gs->writes | GEOM_READS_PRIMITIVE_ID, &out,
++             NULL, &range);
++}
++
++/* GEOM_UNFILL_*, if triangles are to be drawn as lines or points. Both sides
++ * alike, as OpenGL's core profile and Direct3D have it: with a mode for each,
++ * that of the front, or of the back if the front is culled. */
++static unsigned
++unfill_mode(const struct u_geom *g)
++{
++   if (!g->rasterizer || g->capture_only)
++      return 0;
++
++   const struct pipe_rasterizer_state *rs = &g->rasterizer->state;
++   const unsigned mode =
++      rs->cull_face == PIPE_FACE_FRONT ? rs->fill_back : rs->fill_front;
++   if (rs->rasterizer_discard || rs->cull_face == PIPE_FACE_FRONT_AND_BACK ||
++       (mode != PIPE_POLYGON_MODE_LINE && mode != PIPE_POLYGON_MODE_POINT))
++      return 0;
++
++   const float *scale = g->viewports[0].scale;
++   return (mode == PIPE_POLYGON_MODE_LINE ? GEOM_UNFILL_LINES
++                                          : GEOM_UNFILL_POINTS) |
++          (rs->cull_face == PIPE_FACE_FRONT ? GEOM_CULL_FRONT : 0) |
++          (rs->cull_face == PIPE_FACE_BACK ? GEOM_CULL_BACK : 0) |
++          (rs->front_ccw != (scale[0] * scale[1] < 0.0f) ? GEOM_FRONT_CCW : 0);
++}
++
++static void
++draw_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp,
++        enum mesa_prim prim, unsigned count, unsigned instances, bool draws,
++        bool after_tess)
++{
++   struct u_geom *g = d->g;
++   const bool triangles =
++      shader->nir->info.gs.output_primitive == MESA_PRIM_TRIANGLE_STRIP;
++   const unsigned unfill = draws && triangles ? unfill_mode(g) : 0;
++
++   if (unfill) {
++      /* What is captured and counted are the triangles */
++      if ((shader->xfb && g->nr_so) || counting(g)) {
++         run_gs(d, shader, vp, prim, count, instances, false, after_tess, 0);
++      }
++   }
++   run_gs(d, shader, vp, prim, count, instances, draws, after_tess, unfill);
 +}
 +
 +static unsigned
@@ -2086,10 +2558,11 @@ index 0000000..ed71caa
 +   tp.coord_allocs = alloc(d, patches * 4, 4, false).gpu;
 +   struct geom_shader *gs = g->shaders[MESA_SHADER_GEOMETRY];
 +   const bool capture = !gs && tes->xfb && g->nr_so;
-+   const bool pass_on = !gs && !capture && counting(g);
++   const bool unfill = !gs && triangles && unfill_mode(g);
++   const bool pass_on = !gs && !capture && !unfill && counting(g);
 +   const uint64_t worst = patches * max_tess_indices(domain, points);
 +   const bool read_back =
-+      gs || capture || pass_on ||
++      gs || capture || unfill || pass_on ||
 +      worst * 4 + tess_coords_size(worst, patches) > TESS_WORST_CASE_B;
 +
 +   /* Read back, it has to be known as written, and that orders whatever else
@@ -2180,7 +2653,7 @@ index 0000000..ed71caa
 +   if (pass_on)
 +      g->block->cpu_primitives += total / mesa_vertices_per_prim(prim);
 +
-+   if (gs || capture) {
++   if (gs || capture || unfill) {
 +      if (!tes->tes_cs) {
 +         tes->tes_cs = create_compute(
 +            g, geom_build_tes(tes->nir, g->drv.ubo, true, false,
@@ -2197,13 +2670,13 @@ index 0000000..ed71caa
 +      dispatch(d, tes->tes_cs, MESA_SHADER_TESS_EVAL, 1, total, 1);
 +
 +      draw_gs(d, gs ? gs : get_passthrough_gs(g, tes, prim), &evp, prim, total,
-+              1, gs != NULL, true);
-+      if (gs)
++              1, gs || unfill, true);
++      if (gs || unfill)
 +         return;
 +   }
 +
 +   const struct geom_shader *fs = g->shaders[MESA_SHADER_FRAGMENT];
-+   const bool primitive_id = fs && fs->reads_primitive_id;
++   const bool primitive_id = fs && (fs->reads & GEOM_READS_PRIMITIVE_ID);
 +   if (!tes->tes_vs[primitive_id]) {
 +      uint64_t outputs;
 +      tes->tes_vs[primitive_id] = create_vertex(
@@ -2229,7 +2702,8 @@ index 0000000..ed71caa
 +      .stride = 5 * 4,
 +      .draw_count = 1,
 +   };
-+   rasterize(d, tes->tes_vs[primitive_id], MESA_SHADER_TESS_EVAL, false, &out,
++   rasterize(d, tes->tes_vs[primitive_id], MESA_SHADER_TESS_EVAL,
++             GEOM_READS_PRIMITIVE_ID, &out,
 +             read_back ? NULL : &indirect, &range);
 +}
 +
@@ -2380,7 +2854,9 @@ index 0000000..ed71caa
 +
 +   /* The adjacent vertices do nothing without a geometry shader, and a
 +    * passthrough one drops them. */
-+   const bool draws = gs || mesa_prim_has_adjacency(info.mode);
++   const bool draws = gs || mesa_prim_has_adjacency(info.mode) ||
++                      (u_reduced_prim(info.mode) == MESA_PRIM_TRIANGLES &&
++                       unfill_mode(g));
 +   const bool capture = !draws && info.mode != MESA_PRIM_PATCHES;
 +
 +   if (info.index_size && info.primitive_restart) {
@@ -2401,6 +2877,12 @@ index 0000000..ed71caa
 +   d.ubo.draw_id = drawid;
 +   d.ubo.provoking_last = !g->rasterizer->state.flatshade_first;
 +   d.ubo.layer = ~0;
++   d.ubo.viewport = ~0;
++   const struct geom_shader *fs = g->shaders[MESA_SHADER_FRAGMENT];
++   if (fs) {
++      d.ubo.flat_outputs =
++         fs->flat | (g->rasterizer->state.flatshade ? fs->shaded : 0);
++   }
 +
 +   u_foreach_bit(i, g->vb_mask) {
 +      const struct pipe_vertex_buffer *vb = &g->vb[i];
@@ -2471,7 +2953,9 @@ index 0000000..ed71caa
 +      draw_patches(&d, &vp, draw.count, info.instance_count);
 +   } else {
 +      struct geom_shader *last =
-+         gs ? gs : get_passthrough_gs(g, vs, info.mode);
++         gs ? gs
++            : get_passthrough_gs(
++                 g, vs, g->quad_outline ? MESA_PRIM_QUADS : info.mode);
 +      draw_gs(&d, last, &vp, info.mode, draw.count, info.instance_count,
 +              draws, false);
 +   }
@@ -2509,6 +2993,52 @@ index 0000000..ed71caa
 +   util_primconvert_draw_vbo(g->primconvert, info, drawid, NULL, draw, 1);
 +}
 +
++/* Quads and polygons, without a geometry shader. In one piece where that can
++ * be: flat colours and outlines show the difference. */
++static void
++draw_quads(struct u_geom *g, const struct pipe_draw_info *info, unsigned drawid,
++           const struct pipe_draw_start_count_bias *draw)
++{
++   const struct geom_shader *vs = g->shaders[MESA_SHADER_VERTEX];
++   const bool captures = g->nr_so && vs && vs->xfb;
++
++   if (captures) {
++      g->capture_only = true;
++      convert_quads(g, info, drawid, draw);
++      g->capture_only = false;
++   }
++   if (!g->rasterizer || g->rasterizer->state.rasterizer_discard)
++      return;
++
++   /* Captured and counted once */
++   const unsigned nr_so = g->nr_so;
++   const bool queries_enabled = g->queries_enabled;
++   if (captures) {
++      g->nr_so = 0;
++      g->queries_enabled = false;
++   }
++
++   const unsigned unfill = unfill_mode(g);
++   struct pipe_draw_info pieces = *info;
++   if (!unfill) {
++      forward(g, info, drawid, NULL, draw, 1);
++   } else if (info->mode != MESA_PRIM_QUADS ||
++              (unfill & (GEOM_CULL_FRONT | GEOM_CULL_BACK))) {
++      convert_quads(g, info, drawid, draw);
++   } else if (unfill & GEOM_UNFILL_POINTS) {
++      pieces.mode = MESA_PRIM_POINTS;
++      forward(g, &pieces, drawid, NULL, draw, 1);
++   } else {
++      pieces.mode = MESA_PRIM_LINES_ADJACENCY;
++      g->quad_outline = true;
++      draw_one(g, &pieces, drawid, draw);
++      g->quad_outline = false;
++   }
++
++   g->nr_so = nr_so;
++   g->queries_enabled = queries_enabled;
++}
++
 +static void
 +geom_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 +              unsigned drawid_offset,
@@ -2541,9 +3071,14 @@ index 0000000..ed71caa
 +      return;
 +   }
 +
++   const bool quads = info->mode == MESA_PRIM_QUADS ||
++                      info->mode == MESA_PRIM_QUAD_STRIP ||
++                      info->mode == MESA_PRIM_POLYGON;
 +   const bool ours =
 +      info->mode == MESA_PRIM_PATCHES || g->shaders[MESA_SHADER_GEOMETRY] ||
-+      mesa_prim_has_adjacency(info->mode) || (g->nr_so && vs && vs->xfb);
++      mesa_prim_has_adjacency(info->mode) || (g->nr_so && vs && vs->xfb) ||
++      ((quads || u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) &&
++       unfill_mode(g));
 +
 +   if (!ours && !(counting(g) && indirect && indirect->buffer)) {
 +      if (our_query(g, g->cond) && condition_fails(g))
@@ -2576,16 +3111,11 @@ index 0000000..ed71caa
 +      const unsigned drawid =
 +         drawid_offset + (info->increment_draw_id ? i : 0);
 +
-+      if (info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP ||
-+          info->mode == MESA_PRIM_POLYGON) {
-+         g->capture_only = !g->shaders[MESA_SHADER_GEOMETRY];
++      if (quads && !g->shaders[MESA_SHADER_GEOMETRY])
++         draw_quads(g, info, drawid, &draws[i]);
++      else if (quads)
 +         convert_quads(g, info, drawid, &draws[i]);
-+
-+         /* In one piece: flat colours and wireframes show the difference */
-+         if (g->capture_only && !g->rasterizer->state.rasterizer_discard)
-+            forward(g, info, drawid, NULL, &draws[i], 1);
-+         g->capture_only = false;
-+      } else
++      else
 +         draw_one(g, info, drawid, &draws[i]);
 +   }
 +}
@@ -2651,9 +3181,20 @@ index 0000000..ed71caa
 +
 +   s->stage = MESA_SHADER_FRAGMENT;
 +   util_dynarray_init(&s->variants, NULL);
-+   s->reads_primitive_id = geom_reads_primitive_id(nir);
-+   if (s->reads_primitive_id)
++   util_dynarray_init(&s->gs, NULL);
++   s->reads = geom_fs_reads(nir);
++   s->flat = geom_fs_flat(nir, &s->shaded);
++   if (s->reads)
 +      s->nir = nir_shader_clone(NULL, nir);
++
++   /* Straight from a vertex shader there is one layer and one viewport, and
++    * what the driver has for them is not theirs. */
++   if (s->reads & (GEOM_READS_LAYER | GEOM_READS_VIEWPORT)) {
++      nir_shader *zero =
++         geom_build_fs(nir, 0, GEOM_READS_LAYER | GEOM_READS_VIEWPORT);
++      ralloc_free(nir);
++      nir = zero;
++   }
 +
 +   struct pipe_shader_state plain = *state;
 +   plain.type = PIPE_SHADER_IR_NIR;
@@ -2673,8 +3214,10 @@ index 0000000..ed71caa
 +
 +   if (s->stage == MESA_SHADER_FRAGMENT) {
 +      g->base.delete_fs_state(pipe, s->cso);
-+      if (s->fs_primitive_id)
-+         g->base.delete_fs_state(pipe, s->fs_primitive_id);
++      for (unsigned i = 0; i < ARRAY_SIZE(s->fs_variants); ++i) {
++         if (s->fs_variants[i])
++            g->base.delete_fs_state(pipe, s->fs_variants[i]);
++      }
 +   } else if (s->cso) {
 +      g->base.delete_vs_state(pipe, s->cso);
 +   }
@@ -2686,18 +3229,20 @@ index 0000000..ed71caa
 +   }
 +   util_dynarray_fini(&s->variants);
 +
-+   void *compute[2 + 2 * 4] = {s->cs, s->tes_cs};
-+   void *vertex[2 + 2] = {s->tes_vs[0], s->tes_vs[1]};
-+   for (unsigned i = 0; i < ARRAY_SIZE(s->gs); ++i) {
-+      if (!s->gs[i])
-+         continue;
-+      compute[2 + i * 4] = s->gs[i]->count;
-+      compute[3 + i * 4] = s->gs[i]->pre;
-+      compute[4 + i * 4] = s->gs[i]->main;
-+      compute[5 + i * 4] = s->gs[i]->xfb;
-+      vertex[2 + i] = s->gs[i]->rast;
++   util_dynarray_foreach(&s->gs, struct geom_gs *, v) {
++      void *cs[] = {(*v)->count, (*v)->pre, (*v)->main, (*v)->xfb};
++      for (unsigned i = 0; i < ARRAY_SIZE(cs); ++i) {
++         if (cs[i])
++            g->base.delete_compute_state(pipe, cs[i]);
++      }
++      if ((*v)->rast)
++         g->base.delete_vs_state(pipe, (*v)->rast);
++      FREE(*v);
 +   }
++   util_dynarray_fini(&s->gs);
 +
++   void *compute[] = {s->cs, s->tes_cs};
++   void *vertex[] = {s->tes_vs[0], s->tes_vs[1]};
 +   for (unsigned i = 0; i < ARRAY_SIZE(compute); ++i) {
 +      if (compute[i])
 +         g->base.delete_compute_state(pipe, compute[i]);
@@ -2708,13 +3253,13 @@ index 0000000..ed71caa
 +         g->base.delete_vs_state(pipe, vertex[i]);
 +   }
 +
-+   for (unsigned i = 0; i < ARRAY_SIZE(s->passthrough_gs); ++i)
-+      geom_delete_shader(pipe, s->passthrough_gs[i]);
++   for (unsigned i = 0; i < ARRAY_SIZE(s->passthrough_gs); ++i) {
++      geom_delete_shader(pipe, s->passthrough_gs[i][0]);
++      geom_delete_shader(pipe, s->passthrough_gs[i][1]);
++   }
 +   for (unsigned i = 0; i < ARRAY_SIZE(s->passthrough_tcs); ++i)
 +      geom_delete_shader(pipe, s->passthrough_tcs[i]);
 +
-+   FREE(s->gs[0]);
-+   FREE(s->gs[1]);
 +   ralloc_free(s->nir);
 +   FREE(s);
 +}
@@ -2829,6 +3374,12 @@ index 0000000..ed71caa
 +
 +   r->state = *state;
 +   r->cso = g->base.create_rasterizer_state(pipe, state);
++   if (state->fill_front != PIPE_POLYGON_MODE_FILL ||
++       state->fill_back != PIPE_POLYGON_MODE_FILL) {
++      struct pipe_rasterizer_state filled = *state;
++      filled.fill_front = filled.fill_back = PIPE_POLYGON_MODE_FILL;
++      r->filled = g->base.create_rasterizer_state(pipe, &filled);
++   }
 +   return r;
 +}
 +
@@ -2844,8 +3395,12 @@ index 0000000..ed71caa
 +geom_delete_rasterizer(struct pipe_context *pipe, void *cso)
 +{
 +   struct geom_rasterizer *r = cso;
-+   if (r)
-+      find_geom(pipe)->base.delete_rasterizer_state(pipe, r->cso);
++   if (r) {
++      struct u_geom *g = find_geom(pipe);
++      g->base.delete_rasterizer_state(pipe, r->cso);
++      if (r->filled)
++         g->base.delete_rasterizer_state(pipe, r->filled);
++   }
 +   FREE(r);
 +}
 +
@@ -2989,6 +3544,30 @@ index 0000000..ed71caa
 +      set_layer(g, 0);
 +   else
 +      g->base.set_framebuffer_state(pipe, fb);
++}
++
++static void
++geom_set_viewports(struct pipe_context *pipe, unsigned start, unsigned count,
++                   const struct pipe_viewport_state *viewports)
++{
++   struct u_geom *g = find_geom(pipe);
++
++   assert(start + count <= PIPE_MAX_VIEWPORTS);
++   memcpy(&g->viewports[start], viewports, count * sizeof(*viewports));
++   if (start == 0 && count > 0)
++      g->base.set_viewport_states(pipe, 0, 1, viewports);
++}
++
++static void
++geom_set_scissors(struct pipe_context *pipe, unsigned start, unsigned count,
++                  const struct pipe_scissor_state *scissors)
++{
++   struct u_geom *g = find_geom(pipe);
++
++   assert(start + count <= PIPE_MAX_VIEWPORTS);
++   memcpy(&g->scissors[start], scissors, count * sizeof(*scissors));
++   if (start == 0 && count > 0)
++      g->base.set_scissor_states(pipe, 0, 1, scissors);
 +}
 +
 +static void
@@ -3374,6 +3953,8 @@ index 0000000..ed71caa
 +   pipe->set_vertex_buffers = geom_set_vertex_buffers;
 +   pipe->set_framebuffer_state = geom_set_framebuffer_state;
 +   pipe->clear = geom_clear;
++   pipe->set_viewport_states = geom_set_viewports;
++   pipe->set_scissor_states = geom_set_scissors;
 +   pipe->set_tess_state = geom_set_tess_state;
 +   pipe->set_patch_vertices = geom_set_patch_vertices;
 +
@@ -3527,7 +4108,9 @@ index 0000000..ed71caa
 +   caps->query_so_overflow = false;
 +   caps->query_pipeline_statistics = false;
 +   caps->query_pipeline_statistics_single = false;
-+   caps->max_viewports = 1;
++
++   /* One draw for each that a geometry shader may name */
++   caps->max_viewports = PIPE_MAX_VIEWPORTS;
 +}
 diff --git a/src/gallium/auxiliary/geom/u_geom.h b/src/gallium/auxiliary/geom/u_geom.h
 new file mode 100644
