@@ -372,7 +372,7 @@ jobs:
           # executes them, so the pixels are arbitrary (exit code 2).
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
-          Copy-Item (Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1).FullName out\ -ErrorAction SilentlyContinue
+          Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1 | Copy-Item -Destination out\
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           $cdb = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue |
                     Where-Object { $_.FullName -match 'arm64' } | Select-Object -First 1).FullName
@@ -1478,7 +1478,7 @@ jobs:
           if (-not (Select-String -Path pan.txt -Pattern 'Panfrost found no Mali device' -Quiet)) { throw 'Panfrost was not tried' }
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item $dll, triangle.exe, emucheck.exe out\
-          Copy-Item (Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1).FullName out\ -ErrorAction SilentlyContinue
+          Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1 | Copy-Item -Destination out\
 
       - uses: actions/upload-artifact@v4
         with:
