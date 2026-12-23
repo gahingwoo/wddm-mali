@@ -39,14 +39,14 @@ Limits:
 
 | | |
 |---|---|
-| Viewports | one; `gl_ViewportIndex` does nothing |
-| `gl_Layer` as an *input* of the fragment shader | reads 0 |
+| Viewports | 16, one draw for each that is not empty when the geometry shader writes `gl_ViewportIndex`. Primitives of different viewports that overlap are not drawn in their own order |
+| `gl_Layer`, `gl_ViewportIndex` as *inputs* of the fragment shader | from the geometry shader; 0 without one. They take the slots of `gl_TexCoord[6]` and `[5]`, as `gl_PrimitiveID` does of `[7]` |
 | Buffer writes, images and atomics in VS, TCS, TES, GS | not offered |
 | Primitive restart, indirect arguments | read on the CPU: waits for the GPU if the GPU wrote them |
 | Tessellation | waits for the GPU when the worst case is over 4 MB a draw, or when a geometry shader, capture or a counting query follows |
 | Layers | one draw for each layer |
 
-For feature level 11_0 the first two and 16 viewports are still to do.
+For feature level 11_0 the buffer writes are not asked for: that is 11_1.
 
 ## For a driver
 

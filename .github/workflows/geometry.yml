@@ -122,7 +122,7 @@ jobs:
             version: 40
             profile: quick_gl quick_shader
             filter: >-
-              arb_tessellation_shader|arb_gpu_shader5|arb_transform_feedback[23]|arb_texture_gather|arb_texture_query_lod|arb_texture_cube_map_array|arb_shader_subroutine|arb_sample_shading|arb_draw_indirect|arb_draw_buffers_blend|arb_texture_buffer_object_rgb32|glsl-1.50@execution@geometry|gl-4.0|glsl-4.00@execution@(tess|geometry)
+              arb_tessellation_shader|arb_gpu_shader5|arb_transform_feedback[23]|arb_viewport_array|arb_fragment_layer_viewport|arb_texture_gather|arb_texture_query_lod|arb_texture_cube_map_array|arb_shader_subroutine|arb_sample_shading|arb_draw_indirect|arb_draw_buffers_blend|arb_texture_buffer_object_rgb32|glsl-1.50@execution@geometry|gl-4.0|glsl-4.00@execution@(tess|geometry)
           - name: doubles
             version: 40
             timeout: 600
@@ -281,7 +281,7 @@ jobs:
           X
           chmod +x ../wrap.sh
           LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 ./piglit run quick_gl quick_shader ../noop -j "$(nproc)" --timeout 90 -l quiet \
-            -t 'glsl-1.50@execution@geometry|arb_tessellation_shader@execution|ext_transform_feedback@|arb_transform_feedback[23]|arb_gpu_shader5@|gl-3.2|arb_gpu_shader_fp64@execution@built-in-functions@(fs-(abs|sqrt|fma|mod|min|floor|round|op-(add|mult|div)-double)|gs-(sqrt|op-div-double)|tes-|vs-sqrt)' > noop.log 2>&1 || tail -30 noop.log
+            -t 'arb_viewport_array|arb_fragment_layer_viewport|glsl-1.50@execution@geometry|arb_tessellation_shader@execution|ext_transform_feedback@|arb_transform_feedback[23]|arb_gpu_shader5@|gl-3.2|arb_gpu_shader_fp64@execution@built-in-functions@(fs-(abs|sqrt|fma|mod|min|floor|round|op-(add|mult|div)-double)|gs-(sqrt|op-div-double)|tes-|vs-sqrt)' > noop.log 2>&1 || tail -30 noop.log
           ./piglit summary csv ../noop > ../noop.csv
           ./piglit summary console -s ../noop | tail -16
           python3 ../repo/tests/gl/messages.py ../noop --crashes ../repo/tests/gl/known-noop.txt | tee ../crashes.txt
