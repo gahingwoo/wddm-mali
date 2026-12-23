@@ -24,6 +24,7 @@ on:
       - 'tools/windows/d3d11gaps.cpp'
       - 'tools/windows/fl11*.h'
       - 'tools/windows/vdectest/**'
+      - 'tools/windows/vp-test.ps1'
       - 'video/**'
       - 'drivers/malicsf/**'
       - 'drivers/g610probe/**'
@@ -166,6 +167,8 @@ jobs:
         run: |
           make -C repo/tests/sm5-host header
           make -C repo/tests/sm5-host run MESA="$PWD/mesa"
+      - name: The video processor's drawing and its shaders (0174)
+        run: make -C repo/tests/vp-host run-blit MESA="$PWD/mesa"
       - name: The same through dxbc-spirv and NIR (0150)
         run: |
           sudo apt-get install -y --no-install-recommends bison flex ninja-build pkg-config \
@@ -493,7 +496,7 @@ jobs:
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           New-Item -ItemType Directory -Force vt | Out-Null
           cl /nologo /W3 /O2 /EHsc /MD /Itools\windows\vdectest tools\windows\vdectest\vdectest.cpp `
-             tools\windows\vdectest\vptest.cpp tools\windows\vdectest\chromeprobe.cpp tools\windows\vdectest\mfprobe.cpp `
+             tools\windows\vdectest\vptest.cpp tools\windows\vdectest\vpnew.cpp tools\windows\vdectest\chromeprobe.cpp tools\windows\vdectest\mfprobe.cpp `
              tools\windows\vdectest\codecs.cpp tools\windows\vdectest\h264parse.c `
              tools\windows\vdectest\hevcparse.c tools\windows\vdectest\vp9parse.c `
              tools\windows\vdectest\av1parse.c `
@@ -515,7 +518,7 @@ jobs:
                    -RedirectStandardOutput "vdec-$tag.txt" -RedirectStandardError "vdec-$tag.err"
             if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
             Write-Host "===== ${tag}: $exe exit $c"
-            Get-Content "vdec-$tag.txt", "vdec-$tag.err" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
+            Get-Content "vdec-$tag.txt", "vdec-$tag.err" -ErrorAction SilentlyContinue | Select-Object -Last $(if ($tag -like 'vpnew*') { 160 } else { 40 }) | Out-Host
             return $c
           }
           $stream = (Resolve-Path tests\data\testsrc-176x144-high.264).Path
@@ -621,6 +624,26 @@ jobs:
           Remove-Item Env:D3D10UMD_VDEC_FAKE
           $env:D3D10UMD_UMDVIDEO = '2'
           $nodev = Run-Exe 'nodevice' 'vdectest.exe' "`"$dll`" --probe"
+          # 0174: UmdVideoProcessor (bit 23), with UmdVideo10Bit for P010:
+          # every sample of every blit against a reference calculation, and
+          # decoding with it on.
+          $env:D3D10UMD_UMDVIDEO = '12582914'
+          $vpnew = Run-Exe 'vpnew' 'vdectest.exe' "`"$dll`" --vpnew --bound 0.1"
+          # The board's one command on a pretend key, with smaller pictures
+          # for the speed: it has to put the settings back.
+          $vk = 'HKCU:\Software\vp-test'
+          New-Item -Force $vk | Out-Null
+          New-ItemProperty $vk -Name UmdVideo10Bit -Value 0 -PropertyType DWord -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\windows\vp-test.ps1 -Adapter $dll -Key $vk `
+            -Exe (Resolve-Path vt\vdectest.exe).Path -Out "$PWD\vp-test" -SkipOld -Small
+          $vpboard = $LASTEXITCODE
+          $vpleft = Get-ItemProperty $vk
+          $env:D3D10UMD_UMDVIDEO = '8388610'
+          $vpnew8 = Run-Exe 'vpnew8' 'vdectest.exe' "`"$dll`" --vpnew --bound 0.1"
+          $env:D3D10UMD_VDEC_FAKE = '1'
+          $vpnewsrv = Run-Exe 'vpnewsrv' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv"
+          Remove-Item Env:D3D10UMD_VDEC_FAKE
+          $env:D3D10UMD_UMDVIDEO = '2'
           Remove-Item Env:D3D10UMD_UMDVIDEO, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER
 
           Get-ChildItem C:\mali\log -Filter 'vdectest*' | ForEach-Object {
@@ -641,7 +664,7 @@ jobs:
           Remove-Item -Recurse -Force C:\mali\log
 
           $t = @{}
-          foreach ($k in 'off', 'noprofiles', 'vp', 'otherprocess', 'decode', 'decode381', 'decodeasync', 'srvasync', 'nodevice', 'srv', 'srvlate', 'srvzc0', 'srvcopy', 'srvcopylate', 'chrtex', 'probe10bit383', 'probe10bit381', 'probe10bit981') { $t[$k] = (Get-Content "vdec-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }
+          foreach ($k in 'off', 'noprofiles', 'vp', 'otherprocess', 'decode', 'decode381', 'decodeasync', 'srvasync', 'nodevice', 'srv', 'srvlate', 'srvzc0', 'srvcopy', 'srvcopylate', 'chrtex', 'probe10bit383', 'probe10bit381', 'probe10bit981', 'vpnew', 'vpnew8', 'vpnewsrv') { $t[$k] = (Get-Content "vdec-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }
           if ($off -eq 'hang' -or $off -eq 0) { throw "UmdVideo 0: a video device was created ($off)" }
           if ($t['off'] -match 'ID3D11VideoDevice: yes') { throw 'UmdVideo 0 offered a video device' }
           if ($noprof -ne 3 -or $t['noprofiles'] -notmatch 'ID3D11VideoDevice: yes' -or $t['noprofiles'] -notmatch 'decoder profiles: 0') { throw "UmdVideo 1: expected a video device with no profiles ($noprof)" }
@@ -651,6 +674,11 @@ jobs:
           if ($dec -ne 0 -or $t['decode'] -notmatch 'fake pattern: MATCH' -or $t['decode'] -notmatch 'frames out 12') { throw "decode through ID3D11VideoContext failed ($dec)" }
           if ($dec381 -ne 0 -or $t['decode381'] -notmatch 'fake pattern: MATCH' -or $t['decode381'] -notmatch 'frames out 12') { throw "VDPU381 decode through ID3D11VideoContext failed ($dec381)" }
           if ($vpt -ne 0 -or $t['vp'] -notmatch 'video processor tests: PASS') { throw "video processor or NV12 plane views failed ($vpt)" }
+          if ($vpnew -ne 0 -or $t['vpnew'] -notmatch 'video processor, new: PASS \(0 failed, \d+ blits checked, 0 cases left out\)') { throw "the video processor of UmdVideoProcessor 1 failed ($vpnew)" }
+          if ($vpboard -ne 0) { throw "vp-test.ps1 failed ($vpboard)" }
+          if ($vpleft.UmdVideo10Bit -ne 0 -or $null -ne $vpleft.UmdVideoProcessor) { throw 'vp-test.ps1 did not put the settings back' }
+          if ($vpnew8 -ne 0 -or $t['vpnew8'] -notmatch 'video processor, new: PASS') { throw "the video processor of UmdVideoProcessor 1 without P010 failed ($vpnew8)" }
+          if ($vpnewsrv -ne 0 -or $t['vpnewsrv'] -notmatch 'fake pattern: MATCH') { throw "decoding with UmdVideoProcessor 1 failed ($vpnewsrv)" }
           if ($t['decode'] -notmatch 'through the video processor: MATCH') { throw 'the decoded picture through the video processor did not match' }
           if ($decasync -ne 0 -or $t['decodeasync'] -notmatch 'fake pattern: MATCH' -or $t['decodeasync'] -notmatch 'frames out 12') { throw "queued decode through ID3D11VideoContext failed ($decasync)" }
           foreach ($r in @(@{ k = 'srv'; c = $srv }, @{ k = 'srvasync'; c = $srvasync }, @{ k = 'srvlate'; c = $srvlate }, @{ k = 'srvzc0'; c = $srvzc0 },
@@ -687,6 +715,7 @@ jobs:
           name: vdectest-arm64
           path: |
             vt/vdectest.exe
+            tools/windows/vp-test.ps1
             tests/data/testsrc-176x144-high.264
             tests/data/testsrc-176x144-main.hevc
             tests/data/testsrc-176x144-p0.ivf

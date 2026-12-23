@@ -20,6 +20,10 @@
  *   --vp               the video processor and NV12 plane view tests (vptest.cpp); with
  *                      a stream, the decoder texture is also a shader resource and the
  *                      first frame goes through the video processor (with --fake)
+ *   --vpnew            the video processor of UmdVideoProcessor 1 against a reference
+ *                      calculation (vpnew.cpp); --bound <codes>: how far from the exact
+ *                      value, without it each case's limit for a Mali; --vpbench: blits a
+ *                      second, --small with smaller pictures
  *   --srv              the decoder texture is also a shader resource (as FFmpeg makes
  *                      it, BIND_DECODER | BIND_SHADER_RESOURCE), with R8_UNORM and
  *                      R8G8_UNORM views of each slice made before the first decode;
@@ -77,6 +81,7 @@ extern "C" {
 #include "md5.h"
 }
 #include "vptest.h"
+#include "vpnew.h"
 #include "chromeprobe.h"
 #include "mfprobe.h"
 #include "codecs.h"
@@ -775,7 +780,9 @@ main(int argc, char **argv)
    Test t;
    const char *stream = NULL, *ref = NULL, *outp = NULL;
    unsigned max_pictures = 0, runs0 = 0, runs1 = 0;
-   int probe_only = 0, have_runs, rc, chromium = 0, mf = 0;
+   int probe_only = 0, have_runs, rc, chromium = 0, mf = 0, vpnew = 0;
+   double bound = -1.0;
+   unsigned divide = 1;
 
    memset(&t, 0, sizeof t);
    if (argc >= 2 && !strcmp(argv[1], "kmd"))
@@ -789,6 +796,10 @@ main(int argc, char **argv)
       if (!strcmp(argv[i], "--probe")) probe_only = 1;
       else if (!strcmp(argv[i], "--fake")) t.fake = 1;
       else if (!strcmp(argv[i], "--vp")) t.vp = 1;
+      else if (!strcmp(argv[i], "--vpnew")) vpnew = 1;
+      else if (!strcmp(argv[i], "--vpbench")) vpnew = 2;
+      else if (!strcmp(argv[i], "--small")) divide = 8;
+      else if (!strcmp(argv[i], "--bound") && i + 1 < argc) bound = atof(argv[++i]);
       else if (!strcmp(argv[i], "--srv")) t.srv_mode = 1;
       else if (!strcmp(argv[i], "--srv-late")) t.srv_mode = 2;
       else if (!strcmp(argv[i], "--chromium-tex")) t.chromium_tex = 1;
@@ -824,6 +835,8 @@ main(int argc, char **argv)
       return chrome_probe(t.dev, t.ctx);
    if (mf)
       return mf_probe(t.dev);
+   if (vpnew)
+      return vpnew == 2 ? vpnew_bench(t.dev, t.ctx, divide) : vpnew_run(t.dev, t.ctx, bound);
    if (t.vp && t.vdev && !stream && !probe_only)
       return vp_run_tests(t.dev, t.ctx, t.vdev, t.vctx);
    if (probe_only || rc)
