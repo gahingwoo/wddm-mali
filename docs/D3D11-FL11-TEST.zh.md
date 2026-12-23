@@ -19,8 +19,9 @@ reg query $k /v UmdCompute ; reg query $k /v UmdD3D11Fixes      # 记下原值�
    ```
    不用重启，新开的程序生效。111 不含 16，普通程序仍是 10_1，只有这两个测试程序是 11_0。
 3. **`cstest.exe hw all > cs.txt`（2 分钟）**。**通过**：最后一行 `done, 0 failed`。
-4. **`d3d11gaps.exe hw formats > gaps.txt`（4 分钟）**。**通过**：最后一行 `done, 0 failed`。
-   几何着色器、视口、流输出、曲面细分共 9 项应为 SKIP；`REQ` 行只是列表，不算失败。
+4. **`d3d11gaps.exe hw formats > gaps.txt`（4 分钟）**。**通过**：最后一行 `done, 0 failed`，
+   SKIP 只有 10 项：深度视图的 ClearView、几何着色器、16 视口、流输出、双流、曲面细分 5 项。
+   `REQ` 行只是列表，不算失败。真机第一次跑，个别 FAIL 是有用的结果，不用重跑。
 5. **关掉并确认（2 分钟）**：两个值改回原值（原来没有就 `reg delete`），打开 Edge 放一段视频，
    画面和硬件解码与之前一样。
 6. 拷出 `cs.txt`、`gaps.txt`、`C:\mali\log` 和 `reg query "$k\maliwddm" /s`。
