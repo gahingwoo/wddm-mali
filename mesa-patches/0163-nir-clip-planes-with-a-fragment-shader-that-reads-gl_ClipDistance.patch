@@ -1,0 +1,48 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] nir: clip planes with a fragment shader that reads gl_ClipDistance
+
+Without compact arrays the input is a vec4 or two, not one array: an
+assertion, or no clipping in a release build. Panfrost's known crash in
+piglit's fs-clip-distance-interpolated.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/compiler/nir/nir_lower_clip.c b/src/compiler/nir/nir_lower_clip.c
+index f463229..8ab929c 100644
+--- a/src/compiler/nir/nir_lower_clip.c
++++ b/src/compiler/nir/nir_lower_clip.c
+@@ -615,6 +615,25 @@ fs_has_clip_dist_input_var(nir_shader *shader, nir_variable **io_vars,
+                            unsigned *ucp_enables)
+ {
+    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
++
++   /* Without compact arrays gl_ClipDistance is a vec4 or two */
++   if (!shader->options->compact_arrays) {
++      nir_foreach_shader_in_variable(var, shader) {
++         unsigned slot = var->data.location - VARYING_SLOT_CLIP_DIST0;
++         if (slot < 2)
++            io_vars[slot] = var;
++      }
++      if (!io_vars[0] && !io_vars[1])
++         return false;
++
++      for (unsigned i = 0; i < 2; i++) {
++         if (!io_vars[i] && (*ucp_enables & (0xf << (4 * i))))
++            io_vars[i] = create_clipdist_var(shader, false,
++                                             VARYING_SLOT_CLIP_DIST0 + i, 0);
++      }
++      return true;
++   }
++
+    nir_foreach_shader_in_variable(var, shader) {
+       switch (var->data.location) {
+       case VARYING_SLOT_CLIP_DIST0:
+@@ -680,7 +699,7 @@ nir_lower_clip_fs(nir_shader *shader, unsigned ucp_enables,
+       if (!fs_has_clip_dist_input_var(shader, in, &ucp_enables))
+          create_clipdist_vars(shader, in, ucp_enables, false, use_clipdist_array);
+       else
+-         assert(use_clipdist_array);
++         assert(use_clipdist_array || !shader->options->compact_arrays);
+       if (in[0])
+          driver_location[0] = in[0]->data.driver_location;
+       if (in[1])

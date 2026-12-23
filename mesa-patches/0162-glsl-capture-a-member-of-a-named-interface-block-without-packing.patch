@@ -1,0 +1,33 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] glsl: capture a member of a named interface block without packing
+
+With varying packing off for captured varyings the linker copies the varying
+to a variable of its own, and looked for "Block.member" inside the variable
+that the member has become: an assertion, or an invalid access in a release
+build. piglit's ext_transform_feedback-structs "interface" cases, which need
+OpenGL 3.2.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/compiler/glsl/gl_nir_lower_xfb_varying.c b/src/compiler/glsl/gl_nir_lower_xfb_varying.c
+index ca2662d..c2a4d09 100644
+--- a/src/compiler/glsl/gl_nir_lower_xfb_varying.c
++++ b/src/compiler/glsl/gl_nir_lower_xfb_varying.c
+@@ -157,9 +157,16 @@ gl_nir_lower_xfb_varying(nir_shader *shader, const char *old_var_name,
+ 
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+ 
++   /* A member of a named interface block is "Block.member" to the API, but a
++    * variable of its own since the block was lowered. */
++   const char *path = old_var_name;
++   const char *member = strchr(path, '.');
++   if (toplevel_var->data.from_named_ifc_block && member)
++      path = member + 1;
++
+    nir_deref_instr *deref = NULL;
+    const struct glsl_type *type = NULL;
+-   if (!get_deref(&b, old_var_name, toplevel_var, &deref, &type))
++   if (!get_deref(&b, path, toplevel_var, &deref, &type))
+       return NULL;
+ 
+    nir_variable *new_variable = nir_variable_create_zeroed(shader);
