@@ -204,6 +204,16 @@ void vdec_h264_destroy(vdec *d);
 
 void vdec_get_stats(vdec_stats *s);
 
+/* The bytes a decoder buffer of the application holds from offset on, at
+ * most the size it says it wrote: offset and size are the application's
+ * numbers and may be anything. */
+static inline unsigned vdec_buffer_bytes(unsigned buffer, unsigned offset, unsigned size)
+{
+    if (offset >= buffer)
+        return 0;
+    return size < buffer - offset ? size : buffer - offset;
+}
+
 /* The pattern the fake decoder writes: every luma byte of a picture is
  * (StatusReportFeedbackNumber & 0xFF), every Cb byte 0x80 ^ the picture's
  * surface index, every Cr byte 0x40 ^ that index. Cb and Cr differ, so a

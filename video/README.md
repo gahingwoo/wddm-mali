@@ -24,25 +24,27 @@ board test are in [docs/VIDEO-DECODE.md](../docs/VIDEO-DECODE.md).
   `vdpu383_import.h` is the kernel interface maliwddm's vdecexport.c
   implements). H.264 and HEVC are the builders that
   decoded conformance streams bit-exact on the JLCLab (LCKFB) TaishanPi 3M (2026-11-24,
-  2026-11-25); VP9 and AV1 have not run on the board. Keep the files
-  identical to that tree; sha256 at the copy:
+  2026-11-25); VP9 and AV1 have not run on the board. For 0.8.2 the
+  checks of woa-rockchip hunt-video (32bf66f: `v383_*_check_params()`, the
+  limits in the builders, `*_failed()`) were added to the builders of this
+  tree. sha256 as they are here:
 
 ```
 27bd92dc0dc14c883c9ed948dab5f1ce671722f4a9c6bf244a53e9a1aa75e76a  lib/v383_dxva.h
 7ff68fd43d3effd1c69029eef754a1baeef7a5cb99513dfeb6267b058b923c3c  lib/v383_dxva_hevc.h
 64b298485553a076048155f49d963c850e12feec9b923c7cbc00324dfd2544d6  lib/v383_dxva_vp9.h
 ff8de91ad7402abd08b56c62e2af945d73e45a7791b933a781d02df880a8fa7d  lib/v383_dxva_av1.h
-4f700310cb88d9600b90880b693e82df5b6c3fc66cbcdbbb3022b3d3a68db6e5  lib/vdpu383_h264.c
-463c6df35b8952eb2c0d431ff4d40109a61d695a85b30654889d46686b1f98e7  lib/vdpu383_h264.h
+e2858ed6885b6a4cfc5250f74029f45b956214e31ca8a13fa6d15eea351db95e  lib/vdpu383_h264.c
+00878f4090721fba6f633c9b4fa8dd34756241a4e6d263f48381bc5c03730f95  lib/vdpu383_h264.h
 2b008ae34c932bdd3c92eb66da7931ea4c69a9962f3e8c8cbedc57fc6a2861ed  lib/vdpu383_cabac.c
-5b1b7d7c56c6785222b9c5e170d800fe020aaf681587ae921ae3f7d799c88feb  lib/vdpu383_hevc.c
-c35a4b745bc7c5f18884eaf64517c5f2994ac8c7f7fa025514018ffb87d41677  lib/vdpu383_hevc.h
+5ba2eb96c344c119930075288a18f864587b80a940853fe74606c2c95e422aad  lib/vdpu383_hevc.c
+1b5b226ac91eb369562d873fe1a461ecc631e7384f2fe809c14922af5374da97  lib/vdpu383_hevc.h
 e55453b5b7769294f5180fc1893a7442c92fc8685fc0853166daf6aa50f4a89c  lib/vdpu383_hevc_cabac.c
-c383fb96f8e9f1a0b6fcd026e344789a017e21e3872323d2683c95952a2d1613  lib/vdpu383_vp9.c
-58469fc5a6037c6dd0300256ef4731db841078798ac93f5913205812b59e0dc4  lib/vdpu383_vp9.h
+9d9036e44fc23a65bb8d66bc29df9baea22834858d62835bba7654059f0b80a8  lib/vdpu383_vp9.c
+ff30dbf9d409dd3faadb00ca34cb119c689faad7eab08aecf2bdd341bdc6a7d4  lib/vdpu383_vp9.h
 e0e62f53651b80e9009b41df1e83958067f84cd3b0ded9ef6afaf00d3d698568  lib/vdpu383_vp9_probs.c
-10eca42edffed73a2869bbbf57f1732d353742ba9a341829d8313d0f1eebc007  lib/vdpu383_av1.c
-81d91d1a583f3a8f336f9d81051fc49c27141b4e8e26f3f590a7e99e5d633681  lib/vdpu383_av1.h
+0c9c86a36952b2c196daf5618aee013aeb729bf130b55431ab0eed07fa1a1826  lib/vdpu383_av1.c
+1a63a4a2afe91f9abfb010570a8716d4c2dbf9abd5c71fe8097e09b06b71a40e  lib/vdpu383_av1.h
 a4294a22a13b5fa5eadbd1ab5ec8452a7a89e6937bf318a72d7f1abb0a9976d2  lib/vdpu383_av1_cdf.c
 7be03e75a7bba5abf6309e8028954811c6f58ce67508a79a71e1e3d70a7ac0ed  vdpu383_ioctl.h
 1b56a98a971c4ab9913bec17b21ed94d96cb3636d35d0a668a2c1eb2d588ac9b  vdpu383_check.h

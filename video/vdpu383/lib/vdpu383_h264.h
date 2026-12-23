@@ -171,6 +171,10 @@ int v383_h264_parse_pps_id(const unsigned char *stream, unsigned int len);
 /* profile_idc to use when the parser's is not known. */
 unsigned int v383_h264_default_profile(const V383_DXVA_PicParams_H264 *pp, unsigned int scaling);
 
+/* V383_OK when the parameters are ones H.264 has (what the builders
+ * compute with: a shift, table sizes), else V383_E_INVALID. */
+int v383_h264_check_params(const V383_DXVA_PicParams_H264 *pp);
+
 /* The default (initial) P, B0 and B1 lists, from the picture parameters. */
 void v383_h264_build_reflists(const V383_DXVA_PicParams_H264 *pp, V383_H264RefLists *out);
 

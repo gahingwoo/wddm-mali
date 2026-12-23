@@ -209,6 +209,52 @@ unsigned int v383_av1_rcb_size(const V383_DXVA_PicParams_AV1 *pp)
     return total;
 }
 
+/* ------------------------------------------------------------- checks */
+
+/* One direction of the tile grid, in superblocks: no empty tile, and no
+ * more of them than the frame has. */
+static int tiles_fit(const unsigned short *size, unsigned int n, unsigned int sbs)
+{
+    unsigned int i, sum = 0;
+
+    for (i = 0; i < n; i++) {
+        if (!size[i])
+            return 0;
+        sum += size[i];
+    }
+    return sum <= sbs;
+}
+
+/* The parameters come from the application, and with a browser from the
+ * page: the format's limits for what is computed with here, or walks a
+ * buffer of the decoder. */
+int v383_av1_check_params(const V383_DXVA_PicParams_AV1 *pp)
+{
+    unsigned int sb = V383_AV1_SB128(pp) ? 128 : 64, i, j;
+
+    if (!pp->width || !pp->height || pp->width > 8192 || pp->height > 8192)
+        return V383_E_INVALID;
+    if (V383_AV1_SUPERRES(pp) && (pp->superres_denom < 8 || pp->superres_denom > 16))
+        return V383_E_INVALID;
+    if (pp->order_hint_bits > 8 || pp->primary_ref_frame > V383_AV1_PRIMARY_REF_NONE)
+        return V383_E_INVALID;
+    if (!pp->tiles.cols || !pp->tiles.rows || pp->tiles.cols > 64 || pp->tiles.rows > 64 ||
+        pp->tiles.context_update_id >= (unsigned int)pp->tiles.cols * pp->tiles.rows ||
+        !tiles_fit(pp->tiles.widths, pp->tiles.cols, DIV_UP(coded_width(pp), sb)) ||
+        !tiles_fit(pp->tiles.heights, pp->tiles.rows, DIV_UP(pp->height, sb)))
+        return V383_E_INVALID;
+    if (V383_AV1_FG_APPLY(pp) && (pp->film_grain.num_y_points > 14 || pp->film_grain.num_cb_points > 10 ||
+                                  pp->film_grain.num_cr_points > 10))
+        return V383_E_INVALID;
+    /* gm_params: 12 bits at 2^10 for a translation, less for the rest, on
+     * top of the reference frame's */
+    for (i = 0; i < 7; i++)
+        for (j = 0; j < 6; j++)
+            if (pp->frame_refs[i].wmmat[j] > (1 << 24) || pp->frame_refs[i].wmmat[j] < -(1 << 24))
+                return V383_E_INVALID;
+    return V383_OK;
+}
+
 /* ------------------------------------------------------------- derive */
 
 static int relative_dist(unsigned int bits, int a, int b)
@@ -706,6 +752,12 @@ void v383_av1_reset(V383_Av1State *s)
     v_zero(s, sizeof(*s));
 }
 
+void v383_av1_failed(V383_Av1State *s)
+{
+    s->surf[s->last].cdf_valid = 0;
+    s->surf[s->last].coeff_idx = s->last_coeff_idx;
+}
+
 /* ------------------------------------------------------------- build */
 
 int v383_av1_build(const V383_Av1Input *in, V383_RegFile *rf)
@@ -722,8 +774,7 @@ int v383_av1_build(const V383_Av1Input *in, V383_RegFile *rf)
     if (pp->seq_profile != 0 || V383_AV1_MONO_CHROME(pp) || !V383_AV1_SUBSAMPLING_X(pp) ||
         !V383_AV1_SUBSAMPLING_Y(pp) || (pp->bitdepth != 8 && pp->bitdepth != 10))
         return V383_E_UNSUPPORTED;
-    if (!pp->width || !pp->height || pp->width > 8192 || pp->height > 8192 ||
-        !pp->tiles.cols || !pp->tiles.rows || pp->tiles.cols > 64 || pp->tiles.rows > 64)
+    if (v383_av1_check_params(pp))
         return V383_E_INVALID;
     cur = pp->CurrPicTextureIndex;
     if (cur >= in->num_surfaces || cur >= V383_AV1_MAX_SURFACES)
@@ -817,7 +868,7 @@ int v383_av1_build(const V383_Av1Input *in, V383_RegFile *rf)
         reg_set(rf, 184, rd);
         reg_set(rf, 178, rd + V383_AV1_NON_COEF_CDF_BYTES + V383_AV1_COEF_CDF_BYTES * rd_idx);
     } else {
-        unsigned int sf = h.slot_surface[h.ref_frame_idx[pp->primary_ref_frame & 7]];
+        unsigned int sf = h.slot_surface[h.ref_frame_idx[pp->primary_ref_frame]];  /* < 7 here */
 
         rd = in->aux_dma + V383_AV1_AUX_DEFCDF_OFF;
         rd_idx = coeff_idx;
@@ -856,6 +907,8 @@ int v383_av1_build(const V383_Av1Input *in, V383_RegFile *rf)
         cs->coeff_idx = (unsigned char)rd_idx;
     }
     (void)intra;
+    s->last = (unsigned char)cur;
+    s->last_coeff_idx = (unsigned char)coeff_idx;
     s->frames++;
     return V383_OK;
 }

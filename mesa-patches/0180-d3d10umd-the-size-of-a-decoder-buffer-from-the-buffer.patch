@@ -1,0 +1,62 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: the size of a decoder buffer from the buffer
+
+SubmitDecoderBuffers added the application's DataSize to what the frame had
+so far in 32 bits. A size near 2^32 made that sum wrap around to less than
+the memory there was, and the copy that follows, bounded by the resource
+only, ran up to the bitstream buffer's 16 MiB past its end. The bytes
+counted are now those the buffer has.
+
+A frame may bring 64 MiB and 64 x 64 tiles at most, over all its calls.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index dbf4475..fa89431 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -289,6 +289,10 @@ NthProfile(UINT index)
+  * 64 x 64 tiles of DXVA_Tile_AV1 (16 bytes). */
+ #define SLICE_CONTROL_MAX (64 * 1024)
+ 
++/* What one frame may bring over all its SubmitDecoderBuffers calls. */
++#define FRAME_BYTES_MAX (64u << 20)
++#define FRAME_TILES_MAX (64 * 64)
++
+ struct VideoOutputView {
+    Resource *resource;
+    UINT slice;
+@@ -665,6 +669,8 @@ ReadSliceControl(Device *pDevice, VideoDecoder *d, const D3D11_1DDI_VIDEO_DECODE
+       return true;
+    default:
+       n = got / sizeof(V383_DXVA_Tile_AV1);
++      if (n > FRAME_TILES_MAX - d->num_tiles)
++         return false;
+       if (d->num_tiles + n > d->tiles_cap) {
+          unsigned cap = MAX2(d->num_tiles + n, 64u);
+          V383_DXVA_Tile_AV1 *t = (V383_DXVA_Tile_AV1 *)realloc(d->tiles, cap * sizeof *t);
+@@ -725,7 +731,14 @@ VideoVideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDec
+             return E_OUTOFMEMORY;
+          break;
+       case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: {
+-         unsigned need = d->bitstream_len + b->DataSize;
++         Resource *r = CastResource(b->hResource);
++         /* What the buffer has, whatever DataSize says: that sum could wrap
++          * around, and the copy below then run past the end. */
++         unsigned add = vdec_buffer_bytes(r && r->resource && r->buffer ? r->resource->width0 : 0,
++                                          b->DataOffset, b->DataSize);
++         if (add > FRAME_BYTES_MAX - d->bitstream_len)
++            return E_OUTOFMEMORY;
++         unsigned need = d->bitstream_len + add;
+          if (need > d->bitstream_cap) {
+             uint8_t *n = (uint8_t *)realloc(d->bitstream, need);
+             if (!n)
+@@ -733,7 +746,7 @@ VideoVideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDec
+             d->bitstream = n;
+             d->bitstream_cap = need;
+          }
+-         if (ReadBuffer(pDevice, b, d->bitstream + d->bitstream_len, b->DataSize, &got))
++         if (ReadBuffer(pDevice, b, d->bitstream + d->bitstream_len, add, &got))
+             d->bitstream_len += got;
+          break;
+       }

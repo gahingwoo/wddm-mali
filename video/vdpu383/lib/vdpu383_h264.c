@@ -266,6 +266,18 @@ unsigned int v383_h264_default_profile(const V383_DXVA_PicParams_H264 *pp, unsig
     return 66;                              /* Baseline */
 }
 
+/* The parameters come from the application, and with a browser from the
+ * page: 7.4.2.1.1 and 7.4.2.2's limits for what is computed with here or
+ * would not fit the decoder's field. */
+int v383_h264_check_params(const V383_DXVA_PicParams_H264 *pp)
+{
+    if (pp->log2_max_frame_num_minus4 > 12 || pp->pic_order_cnt_type > 2 ||
+        (pp->pic_order_cnt_type == 0 && pp->log2_max_pic_order_cnt_lsb_minus4 > 12) || pp->num_ref_frames > 16 ||
+        pp->num_ref_idx_l0_active_minus1 > 31 || pp->num_ref_idx_l1_active_minus1 > 31)
+        return V383_E_INVALID;
+    return V383_OK;
+}
+
 /* ------------------------------------------------------ reference lists */
 
 typedef struct RefKey {
@@ -579,6 +591,8 @@ int v383_h264_build(const V383_H264Input *in, V383_RegFile *rf)
         return V383_E_UNSUPPORTED;
     if (pp->num_slice_groups_minus1)
         return V383_E_UNSUPPORTED;
+    if (v383_h264_check_params(pp))
+        return V383_E_INVALID;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (cur >= in->num_surfaces)
         return V383_E_INVALID;

@@ -178,6 +178,53 @@ unsigned int v383_hevc_height(const V383_DXVA_PicParams_HEVC *pp)
     return (unsigned int)pp->PicHeightInMinCbsY << log2_min_cb(pp);
 }
 
+/* One direction of the tile grid: n tiles over ctbs blocks, the explicit
+ * sizes (all but the last) leaving at least one for the last. */
+static int tiles_fit(unsigned int n, unsigned int max, unsigned int ctbs, const unsigned short *minus1)
+{
+    unsigned int i, sum = 0;
+
+    if (n > max || n > ctbs)
+        return 0;
+    for (i = 0; minus1 && i + 1 < n; i++)
+        sum += minus1[i] + 1u;
+    return sum < ctbs;
+}
+
+/* The parameters come from the application, and with a browser from the
+ * page: 7.4.3.2.1 and 7.4.3.3.1's limits for what is computed with here
+ * (shifts, divisions by the block size, table indices) or sizes a buffer
+ * of the decoder. */
+int v383_hevc_check_params(const V383_DXVA_PicParams_HEVC *pp)
+{
+    unsigned int cb, ctb, tb, ctbs_w, ctbs_h, uniform;
+
+    if (pp->log2_min_luma_coding_block_size_minus3 > 3 || pp->log2_diff_max_min_luma_coding_block_size > 3 ||
+        pp->log2_min_transform_block_size_minus2 > 3 || pp->log2_diff_max_min_transform_block_size > 3)
+        return V383_E_INVALID;
+    cb = log2_min_cb(pp);
+    ctb = log2_ctb(pp);
+    tb = pp->log2_min_transform_block_size_minus2 + 2u;
+    if (ctb < 4 || ctb > 6 || tb >= cb || tb + pp->log2_diff_max_min_transform_block_size > (ctb < 5 ? ctb : 5) ||
+        pp->max_transform_hierarchy_depth_inter > ctb - tb || pp->max_transform_hierarchy_depth_intra > ctb - tb ||
+        pp->diff_cu_qp_delta_depth > pp->log2_diff_max_min_luma_coding_block_size ||
+        pp->log2_parallel_merge_level_minus2 + 2u > ctb)
+        return V383_E_INVALID;
+    if (!pp->PicWidthInMinCbsY || !pp->PicHeightInMinCbsY || pp->num_short_term_ref_pic_sets > 64 ||
+        pp->num_long_term_ref_pics_sps > 32 || pp->num_ref_idx_l0_default_active_minus1 > 14 ||
+        pp->num_ref_idx_l1_default_active_minus1 > 14 || pp->sps_max_dec_pic_buffering_minus1 > 15)
+        return V383_E_INVALID;
+    if (V383_HEVC_TILES_ENABLED(pp)) {
+        ctbs_w = DIV_UP(v383_hevc_width(pp), 1u << ctb);
+        ctbs_h = DIV_UP(v383_hevc_height(pp), 1u << ctb);
+        uniform = V383_HEVC_UNIFORM_SPACING(pp);
+        if (!tiles_fit(pp->num_tile_columns_minus1 + 1u, 20, ctbs_w, uniform ? 0 : pp->column_width_minus1) ||
+            !tiles_fit(pp->num_tile_rows_minus1 + 1u, 22, ctbs_h, uniform ? 0 : pp->row_height_minus1))
+            return V383_E_INVALID;
+    }
+    return V383_OK;
+}
+
 unsigned int v383_hevc_stream_read_len(unsigned int stream_len)
 {
     return ALIGN_UP(stream_len, 16u) + 64;
@@ -550,6 +597,12 @@ static void predict_set(const V383_HevcStRps *ref, int delta_rps, const unsigned
     out->num_positive = (unsigned char)i;
 }
 
+/* POC a - b, wrapping: an application may give any 32-bit values. */
+static int poc_diff(int a, int b)
+{
+    return (int)((unsigned int)a - (unsigned int)b);
+}
+
 static int ref_valid(const V383_DXVA_PicParams_HEVC *pp, unsigned int i)
 {
     return i < 15 && pp->RefPicList[i].bPicEntry != 0xFF && pp->RefPicList[i].bPicEntry != 0x7F;
@@ -578,7 +631,7 @@ static int current_set(const V383_DXVA_PicParams_HEVC *pp, V383_HevcStRps *c)
 
         if (!ref_valid(pp, i) || V383_PIC_FLAG(pp->RefPicList[i]))
             continue;
-        d = pp->PicOrderCntValList[i] - pp->CurrPicOrderCntVal;
+        d = poc_diff(pp->PicOrderCntValList[i], pp->CurrPicOrderCntVal);
         used = in_list(pp->RefPicSetStCurrBefore, i) || in_list(pp->RefPicSetStCurrAfter, i);
         if (d < 0 && nn < 16) {
             neg[nn] = d;
@@ -1226,6 +1279,8 @@ int v383_hevc_build(const V383_HevcInput *in, V383_RegFile *rf)
     if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) ||
         V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) || V383_HEVC_SEPARATE_COLOUR_PLANE(pp))
         return V383_E_UNSUPPORTED;
+    if (v383_hevc_check_params(pp))
+        return V383_E_INVALID;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (cur >= in->num_surfaces)
         return V383_E_INVALID;
@@ -1323,8 +1378,8 @@ int v383_hevc_build(const V383_HevcInput *in, V383_RegFile *rf)
 
         if (!ref_valid(pp, i))
             continue;
-        d = pp->PicOrderCntValList[i] - pp->CurrPicOrderCntVal;
-        ad = (d < 0) ? (unsigned int)(-d) : (unsigned int)d;
+        d = poc_diff(pp->PicOrderCntValList[i], pp->CurrPicOrderCntVal);
+        ad = (d < 0) ? 0u - (unsigned int)d : (unsigned int)d;
         if (ad < err_dist) {
             err_dist = ad;
             err_ref = V383_PIC_INDEX(pp->RefPicList[i]);
