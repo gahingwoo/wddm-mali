@@ -329,6 +329,17 @@ static NTSTATUS Target(MW_ADAPTER *A, D3DDDI_VIDEO_PRESENT_TARGET_ID Tgt, ULONG 
 {
     MW_HDMI *H = &A->Hdmi;
 
+    /* Displays4: a target per port (hdmiport.c). */
+    if (H->Four && H->DdcCiOn) {
+        for (ULONG p = 0; p < 2; p++)
+            if (H->Port[p].Started && H->Port[p].Child == Tgt) {
+                if (MwDdcCiAddr(Addr) == 0)
+                    return STATUS_INVALID_PARAMETER;
+                *Port = p;
+                return H->Port[p].Plug.Told ? STATUS_SUCCESS : STATUS_GRAPHICS_MONITOR_NOT_CONNECTED;
+            }
+        return STATUS_GRAPHICS_I2C_NOT_SUPPORTED;
+    }
     if (!H->DdcCiOn || !H->Started || !H->Expose || H->R68 || Tgt != H->HdmiChild)
         return STATUS_GRAPHICS_I2C_NOT_SUPPORTED;
     if (MwDdcCiAddr(Addr) == 0)
@@ -339,20 +350,21 @@ static NTSTATUS Target(MW_ADAPTER *A, D3DDDI_VIDEO_PRESENT_TARGET_ID Tgt, ULONG 
     return STATUS_SUCCESS;
 }
 
-/* Whole transaction under HwLock: Read FALSE writes Len bytes from Buf;
+/* Whole transaction under HwLock (Displays4: the port's Lock): Read FALSE writes Len bytes from Buf;
  * Read TRUE reads into Buf, Len bytes or, with LenFromDevice, as many as
  * the second byte says (STATUS_BUFFER_TOO_SMALL above Len). */
 static NTSTATUS Xfer(MW_ADAPTER *A, ULONG Port, BOOLEAN Read, BOOLEAN LenFromDevice, UCHAR *Buf, ULONG Len)
 {
     MW_HDMI *H = &A->Hdmi;
+    PKMUTEX lock = H->Four ? &H->Port[Port].Lock : &H->HwLock;
     DDC_BUS b;
     NTSTATUS st = STATUS_SUCCESS;
     int r;
 
     RtlZeroMemory(&b, sizeof(b));
     b.A = A;
-    KeWaitForSingleObject(&H->HwLock, Executive, KernelMode, FALSE, NULL);
-    if (H->Busy || (H->R88 && H->R88Port != Port)) {
+    KeWaitForSingleObject(lock, Executive, KernelMode, FALSE, NULL);
+    if (!H->Four && (H->Busy || (H->R88 && H->R88Port != Port))) {
         st = STATUS_GRAPHICS_I2C_NOT_SUPPORTED;
         goto done;
     }
@@ -401,12 +413,15 @@ stop_bus:
     Stop(&b);
 unmux:
     BusLeave(&b);
-    MwHdmiDdcReset(A);
+    if (H->Four)
+        MwHdmiPortDdcReset(A, Port);
+    else
+        MwHdmiDdcReset(A);
 done:
     BusUnmap(&b);
     if (b.StretchMax > H->DdcStretchMax)
         H->DdcStretchMax = b.StretchMax;
-    KeReleaseMutex(&H->HwLock, FALSE);
+    KeReleaseMutex(lock, FALSE);
     return st;
 }
 

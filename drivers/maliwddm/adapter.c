@@ -1967,6 +1967,9 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
         else if (InterlockedIncrement(&a->Hdmi.R68IrqIdle) == 1000)
             MwR68IrqVsync(a, FALSE);
     }
+    /* Displays4: the RK3588's HDMI hot plug lines (hdmiport.c). */
+    if (a->Hdmi.HpdIrqOn && MwHdmiHpdIsr(a))
+        mine = TRUE;
 #endif
     MwRing(MW_RING_ISR, mine, 0);
     MwProfEnd(&a->Prof[MW_DDI_ISR], t0);

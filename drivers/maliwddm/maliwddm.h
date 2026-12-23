@@ -22,6 +22,7 @@
 #include "rotate.h"
 #include "hdmi_calc.h"
 #include "deep_calc.h"
+#include "hdmiport_calc.h"
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
 #include "r88dvfs_calc.h"
@@ -294,7 +295,81 @@ typedef struct _MW_DP {
     ULONG PollN, Misses, AuxFails, ModeSets, ModeSetFails, TrainFails, Changes;
 } MW_DP;
 
+/* What belongs to one HDMI output (hdmi.c). A macro, so that MW_HDMI can
+ * have the same fields under their own names for the one output of
+ * Displays4 0. Two: one of Displays4's two outputs, which log and lock for
+ * themselves. */
+#define MW_HDMI_LINK_FIELDS                                                              \
+    struct _MW_ADAPTER *A;                                                               \
+    BOOLEAN Two;                                                                         \
+    PUCHAR Ctl, Phy, PhyGrf;    /* controller, HDPTX PHY, its GRF */                     \
+    ULONG R88Port;              /* RK3588: 0 HDMI0, 1 HDMI1 */                           \
+    ULONG R88HdmiVp;            /* RK3588: the video port it is on */                    \
+    MW_SINK Sink;               /* from the EDID (StateLock) */                          \
+    ULONG DeepMaxKhz, Bpc, BpcWant;     /* Hdmi10Bit, see Deep in MW_HDMI */             \
+    volatile BOOLEAN Scrambling;        /* the mode on the wire is scrambled */          \
+    ULONG ScrSeen;                                                                       \
+    ULONG64 NextScrCheck;
+
+typedef struct _MW_HDMI_LINK {
+    MW_HDMI_LINK_FIELDS
+} MW_HDMI_LINK;
+
+/* Displays4 (RK3588): one of the two HDMI outputs, all of its state
+ * (hdmiport.c). Lock: its controller, DDC, PHY and video port, for as long
+ * as a mode set or an EDID read takes. Order: Lock, HwLock, StateLock, and
+ * never the Locks of both ports. Edid to ModeCount and L.Sink are under
+ * StateLock, Plug is the poll thread's. */
+typedef struct _MW_HDMI_PORT {
+    MW_HDMI_LINK L;
+    KMUTEX Lock;
+    BOOLEAN Started;
+    ULONG Child;                /* its target id, set by hpd.c after MwHdmiPortsStart (ddcci.c) */
+    MW_PLUG Plug;               /* hdmiport_calc.h; Plug.Told: what Windows knows */
+    ULONG LastRaw;
+    UCHAR Edid[MW_EDID_MAX];
+    ULONG EdidSize, EdidGen;
+    MW_TIMING Modes[MW_HDMI_MODES];
+    ULONG ModeCount;
+    /* The output (Lock). Live: Wire is on it. Stale: the monitor behind it
+     * is another one since, the next commit sets a mode whatever Wire is. */
+    BOOLEAN Live;
+    volatile LONG Stale;
+    MW_TIMING Wire;
+    /* The last failure: its status, and Mset_Step then. */
+    NTSTATUS Err;
+    ULONG ErrStep;
+    ULONG ModeSets, ModeSetFails, Parks, ScrChecks, ScrLost, ScrRewrites;
+    /* The hot plug interrupt (hdmiport.c MwHdmiHpdIsr), when the firmware
+     * lists its line; HpdSeen: a pulse the ISR took, for the poll thread. */
+    volatile LONG HpdSeen, HpdIrqs;
+    /* HdmiAudioJack (hdmisink.c): what was published last. */
+    BOOLEAN SinkConn;
+    ULONG SinkEdidGen;
+} MW_HDMI_PORT;
+
 typedef struct _MW_HDMI {
+    /* The one HDMI output of Displays4 0. */
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4201)          /* nameless struct */
+#endif
+    union {
+        MW_HDMI_LINK Link;
+        struct {
+            MW_HDMI_LINK_FIELDS
+        };
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    /* Displays4 (RK3588, hpd.c): every output of its own; the HDMI ports
+     * are Port[], and Link is not used. */
+    BOOLEAN Four;
+    volatile BOOLEAN HpdIrqOn;
+    volatile LONG HpdIsrs;      /* ISRs in MwHdmiHpdIsr now */
+    KDPC HpdDpc;
+    MW_HDMI_PORT Port[2];
     ULONG Level;                /* the HdmiHpd setting */
     ULONG Source;               /* HdmiHpdSource: 0 IOC LEVEL_INT, 1 IOC PORT_LEVEL, 2 GPIO4_PC1 pad */
     ULONG PollMs, DebounceMs;
@@ -304,14 +379,12 @@ typedef struct _MW_HDMI {
     BOOLEAN Switch;             /* level 3: the driver sets modes */
     BOOLEAN Default60;          /* HdmiDefault60: the preferred mode is the largest size at 60 Hz */
     BOOLEAN ScrambleSetting;    /* HdmiScrambling (default 1): modes above 340 MHz for a sink with SCDC */
-    volatile BOOLEAN Scrambling; /* the mode on the wire is scrambled (hdmi.c) */
-    ULONG ScrChecks, ScrLost, ScrRewrites, ScrSeen;
-    ULONG64 NextScrCheck;
+    ULONG ScrChecks, ScrLost, ScrRewrites;
     ULONG HdmiChild;            /* the HDMI child's id: 0 on an HDMI boot, 1 next to the panel */
     ULONG Children;
 
     /* Registers, mapped by hdmi.c; Mapped has a bit for each. */
-    PUCHAR Ioc, Gpio4, Vo0Grf, PhyGrf, Phy, Ctl, Cru, Pmu1Cru, Pmu, Vop;
+    PUCHAR Ioc, Gpio4, Vo0Grf, Cru, Pmu1Cru, Pmu, Vop;    /* and PhyGrf, Phy, Ctl: MW_HDMI_LINK */
     ULONG Mapped;
 
     /* The poll thread, and the two locks it shares with the DDIs. HwLock:
@@ -332,7 +405,6 @@ typedef struct _MW_HDMI {
     UCHAR Edid[MW_EDID_MAX];
     ULONG EdidSize;
     ULONG EdidGen;              /* +1 on every UpdateEdid (hdmisink.c) */
-    MW_SINK Sink;
     UCHAR BootEdid[128];
     BOOLEAN HaveBootEdid;
     MW_TIMING Modes[MW_HDMI_MODES];
@@ -517,19 +589,20 @@ typedef struct _MW_HDMI {
      * pins it. H->Ctl, Phy and PhyGrf point at R88Port's blocks. R88Snap:
      * what the firmware left on VP2, written back for the panel. */
     BOOLEAN R88, R88Dsi, R88Fixed;
-    ULONG R88FwKind, R88FwPort, R88Port, R88Win, R88Switches;
+    ULONG R88FwKind, R88FwPort, R88Win, R88Switches;
+    ULONG R88FwVp;              /* where R88Snap is from: VP2, with Displays4 also VP3 */
     /* Hdmi10Bit (deep_calc.h, docs/HDR10.md). Deep the setting (MW_DEEP_*),
      * TenPrimaries 10-bit primaries are taken (RK3576), DeepMaxKhz this
      * sink's TMDS limit at 10 bits (0: 8 bits only), Bpc the depth of the
      * mode on the wire, BpcWant the one its mode set asked for first. */
-    ULONG Deep, DeepMaxKhz, Bpc, BpcWant;
+    ULONG Deep;
     BOOLEAN TenPrimaries;
     ULONG R88IfEn, R88IfCtrl;   /* what DSP_IF_EN and DSP_IF_CTRL hold now */
     /* HdmiExtend (DSI boot): HDMI on R88HdmiVp (VP2 without it, VP0 with
      * it) through R88ExtWin; R88MixPortSel/LayerSel the overlay that puts
      * R88ExtWin on VP0 (MwR88DualMix), R88MixOn once it is written,
      * R88DualWhy MW_R88_DUAL_* (0xFF: not a DSI boot). */
-    ULONG R88HdmiVp, R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
+    ULONG R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
     BOOLEAN R88MixOn;
     BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
     /* RK3588 with the panel: the VidPN source the panel is on, swapped
@@ -1595,6 +1668,31 @@ void MwR88PanelWindow(MW_ADAPTER *A, BOOLEAN On);
 int MwR88Win(MW_ADAPTER *A, ULONG Target, MW_DUAL_WIN *W);
 void MwR88CloneWin(MW_ADAPTER *A, ULONG Tgt, const MW_R88_SCL *S, UINT W, UINT H, ULONG Fb, ULONG Pitch);
 void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix);
+/* Displays4 (RK3588): the two HDMI outputs, hdmi.c and hdmiport.c. No lock
+ * held by the caller, PASSIVE_LEVEL, but MwHdmiHpdIsr. */
+typedef void MW_PORT_TELL(MW_ADAPTER *A, ULONG Port, BOOLEAN Connected);
+void MwHdmiPortsStart(MW_ADAPTER *A);
+void MwHdmiPortsStop(MW_ADAPTER *A);
+void MwHdmiPortsPoll(MW_ADAPTER *A, MW_PORT_TELL *Tell);
+BOOLEAN MwHdmiPortHpd(MW_ADAPTER *A, ULONG Port, ULONG *Raw);
+NTSTATUS MwHdmiPortModeSet(MW_ADAPTER *A, ULONG Port, ULONG Vp, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
+void MwHdmiPortPark(MW_ADAPTER *A, ULONG Port);
+ULONG MwHdmiPortModes(MW_ADAPTER *A, ULONG Port, MW_TIMING *Out);
+ULONG MwHdmiPortEdid(MW_ADAPTER *A, ULONG Port, UCHAR *Buf, ULONG Max);
+BOOLEAN MwHdmiPortSame(MW_ADAPTER *A, ULONG Port, const MW_TIMING *T);
+BOOLEAN MwHdmiHpdIsr(MW_ADAPTER *A);
+/* between the two files, and hdmisink.c, ddcci.c */
+void MwLinkLog(MW_HDMI_LINK *L, PCWSTR Name, ULONG V);
+NTSTATUS MwLinkReadEdid(MW_HDMI_LINK *L, UCHAR *Buf, ULONG Max, ULONG *Len);
+ULONG MwLinkScrambleCheck(MW_HDMI_LINK *L);
+void MwHdmiPortBlocks(MW_ADAPTER *A, ULONG Port);
+void MwHdmiPortAdopt(MW_ADAPTER *A, ULONG Port);
+void MwHdmiHpdArm(MW_ADAPTER *A, ULONG Port, BOOLEAN Arm);
+BOOLEAN MwHdmiHpdLatched(MW_ADAPTER *A, ULONG Port);
+void MwHdmiPortDdcReset(MW_ADAPTER *A, ULONG Port);
+/* Displays4, scanout.c (branch four-core): output Out's window on its
+ * video port, HwLock held, no wait. */
+void MwOutWindow(MW_ADAPTER *A, ULONG Out, ULONG W, ULONG H, ULONG Pitch, ULONG FbAddr, BOOLEAN On);
 NTSTATUS MwR68Map(MW_ADAPTER *A);
 void MwR68Unmap(MW_ADAPTER *A);
 BOOLEAN MwR68Powered(MW_ADAPTER *A);
