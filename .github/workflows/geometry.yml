@@ -94,6 +94,7 @@ jobs:
         run: |
           ninja -C build -k 0 install > build.log 2>&1 || { grep -a -E "error:|undefined reference|FAILED:" build.log | cut -c1-400 | head -80; grep -a -A25 "FAILED:" build.log | grep -a -v "^\[" | cut -c1-300 | head -120; exit 1; }
           grep -a -A3 -E "(u_geom|geom_nir|lp_geom|geom.cl).*warning" build.log | head -40 || true
+          grep SCRATCH_SIZE build/src/gallium/auxiliary/geom/geom_cl.h
           find install -name '*.so*' -type f | xargs strip --strip-debug
           tar -c install | zstd -T0 -6 -o install.tar.zst
           ls -la install.tar.zst
@@ -264,6 +265,7 @@ jobs:
         run: |
           cd piglit
           for v in "" gl33 gl40; do echo "== PAN_MESA_DEBUG=$v"; LD_PRELOAD=$SHIM PAN_MESA_DEBUG=$v ./bin/glinfo 2>&1 | head -8 || true; done
+          for t in glsl-1.50/execution/geometry/core-inputs arb_tessellation_shader/execution/sanity arb_gpu_shader_fp64/execution/built-in-functions/fs-op-div-double-double; do echo "== $t"; LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaderdb ./bin/shader_runner tests/spec/$t.shader_test -auto -fbo 2>&1 | grep -v "^Probe\|Expected\|Observed" | head -40 || true; done
       - name: Run
         run: |
           cd piglit
