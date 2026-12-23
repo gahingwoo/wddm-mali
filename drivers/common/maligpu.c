@@ -192,6 +192,7 @@ NTSTATUS MkGpuInit(MK_GPU *Gpu)
     ReadFeatures(Gpu);
     MK_LOG(Gpu, L"ShaderPresent", (ULONG)Gpu->F.ShaderPresent);
     MK_LOG(Gpu, L"MmuFeatures", Gpu->F.MmuFeatures);
+    MK_LOG(Gpu, L"AfbcFeatures", Gpu->F.AfbcFeatures);     /* 0: the GPU has AFBC (docs/dev/SCANOUT.md) */
 
     MK_LOG(Gpu, L"Step", STEP_POWER);
     if (!GpuPowerOn(Gpu))
