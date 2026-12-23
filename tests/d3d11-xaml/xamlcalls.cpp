@@ -41,6 +41,7 @@
 #pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ole32.lib")     /* CoInitializeEx */
 #endif
 
 /* What the GPU may take for one of these small pieces of work. Longer is
