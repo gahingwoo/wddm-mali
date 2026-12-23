@@ -79,13 +79,13 @@ void MwCommandSettings(MW_ADAPTER *A)
     /* PresentGpuFlush (default 0): on a CSF Mali, clean the GPU's caches
      * before every flip copy (ShowPrimary; docs/G610-M4.md). */
     A->PresentGpuFlush = MwSetting(A, L"PresentGpuFlush", 0) != 0;
-    /* G610Csg (default 0): on a CSF Mali, 1 gives dwm's contexts a CSG of
+    /* G610Csg (default 1): on a CSF Mali, 1 gives dwm's contexts a CSG of
      * their own at a higher priority, 2 also preempts by suspending CSGs,
      * 3 puts that CSG behind a 3D node of its own (MW_DESKTOP_NODE), whose
      * fences complete apart from node 0's (docs/G610-M4.md). Changing it
      * takes a restart of the adapter. 3 needs a 2.x plan (the copy node);
      * at 1.3 it is 1. */
-    v = MwSocHas(A, MK_SOC_CAP_CSF) ? MwSetting(A, L"G610Csg", 0) : 0;
+    v = MwSocHas(A, MK_SOC_CAP_CSF) ? MwSetting(A, L"G610Csg", 1) : 0;
     A->CsfCsg = v > 3 ? 3 : v;
     if (A->CsfCsg == 3) {
         A->DeskNode = MwWddmProbe != 0 && Mw2PlanDesktopNode(&MwPlan) ? TRUE : FALSE;
@@ -2384,9 +2384,9 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
-    /* CsfIsolate (default 0): csfgpu.h, docs/SETTINGS.md. */
-    H->Isolate = MwSetting(A, L"CsfIsolate", 0) != 0;
-    /* G610Csg (default 0): docs/G610-M4.md, csfgpu.h. */
+    /* CsfIsolate (default 1): csfgpu.h, docs/SETTINGS.md. */
+    H->Isolate = MwSetting(A, L"CsfIsolate", 1) != 0;
+    /* G610Csg: MwCommandSettings above, docs/G610-M4.md, csfgpu.h. */
     MwCommandSettings(A);
     H->Csg = A->CsfCsg;
     H->DesktopNode = A->DeskNode && MwNodeCount() > MW_DESKTOP_NODE;

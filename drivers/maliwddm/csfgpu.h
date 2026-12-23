@@ -131,6 +131,8 @@ ULONG MwCsfBusyNode(MW_CSF *C, ULONG Node);
 /* The time work was queued or running since the start, in 100 ns units
  * (interrupt time); any IRQL up to DISPATCH_LEVEL. */
 ULONG64 MwCsfBusyTime(MW_CSF *C);
+/* The time now in the same clock and unit (KeQueryInterruptTimePrecise). */
+ULONG64 MwCsfBusyNow(void);
 
 /* The write probe (MW_CSF_OP_PROBE): Pte, RecPa and the job that stores
  * Value at Va; returns when it ran (Done) or after 500 ms, the GPU's caches

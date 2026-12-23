@@ -669,7 +669,9 @@ static VOID ThermMonDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         return;
     if (!MwGpuTempMilliC(a, &mc)) {
         InterlockedIncrement(&a->ThermMonInvalid);
-        if (MwDvSensorStep(&a->R88Sensor, 0)) {
+        /* Not counted while GpuDvfs owns the clock: the one drop would be
+         * spent with nothing dropped, and none left once it gave up. */
+        if (!a->Dvfs.On && MwDvSensorStep(&a->R88Sensor, 0)) {
             R88DropLowest(a);
             ClkLogQueue(a);
         }
@@ -2264,6 +2266,10 @@ int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC)
     *MilliC = 0;
     if (ts == NULL)
         return 0;
+    /* Sampling stopped (AUTO_CON bit 0, as at the start): DATA would go on
+     * giving the last temperature for ever, and nothing would throttle. */
+    if (A->TsadcGpuOnly && (READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_AUTO_CON)) & 1u) == 0)
+        return 0;
     if (A->TsadcGpuOnly)
         return MwTsadcToMilliC(READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_TSADC_CH_GPU_RK3588))), MilliC);
     return MwThermalHotter(READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_THERMAL_CH_A))),
@@ -2281,8 +2287,8 @@ ULONG MwGpuClkHzNow(MW_ADAPTER *A)
      * the rate R88GpuClock set (read back from the CRU then), or GPLL's
      * after the thermal monitor dropped it. */
     if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588) {
-        if (A->Dvfs.On || A->Dvfs.CurHz != 0)
-            return A->Dvfs.CurHz;
+        if (A->Dvfs.On || (A->Dvfs.CurHz != 0 && A->R88HotDrops == 0))
+            return A->Dvfs.CurHz;       /* given up and then dropped for heat: below */
         return A->R88HotDrops != 0 && A->R88HotHz != 0 ? A->R88HotHz : A->R88Hz;
     }
     if (!MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))

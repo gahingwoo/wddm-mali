@@ -736,7 +736,7 @@ function Step-restart {
 function Step-hang {
     if ($script:Cfg.chip -ne 'RK3588') { return Skip "the $($script:Cfg.chip)'s driver has no hang test" }
     if (-not $script:Cfg.m5test) { return Skip 'm5test.exe not found (-M5Test)' }
-    $iso = (Read-Setting 'CsfIsolate' 0) -eq 1
+    $iso = (Read-Setting 'CsfIsolate' 1) -ne 0
     Set-TestSetting (Get-DeviceKey $script:Dev) 'CsfHangTest' 1
     Set-Mark 'a job that never ends is on the GPU'
     $r = Invoke-Exe $script:Cfg.m5test 'csf hangdev' 60

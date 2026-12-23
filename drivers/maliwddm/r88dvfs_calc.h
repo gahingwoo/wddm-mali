@@ -70,9 +70,10 @@
 #define MW_DV_START_DEFAULT_MHZ 750ul       /* GpuClkR88's default */
 
 /* GpuDvfs. */
-#define MW_DV_MODE_OFF          0u          /* the fixed clock, as before */
+#define MW_DV_MODE_OFF          0u          /* the fixed clock */
 #define MW_DV_MODE_ONDEMAND     1u          /* load governor and caps */
 #define MW_DV_MODE_CAPS         2u          /* top step, caps only */
+#define MW_DV_MODE_R88_DEFAULT  MW_DV_MODE_ONDEMAND     /* not set, RK3588 (the RK3576: off) */
 
 typedef struct {
     unsigned long Sel;          /* CLKSEL158 low byte, MwClkVal(mux, div) */

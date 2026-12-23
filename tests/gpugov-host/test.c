@@ -43,6 +43,19 @@ typedef struct {
 
 #define MAXF 4000
 
+/* The clock the driver's times come from. Quantum 0: exact, as the CSF
+ * worker's (csfgpu.c MwCsfBusyNow). Else it moves on once every Quantum us,
+ * as KeQueryInterruptTime does at the clock interrupt. Wakes: a submission
+ * to an empty queue wakes the worker at once (CallWorker), not at its next
+ * 20 ms. */
+static unsigned long long quantum;
+static int wakes;
+
+static unsigned long long Q(unsigned long long T)
+{
+    return quantum != 0 ? T - T % quantum : T;
+}
+
 typedef struct {
     FRAME F[MAXF];
     unsigned Count;
@@ -95,7 +108,8 @@ static void Run(const TRACE *T, int Preset, int Legacy, unsigned StartStep, RESU
     unsigned long long doneAt[MAXF];
     unsigned long long queued[MAXF];
     unsigned head = 0, tail = 0;
-    int highSeen = 0;
+    int highSeen = 0, on = 0;
+    unsigned long long since = 0, acc = 0;
 
     memset(R, 0, sizeof(*R));
     memset(&l, 0, sizeof(l));
@@ -105,6 +119,12 @@ static void Run(const TRACE *T, int Preset, int Legacy, unsigned StartStep, RESU
         unsigned long long cap = s88[cur].Hz / 1000000ul;   /* work units the GPU does in 100 us */
 
         while (fi < T->Count && T->F[fi].At <= now) {
+            if (queue == 0 && wakes)
+                nextCall = now;
+            if (!on) {
+                on = 1;
+                since = Q(now);
+            }
             queued[tail] = T->F[fi].Work * 10;
             doneAt[tail] = T->F[fi].At;
             tail++;
@@ -127,9 +147,14 @@ static void Run(const TRACE *T, int Preset, int Legacy, unsigned StartStep, RESU
                 }
             }
         }
+        if (queue == 0 && on) {
+            on = 0;
+            acc += Q(now + 100) - since;
+        }
         R->MhzUs += s88[cur].Hz / 1000000ul * 100;
         if (now >= nextCall) {
-            unsigned next = Legacy ? LegacyStep(&l, cur, now, busy) : MwDvGovStep(&g, &p, s88, n88, cur, now, busy);
+            unsigned long long b = quantum != 0 ? acc + (on ? Q(now) - since : 0) : busy;
+            unsigned next = Legacy ? LegacyStep(&l, cur, now, busy) : MwDvGovStep(&g, &p, s88, n88, cur, Q(now), b);
             if (next != cur)
                 R->Switches++;
             cur = next;
@@ -215,6 +240,60 @@ static void bursts_after_idle(void)
           r1.Missed, r2.Missed, r0.Missed);
     CHECK(r1.Missed <= 1 && r2.Missed <= 1, "at most the first frame late (%u %u)", r1.Missed, r2.Missed);
     CHECK(s88[r3.MaxStep].Hz <= 600000000ul, "quiet never above 594 MHz");
+}
+
+/* What a TaishanPi 4M with nothing set does (GpuDvfs 1 and its preset), as
+ * the fixed 750 MHz's replacement: no slow start of a drag, whatever the
+ * top GpuClkR88 gives; idle at the bottom; small work once a second (a
+ * clock, a caret) without a stream of switches. */
+static void r88_default(void)
+{
+    unsigned full = n88;
+
+    CHECK(MW_DV_MODE_R88_DEFAULT == MW_DV_MODE_ONDEMAND, "the governor is on by default");
+    Bursts(&tr, 1000000, 1, 30, 4500, 0, 1000000);
+    Run(&tr, MW_DV_PRESET_R88_DEFAULT, 0, 0, &r0);
+    CHECK(r0.FirstHighUs <= 1000 && r0.Missed <= 1, "a drag after idle: high after %llu us, %u late",
+          r0.FirstHighUs, r0.Missed);
+    CHECK(r0.FinalStep == 0, "and idle again after it");
+    Bursts(&tr, 1000000, 1, 30, 9000, 0, 1000000);
+    for (n88 = 1; n88 <= full; n88++) {
+        Run(&tr, MW_DV_PRESET_R88_DEFAULT, 0, 0, &r0);
+        CHECK(r0.MaxStep == n88 - 1, "a top of %lu Hz: reached and not passed (step %u)", s88[n88 - 1].Hz,
+              r0.MaxStep);
+    }
+    n88 = full;
+    /* 1 ms at 750 MHz once a second for 20 s. */
+    Bursts(&tr, 500000, 20, 1, 750, 983333, 0);
+    Run(&tr, MW_DV_PRESET_R88_DEFAULT, 0, 0, &r0);
+    CHECK(r0.Switches <= 2 * 20, "small work once a second: %u switches in 20 s", r0.Switches);
+}
+
+/* The same burst, begun just after a clock interrupt, with the worker woken
+ * by it: with interrupt time the boost waits for the next interrupt, most
+ * of a frame; with the precise time it is there at once. And a job shorter
+ * than an interrupt period is not seen at all by interrupt time. */
+static void time_source(void)
+{
+    wakes = 1;
+    Bursts(&tr, 1000300, 1, 30, 4500, 0, 300000);
+    quantum = 15625;
+    Run(&tr, MW_DV_PRESET_BALANCED, 0, 0, &r0);
+    quantum = 0;
+    Run(&tr, MW_DV_PRESET_BALANCED, 0, 0, &r1);
+    printf("burst after idle, balanced: 594 MHz after %llu us on interrupt time, %llu us on the precise time\n",
+           r0.FirstHighUs, r1.FirstHighUs);
+    CHECK(r0.FirstHighUs > 10000, "interrupt time: the boost is late (%llu us)", r0.FirstHighUs);
+    CHECK(r1.FirstHighUs <= 1000, "precise time: at once (%llu us)", r1.FirstHighUs);
+    /* One job of 2 ms at 198 MHz, wholly between two interrupts. */
+    Bursts(&tr, 1000300, 1, 1, 396, 0, 300000);
+    quantum = 15625;
+    Run(&tr, MW_DV_PRESET_BALANCED, 0, 0, &r0);
+    quantum = 0;
+    Run(&tr, MW_DV_PRESET_BALANCED, 0, 0, &r1);
+    CHECK(r0.MaxStep == 0, "interrupt time: a short job is no load (step %u)", r0.MaxStep);
+    CHECK(s88[r1.MaxStep].Hz == 594000000ul, "precise time: it gets the boost (step %u)", r1.MaxStep);
+    wakes = 0;
 }
 
 static void scrolling(void)
@@ -351,6 +430,8 @@ int main(void)
     CHECK(n88 == 5, "the 4M's five steps");
     legacy_is_preset0();
     bursts_after_idle();
+    r88_default();
+    time_source();
     scrolling();
     video();
     sustained();

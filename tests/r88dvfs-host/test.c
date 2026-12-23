@@ -83,6 +83,44 @@ static void steps(void)
     CHECK(MwDvFindSel(s, n, MwClkVal(2, 2)) == -1, "AUPLL / 2 is no step");
 }
 
+/* GpuClkR88 set by hand, 1 to 750 MHz, as adapter.c R88GpuClock divides it:
+ * the governor either starts at that clock as its highest step, or (none of
+ * the steps) does not start and the clock stays as set. Never above it. */
+static void explicit_top(void)
+{
+    unsigned long pll[8] = { GPLL, CPLL };
+    unsigned started = 0;
+
+    for (unsigned long mhz = 1; mhz <= 750; mhz++) {
+        unsigned long low = mhz > 600 ? 600 : mhz, div = (GPLL + low * 1000000ul - 1) / (low * 1000000ul);
+        unsigned long sel, hz;
+        unsigned n;
+        int cur;
+
+        if (div > 32)
+            continue;                   /* the start leaves the firmware's clock */
+        sel = MwClkVal(0, div);
+        if (mhz > 600) {
+            unsigned long dc = (CPLL + mhz * 1000000ul - 1) / (mhz * 1000000ul);
+            if (CPLL / dc > GPLL / div)
+                sel = MwClkVal(1, dc);
+        }
+        hz = MwClkRate(sel, pll);
+        n = MwDvBuildSteps(GPLL, CPLL, hz, MW_DV_FW_RAIL_UV, s);
+        cur = MwDvFindSel(s, n, sel);
+        CHECK(hz <= mhz * 1000000ul, "GpuClkR88 %lu starts at %lu Hz", mhz, hz);
+        CHECK(cur < 0 || cur == (int)n - 1, "GpuClkR88 %lu: the start is the top step (%d of %u)", mhz, cur, n);
+        for (unsigned i = 0; i < n; i++)
+            CHECK(s[i].Hz <= hz, "GpuClkR88 %lu: step %u is above it (%lu)", mhz, i, s[i].Hz);
+        started += cur >= 0;
+        if (mhz == 198 || mhz == 300 || mhz == 594 || mhz == 750)
+            CHECK(cur >= 0, "GpuClkR88 %lu: the governor starts", mhz);
+        if (mhz == 100 || mhz == 240)
+            CHECK(cur < 0, "GpuClkR88 %lu is no step: the governor stays off", mhz);
+    }
+    CHECK(started > 400, "from 198 MHz up most values are a step (%u)", started);
+}
+
 /* No state on the way between any two steps above the faster end. */
 static void switches(void)
 {
@@ -232,6 +270,7 @@ int main(void)
     notemp();
     volts();
     steps();
+    explicit_top();
     switches();
     governor();
     thermal();

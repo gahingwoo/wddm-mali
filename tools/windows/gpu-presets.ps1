@@ -9,8 +9,8 @@
 #   ... -Set 0, 1, 3 and measure each ...
 #   powershell -ExecutionPolicy Bypass -File gpu-presets.ps1 -Compare
 #
-# -Set 0 to 3 turns GpuDvfs 1 on with that preset; -Off removes both
-# values (the default, fixed clock). Run the measurement in the desktop's
+# -Set 0 to 3 turns GpuDvfs 1 on with that preset; -Off sets GpuDvfs 0
+# (the fixed clock) and removes the preset. Run the measurement in the desktop's
 # session with the screen on (from SSH: a scheduled task with /it), with
 # nothing else running. Each run writes C:\mali\gpu-preset-<p>-<time>.txt;
 # -Compare prints one line per file.
@@ -40,12 +40,13 @@ if ($Compare) {
     exit 0
 }
 if ($Off) {
-    Remove-ItemProperty $key -Name GpuDvfs, GpuDvfsPreset -ErrorAction SilentlyContinue
-    'GpuDvfs and GpuDvfsPreset removed (the fixed clock). Reboot to apply.'
+    New-ItemProperty $key -Name GpuDvfs -Value 0 -PropertyType DWord -Force | Out-Null
+    Remove-ItemProperty $key -Name GpuDvfsPreset -ErrorAction SilentlyContinue
+    'GpuDvfs 0 written (the fixed clock), GpuDvfsPreset removed. Reboot to apply.'
     exit 0
 }
 if ($Set -ge 0) {
-    if ($Set -gt 3) { throw '-Set 0 (as GpuDvfs 1 shipped), 1 performance, 2 balanced, 3 quiet' }
+    if ($Set -gt 3) { throw '-Set 0 (simple_ondemand), 1 performance, 2 balanced, 3 quiet' }
     New-ItemProperty $key -Name GpuDvfs -Value 1 -PropertyType DWord -Force | Out-Null
     New-ItemProperty $key -Name GpuDvfsPreset -Value $Set -PropertyType DWord -Force | Out-Null
     "GpuDvfs 1, GpuDvfsPreset $Set written. Reboot, then run this script without -Set."
@@ -66,7 +67,7 @@ if (-not $GpuTest) {
 $trace = Get-ItemProperty "$key\maliwddm" -ErrorAction SilentlyContinue
 $p = Get-ItemProperty $key
 $preset = if ($null -ne $trace.GpuDvfsPreset) { $trace.GpuDvfsPreset } else { 'none' }
-$dvfs = if ($null -ne $p.GpuDvfs) { $p.GpuDvfs } else { 0 }
+$dvfs = if ($null -ne $p.GpuDvfs) { $p.GpuDvfs } else { 'default' }
 $stamp = Get-Date -f yyyyMMdd-HHmmss
 $out = Join-Path $Dir "gpu-preset-$preset-$stamp.txt"
 function Say($Text) { $Text | Tee-Object -FilePath $out -Append }

@@ -665,11 +665,22 @@ void MwCsfDpc(MW_CSF *c)
 /* The worker                                                        */
 /* ---------------------------------------------------------------- */
 
+/* Now, in the clock the busy time is counted in (100 ns). The precise one:
+ * KeQueryInterruptTime moves on only at the clock interrupt, up to 15.6 ms
+ * apart, so a job shorter than that could count as no time at all, and the
+ * clock governor saw a burst begin only at the next one. Any IRQL. */
+ULONG64 MwCsfBusyNow(void)
+{
+    ULONG64 qpc;
+
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
 /* Under InLock: the busy interval, if one is open, ends now. */
 static void BusyClose(MW_CSF *c)
 {
     if (c->BusyOn) {
-        c->BusyTotal += KeQueryInterruptTime() - c->BusySince;
+        c->BusyTotal += MwCsfBusyNow() - c->BusySince;
         c->BusyOn = FALSE;
     }
 }
@@ -684,7 +695,7 @@ ULONG64 MwCsfBusyTime(MW_CSF *c)
     KeAcquireSpinLock(&c->InLock, &irql);
     t = c->BusyTotal;
     if (c->BusyOn)
-        t += KeQueryInterruptTime() - c->BusySince;
+        t += MwCsfBusyNow() - c->BusySince;
     KeReleaseSpinLock(&c->InLock, irql);
     return t;
 }
@@ -1329,7 +1340,7 @@ NTSTATUS MwCsfSubmitNode(MW_CSF *c, ULONG Node, ULONG Fence, const void *Owner, 
     KeAcquireSpinLock(&c->InLock, &irql);
     if (!c->BusyOn) {
         c->BusyOn = TRUE;
-        c->BusySince = KeQueryInterruptTime();
+        c->BusySince = MwCsfBusyNow();
     }
     e = &c->In[(c->InHead + c->InCount) % IN_DEPTH];
     e->Fence = Fence;
