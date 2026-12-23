@@ -222,8 +222,8 @@ reg unload HKLM\S
 ```
 
 Restart. Windows shows the firmware's picture through Basic Display again.
-Do this rather than keep restarting: after two or three failed starts the
-driver falls back to WDDM 1.3, which has not been run on the RK3588.
+Do this rather than keep restarting: on the RK3588 the driver does not
+change anything by itself after failed starts.
 
 To remove everything section 3 installed, from the same package, then
 restart:

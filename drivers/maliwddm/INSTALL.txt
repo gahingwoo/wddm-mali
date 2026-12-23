@@ -94,6 +94,10 @@ WDDM version: 2.0 by default, 1.3 on request
   different driver package is installed. A hang or a black screen at 2.0
   therefore costs one boot: power off, boot again.
 
+  Not on the RK3588: WDDM 1.3 gives no working desktop there, so it stays
+  at 2.0. If Windows does not start, disable the driver from Windows
+  recovery (docs/RK3588-OTHER-BOARDS.md).
+
   To go back to WDDM 1.3 for good, as every package before this one,
   from an administrator prompt, then reboot:
 
