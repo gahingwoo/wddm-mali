@@ -93,7 +93,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 | `UsbcDp` | 作用 |
 |---|---|
 | 0 或不存在 | 关闭。不映射任何寄存器、不预留内存，驱动和以前一样。 |
-| 1 | 启动时，在 HDMI 启动且 `HdmiHpd` 为 3（HDMI 的默认值）的情况下：预留 DP 的帧缓冲（16 MiB，VP1 最大模式），如果固件进入了 alt mode 且接收端有应答，DP 就是第二块屏。DSI 启动和 `HdmiExtend` 为 1 时忽略。 |
+| 1 | 启动时，在 HDMI 启动且 `HdmiHpd` 为 3（HDMI 的默认值）的情况下：预留 DP 的帧缓冲（16 MiB，VP1 最大模式），如果固件进入了 alt mode 且接收端有应答，DP 就是第二块屏。DSI 启动且 `HdmiExtend` 为 1 时，它是第三块屏（屏 VP2 用 Esmart1，HDMI VP0 用 Esmart0，DP VP1 用 Esmart3）；没有 `HdmiExtend` 时在 DSI 启动下忽略。 |
 
 固件那一半是设置选项"USB-C DisplayPort (experimental)"（设备管理器，RK3576 设置）。两边都要打开。
 
@@ -158,5 +158,5 @@ HDMI 启动时是第二个源；DSI 启动且 HdmiExtend 时是第三个源（�
 - 引脚分配 C 只用两条 lane：对方的 lane 2 和 3 收到的是 USB3 发送端的信号。它们不参与训练（lane 数为 2），但坚持要四条 lane 的接收端不会出画面。
 - 扩展坞如果在 Configure 之后发需要应答的 PD 消息，在 Windows 下就会复位 alt mode（第一阶段没有端口驱动）。
 - DP 的模式列表由 `MwHdmiModes` 生成，所以 HDMI PHY 做不出的模式在 DP 列表里也没有（实际上很少）。
-- HdmiExtend 下 Esmart1 是屏的窗口；这两个功能互斥。
+- 三块屏同时用（屏、HDMI、DP）是我们自己排的，这块板子上没有 Linux 这样跑过。RK3588 上同样三块时 HDMI 和 DP 是黑的，原因还不知道。
 - primary 的刷新率按尺寸查（`MwDualSourceOf`，和 HdmiExtend 一样）：HDMI 和 DP 分辨率相同时，source 1 的 primary 报告的是 source 0 的刷新率。

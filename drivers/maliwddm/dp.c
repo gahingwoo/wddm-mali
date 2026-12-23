@@ -725,7 +725,7 @@ void MwDpPark(MW_ADAPTER *A)
     (void)DpcdW1(D, MW_DPCD_SET_POWER, 2);
     Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
     MwLog(A, L"Dp_ParkHold", Vp1Standby(H));
-    en = MwEsmartEnable(MW_DP_ESMART, FALSE);
+    en = MwEsmartEnable(D->Esmart, FALSE);
     Wr(H->Vop, en.Off, en.Val);
     n = MwOvlWrites(1, 0xF, w);
     for (ULONG i = 0; i < n; i++)
@@ -736,7 +736,7 @@ void MwDpPark(MW_ADAPTER *A)
     RtlZeroMemory(&D->Wire, sizeof(D->Wire));
 }
 
-/* DP at T, VP1 scanning out FbAddr (Pitch bytes a line) through Esmart1.
+/* DP at T, VP1 scanning out FbAddr (Pitch bytes a line) through D->Esmart.
  * Trace: Dp_Step (1 VP1 standby, 2 clock, 3 window, 4 timing, 5 link, 6
  * video, 7 released), Dp_Div, Dp_Vpll, Dp_Video5, Dp_Status. */
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
@@ -776,13 +776,13 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
         goto fail;
 
     MwLog(A, L"Dp_Step", 3);
-    n = MwOvlWrites(1, MwEsmartLayerId(MW_DP_ESMART, 1), w);
+    n = MwOvlWrites(1, MwEsmartLayerId(D->Esmart, 1), w);
     for (ULONG i = 0; i < n; i++)
         Wr(H->Vop, w[i].Off, w[i].Val);
-    n = MwEsmartWrites(MW_DP_ESMART, 1, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
+    n = MwEsmartWrites(D->Esmart, 1, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
     for (ULONG i = 0; i < n; i++)
         Wr(H->Vop, w[i].Off, w[i].Val);
-    en = MwEsmartEnable(MW_DP_ESMART, TRUE);
+    en = MwEsmartEnable(D->Esmart, TRUE);
     Wr(H->Vop, en.Off, en.Val);
 
     /* VP1's timing with STANDBY set, VP_DSP_CTRL written whole once

@@ -24,6 +24,10 @@ delete the value and reboot to turn it off. Settings: see
 | HDMI alone | off (backlight off, MIPI0 on no port) | VP0, Esmart0 |
 | Both | VP2, Esmart1 | VP0, Esmart0 |
 
+With `UsbcDp` 1 a monitor on USB-C is a third display, on VP1 through
+Esmart3 ([USBC-DP.md](USBC-DP.md)): the chip's three ports are then all in
+use. Not run on a board.
+
 The panel moves to VP2 only while both are in use and goes back to VP0
 through the panel restore when HDMI is unplugged or "PC screen only" is
 chosen, and when the driver stops (`Dual_HandBack`), so that the next one

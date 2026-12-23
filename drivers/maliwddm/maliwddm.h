@@ -256,6 +256,7 @@ typedef struct _MW_DP {
     PUCHAR Ctl, Pma, Grf;
     mwh_u8 Pad[4];              /* the PHY pads of DP lanes 0..3 (the RK3576 uses 0 and 1) */
     ULONG Lanes;                /* lanes trained: MW_DP_LANES on the RK3576; RK3588 2 or 4 (rk3588_dp_calc.h) */
+    ULONG Esmart;               /* RK3576: its window on VP1, MW_DP_ESMART or MW_DP_ESMART_PANEL */
     /* RK3588 (rk3588_dp_calc.h): this path, the firmware's lanes, GPLL and
      * CPLL as read at start, the overlay with Esmart1 on VP1, the dclk. */
     BOOLEAN R88;

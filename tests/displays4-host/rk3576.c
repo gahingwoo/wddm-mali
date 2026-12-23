@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Two displays on the RK3576 (HdmiExtend, HdmiDuplicate): the driver's
+ * Two displays on the RK3576 (HdmiExtend, HdmiDuplicate), and three with
+ * DisplayPort over USB-C (UsbcDp): the driver's
  * display files whole on a pretend TaishanPi 3M, its panel on VP0 as the
  * firmware leaves it, HDMI plugged in. What each video port shows is read
  * from the registers and compared with what the arrangement asks for; the
@@ -24,6 +25,7 @@ static void plug(const UCHAR *e)
     HwPut(0x2604A440u, e ? 1u << 3 | 1u << 6 : 0);
 }
 
+static int sink;                        /* a monitor on USB-C at start, UsbcDp 1 */
 static void begin(const UCHAR *e, int dup)
 {
     ForgetKept();
@@ -33,12 +35,13 @@ static void begin(const UCHAR *e, int dup)
     SetSetting("HdmiHpd", 3);
     SetSetting("HdmiExtend", 1);
     if (dup) SetSetting("HdmiDuplicate", 1);
+    if (sink) { SetSetting("UsbcDp", 1); Bd.dp = 1; Bd.dpEdid = e1440; }
     HwReset(BOOT_R76_DSI);
     plug(e);
     CHECK(AdapterStart() == 1, "start");
     Pump(8);
-    CHECK(Ad->Hdmi.Children == 2 && Ad->Hdmi.Sources == 2 && !Ad->Hdmi.R88, "children %u, sources %u", Ad->Hdmi.Children,
-          Ad->Hdmi.Sources);
+    CHECK(Ad->Hdmi.Children == 2 + sink && Ad->Hdmi.Sources == 2 + sink && !Ad->Hdmi.R88, "children %u, sources %u",
+          Ad->Hdmi.Children, Ad->Hdmi.Sources);
 }
 
 /* What a port shows: its one layer's window. */
@@ -249,6 +252,88 @@ static void ways(const UCHAR *e, unsigned W, unsigned H)
     AdapterStop(1);
 }
 
+/* The panel, HDMI and DP: every set of them, from any set to any other, and
+ * every source on every output. What is not in use is dark. */
+static void three(void)
+{
+    static const ULONG perm[6][3] = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+    TOPO dup = T(2, 0, 0, 0, 2), all = { 3, { { 0, 0 }, { 1, 1 }, { 2, 2 } } }, panel = T(1, 0, 0, 0, 0);
+    char name[64];
+
+    printf("== the panel, HDMI and USB-C\n");
+    sink = 1;
+    begin(e1080, 1);
+    CHECK(Ad->Hdmi.Dp.Connected && Told[2] == 1, "DP is seen");
+    for (int from = 1; from < 8; from++)
+        for (int to = 1; to < 8; to++)
+            for (int k = 0; k < 2; k++) {
+                const int m = k ? to : from;
+                TOPO t = { 0 };
+
+                for (ULONG o = 0; o < 3; o++)
+                    if (m >> o & 1) { t.p[t.n].src = perm[(from + to) % 6][t.n]; t.p[t.n++].tgt = o; }
+                sprintf(name, "outputs %d to %d%s", from, to, k ? "" : ", before");
+                what = name;
+                CHECK(Set(&t) == 0, "%s", what);
+                if (m & 1) whole(m & 2 ? 2 : 0, m & 2 ? 1 : 0, 800, 1280);
+                if (m & 2) whole(0, 0, 1920, 1080);
+                if (m & 4) whole(1, 3, 2560, 1440);
+                CHECK(lit() == (m & 1), "%s: backlight %d", what, lit());
+                CHECK(shown(1).on == !!(m & 4) && shown(2).on == ((m & 3) == 3), "%s: a port too many", what);
+                for (int i = 0; i < t.n; i++) {
+                    static const UINT size[3][2] = { { 800, 1280 }, { 1920, 1080 }, { 2560, 1440 } };
+                    unsigned v = VsyncBy[t.p[i].tgt];
+                    Unprimary(draw(t.p[i].src, size[t.p[i].tgt][0], size[t.p[i].tgt][1], 1));
+                    CHECK(VsyncBy[t.p[i].tgt] > v, "%s: no vsync for output %u", what, t.p[i].tgt);
+                }
+            }
+
+    /* The panel's desktop on the USB-C monitor, HDMI off, and out of it. */
+    what = "Duplicate with USB-C";
+    CHECK(Set(&dup) == 0, "%s", what);
+    whole(0, 0, 800, 1280);
+    {
+        SHOWN s = shown(1);
+        MW_ALLOCATION *p = draw(0, 800, 1280, 2);
+        CHECK(s.on && s.esm == 3 && s.aw == 800 && s.ah == 1280 && s.h == 1440 && s.fb == Ad->Hdmi.Dp.ResPa.LowPart,
+              "%s: Esmart%d %ux%u to %ux%u", what, s.esm, s.aw, s.ah, s.w, s.h);
+        CHECK(memcmp(Ad->Hdmi.Dp.ResVa, view(p), 800 * 1280 * 4) == 0, "%s: its picture", what);
+        Unprimary(p);
+    }
+    what = "from that to all three";
+    CHECK(Set(&all) == 0, "%s", what);
+    whole(2, 1, 800, 1280); whole(0, 0, 1920, 1080); whole(1, 3, 2560, 1440);
+
+    what = "a mode set of one leaves the others";
+    all.p[1].w = 1280; all.p[1].h = 720;
+    HwLogReset();
+    CHECK(Set(&all) == 0, "%s", what);
+    for (unsigned i = 0; i < HwLogN; i++)
+        CHECK((HwLog[i].pa & ~0xFFu) != VOP(0xD00) && (HwLog[i].pa & ~0xFFu) != VOP(0xE00) &&
+              (HwLog[i].pa & ~0xFFFu) != 0x27E40000u, "%s: %x = %x", what, HwLog[i].pa, HwLog[i].v);
+    whole(2, 1, 800, 1280); whole(0, 0, 1280, 720); whole(1, 3, 2560, 1440);
+
+    what = "handed back with three";
+    AdapterStop(1);
+    whole(0, 0, 800, 1280);
+    CHECK(!shown(1).on && !shown(2).on, "%s", what);
+    CHECK(AdapterStart() == 1 && Set(&panel) == 0, "%s", what);
+    whole(0, 0, 800, 1280);
+    AdapterStop(1);
+
+    printf("== USB-C without a monitor, and without HdmiExtend\n");
+    sink = 0;
+    begin(e1080, 0);
+    SetSetting("UsbcDp", 1);
+    AdapterStop(1);
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Children == 2 && !Ad->Hdmi.Dp.On, "no monitor, no output");
+    AdapterStop(1);
+    Bd.dp = 1; Bd.dpEdid = e1440;
+    SetSetting("HdmiExtend", 0);
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Sources == 1 && !Ad->Hdmi.Dp.On, "one source: no DP next to the panel");
+    AdapterStop(1);
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -268,6 +353,7 @@ int main(void)
     onlys(e1080, 1920, 1080);
     ways(e1080, 1920, 1080);
     ways(e1440, 2560, 1440);
+    three();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

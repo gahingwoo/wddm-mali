@@ -207,9 +207,9 @@ MW_HC_INLINE unsigned MwCurPlaceWrites(mwh_u32 WinBase, mwh_u32 Base, const MW_C
  * Every port has its own overlay (RK3576_OVL_LAYER_SEL(vp)), so a second
  * layer is the port's own business. Its Esmart, from layer_sel_id: VP0
  * Esmart2 (id 3), VP1 Esmart3 (id 3), VP2 Esmart3 (id 3), each the one the
- * port's primary is not (Esmart0 on VP0, Esmart1 on VP1 and VP2). VP1 and
- * VP2 never both drive a display here (UsbcDp is an HDMI boot's, the panel
- * on VP2 a DSI boot's); vop2x.c also keeps one owner per window. */
+ * port's primary is not (Esmart0 on VP0, Esmart1 on VP1 and VP2). With the
+ * panel, HDMI and DP together DP's primary has Esmart3 and neither VP1 nor
+ * VP2 a window left; vop2x.c sees to that, and keeps one owner per window. */
 MW_HC_INLINE int MwCur76Win(unsigned Vp, unsigned PrimaryEsmart, unsigned *Esmart)
 {
     unsigned e;

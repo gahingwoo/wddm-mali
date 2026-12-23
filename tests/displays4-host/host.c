@@ -43,7 +43,7 @@ static int hiword(ULONG pa)
 {
     ULONG b = pa & ~0xFFFu;
     if (pa < 0x30000000u)               /* the RK3576: its CRUs, GRFs and IOC */
-        return (b >= 0x27200000u && b < 0x27230000u && (pa & 0xFFF) >= 0x300) || b == 0x2601A000u || b == 0x26032000u ||
+        return (b >= 0x27200000u && b < 0x27230000u && (pa & 0xFFF) >= 0x300) || b == 0x2601A000u || b == 0x26032000u || b == 0x26036000u ||
                b == 0x2604A000u || pa == 0x2ADD0004u;
     return (pa >= 0xFD7C0000u && pa < 0xFD800000u && (pa & 0xFFFF) >= 0x280 && (pa & 0xFFFF) < 0xC00) ||
            b == 0xFD58C000u || b == 0xFD5A4000u || b == 0xFD5A6000u || b == 0xFD5A8000u || b == 0xFD5E0000u ||
@@ -72,7 +72,7 @@ static void ddc(int p, ULONG ctl)
 }
 
 /* DP0's AUX channel, and the sink behind it */
-#define DP 0xFDE50000u
+#define DP (HwBoot == BOOT_R76_DSI ? 0x27E40000u : 0xFDE50000u)
 static UCHAR dpcd[0x3000], i2cPtr, i2cSeg;
 static void aux(ULONG cmd)
 {
@@ -185,7 +185,10 @@ void HwReset(int boot)
     dpcd[0x200] = 1;
     if (boot == BOOT_R76_DSI) {
         /* The TaishanPi 3M with its panel on VP0, Esmart0 (DUAL-DISPLAY.md). */
-        HwPut(0x27380570u, 1u << 11 | 1u << 15);        /* PD_VOP, PD_VO0 */
+        HwPut(0x27380570u, 1u << 11 | 1u << 14 | 1u << 15);     /* PD_VOP, PD_VO1, PD_VO0 */
+        HwPut(0x27200178u, 1u << 15);                   /* VPLL locks */
+        /* USB-C, the alt mode entered: lanes on pads 2 and 3, HPD high */
+        HwPut(0x2B018288u, 0xCC); HwPut(0x2B01838Cu, 0x8); HwPut(0x2B018354u, 3); HwPut(0x26036000u, 0xC40);
         HwPut(0x26032080u, 0xF);                        /* the HDPTX PHY locks and gets ready */
         HwPut(0x2ADD0000u, 4u << 24); HwPut(0x2ADD0004u, 0x3); HwPut(0x2ADD0010u, 1000); HwPut(0x2ADD0014u, 800);
         memset(&post, 0, sizeof(post));

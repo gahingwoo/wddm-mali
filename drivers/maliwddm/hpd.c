@@ -1080,10 +1080,12 @@ void MwHpdStart(MW_ADAPTER *A)
         H->R88HdmiVp = MwDualOn(A) ? R88H_EXT_VP : R88H_FW_VP;
         MwLog(A, L"R88_HdmiVp", H->R88HdmiVp);
     }
-    /* UsbcDp: on an HDMI boot (not next to HdmiExtend, which has Esmart1
-     * on VP2 for the panel), DP as child 1 and VP1 as source 1, when the
+    /* UsbcDp: on an HDMI boot DP as child 1 and VP1 as source 1, when the
      * firmware entered the alt mode and the sink's DPCD answers. Two
-     * sources then, with the dual-source machinery HdmiExtend uses. */
+     * sources then, with the dual-source machinery HdmiExtend uses. On a
+     * DSI boot with HdmiExtend child 2 and a third source, the VOP2's three
+     * ports all in use; the panel has Esmart1 on VP2 then, so DP's window is
+     * Esmart3. */
     H->Dp.On = FALSE;
     H->Out[MW_OUT_DP].Child = MW_DPX_DP;
     if (H->R88) {
@@ -1104,12 +1106,16 @@ void MwHpdStart(MW_ADAPTER *A)
         MwLog(A, L"Dp_Sources3", H->Sources > 2);
         if (H->Dp.On && H->Dp.HotPlug)
             MwUsbcPortOpen(A);
-    } else if (H->Dp.Setting && !H->Dsi && H->Switch && !MwDualOn(A) && H->Dp.ResVa != NULL && MwDpStart(A)) {
-        H->Dp.On = TRUE;
-        H->Dp.Connected = MwDpSinkThere(A);
-        H->Out[MW_OUT_DP].Present = TRUE;
-        H->Children = 2;
-        H->Sources = 2;
+    } else {
+        H->Dp.Esmart = H->Dsi ? MW_DP_ESMART_PANEL : MW_DP_ESMART;
+        if (H->Dp.Setting && H->Switch && !H->Dsi == !MwDualOn(A) && H->Dp.ResVa != NULL && MwDpStart(A)) {
+            H->Dp.On = TRUE;
+            H->Dp.Connected = MwDpSinkThere(A);
+            H->Out[MW_OUT_DP].Present = TRUE;
+            H->Out[MW_OUT_DP].Child = H->Children;
+            H->Children++;
+            H->Sources++;
+        }
     }
 children:
     MwLog(A, L"Dp_On", H->Dp.On);
@@ -2727,7 +2733,8 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
             have = MwR88Win(A, Target, &win) != 0;
         }
     } else {
-        have = (H->Dp.On ? MwDpDualWin(Target, &win)
+        have = (MwOutOfChild(A, Target) == MW_OUT_DP ? MwDpDualWin(MW_DPX_DP, H->Dp.Esmart, &win)
+                : H->Dp.On && !H->Dsi ? MwDpDualWin(Target, H->Dp.Esmart, &win)
                 : H->R68 ? MwR68Win(A, Target, &win)
                 : H->R88 ? MwR88Win(A, Target, &win)
                          : MwDualWin(Target, H->PanelVp, &win)) != 0;
@@ -3067,8 +3074,8 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     MW_DUAL_SUPPATH tp[4] = { 0 };
     NTSTATUS st;
 
-    /* UsbcDp on an HDMI boot; next to a panel (RK3588) DP is the third
-     * target here. */
+    /* UsbcDp on an HDMI boot; next to a panel DP is the third target
+     * here. */
     if (H->Dp.On && !H->Dsi)
         return DpDualCommit(A, V, Arg);
     MwLog(A, L"Dual_Commits", ++H->DualCommits);
@@ -3178,12 +3185,16 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             hdmiT = &use[i].T;
             hdmiSrc = use[i].Clone ? MW_CLONE_SRC : use[i].Src;
         }
-        /* RK3588 UsbcDp: the third target, DP on VP1 (the panel's steps
+        /* UsbcDp: the third target, DP on VP1 (the panel's steps
          * do not touch it). */
         if (H->Dp.On && use[i].Tgt == H->Out[MW_OUT_DP].Child)
             dpT = &use[i].T;
     }
     after = MwDualPanelVpFor(panelOn, hdmiOn, before);
+    /* RK3576: DP alone. HDMI's port keeps its signal, black; the panel's
+     * backlight goes off, and VP2 if it was there. */
+    if (!H->R88 && !H->R68 && !panelOn && !hdmiOn && dpT != NULL)
+        after = MW_PANEL_OFF;
     {
         mwh_u8 map[MW_DUAL_SOURCES_MAX];
         MwDualMapN(p, n, map, nsrc);
@@ -3208,7 +3219,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         MwHpdComEnd(A, MW_DCOM_NOPATH, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
-    /* RK3588 UsbcDp: DP on VP1 at its timing, or parked without a path,
+    /* UsbcDp: DP on VP1 at its timing, or parked without a path,
      * before the panel's steps and HDMI (DualDp): a DP failure then
      * returns with those as the old VidPN has them. */
     if (H->Dp.On) {
@@ -3333,11 +3344,14 @@ void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
         CloneBlack(A, H->CloneTgt, &H->CloneT);
         H->CloneWinOn = FALSE;
     }
+    if (H->Dp.On)
+        (void)DualDp(A, NULL);
     st = DualSteps(A, MW_PANEL_VP0, FALSE, NULL, 0);
     MwLog(A, L"Dual_HandBack", (ULONG)st);
     if (!NT_SUCCESS(st))
         return;
-    DualBind(A, 1, MW_DUAL_NONE, 0, 0, NULL, 0);
+    for (ULONG s = 1; s < H->Sources; s++)
+        DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
     DualBind(A, 0, MW_DUAL_PANEL, H->FwFb.Width, H->FwFb.Height, &H->Panel, 0);
     *D = A->Fb;
 }

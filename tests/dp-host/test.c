@@ -237,8 +237,10 @@ static void test_vop(void)
     CHECK(r.ClkCtrl == 0 && r.DspCtrl == MW_VP_OUT_MODE_AAAA, "VP1: one pixel a clock, AAAA");
     CHECK(MwCfgDone(1) == 0x00028002u, "CFG_DONE VP1");
     CHECK(MwEsmartLayerId(MW_DP_ESMART, 1) == 2, "Esmart1 is layer 2 on VP1");
-    CHECK(MwDpDualWin(MW_DPX_DP, &w) && w.Vp == 1 && w.Esmart == 1 && w.Mst == 0x1A14, "DP's window");
-    CHECK(MwDpDualWin(MW_DPX_HDMI, &w) && w.Vp == 0 && w.Esmart == 0 && w.Mst == 0x1814, "HDMI's window");
+    CHECK(MwDpDualWin(MW_DPX_DP, MW_DP_ESMART, &w) && w.Vp == 1 && w.Esmart == 1 && w.Mst == 0x1A14, "DP's window");
+    CHECK(MwEsmartLayerId(MW_DP_ESMART_PANEL, 1) == 3 && MwDpDualWin(MW_DPX_DP, MW_DP_ESMART_PANEL, &w) && w.Vp == 1 &&
+          w.Esmart == 3 && w.Mst == 0x1E14, "DP's window next to the panel");
+    CHECK(MwDpDualWin(MW_DPX_HDMI, MW_DP_ESMART, &w) && w.Vp == 0 && w.Esmart == 0 && w.Mst == 0x1814, "HDMI's window");
     {
         MW_REGW o[MW_OVL_WRITES];
         unsigned n = MwOvlWrites(1, 2, o);

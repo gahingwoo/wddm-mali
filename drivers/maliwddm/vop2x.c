@@ -287,7 +287,8 @@ static ULONG CurBind(MW_ADAPTER *A, ULONG Src, MW_VX_CUR *C, unsigned Prim, unsi
          * bits; the cursor's the same, its own enable. */
         C->Ctrl = (VxR(A, R88H_ESMART(Prim) + R88H_WIN_REGION0_CTRL) & ~1u);
     } else {
-        if (!MwCur76Win(Vp, Prim, &e) || (X->WinOwner[e] != 0 && X->WinOwner[e] != Src + 1))
+        if (!MwCur76Win(Vp, Prim, &e) || (X->WinOwner[e] != 0 && X->WinOwner[e] != Src + 1) ||
+            (A->Hdmi.Dp.On && e == A->Hdmi.Dp.Esmart))          /* DP's picture, next to the panel */
             return VX_WHY_NOWIN;
         n = MwEsmartWrites(e, Vp, MW_CUR_SIZE, MW_CUR_SIZE, MW_CUR_PITCH, addr, w);
         VxWrites(A, w, n);
