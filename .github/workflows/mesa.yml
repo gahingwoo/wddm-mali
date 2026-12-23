@@ -1165,6 +1165,60 @@ jobs:
             cs-*.txt
             cs-*.err
 
+      - name: What XAML waits for (xamlcalls, as an application and as the touch keyboard)
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          # Each call that can leave a XAML program waiting for ever, with a
+          # time limit: WARP is the reference. TextInputHost.exe is the same
+          # program under a name IsShellProcess (Adapter.cpp) knows. The
+          # emulated driver finishes every job at once: a wait that does not
+          # end there is the UMD's own.
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          cl /nologo /W3 /O2 /EHsc /MT tests\d3d11-xaml\xamlcalls.cpp /Fe:out\xamlcalls.exe
+          if ($LASTEXITCODE) { throw 'xamlcalls build failed' }
+          New-Item -ItemType Directory -Force xaml | Out-Null
+          Copy-Item out\xamlcalls.exe xaml\xamlcalls.exe
+          Copy-Item out\xamlcalls.exe xaml\TextInputHost.exe
+          $bad = @()
+          function Run-Xaml($tag, $exe, $argl) {
+            $p = Start-Process -FilePath (Resolve-Path xaml\$exe).Path -ArgumentList $argl -NoNewWindow -PassThru `
+                   -RedirectStandardOutput "xaml-$tag.txt" -RedirectStandardError "xaml-$tag.err"
+            if (-not $p.WaitForExit(420000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
+            Write-Host "===== ${tag}: $exe $argl -> exit $c"
+            Get-Content "xaml-$tag.txt" -ErrorAction SilentlyContinue | Select-String '^(PASS|FAIL|SKIP|HANG|done)' | Out-Host
+            if ($c -ne 0) { $script:bad += "$tag ($c)" }
+          }
+          Run-Xaml 'warp' 'xamlcalls.exe' 'warp'
+          $env:D3D10UMD_UMDDDI = '101'
+          $env:D3D10UMD_KMT_WDDM = '1300'
+          $env:D3D10UMD_UMDCOMPUTE = '1'
+          $env:MALIKM_FAKE = '1'
+          foreach ($gpu in 'softpipe', 'g52', 'g610') {
+            $env:GALLIUM_DRIVER = if ($gpu -eq 'softpipe') { 'softpipe' } else { 'panfrost' }
+            $env:MALIKM_FAKE_GPU = $gpu
+            # 111 is the RK3588's default, 0 the other chips'.
+            $env:D3D10UMD_UMDFIXES = '111'
+            Run-Xaml "$gpu-app" 'xamlcalls.exe' "`"$dll`" frames=30"
+            Run-Xaml "$gpu-keyboard" 'TextInputHost.exe' "`"$dll`" frames=30"
+            $env:D3D10UMD_UMDFIXES = '0'
+            Run-Xaml "$gpu-nofixes" 'xamlcalls.exe' "`"$dll`" frames=30"
+          }
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDFIXES, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
+          foreach ($g in 'g52', 'g610') {
+            if (-not (Select-String -Path "xaml-$g-keyboard.txt", "xaml-$g-keyboard.err" -Pattern 'malikm-fake: submit' -Quiet)) { $bad += "${g}: nothing was submitted" }
+          }
+          if ($bad) { throw "xamlcalls: $($bad -join ', ')" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xamlcalls-arm64
+          path: |
+            out/xamlcalls.exe
+            xaml-*.txt
+          if-no-files-found: ignore
+
       - name: Direct3D 11 corrections (d3d11gaps, UmdD3D11Fixes)
         id: gaps
         timeout-minutes: 20
