@@ -727,6 +727,7 @@ void MwDpPark(MW_ADAPTER *A)
     MwLog(A, L"Dp_ParkHold", Vp1Standby(H));
     en = MwEsmartEnable(MW_DP_ESMART, FALSE);
     Wr(H->Vop, en.Off, en.Val);
+    MwWinNote(H, en.Off, en.Val);
     n = MwOvlWrites(1, 0xF, w);
     for (ULONG i = 0; i < n; i++)
         Wr(H->Vop, w[i].Off, w[i].Val);
@@ -780,10 +781,13 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     for (ULONG i = 0; i < n; i++)
         Wr(H->Vop, w[i].Off, w[i].Val);
     n = MwEsmartWrites(MW_DP_ESMART, 1, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
-    for (ULONG i = 0; i < n; i++)
+    for (ULONG i = 0; i < n; i++) {
         Wr(H->Vop, w[i].Off, w[i].Val);
+        MwWinNote(H, w[i].Off, w[i].Val);
+    }
     en = MwEsmartEnable(MW_DP_ESMART, TRUE);
     Wr(H->Vop, en.Off, en.Val);
+    MwWinNote(H, en.Off, en.Val);
 
     /* VP1's timing with STANDBY set, VP_DSP_CTRL written whole once
      * (memory: project_rk3576_vop2_single_write); DP0 on VP1 without EN. */

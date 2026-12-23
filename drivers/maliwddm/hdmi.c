@@ -1148,6 +1148,7 @@ static NTSTATUS PhyTmdsModeConfig(MW_HDMI_LINK *L, ULONG BitRate, ULONG *Status)
 
 static __inline void VopW(MW_HDMI *H, ULONG Off, ULONG V)
 {
+    MwWinNote(H, Off, V);
     Wr(H->Vop, Off, V);
 }
 

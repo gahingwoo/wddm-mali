@@ -18,7 +18,7 @@ typedef unsigned long long mwk_u64;
 #define MW_KEEP_MAX             8u
 #define MW_KEEP_PAGE            4096u
 #define MW_KEEP_MAGIC           0x4B42464Du     /* "MFBK" */
-#define MW_KEEP_VERSION         1u
+#define MW_KEEP_VERSION         2u              /* 2: MW_KEEP_MARK.Win */
 #define MW_KEEP_LARGEST         (128ull << 20)
 
 /* One buffer. Bytes: the picture's part. One page more is allocated, with
@@ -29,10 +29,13 @@ typedef struct _MW_KEEP_BUF {
 
 /* In the page after the picture: the buffer as the driver that allocated it
  * described it. Recorded: some record names it, so it must not be freed
- * before a record without it is written. */
+ * before a record without it is written. Win: the Esmart windows as the last
+ * stop left them, for a chip whose windows are not read (the RK3576); here
+ * and not in the registry, which can refuse a write. */
 typedef struct _MW_KEEP_MARK {
     mwh_u32 Magic, Recorded;
     MW_KEEP_BUF B;
+    mwh_u32 Win[4][2];
 } MW_KEEP_MARK;
 
 /* What the next start reads (a volatile registry value). */
