@@ -31,6 +31,9 @@ function New-Board([hashtable]$With = @{}) {
     if (Test-Path $d) { Remove-Item $d -Recurse -Force }
     [void](New-Item -ItemType Directory -Force "$d/clips")
     foreach ($c in 'a.264', 'b.hevc', 'c-p0.ivf', 'd.av1.ivf', 'e-main10.hevc') { [IO.File]::WriteAllText("$d/clips/$c", 'x') }
+    [void](New-Item -ItemType Directory -Force "$d/clips/web")
+    foreach ($c in 'web-av1.mp4', 'web-h264.mp4', 'web-hevc.mp4', 'web-vp9.webm') { [IO.File]::WriteAllText("$d/clips/web/$c", 'x') }
+    foreach ($a in 'arm64', 'x64', 'x86') { [void](New-Item -ItemType Directory -Force "$d/d3d11/$a"); foreach ($t in 'cstest.exe', 'd3d11gaps.exe') { [IO.File]::WriteAllText("$d/d3d11/$a/$t", 'x') } }
     $m = [pscustomobject]@{ mali = $true; virtual = $false; width = 2560; height = 1440; hz = 60; adapter = 'mock' }
     $w = [ordered]@{ chip = 'RK3588'; device = 'ACPI\RKCP7410\0'; status = 'OK'; problem = 0; boot = 7; user = 'PC\u'; nologon = $false
         dwm = @(500); dumps = @('C:\Windows\Minidump\old.dmp 1'); record = 100; events = @(); did = @(); faults = @{}; limits = @{}; absent = @()
@@ -38,7 +41,7 @@ function New-Board([hashtable]$With = @{}) {
         reg = @{ 'DEVKEY|G610Csg' = 3; 'DEVKEY|CsfIsolate' = 1; 'DEVKEY|UmdVideo10Bit' = 1 }; screens = @($m); score = 512; load = $false
         webgl = 'OK n=9 bad=0 fps=59.8 err=0 renderer=ANGLE (Mali-G610)'; hwmd5 = 'MD5=0123456789abcdef0123456789abcdef'; hwerr = ''
         awake = 0; supervisor = 0; engine = 0; enabletask = $false; blind = ''; nomarker = $false; realtasks = $false
-        siege = $null; resetgen = 4; leaky = $false; deaf = @(); bpc = 10; tencode = 0 }
+        siege = $null; resetgen = 4; leaky = $false; deaf = @(); bpc = 10; tencode = 0; d11 = '' }
     foreach ($k in $With.Keys) { $w[$k] = $With[$k] }
     [IO.File]::WriteAllText("$d/world.json", (ConvertTo-Json ([pscustomobject]$w) -Depth 8))
     Copy-Item "$here/mock.ps1" $d
@@ -261,6 +264,33 @@ Test-Case '10 bits' {
     Check ((Get-Step (Get-Result) 'ten-cable').detail -match 'does not offer') 'a monitor without 10 bits: skipped'
 }
 
+Test-Case 'Direct3D 11 corrections, all well' {
+    New-Board @{ reg = @{ 'DEVKEY|G610Csg' = 3 } }
+    Invoke-Test @('-Mode', 'd3d11', '-AllowBlackScreen'); $r = Get-Result; Show $r
+    Check ($code -eq 0 -and $r.result -eq 'PASS') "exit code 0 and PASS (got $code)"
+    Check ((@($r.steps).name -join ' ') -eq 'adapter desktop d11-off d11-off-video d11-off-webgl d11-on d11-on-video d11-on-webgl d11-arm64 d11-x64 d11-x86 pacing furmark webgl decode-h264 decode-hevc decode-vp9 decode-av1 decode-10bit restart d11-hang back settings logs') 'the steps, in order'
+    Check ((Get-Step $r 'd11-off').detail -match '10_1' -and (Get-Step $r 'd11-on').detail -match '11_0') 'both values were in effect'
+    Check ((Get-Step $r 'd11-on-video').detail -match 'vp9 in hardware, 2 of 330 dropped' -and (Get-Step $r 'd11-on-video').detail -match 'does not play web-hevc') 'what plays, how, and what does not'
+    Check ((Get-Step $r 'd11-hang').detail -match 'right afterwards') 'compute shaders after the hang'
+    $b = Get-Board
+    Check ($null -eq $b.reg.'DEVKEY|UmdD3D11Fixes' -and $null -eq $b.reg.'DEVKEY|UmdCompute' -and $null -eq $b.reg.'DEVKEY|CsfHangTest') 'the settings are gone again'
+    New-Board @{ reg = @{ 'DEVKEY|UmdD3D11Fixes' = 7 } }
+    Invoke-Test @('-Mode', 'd3d11', '-AllowBlackScreen')
+    Check ($code -eq 0 -and (Get-Board).reg.'DEVKEY|UmdD3D11Fixes' -eq 7) 'a value of the user''s is back'
+}
+
+Test-Case 'Direct3D 11 corrections, what is found' {
+    foreach ($c in @(@('software', 'd11-on-video', 'vp9: decoder VpxVideoDecoder, with 0 D3D11VideoDecoder'), @('drops', 'd11-on-video', '90 frames dropped, with 0 2'), @('novideo', 'd11-on-video', 'plays with 0 and not with 111'),
+            @('still', 'd11-on-video', 'stood still 9 times'), @('deaf', 'd11-on', 'not in effect'), @('x86', 'd11-x86', 'FAIL discard'), @('afterhang', 'd11-hang', 'but cstest'))) {
+        New-Board @{ d11 = $c[0] }
+        Invoke-Test @('-Mode', 'd3d11', '-Only', "d11-off,d11-off-video,d11-on,d11-on-video,d11-x86,d11-hang"); $r = Get-Result; $s = Get-Step $r $c[1]
+        Check ($code -eq 1 -and $s.status -eq 'FAIL' -and $s.detail -match $c[2]) "$($c[0]): $($s.detail)"
+    }
+    New-Board @{ absent = @('d3d11') }
+    Invoke-Test @('-Mode', 'd3d11', '-Only', 'd11-on,d11-x64'); $r = Get-Result
+    Check ((Get-Step $r 'd11-on').detail -match 'is not checked' -and (Get-Step $r 'd11-x64').status -eq 'SKIP') 'without the programs: said, not passed'
+}
+
 Test-Case 'the adapter does not come back' {
     New-Board @{ faults = @{ 'adapter-on' = 'problem 43' } }
     Invoke-Test '-AllowBlackScreen'
@@ -465,6 +495,12 @@ if ($windows) {
                 if ($t -match '^OK n=\d+ bad=0 fps=[\d.]+ err=0 renderer=') { $good = $true; break }
             }
             Check $good 'the page draws in Edge with a software renderer'
+            # Its own decoders and no hardware: that clips play and are counted.
+            $Id = "x-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+            $c = @(Get-ChildItem "$here\clips\web" -Filter 'web-*' | Sort-Object Name | ForEach-Object { $_.FullName })
+            try { $v = @((Desk-edgevideo @{ exe = $e; flags = '--headless=new'; clips = $c; seconds = 4; nopace = $true }).clips) } catch { $v = @(); Write-Host "          $($_.Exception.Message)" }
+            foreach ($x in $v) { Write-Host "          $(Format-Clip $x)"; foreach ($l in @($x.log)) { Write-Host "            $l" } }
+            Check ($v.Count -eq 4 -and @($v | Where-Object { $_.name -like '*vp9*' -and $_.play -eq 'playing' -and $_.frames -gt 30 -and $_.decoder }).Count -eq 1) 'VP9 plays in Edge, and its decoder and frames are read'
         } else { Write-Host '          no Edge on this machine' }
     }
 }

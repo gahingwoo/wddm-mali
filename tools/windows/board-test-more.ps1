@@ -1,15 +1,19 @@
-# board-test-more.ps1 - two more modes of board-test.ps1, for what used to
-# need somebody at the screen (docs/BOARD-TEST.md):
+# board-test-more.ps1 - three more modes of board-test.ps1, for what used to
+# need somebody at the screen (docs/dev/BOARD-TEST.md):
 #
 #   board-test.ps1 -Mode isolation -AllowBlackScreen    RK3588
 #   board-test.ps1 -Mode tenbit -AllowBlackScreen       RK3588
+#   board-test.ps1 -Mode d3d11 -AllowBlackScreen        UmdD3D11Fixes
 #
 # isolation: programs that draw known pictures and check every pixel, and
 # the desktop's pace, while another program makes the GPU fail. The second
 # half does it with G610ProcessAs 1, where no program may reach another's
 # memory. tenbit: UmdVideo10Bit and Hdmi10Bit on, then decode, colours, the
 # cable and the VOP2's window. Settings that need a restart of the adapter
-# are held over several steps; the step "back" undoes them.
+# are held over several steps; the step "back" undoes them. d3d11: Edge plays
+# four codecs and draws WebGL with UmdD3D11Fixes 0 and again with 111, the two
+# compared; the Direct3D 11 test programs as ARM64, x64 and x86 processes; the
+# quick test and a GPU hang, all with 111.
 #
 # board-test.ps1 loads this file; it does nothing by itself. Programs:
 # siegetest.exe and isotest.exe, next to it.
@@ -17,8 +21,21 @@
 # Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0-only
 
-# each: seconds more for every round (-Rounds)
-$script:Steps = @($script:Steps | Where-Object { -not $_.final }) + @(
+# each: seconds more for every round (-Rounds). The first of d3d11 go before
+# the quick test's own, which then run with the setting.
+$script:Lead = 'adapter', 'desktop'
+$script:Steps = @($script:Steps | Where-Object { $_.name -in $script:Lead }) + @(
+    @{ name = 'd11-off'; mode = 'd3d11'; limit = 120; desk = $true }
+    @{ name = 'd11-off-video'; mode = 'd3d11'; limit = 420; desk = $true }
+    @{ name = 'd11-off-webgl'; mode = 'd3d11'; limit = 300; desk = $true }
+    @{ name = 'd11-on'; mode = 'd3d11'; limit = 120; desk = $true }
+    @{ name = 'd11-on-video'; mode = 'd3d11'; limit = 420; desk = $true }
+    @{ name = 'd11-on-webgl'; mode = 'd3d11'; limit = 300; desk = $true }
+    @{ name = 'd11-arm64'; mode = 'd3d11'; limit = 1300; desk = $true }
+    @{ name = 'd11-x64'; mode = 'd3d11'; limit = 2500; desk = $true }
+    @{ name = 'd11-x86'; mode = 'd3d11'; limit = 2500; desk = $true }
+) + @($script:Steps | Where-Object { -not $_.final -and $_.name -notin $script:Lead }) + @(
+    @{ name = 'd11-hang'; mode = 'd3d11'; limit = 700; desk = $true }
     @{ name = 'iso-calm'; mode = 'isolation'; limit = 200; desk = $true }
     @{ name = 'iso-fault'; mode = 'isolation'; limit = 300; each = 15; desk = $true }
     @{ name = 'iso-badjob'; mode = 'isolation'; limit = 300; each = 15; desk = $true }
@@ -35,7 +52,7 @@ $script:Steps = @($script:Steps | Where-Object { -not $_.final }) + @(
     @{ name = 'ten-cable'; mode = 'tenbit'; limit = 90 }
     @{ name = 'ten-plane'; mode = 'tenbit'; limit = 90 }
     @{ name = 'ten-desktop'; mode = 'tenbit'; limit = 200; desk = $true }
-    @{ name = 'back'; mode = @('isolation', 'tenbit'); limit = 400; final = $true }
+    @{ name = 'back'; mode = @('isolation', 'tenbit', 'd3d11'); limit = 400; final = $true }
 ) + @($script:Steps | Where-Object { $_.final })
 
 function Get-Num($t, [string]$n) { if ($null -eq $t[$n]) { [long]0 } else { [long]$t[$n] -band 0xffffffffL } }
@@ -356,7 +373,238 @@ function Step-ten-plane {
 
 function Step-ten-desktop { $x = Get-TenReason; if ($x) { return $x }; Invoke-Siege 'none' }
 
+# ------------------------------------------------------------------ Direct3D 11's corrections
+
+# Read by the driver whenever a program starts: no restart of the adapter.
+function Set-Corrections([int]$Mask) {
+    $k = Get-DeviceKey $script:Dev
+    Set-TestSetting $k 'UmdD3D11Fixes' $Mask -Hold
+    Set-TestSetting $k 'UmdCompute' ([int]($Mask -ne 0)) -Hold
+    $exe = Get-D3dTool 'arm64' 'd3d11gaps.exe'
+    if (-not $exe) { return Pass "UmdD3D11Fixes $Mask is set; that programs get it is not checked (no d3d11gaps.exe)" }
+    $r = Invoke-Desk 'exec' @{ exe = $exe; arg = '"hw" "only=event query"'; seconds = 60 } 90
+    if ($r.error) { return Fail $r.error }
+    $l = @("$($r.out)" -split "`r?`n" | Where-Object { $_.Trim() }); $want = $(if ($Mask) { 'feature level 11_0' } else { 'feature level 10_1' })
+    if ("$($r.out)" -notmatch $want) { return Fail "UmdD3D11Fixes $Mask is not in effect: d3d11gaps.exe answered $($r.code), not '$want'" @{} $l }
+    Pass "UmdD3D11Fixes $Mask in effect ($want in the test program)" @{} $l
+}
+function Get-D3dTool([string]$Arch, [string]$Name) {
+    if (-not $script:Cfg.d3d11) { return '' }
+    $f = Join-Path (Join-Path $script:Cfg.d3d11 $Arch) $Name
+    if (Test-Path -LiteralPath $f) { $f } else { '' }
+}
+function Test-CorrectionsOn { (Read-Setting 'UmdD3D11Fixes' 0) -eq 111 }
+function Step-d11-off { Set-Corrections 0 }
+function Step-d11-on { Set-Corrections 111 }
+
+# What Edge said of one clip, as numbers to compare. played: '' or why not.
+function Get-VideoMetrics($c) {
+    $n = "$($c.name)" -replace '^web-|\.\w+$'
+    $m = [ordered]@{}
+    $m["${n}_played"] = [int]("$($c.play)" -eq 'playing' -and -not $c.err -and [int]$c.frames -gt 0)
+    foreach ($k in 'frames', 'dropped', 'p99', 'over100') { $m["${n}_$k"] = [double]$c.$k }
+    $m["${n}_decoder"] = "$($c.decoder)"
+    $m
+}
+function Format-Clip($c) { "$($c.name): $($c.play)$(if ($c.err) { ", error $($c.err)" }), $(if ($c.decoder) { $c.decoder } else { 'no decoder named' })$(if ($c.platform) { ' (hardware)' }), $($c.frames) frames, $($c.dropped) dropped; desktop $($c.fps) fps, p99 $($c.p99) ms, $($c.over100) over 100 ms" }
+
+# $Before: the metrics of the same with 0. Without them only what is broken
+# by itself counts.
+function Get-VideoFaults($Clips, $Before) {
+    $sec = 10
+    foreach ($c in @($Clips)) {
+        $m = Get-VideoMetrics $c; $n = "$($c.name)" -replace '^web-|\.\w+$'
+        $b = @{}; if ($Before) { foreach ($k in $m.Keys) { $b[$k] = $Before.$k } }
+        if (-not $m["${n}_played"]) {
+            # An Edge without that codec says so both times.
+            if (-not $Before) { if ("$($c.play)" -match 'NotSupported') { continue }; "${n} does not play: $($c.play) $($c.err)" }
+            elseif ($b["${n}_played"]) { "${n} plays with 0 and not with 111: $($c.play) $($c.err)" }
+            continue
+        }
+        if (-not $Before) { continue }
+        if (-not $b["${n}_played"]) { continue }
+        if ($m["${n}_decoder"] -ne "$($b["${n}_decoder"])") { "${n}: decoder $($m["${n}_decoder"]), with 0 $($b["${n}_decoder"])" }
+        if ($m["${n}_frames"] -lt 0.8 * $b["${n}_frames"]) { "${n}: $($m["${n}_frames"]) frames, with 0 $($b["${n}_frames"])" }
+        if ($m["${n}_dropped"] -gt $b["${n}_dropped"] + 1.5 * $sec) { "${n}: $($m["${n}_dropped"]) frames dropped, with 0 $($b["${n}_dropped"])" }
+        if ($m["${n}_p99"] -gt 1.5 * $b["${n}_p99"] + 15) { "${n}: 1 % of the desktop's frames over $($m["${n}_p99"]) ms, with 0 $($b["${n}_p99"])" }
+        if ($m["${n}_over100"] -gt $b["${n}_over100"] + 3) { "${n}: the desktop stood still $($m["${n}_over100"]) times for 100 ms, with 0 $($b["${n}_over100"])" }
+    }
+}
+function Step-Video([string]$Before) {
+    if (-not $script:Cfg.edge) { return Skip 'Microsoft Edge is not installed' }
+    $d = $(if ($script:Cfg.clips) { Join-Path $script:Cfg.clips 'web' })
+    $l = @(if ($d -and (Test-Path -LiteralPath $d)) { Get-ChildItem -LiteralPath $d -File -Filter 'web-*' | Sort-Object Name | ForEach-Object { $_.FullName } })
+    if (-not $l.Count) { return Skip 'no clips\web (artifact board-test)' }
+    $old = $null
+    if ($Before) {
+        $o = $script:State.results[$Before]
+        if (-not $o -or $o.status -eq 'SKIP' -or -not $o.metrics) { return Skip "nothing to compare with (see $Before)" }
+        if (-not (Test-CorrectionsOn)) { return Fail 'not run: UmdD3D11Fixes is not 111' }
+        $old = $o.metrics
+    }
+    $r = Invoke-Desk 'edgevideo' @{ exe = $script:Cfg.edge; flags = $script:Cfg.edgeflags; clips = $l; seconds = 10 } 300
+    if ($r.error) { return Fail $r.error }
+    $c = @($r.clips); $m = [ordered]@{}
+    foreach ($x in $c) { $y = Get-VideoMetrics $x; foreach ($k in $y.Keys) { $m[$k] = $y[$k] } }
+    $e = @($c | ForEach-Object { Format-Clip $_; @($_.log) | ForEach-Object { "  $_" } })
+    if ($c.Count -ne $l.Count) { return Fail "$($c.Count) of $($l.Count) clips answered" $m $e }
+    $good = @($c | Where-Object { $m["$("$($_.name)" -replace '^web-|\.\w+$')_played"] })
+    if (-not $good.Count) { return Fail 'Edge played none of them' $m $e }
+    $bad = @(Get-VideoFaults $c $old)
+    if ($bad.Count) { return Fail "$($bad[0])$(if ($bad.Count -gt 1) { " and $($bad.Count - 1) more" })" $m ($bad + $e) }
+    $not = @($c | Where-Object { $good -notcontains $_ } | ForEach-Object { $_.name })
+    Pass "$(@($good | ForEach-Object { "$("$($_.name)" -replace '^web-|\.\w+$') $(if ($_.platform) { 'in hardware' } else { 'in software' }), $($_.dropped) of $($_.frames) dropped" }) -join '; ')$(if ($not.Count) { "; Edge does not play $($not -join ', ')" })" $m $e
+}
+function Step-d11-off-video { Step-Video '' }
+function Step-d11-on-video { Step-Video 'd11-off-video' }
+function Step-d11-off-webgl { Step-webgl }
+function Step-d11-on-webgl {
+    $x = Step-webgl; $o = $script:State.results['d11-off-webgl']
+    if ($x.status -ne 'PASS' -or -not $o -or $o.status -ne 'PASS') { return $x }
+    $a = $x.metrics; $b = $o.metrics; $bad = @()
+    if ($a.fps -lt 0.8 * $b.fps) { $bad += "$($a.fps) fps, with 0 $($b.fps)" }
+    if ($a.edge_ms -gt 1.5 * $b.edge_ms + 2000) { $bad += "Edge drew after $($a.edge_ms) ms, with 0 after $($b.edge_ms)" }
+    if ($bad.Count) { return Fail ($bad -join '; ') $a $x.evidence }
+    Pass "$($x.detail) (with 0: $($b.fps)); Edge drew after $($a.edge_ms) ms ($($b.edge_ms))" $a $x.evidence
+}
+
+# The test programs of one kind of process. The coverage case is a known
+# difference of the G610 (docs/dev/D3D11-FL11.md).
+function Step-Programs([string]$Arch, [int]$Slow) {
+    if (-not (Test-CorrectionsOn)) { return Fail 'not run: UmdD3D11Fixes is not 111' }
+    $e = @(); $d = @(); $m = [ordered]@{}
+    foreach ($t in @(@('cstest.exe', '"hw" "all"', 300), @('d3d11gaps.exe', '"hw" "known=sample rate, the coverage read, 4x"', 600))) {
+        $exe = Get-D3dTool $Arch $t[0]
+        if (-not $exe) { return Skip "no $Arch\$($t[0]) (artifact d3d11-tests, to C:\mali\d3d11)" }
+        Set-Mark "$Arch $($t[0])"
+        $s = $t[2] * $Slow
+        $r = Invoke-Desk 'exec' @{ exe = $exe; arg = $t[1]; seconds = $s } ($s + 30)
+        if ($r.error) { return Fail "$($t[0]): $($r.error)" $m $e }
+        $l = @("$($r.out)" -split "`r?`n" | Where-Object { $_.Trim() })
+        $e += @($l | Where-Object { $_ -match '^(FAIL|KNOWN|REFUSED|SKIP|done|adapter|feature)' } | ForEach-Object { "$($t[0]): $_" })
+        if ($r.timedout) { return Fail "$($t[0]) did not end in $s s, last: $(@($l)[-1])" $m $e }
+        if (-not ($l -match '^done, 0 failed')) { return Fail "$($t[0]): $(@(@($l -match '^FAIL') + "it answered $($r.code)")[0])" $m $e }
+        $d += "$($t[0]) $(@($l -match '^PASS').Count) right, $(@($l -match '^SKIP').Count) skipped in $([int]($r.ms / 1000)) s"
+    }
+    Pass ($d -join '; ') $m $e
+}
+function Step-d11-arm64 { Step-Programs 'arm64' 1 }
+function Step-d11-x64 { Step-Programs 'x64' 2 }
+function Step-d11-x86 { Step-Programs 'x86' 2 }
+
+# A job that never ends, and whether compute shaders are right afterwards.
+function Step-d11-hang {
+    if (-not (Test-CorrectionsOn)) { return Fail 'not run: UmdD3D11Fixes is not 111' }
+    $x = Step-hang
+    $exe = Get-D3dTool 'arm64' 'cstest.exe'
+    if ($x.status -ne 'PASS' -or -not $exe) { return $x }
+    Set-Mark 'cstest.exe after the hang'
+    $r = Invoke-Desk 'exec' @{ exe = $exe; arg = '"hw" "all"'; seconds = 300 } 330
+    if ($r.error -or $r.timedout -or "$($r.out)" -notmatch '(?m)^done, 0 failed') {
+        $x.status = 'FAIL'; $x.detail += "; but cstest.exe afterwards: $(if ($r.error) { $r.error } elseif ($r.timedout) { 'no end' } else { "answered $($r.code)" })"
+        $x.evidence += @("$($r.out)" -split "`r?`n" | Where-Object { $_ -match '^(FAIL|done)' })
+    } else { $x.detail += '; compute shaders are right afterwards' }
+    $x
+}
+
 # ------------------------------------------------------------------ in the desktop session
+
+# Edge's DevTools: one page, one socket. Events come between the answers.
+function Open-Cdp([string]$Url) {
+    $script:Cdp = @{ ws = (New-Object Net.WebSockets.ClientWebSocket); buf = (New-Object byte[] 262144); mem = (New-Object IO.MemoryStream); task = $null; id = 0; answers = @{}; events = @() }
+    if (-not $script:Cdp.ws.ConnectAsync([Uri]$Url, [Threading.CancellationToken]::None).Wait(15000)) { throw 'no connection to Edge' }
+}
+function Send-Cdp([string]$Method, $Params = @{}) {
+    $script:Cdp.id++
+    $b = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json @{ id = $script:Cdp.id; method = $Method; params = $Params } -Depth 6 -Compress))
+    if (-not $script:Cdp.ws.SendAsync((New-Object 'ArraySegment[byte]' (, $b)), 'Text', $true, [Threading.CancellationToken]::None).Wait(10000)) { throw 'Edge does not take a command' }
+    $script:Cdp.id
+}
+# Reads for $Sec seconds, or until the answer $Until is there.
+function Read-Cdp([double]$Sec, [int]$Until = 0) {
+    $c = $script:Cdp; $w = [Diagnostics.Stopwatch]::StartNew()
+    while (-not ($Until -and $c.answers.ContainsKey($Until))) {
+        $left = [int]($Sec * 1000 - $w.Elapsed.TotalMilliseconds)
+        if ($left -le 0) { return }
+        # One receive at a time: one that did not end yet is waited for again.
+        if (-not $c.task) { $c.task = $c.ws.ReceiveAsync((New-Object 'ArraySegment[byte]' (, $c.buf)), [Threading.CancellationToken]::None) }
+        if (-not $c.task.Wait($left)) { return }
+        $r = $c.task.Result; $c.task = $null
+        if ("$($r.MessageType)" -eq 'Close') { throw 'Edge closed the connection' }
+        $c.mem.Write($c.buf, 0, $r.Count)
+        if (-not $r.EndOfMessage) { continue }
+        $t = [Text.Encoding]::UTF8.GetString($c.mem.ToArray()); $c.mem.SetLength(0)
+        try { $j = ConvertFrom-Json $t } catch { continue }
+        if ($j.id) { $c.answers[[int]$j.id] = $j } elseif ($j.method) { $c.events += $j }
+    }
+}
+function Invoke-Js([string]$Code, [double]$Sec = 20) {
+    $id = Send-Cdp 'Runtime.evaluate' @{ expression = $Code; awaitPromise = $true; returnByValue = $true; userGesture = $true }
+    Read-Cdp $Sec $id
+    $a = $script:Cdp.answers[$id]
+    if (-not $a) { throw "the page gave no answer in $Sec s" }
+    if ($a.error) { throw "Edge: $($a.error.message)" }
+    if ($a.result.exceptionDetails) { throw "the page: $($a.result.exceptionDetails.exception.description)" }
+    $a.result.result.value
+}
+
+$script:VideoPage = @'
+<!DOCTYPE html><meta charset=utf-8><title>video</title><body style="margin:0;background:#000"><script>
+var v=null;
+async function play(u){if(v){v.pause();v.removeAttribute('src');v.load();v.remove()}
+ v=document.createElement('video');v.muted=true;v.loop=true;v.style.width='100%';document.body.appendChild(v);v.src=u;
+ try{await v.play()}catch(e){return e.name+': '+e.message}return 'playing'}
+function say(){var q=v.getVideoPlaybackQuality();return JSON.stringify({t:v.currentTime,frames:q.totalVideoFrames,dropped:q.droppedVideoFrames,err:v.error?v.error.code+' '+v.error.message:'',w:v.videoWidth,h:v.videoHeight})}
+</script>
+'@
+
+# Plays each clip in Edge and reads the numbers Edge keeps of it, while the
+# desktop's frames are timed.
+function Desk-edgevideo($p) {
+    $prof = Join-Path $Run "desk\edge-board-test-$Id"; $html = Join-Path $Run "desk\video-$Id.html"
+    [IO.File]::WriteAllText($html, $script:VideoPage)
+    $a = "--remote-debugging-port=0 --remote-allow-origins=* `"--user-data-dir=$prof`" --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required --new-window $($p.flags) `"$(([Uri]$html).AbsoluteUri)`""
+    $g = Start-Process $p.exe -ArgumentList $a -PassThru
+    try {
+        $port = Join-Path $prof 'DevToolsActivePort'
+        if (-not (Wait-For { Test-Path -LiteralPath $port } 40)) { throw 'Edge did not start' }
+        $script:Tab = $null
+        $find = { try { $script:Tab = @(Invoke-RestMethod "http://127.0.0.1:$(@(Get-Content -LiteralPath $port)[0])/json" -TimeoutSec 5 | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like '*video-*.html' })[0] } catch { }; [bool]$script:Tab }
+        if (-not (Wait-For $find 40 1)) { throw 'Edge did not open the page' }
+        Open-Cdp $script:Tab.webSocketDebuggerUrl
+        foreach ($m in 'Runtime.enable', 'Media.enable') { [void](Send-Cdp $m) }
+        Read-Cdp 2
+        $all = @(foreach ($f in @($p.clips)) {
+            $script:Cdp.events = @()
+            $o = [ordered]@{ name = (Split-Path $f -Leaf); play = ''; decoder = ''; platform = $false; frames = 0; dropped = 0; err = ''; fps = 0; p99 = 0; over100 = 0; log = @() }
+            try {
+                $o.play = "$(Invoke-Js "play($(ConvertTo-Json ([Uri]$f).AbsoluteUri))" 25)"
+                if ($o.play -eq 'playing') {
+                    if ($p.nopace) { Start-Sleep ([int]$p.seconds) }
+                    else { $q = Measure-Pace 1 ([int]$p.seconds); foreach ($k in 'fps', 'p99', 'over100') { $o[$k] = $q[$k] } }
+                }
+                $s = ConvertFrom-Json (Invoke-Js 'say()')
+                $o.frames = [int]$s.frames; $o.dropped = [int]$s.dropped; $o.err = "$($s.err)"
+                if ($o.play -eq 'playing' -and -not $o.frames) { $o.err = "no frame was shown (at $($s.t) s)" }
+            } catch { $o.err = "$($_.Exception.Message)" }
+            Read-Cdp 1
+            foreach ($e in $script:Cdp.events) {
+                switch ($e.method) {
+                    'Media.playerPropertiesChanged' { foreach ($x in @($e.params.properties)) { if ($x.name -eq 'kVideoDecoderName') { $o.decoder = "$($x.value)" } elseif ($x.name -eq 'kIsPlatformVideoDecoder') { $o.platform = "$($x.value)" -eq 'true' } } }
+                    'Media.playerErrorsRaised' { foreach ($x in @($e.params.errors)) { $o.log += "$($x.errorType) $($x.code)" } }
+                    'Media.playerMessagesLogged' { foreach ($x in @($e.params.messages)) { if ($x.level -in 'error', 'warning') { $o.log += "$($x.level): $($x.message)" } } }
+                }
+            }
+            $o.log = @($o.log | Select-Object -First 8)
+            [pscustomobject]$o
+        })
+        @{ clips = $all }
+    } finally {
+        if ($script:Cdp) { $script:Cdp.ws.Dispose() }
+        Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*edge-board-test-$Id*" } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 function Start-Quiet([string]$Exe, [string]$Arg, [string]$Tag) {
     $o = Join-Path $Run "desk\$Id-$Tag"

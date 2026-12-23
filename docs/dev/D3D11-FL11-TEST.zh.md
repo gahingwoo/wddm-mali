@@ -1,37 +1,36 @@
-# 泰山派 4M：Direct3D 11 功能级别 11_0 上板测试
+# 泰山派 4M：Direct3D 11 修正（111）无人值守测试
 
-说明见 [D3D11-FL11.md](D3D11-FL11.md)。约 15 分钟。新功能默认全关，装上后不改设置就是原来的行为。
+说明见 [D3D11-FL11.md](D3D11-FL11.md)。约 35 分钟，不用人看。RK3588 上这些修正现在默认打开；
+普通程序仍是功能级别 10_1。
 
-准备：CI 的 `maliwddm-arm64`（驱动包）、`cstest-arm64` 里的 `cstest.exe`、`d3d11gaps-arm64` 里的
-`d3d11gaps.exe`、`board-test`。程序不要改名，放到 `C:\mali`。记下现在的驱动版本，用来退回。
+准备（都放到 `C:\mali`，程序不要改名）：
+
+- CI 的 `maliwddm-arm64`：驱动包，装好后重启。
+- `board-test`：脚本和短视频（`clips\web` 也要）。
+- `d3d11-tests`：解压到 `C:\mali\d3d11`，里面是 `arm64`、`x64`、`x86` 三个文件夹。
+- `m5test.exe`（`m3test-arm64`）、`ffmpeg.exe`、GpuTest：没有就跳过相应的步骤。
+- 打开风扇，桌面保持登录、不锁屏，不要动鼠标。
+
+运行（SSH 或管理员窗口都行，断线也会继续）：
 
 ```
-$k='HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters'
-reg query $k /v UmdCompute ; reg query $k /v UmdD3D11Fixes      # 记下原值，没有就是 0
+powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode d3d11 -AllowBlackScreen
+powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Status
 ```
 
-1. **默认设置（5 分钟）**：装驱动，重启，`powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1`。
-   **通过**：没有 FAIL。有 FAIL 就停，退回旧驱动。
-2. **打开（1 分钟）**：
-   ```
-   reg add $k /v UmdCompute /t REG_DWORD /d 1 /f
-   reg add $k /v UmdD3D11Fixes /t REG_DWORD /d 111 /f
-   ```
-   不用重启，新开的程序生效。111 不含 16，普通程序仍是 10_1，只有这两个测试程序是 11_0。
-3. **`cstest.exe hw all > cs.txt`（2 分钟）**。**通过**：最后一行 `done, 0 failed`。
-4. **`d3d11gaps.exe hw formats "known=sample rate, the coverage read, 4x" > gaps.txt`（4 分钟）**。**通过**：最后一行 `done, 0 failed`，
-   SKIP 只有 10 项：深度视图的 ClearView、几何着色器、16 视口、流输出、双流、曲面细分 5 项。
-   `REQ` 行只是列表，不算失败。KNOWN 那一项是 GPU 的已知差别，不算失败。
-   只重跑修过的几项（1 分钟，值仍是 111）：
-   ```
-   d3d11gaps.exe hw all only=occlusion "only=multisample load" "only=sample rate" "only=8 targets" "only=dual source" "known=sample rate, the coverage read, 4x" > gaps5.txt
-   ```
-   共 7 项：6 项 PASS，1 项 KNOWN。
-5. **关掉并确认（2 分钟）**：两个值改回原值（原来没有就 `reg delete`），打开 Edge 放一段视频，
-   画面和硬件解码与之前一样。
-6. 拷出 `cs.txt`、`gaps.txt`、`C:\mali\log` 和 `reg query "$k\maliwddm" /s`。
+**通过**：最后一行没有 FAIL。中间屏幕会黑几秒（重启显卡），也会有一次故意让 GPU 卡住。
 
-第 3、4 步失败不影响默认设置，把文件带回来就行，不用当场查。黑屏、蓝屏或程序卡住 4 分钟以上：
-记下是哪一步，把两个值改回 0；桌面起不来就进安全模式退回旧驱动。
+- 先用 0、再用 111 播放四种视频并画 WebGL，`d11-on-*` 失败就是 111 比 0 差。
+- 这个 Edge 不支持的编码会写明，不算失败。
+- `d11-x64`、`d11-x86` 是模拟运行，比较慢。
+- 测试结束会把设置改回原样。
 
-只有板子能回答：Mali 算出来的结果对不对（CI 的假 GPU 不执行着色器），4x 多重采样，以及速度。
+退回原来的行为，只要一个值，新开的程序生效，不用重启：
+
+```
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v UmdD3D11Fixes /t REG_DWORD /d 0 /f
+```
+
+有 FAIL：带回 `C:\mali\board-test` 下最新文件夹里的 `result.txt` 和 `result.json`。
+
+还要人看的：网页和视频画面对不对，平时用一小时 Edge 有没有异常。

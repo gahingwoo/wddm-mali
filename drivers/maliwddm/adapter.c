@@ -7,6 +7,7 @@
 #include "../common/malisoc_km.h"
 #include "wddm2.h"
 #include "deferwork.h"
+#include "umdfix_calc.h"
 
 /* ---- settings: DWORDs in the device's Device Parameters key ---- */
 
@@ -2222,16 +2223,20 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     /* Hdmi10Bit 1 on the RK3576: a full-screen R10G10B10A2 swap chain's
      * buffers are the primaries themselves (Mesa patch 0130). */
     u.Primary10 = A->Hdmi.Switch && A->Hdmi.TenPrimaries ? 1 : 0;
-    /* UmdCompute (default 0): D3D11 compute shaders in
-     * the processes that have feature level 11_0 (docs/D3D11-FL11.md). */
-    u.Compute = MwSetting(A, L"UmdCompute", 0) == 1 ? 1 : 0;
-    /* UmdD3D11Fixes (default 0, not run on a board): a mask of D3D11
-     * corrections in the UMD (docs/D3D11-FL11.md). */
-    u.Fixes = MwSetting(A, L"UmdD3D11Fixes", 0) & MW_UMD_FIX_ALL;
+    /* UmdD3D11Fixes: a mask of D3D11 corrections in the UMD, 111 on the
+     * RK3588 (board-tested) and 0 elsewhere. UmdCompute: D3D11 compute
+     * shaders in the processes that have feature level 11_0; not set, it
+     * follows the mask, so that UmdD3D11Fixes 0 takes both back
+     * (umdfix_calc.h, docs/dev/D3D11-FL11.md). Read at each query. */
+    {
+        const int rk3588 = MwSocHas(A, MK_SOC_CAP_CSF) != 0;
+        const ULONG fixes = MwSetting(A, L"UmdD3D11Fixes", MwUmdFixesDefault(rk3588));
+
+        u.Compute = MwSetting(A, L"UmdCompute", MwUmdComputeDefault(rk3588, fixes)) == 1 ? 1 : 0;
+        u.Fixes = MwUmdFixes(fixes, u.Compute);
+    }
     C_ASSERT(FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Fixes) == 14 * sizeof(mw_u32) &&
              FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Compute) == 15 * sizeof(mw_u32));
-    if (u.Compute == 0)
-        u.Fixes &= ~MW_UMD_FIX_NEED_COMPUTE;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;

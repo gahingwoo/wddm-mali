@@ -1,0 +1,81 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: no corrections for the desktop's processes; SV_RenderTargetArrayIndex in a pixel shader without geometry shaders
+
+UmdD3D11Fixes becomes a default on the RK3588. dwm.exe, explorer.exe and the
+rest of the shell keep to what they had: IsShellProcess's list, which had
+only been left out of feature level 11_0.
+
+A pixel shader may read the slice it draws to. Without a geometry stage that
+is 0; Panfrost has a register for it, which means something else here on the
+G610 and is an assertion on the G52.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index dd0d378..a93153e 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -103,10 +103,14 @@ static bool IsMsaaProcess(void);
+ static_assert(sizeof(MaliUmdInfo) == (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT), "MW_UMD_ADAPTER_INFO");
+ 
+ /* UmdD3D11Fixes without UmdCompute: those that need it are ignored, so no
+- * application is given 11_0 without compute shaders. */
++ * application is given 11_0 without compute shaders. The desktop's own
++ * processes get none: they work as they are, and with the mask on by default
++ * a wrong correction would take the screen away. */
+ static unsigned
+ FixesThatApply(unsigned fixes, bool compute)
+ {
++   if (fixes && IsShellProcess())
++      return 0;
+    return compute ? fixes : fixes & ~(unsigned)(D3D11_FIX_MEMORY | D3D11_FIX_FL11_APPS |
+                                                   D3D11_FIX_SPIRV | D3D11_FIX_FL11_REST |
+                                                   D3D11_FIX_STAGES);
+@@ -176,12 +180,12 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       if (pFl11 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= offsetof(MaliUmdInfo, ReportFl11) + sizeof(UINT))
+          *pFl11 = EffectiveFl11(info.ReportFl11);
+-      /* UmdD3D11Fixes (0 by default): a mask, D3D11_FIX_* in State.h. */
++      /* UmdD3D11Fixes (111 on the RK3588, else 0): D3D11_FIX_* in State.h. */
+       if (pFixes && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= (MALI_UMD_INFO_FIXES + 1) * sizeof(UINT))
+          *pFixes = fixes = FixesThatApply(((const UINT *)&info)[MALI_UMD_INFO_FIXES],
+                                           ((const UINT *)&info)[MALI_UMD_INFO_COMPUTE] == 1);
+-      /* UmdCompute (0 by default): compute shaders for the processes that
++      /* UmdCompute (follows UmdD3D11Fixes): compute shaders for the processes that
+        * are at 11_0 already, and cstest.exe, the test of them, with them. */
+       if (pFl11 && pCompute && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= (MALI_UMD_INFO_COMPUTE + 1) * sizeof(UINT) &&
+diff --git a/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp b/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp
+index ba550db..3662a84 100644
+--- a/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp
++++ b/src/gallium/frontends/d3d10umd/dxbc_nir/DxbcNir.cpp
+@@ -1122,6 +1122,7 @@ lower_distances(nir_shader *nir, Failure &fail)
+ struct SystemValues {
+    const struct pipe_caps *caps;
+    bool tgsi;                    /* the driver makes TGSI of the NIR */
++   bool geometry;                /* and has a stage that can write the layer */
+    struct dxbc_nir_resources *resources;
+    nir_variable *inputs[VARYING_SLOT_VAR0];
+ };
+@@ -1203,6 +1204,12 @@ lower_system_value(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+                                                               glsl_vec4_type(), INTERP_MODE_FLAT), 0));
+       return true;
+    case nir_intrinsic_load_layer_id:
++      /* Nobody can have written it, and Panfrost would give what is left in a
++       * register. */
++      if (!state->geometry) {
++         nir_def_replace(&intr->def, nir_imm_int(b, 0));
++         return true;
++      }
+       if (!state->tgsi)
+          return false;
+       nir_def_replace(&intr->def, nir_channel(b, load_builtin(b, state, VARYING_SLOT_LAYER,
+@@ -1549,6 +1556,7 @@ lower_io(nir_shader *nir, struct pipe_screen *screen, const Declarations &d,
+ 
+    values.caps = &screen->caps;
+    values.tgsi = options->pair_units;
++   values.geometry = screen->shader_caps[MESA_SHADER_GEOMETRY].max_instructions > 0;
+    values.resources = r;
+ 
+    if (!lower_distances(nir, fail))

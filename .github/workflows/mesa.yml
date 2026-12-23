@@ -1568,6 +1568,56 @@ jobs:
           if ($all -notmatch 'malikm-fake: submit') { throw 'no job was submitted' }
           if ($r -ne 0 -and $r -ne 2) { throw "triangle.exe died ($r)" }
 
+      - name: Direct3D 11 test programs of this architecture (cstest, d3d11gaps)
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          # The same programs as for ARM64, for the board: its x64 and x86
+          # processes load this UMD. Here Panfrost of this architecture
+          # compiles and submits every shader; the comparison with WARP is in
+          # the job of the forwarder, on Windows 11.
+          New-Item -ItemType Directory -Force d3d11 | Out-Null
+          foreach ($t in 'cstest', 'd3d11gaps') {
+            cl /nologo /W3 /O2 /EHsc /MT "tools\windows\$t.cpp" "/Fo:$t.obj" "/Fe:d3d11\$t.exe"
+            if ($LASTEXITCODE) { throw "$t build failed" }
+          }
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          $env:D3D10UMD_UMDDDI = '101'
+          $env:D3D10UMD_KMT_WDDM = '1300'
+          $env:D3D10UMD_UMDCOMPUTE = '1'
+          $env:D3D10UMD_UMDFIXES = '111'
+          $bad = @()
+          foreach ($gpu in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $gpu
+            foreach ($t in @(@('cstest', 'nocheck all'), @('d3d11gaps', 'nocheck'))) {
+              $n = "$($t[0])-$gpu"
+              $p = Start-Process -FilePath (Resolve-Path "d3d11\$($t[0]).exe").Path -ArgumentList "`"$dll`" $($t[1])" -NoNewWindow -PassThru `
+                     -RedirectStandardOutput "$n.txt" -RedirectStandardError "$n.err"
+              if (-not $p.WaitForExit(480000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
+              $o = (Get-Content "$n.txt" -ErrorAction SilentlyContinue) -join "`n"
+              $sub = Select-String -Path "$n.txt", "$n.err" -Pattern 'malikm-fake: submit' -Quiet
+              Write-Host "===== ${n}: exit $c, submitted: $sub"
+              Get-Content "$n.txt" -ErrorAction SilentlyContinue | Select-String -NotMatch 'ioctl|  ->|malikm-fake|^INFO' | Select-Object -Last 25 | Out-Host
+              # This Windows (Server 2022) has an older runtime than the boards:
+              # what it alone refuses is a warning.
+              if ($c -notin 0, 1, 3) { $bad += "$n ($c)" }
+              elseif ($c -ne 0 -or $o -notmatch '(?m)^done, 0 failed' -or -not $sub) { Write-Host "::warning::${n}: exit $c, submitted: $sub" }
+            }
+          }
+          if ($bad) { throw "Panfrost, ${{ matrix.arch }}: $($bad -join ', ')" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d11tests-${{ matrix.arch }}
+          path: |
+            d3d11/
+            cstest-*.txt
+            d3d11gaps-*.txt
+          if-no-files-found: ignore
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -1664,6 +1714,85 @@ jobs:
         with:
           name: maliumd-arm64x
           path: out/
+
+      # The test programs in the three kinds of process the board has, in one
+      # artifact: unpack it to C:\mali\d3d11 (board-test.ps1 -Mode d3d11).
+      - uses: actions/download-artifact@v4
+        with:
+          name: cstest-arm64
+          path: tests-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: d3d11gaps-arm64
+          path: tests-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: d3d11tests-x64
+          path: tests-x64
+      - uses: actions/download-artifact@v4
+        id: x86
+        continue-on-error: true
+        with:
+          name: d3d11tests-x86
+          path: tests-x86
+      - uses: actions/download-artifact@v4
+        if: steps.x86.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: mesa-d3d10umd-panfrost-x86
+          path: x86
+      - name: cstest and d3d11gaps as emulated x64 and x86 programs
+        timeout-minutes: 90
+        shell: pwsh
+        run: |
+          # softpipe against WARP, both through Windows' emulator: x64 by way
+          # of the forwarder, x86 with its own DLL. A crash, a hang or no end
+          # is a failure. A case that differs is a warning: WARP and softpipe
+          # have other code paths here than as ARM64 programs.
+          foreach ($a in 'arm64', 'x64', 'x86') {
+            foreach ($t in 'cstest', 'd3d11gaps') {
+              $f = Get-ChildItem "tests-$a" -Recurse -Filter "$t.exe" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -notlike '*\gap' } | Select-Object -First 1
+              if (-not $f) { Write-Host "::warning::no $t.exe for $a"; continue }
+              New-Item -ItemType Directory -Force "d3d11\$a" | Out-Null
+              Copy-Item $f.FullName "d3d11\$a\"
+            }
+          }
+          $env:GALLIUM_DRIVER = 'softpipe'
+          $env:D3D10UMD_UMDDDI = '101'
+          $env:D3D10UMD_KMT_WDDM = '1300'
+          $env:D3D10UMD_UMDCOMPUTE = '1'
+          $env:D3D10UMD_UMDFIXES = '111'
+          $dlls = @{ x64 = (Resolve-Path t\maliumd.dll).Path }
+          if (Test-Path x86\libgallium_d3d10.dll) { $dlls.x86 = (Resolve-Path x86\libgallium_d3d10.dll).Path }
+          New-Item -ItemType Directory -Force emu | Out-Null
+          $dead = @()
+          foreach ($a in @($dlls.Keys | Sort-Object)) {
+            foreach ($t in @(@('cstest', 'all'), @('d3d11gaps', 'list "known=typed buffers of three floats" "known=typed buffers, reads past the end"'))) {
+              if (-not (Test-Path "d3d11\$a\$($t[0]).exe")) { continue }
+              $n = "$($t[0])-$a"; $w = [Diagnostics.Stopwatch]::StartNew()
+              $p = Start-Process -FilePath (Resolve-Path "d3d11\$a\$($t[0]).exe").Path -ArgumentList "`"$($dlls[$a])`" $($t[1])" -NoNewWindow -PassThru `
+                     -RedirectStandardOutput "emu\$n.txt" -RedirectStandardError "emu\$n.err"
+              if (-not $p.WaitForExit(1200000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
+              $o = @(Get-Content "emu\$n.txt" -ErrorAction SilentlyContinue)
+              Write-Host "===== ${n}: exit $c after $([int]$w.Elapsed.TotalSeconds) s, $(@($o -match '^PASS').Count) PASS, $(@($o -match '^SKIP').Count) SKIP"
+              $o | Select-String '^(FAIL|KNOWN|REFUSED|done|     word)|feature level' | Select-Object -First 60 | Out-Host
+              if ($c -notin 0, 1 -or -not ($o -match '^done, \d+ failed') -or -not ($o -match 'feature level 11_0')) { $dead += "$n ($c)" }
+              elseif (-not ($o -match '^done, 0 failed')) { Write-Host "::warning::${n}: $(@($o -match '^done')[0])" }
+            }
+          }
+          if ($dead) { throw "did not come to an end: $($dead -join ', ')" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d11-tests
+          path: d3d11/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d11-tests-emulated-log
+          path: emu/
+          if-no-files-found: ignore
 
 
   wgl:

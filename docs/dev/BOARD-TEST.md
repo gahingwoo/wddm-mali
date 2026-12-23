@@ -28,7 +28,7 @@ for the result with `-Status`.
 | `-Only restart,webgl` | these steps only, then `settings` and `logs` |
 | `-GpuTest`, `-Ffmpeg`, `-M5Test`, `-Clips` | where the tools and clips are, if not found |
 | `-NoDesktop` | nobody is logged on: skip what needs the desktop |
-| `-Mode isolation`, `-Mode tenbit` | two longer tests of one subject each, below |
+| `-Mode isolation`, `-Mode tenbit`, `-Mode d3d11` | three longer tests of one subject each, below |
 | `-Status` | the newest run |
 | `-Stop` | end the run, put everything back |
 
@@ -102,6 +102,30 @@ test. Needs `ffmpeg.exe`; `ten-cable` needs a monitor that offers 10 bits.
 | `ten-cable` | HDMI was set to 10 bits and did not fall back; where the VOP2's register is read back, it does not cut to 8 bits |
 | `ten-plane` | the VOP2's window reads 10-bit pixels. On the RK3588 it does not, and the step is a SKIP that says so ([HDR10.md](HDR10.md)) |
 | `ten-desktop` | the desktop and a window are right meanwhile |
+
+## Direct3D 11's corrections
+
+```
+powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode d3d11 -AllowBlackScreen
+```
+
+About 35 minutes. Compares `UmdD3D11Fixes` 0 with 111
+([D3D11-FL11.md](D3D11-FL11.md)) and puts the setting back at the end. Copy
+the artifact `d3d11-tests` to `C:\mali\d3d11` first (folders `arm64`, `x64`
+and `x86`), and `m5test.exe` for the hang.
+
+| Step | Passes when |
+|---|---|
+| `d11-off`, `d11-on` | the value is set, and a program started now gets it |
+| `d11-off-video` | Edge plays local AV1, H.264, HEVC and VP9 clips for 10 s each. The result names the decoder and the dropped frames. A codec this Edge does not have is named, not counted |
+| `d11-on-video` | the same codecs play, with the same decoder, without more dropped frames or a slower desktop than with 0 |
+| `d11-off-webgl`, `d11-on-webgl` | the WebGL page is right, and with 111 not slower to appear or to draw |
+| `d11-arm64`, `d11-x64`, `d11-x86` | `cstest` and `d3d11gaps` give WARP's results as a program of each kind; x64 and x86 run in Windows' emulator |
+| the steps of quick | as above, with 111 |
+| `d11-hang` | the GPU comes back from a job that never ends, and compute shaders are right afterwards |
+| `back` | the settings are as before |
+
+Not covered: whether pages look right, and long browsing.
 
 ## What only a person can judge
 

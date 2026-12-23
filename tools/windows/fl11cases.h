@@ -983,6 +983,78 @@ Viewports(Dev &v)
    return r;
 }
 
+/* The slice and the viewport as inputs of the pixel shader. With a geometry
+ * shader: every point to one of three slices, through one of five viewports
+ * and scissors, the last of them never set. Without one: both are 0, also on a
+ * view that starts at the second slice. No two quads overlap: a driver that
+ * draws once for each viewport does not keep their order. */
+static Words
+LayerInput(Dev &v, bool geometry)
+{
+   Words r;
+   ID3D11GeometryShader *gs = NULL;
+   if (geometry && !(gs = Gs(v,
+      "struct V { float4 p : SV_Position; uint n : N; };\n"
+      "struct G { float4 p : SV_Position; nointerpolation uint n : N; uint s : SV_RenderTargetArrayIndex; uint w : SV_ViewportArrayIndex; };\n"
+      "[maxvertexcount(4)] void main(point V v[1], inout TriangleStream<G> o) { G g; g.n = v[0].n; g.s = v[0].n % 3; g.w = v[0].n % 5;\n"
+      "   for (uint i = 0; i < 4; i++) { g.p = v[0].p + float4(i & 1 ? 0.1 : -0.1, i & 2 ? -0.1 : 0.1, 0, 0); o.Append(g); } }\n")))
+      return r;
+   ID3D11Texture2D *rt = NULL;
+   ID3D11RenderTargetView *rtv = NULL;
+   D3D11_TEXTURE2D_DESC d = { 32, 32, 1, 4, DXGI_FORMAT_R32G32B32A32_UINT, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
+   D3D11_RENDER_TARGET_VIEW_DESC vd = {};
+   vd.Format = d.Format;
+   vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+   vd.Texture2DArray.FirstArraySlice = 1;
+   vd.Texture2DArray.ArraySize = 3;
+   if (!ok(v.d->CreateTexture2D(&d, NULL, &rt), "CreateTexture2D (slices)") ||
+       !ok(v.d->CreateRenderTargetView(rt, &vd, &rtv), "CreateRenderTargetView (slices)"))
+      return r;
+   ID3D11VertexShader *vs = Vs(v, geometry ? kPoints : kFull);
+   ID3D11PixelShader *ps = Ps(v, geometry ?
+      "uint4 main(float4 p : SV_Position, nointerpolation uint n : N, uint s : SV_RenderTargetArrayIndex, uint w : SV_ViewportArrayIndex) : SV_Target {\n"
+      "   return uint4(n + 1, s, w, uint(p.x) + uint(p.y) * 256); }\n" :
+      "uint4 main(float4 p : SV_Position, uint s : SV_RenderTargetArrayIndex, uint w : SV_ViewportArrayIndex) : SV_Target {\n"
+      "   return uint4(7, s, w, uint(p.x) + uint(p.y) * 256); }\n");
+   D3D11_VIEWPORT vp[4];
+   D3D11_RECT sc[4];
+   for (LONG i = 0; i < 4; i++) {
+      vp[i] = { (FLOAT)i, (FLOAT)(i * 2), (FLOAT)(30 - i), (FLOAT)(24 + i), 0, 1 };
+      sc[i] = { i, 0, 31, 32 - i };
+   }
+   D3D11_RASTERIZER_DESC rd = {};
+   rd.FillMode = D3D11_FILL_SOLID;
+   rd.CullMode = D3D11_CULL_NONE;
+   rd.DepthClipEnable = rd.ScissorEnable = TRUE;
+   ID3D11RasterizerState *rs = NULL;
+   if (!g_err.empty() || !ok(v.d->CreateRasterizerState(&rd, &rs), "CreateRasterizerState"))
+      return r;
+   const FLOAT none[4] = {};
+   v.c->ClearRenderTargetView(rtv, none);
+   Full(v, vs, ps, 32, 32);
+   v.c->RSSetViewports(4, vp);
+   v.c->RSSetScissorRects(4, sc);
+   v.c->RSSetState(rs);
+   if (geometry) {
+      v.c->GSSetShader(gs, NULL, 0);
+      v.c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+   }
+   v.c->OMSetRenderTargets(1, &rtv, NULL);
+   v.c->Draw(geometry ? 16 : 3, 0);
+   v.c->ClearState();
+   for (UINT s = 1; s < 4; s++) {
+      ID3D11Texture2D *flat = Tex(v, 32, 32, DXGI_FORMAT_R32G32B32A32_UINT, D3D11_BIND_SHADER_RESOURCE);
+      if (!flat)
+         return r;
+      v.c->CopySubresourceRegion(flat, 0, 0, 0, 0, rt, s, NULL);
+      ReadTex(v, flat, 16, r);
+   }
+   return r;
+}
+
+static Words LayerRead(Dev &v) { return LayerInput(v, true); }
+static Words LayerZero(Dev &v) { return LayerInput(v, false); }
+
 /* What a vertex shader wrote, without a geometry shader, then drawn again
  * by DrawAuto; and what two streams wrote. */
 static Words
@@ -1216,6 +1288,8 @@ Requirements(Dev &v)
    { "indirect, on a deferred context", IndirectDeferred }, \
    { "geometry shader, instances, slices", Geometry }, \
    { "16 viewports and scissors", Viewports }, \
+   { "slice and viewport read by a pixel shader", LayerRead }, \
+   { "slice and viewport read, no geometry shader", LayerZero }, \
    { "stream output and DrawAuto", StreamOut }, \
    { "two streams", Streams }, \
    { "tessellation: tri, integer", TessTri }, \

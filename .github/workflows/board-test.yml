@@ -53,7 +53,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out\clips | Out-Null
           Copy-Item tools\windows\board-test.ps1, tools\windows\board-test-more.ps1, tools\windows\restart-leak.ps1, tools\windows\hitch-hunt.ps1 out
-          Copy-Item tests\data\*, tests\board-test\clips\* out\clips
+          Copy-Item -Recurse tests\data\*, tests\board-test\clips\* out\clips
       - uses: actions/upload-artifact@v4
         with:
           name: board-test

@@ -4,7 +4,9 @@
 #   powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1              quick, about 5 minutes
 #   powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode full
 #   ... -Mode isolation -AllowBlackScreen      programs that break the GPU, next to ones that must not notice
-#   ... -Mode tenbit -AllowBlackScreen         10-bit video and output (both need board-test-more.ps1 next to this file)
+#   ... -Mode tenbit -AllowBlackScreen         10-bit video and output
+#   ... -Mode d3d11 -AllowBlackScreen          UmdD3D11Fixes 0 against 111, then everything of quick, then a GPU hang
+#                               (these three need board-test-more.ps1 next to this file)
 #   ... -Status                 the newest run's table, also after a crash
 #   ... -Stop                   end a run now, put every setting back
 #   ... -Compare old.json[,new.json]
@@ -25,7 +27,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 param(
-    [ValidateSet('quick', 'full', 'isolation', 'tenbit')][string]$Mode = 'quick',
+    [ValidateSet('quick', 'full', 'isolation', 'tenbit', 'd3d11')][string]$Mode = 'quick',
     [string]$Out = 'C:\mali\board-test',
     [string[]]$Only = @(),          # these steps only (the last two always run)
     [switch]$AllowBlackScreen,      # restart the adapter even when every screen is on it
@@ -509,6 +511,7 @@ function Get-Plan([string]$M, [string[]]$Names) {
         if ($s.mode -and $s.mode -notcontains $M) { if ($Names -contains $s.name) { throw "step '$($s.name)' needs -Mode $($s.mode -join ' or ')" }; continue }
         if (-not $s.final) {
             if ($Names.Count) { if ($Names -notcontains $s.name) { continue } }
+            elseif ($M -eq 'd3d11') { if ($s.full) { continue } }
             elseif ($more) { if (-not $s.mode -and $s.name -notin 'adapter', 'desktop') { continue } }
             elseif ($s.full -and $M -ne 'full') { continue }
         }
@@ -598,6 +601,7 @@ function Step-webgl {
     $e = @("$($r.title)")
     if ("$($r.title)" -notmatch '^OK n=\d+ bad=(\d+) fps=([\d.]+) err=(\d+) renderer=(.*)$') { return Fail "the page said: $($r.title)" @{} $e }
     $bad = [int]$Matches[1]; $fps = [double]$Matches[2]; $err = [int]$Matches[3]; $ren = $Matches[4]; $m = @{ fps = $fps }
+    if ($r.ms) { $m['edge_ms'] = [int]$r.ms }      # from Edge's start to the page's first two seconds
     if ($ren -notmatch 'Mali') { return Fail "WebGL is not on the Mali: $ren" $m $e }
     if ($bad) { return Fail "$bad of 65536 pixels have the wrong position (gl_FragCoord)" $m $e }
     if ($err) { return Fail "GL error $err" $m $e }
@@ -790,7 +794,7 @@ function Step-logs {
     # The driver writes some values every 30 s, and WerFault takes its time.
     Pause-Sec 35
     $late = @(Get-Health)
-    $hung = @('hang', 'iso-endless', 'as-endless' | Where-Object { $script:State.results[$_] -and $script:State.results[$_].status -eq 'PASS' }).Count -gt 0
+    $hung = @('hang', 'd11-hang', 'iso-endless', 'as-endless' | Where-Object { $script:State.results[$_] -and $script:State.results[$_].status -eq 'PASS' }).Count -gt 0
     $all = @(); $exp = 0; $e = @()
     foreach ($r in $script:State.results.Values) { foreach ($f in @($r.findings)) { if (-not $f) { continue }; if ($f.kind -eq 'note') { $e += "other error, $($r.name): $($f.text)" } elseif ($f.expected) { $exp++ } else { $all += [pscustomobject]@{ kind = $f.kind; text = "$($r.name): $($f.text)" } } } }
     foreach ($f in $late) { if ($f.kind -eq 'note') { $e += "other error: $($f.text)" } elseif ($hung -and $f.kind -in 'tdr', 'livedump') { $exp++ } else { $all += [pscustomobject]@{ kind = $f.kind; text = "after the steps: $($f.text)" } } }
@@ -902,7 +906,7 @@ function Invoke-Engine([string]$Dir) {
             $left = Restore-All
             if ($left.Count) { $r.status = 'FAIL'; $r.detail += "; not put back: $($left -join '; ')" }
         } catch { $r.status = 'FAIL'; $r.detail += "; putting things back failed: $($_.Exception.Message)" }
-        if (-not $def.final) { Pause-Sec 3; if ($p.name -in 'restart', 'hang') { Pause-Sec 8 } }
+        if (-not $def.final) { Pause-Sec 3; if ($p.name -in 'restart', 'hang', 'd11-hang') { Pause-Sec 8 } }
         $h = @(); if ($p.name -ne 'logs') { $h = @(Get-Health) }
         Save-StepResult $p.name $r ($script:Found + $h) $w.Elapsed.TotalSeconds
     }
@@ -998,6 +1002,7 @@ $script:MetricRules = [ordered]@{
     'score' = @{ up = $true; tol = 7 }; 'fps' = @{ up = $true; tol = 15 }; 'p50' = @{ up = $false; tol = 15; abs = 2 }
     'p95' = @{ up = $false; tol = 40; abs = 5 }; 'p99' = @{ up = $false; tol = 50; abs = 10 }
     'decode_ms' = @{ up = $false; tol = 40; abs = 300 }; 'start_ms' = @{ up = $false; tol = 50; abs = 1000 }; 'recover_ms' = @{ up = $false; tol = 50; abs = 1000 }
+    'edge_ms' = @{ up = $false; tol = 50; abs = 2000 }
 }
 
 # Returns @{lines; worse}.
@@ -1195,6 +1200,7 @@ function Desk-webgl($p) {
     $html = Join-Path $Run "desk\gl-$Id.html"
     [IO.File]::WriteAllText($html, $script:Page)
     $a = "--remote-debugging-port=0 `"--user-data-dir=$prof`" --no-first-run --no-default-browser-check --new-window $($p.flags) `"$(([Uri]$html).AbsoluteUri)`""
+    $w = [Diagnostics.Stopwatch]::StartNew()
     $g = Start-Process $p.exe -ArgumentList $a -PassThru
     try {
         $port = Join-Path $prof 'DevToolsActivePort'
@@ -1202,12 +1208,13 @@ function Desk-webgl($p) {
         $script:Url = "http://127.0.0.1:$(@(Get-Content -LiteralPath $port)[0])/json"; $script:Title = ''
         $read = { try { $script:Title = "$(@(Invoke-RestMethod $script:Url -TimeoutSec 5 | ForEach-Object { $_ } | Where-Object { $_.url -like '*gl-*.html' })[0].title)" } catch { }; $script:Title -match '^(OK|ERR) ' }
         if (-not (Wait-For $read 60 1)) { throw "the WebGL page did not draw (title '$($script:Title)')" }
+        $ms = [int]$w.Elapsed.TotalMilliseconds
         Start-Sleep ([int]$p.hold)
         # The page counts in its title: one that stands still is a failure.
         $script:First = $script:Title; $script:Title = ''
         if ($script:First -like 'OK*' -and -not (Wait-For { (& $read) -and $script:Title -ne $script:First } 15 1)) { throw "the WebGL page stopped drawing ($($script:First))" }
         if (-not $script:Title) { $script:Title = $script:First }
-        @{ title = $script:Title }
+        @{ title = $script:Title; ms = $ms }
     } finally {
         Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*edge-board-test-$Id*" } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -1242,6 +1249,9 @@ function Find-Clips([string]$Given) {
     foreach ($d in (Join-Path (Split-Path $script:Self) 'clips'), 'C:\mali\clips') { if (Test-Path -LiteralPath $d) { return $d } }
     ''
 }
+# The CI artifact d3d11-tests: arm64, x64 and x86, each with cstest.exe and
+# d3d11gaps.exe (the driver goes by those names).
+function Find-D3d11 { foreach ($d in (Join-Path (Split-Path $script:Self) 'd3d11'), 'C:\mali\d3d11') { if (Test-Path -LiteralPath $d) { return $d } }; '' }
 function Find-Edge { foreach ($b in ${env:ProgramFiles(x86)}, $env:ProgramFiles) { if ($b -and (Test-Path "$b\Microsoft\Edge\Application\msedge.exe")) { return "$b\Microsoft\Edge\Application\msedge.exe" } }; '' }
 function Test-Admin { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 
@@ -1287,7 +1297,7 @@ function New-Run {
     $cfg = [ordered]@{ mode = $Mode; only = ($names.Count -gt 0); device = $d.id; chip = $d.chip; name = $d.name; driver = $i.version; driverdate = $i.date; build = $t['Build']
         wddm = (Format-Wddm $t['WddmVersion']); windows = (Get-WindowsInfo); desktop = (-not $NoDesktop); black = [bool]$AllowBlackScreen
         gputest = (Find-Tool $GpuTest 'GpuTest.exe'); ffmpeg = (Find-Tool $Ffmpeg 'ffmpeg.exe'); m5test = (Find-Tool $M5Test 'm5test.exe'); clips = (Find-Clips $Clips); edge = (Find-Edge); edgeflags = $EdgeFlags
-        rounds = $Rounds; siegetest = (Find-Tool '' 'siegetest.exe'); isotest = (Find-Tool '' 'isotest.exe') }
+        rounds = $Rounds; siegetest = (Find-Tool '' 'siegetest.exe'); isotest = (Find-Tool '' 'isotest.exe'); d3d11 = (Find-D3d11) }
     $dir = Join-Path $Out (Get-Date -Format 'yyyyMMdd-HHmmss')
     New-RunDirectory $dir
     $script:RunDir = $dir
@@ -1348,7 +1358,7 @@ function Invoke-Main {
     Stop-Runs $Out | Out-Host
     $dir = New-Run
     Register-Engine $dir
-    Write-Host "$dir, about $(@{ quick = 5; full = 20; isolation = 11 + 2 * $Rounds; tenbit = 5 }[$Mode]) minutes. It goes on without this window."
+    Write-Host "$dir, about $(@{ quick = 5; full = 20; isolation = 11 + 2 * $Rounds; tenbit = 5; d3d11 = 35 }[$Mode]) minutes. It goes on without this window."
     if ($NoWait) { return 0 }
     if (-not (Wait-For { Test-EngineRunning } 20)) { Write-Host 'the task did not start'; return 2 }
     [void](Watch-Run $dir)

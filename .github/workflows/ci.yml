@@ -180,6 +180,8 @@ jobs:
         run: make -C tests/wddm2-host run
       - name: maliwddm's GPU temperature fallback (hold at 85 C, back below 75 C)
         run: make -C tests/thermal-host run
+      - name: maliwddm's defaults for the Direct3D 11 corrections (umdfix_calc.h)
+        run: make -C tests/umdfix-host run
       - name: maliwddm's emulated vsync at the mode's own rate (vsync_calc.h)
         run: make -C tests/vsync-host run
       - name: maliwddm's hitch recorder (maliwddm_hitch.h)

@@ -46,7 +46,7 @@ milestones ran on the ArmSoM CM5-IO. ACPI `RKCP7402`.
 | Edge and Chrome page rendering on the GPU, Direct3D 11 windows (blt and flip model) | board-tested | [EDGE-PRESENT.md](EDGE-PRESENT.md) |
 | Video decode, H.264, HEVC, VP9, AV1, zero copy (`UmdVideo`), in Edge, Chrome and mpv | board-tested, on by default | [VIDEO-DECODE.md](VIDEO-DECODE.md), [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) |
 | Feature level 11_0 for Chromium's video decoder (`UmdReportFL11`) | board-tested, on by default | [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) |
-| Direct3D 11 compute shaders (`UmdCompute`) | off by default, first run on the G610 only, no application gets them | [D3D11-FL11.md](D3D11-FL11.md) |
+| Direct3D 11 corrections and compute shaders (`UmdD3D11Fixes`) | board-tested on the G610 with the test programs, on by default on the RK3588; off on the others. Applications stay at 10_1 | [D3D11-FL11.md](D3D11-FL11.md) |
 | OpenCL (rusticl) | board-tested | [OPENCL.md](OPENCL.md) |
 | Vulkan 1.0 (panvk, not conformant, opt-in) | board-tested, windows at about 6 frames a second | [VULKAN.md](VULKAN.md) |
 | DisplayPort over USB-C as a second display (`UsbcDp`) | off by default, not run on the RK3576 | [USBC-DP.md](USBC-DP.md) |

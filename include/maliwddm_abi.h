@@ -408,12 +408,14 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * requires, 128 geometry, hull and domain
                                          * shaders in a build that has them (Mesa
                                          * patches 0141 to 0144, 0150 and 0151,
-                                         * docs/D3D11-FL11.md); 0 none (default 0) */
+                                         * docs/dev/D3D11-FL11.md); 0 none. Default 111
+                                         * on the RK3588, 0 elsewhere */
     mw_u32 Compute;                     /* UmdCompute: 1 compute shaders and unordered
                                          * access views where the UMD offers 11_0, and
                                          * 11_0 for cstest.exe, the test of them (Mesa
-                                         * patch 0124, docs/D3D11-FL11.md); 0 none
-                                         * (default 0) */
+                                         * patch 0124, docs/dev/D3D11-FL11.md); 0
+                                         * none. Not set: 1 where Fixes needs it on
+                                         * the RK3588, else 0 */
 } MW_UMD_ADAPTER_INFO;
 /* The UMD reads 16 words and the last two by number (Mesa patches 0124 and
  * 0141, Adapter.cpp); adapter.c checks where they are. */

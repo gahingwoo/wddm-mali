@@ -137,13 +137,33 @@ function Invoke-Desk([string]$Kind, $Params = @{}, [int]$Sec = 60) {
         'settopology' { @{ code = 0; active = 2 } }
         'siege' { Get-MockSiege $w $Params $pace }
         'execas' { @{ code = $w.tencode; timedout = $false; out = $(if ($w.tencode) { 'P010 is not offered (support 0x00000000)' } else { (@('TEN PASS x: 0 of 65536 pixels off') * 5) -join "`n" }); err = ''; ms = 200 } }
-        'exec' { if ("$($Params.arg)" -like '--many*') { return [pscustomobject]@{ code = 0; timedout = $false; out = "  90210 right jobs of the good programs`nPASS: every job of every good program came out right"; err = ''; ms = 200 } }
+        'edgevideo' { Get-MockVideo $w }
+        'exec' { if ("$($Params.exe)" -match '(cstest|d3d11gaps)\.exe$') { return Get-MockProgram $w "$($Params.exe)" "$($Params.arg)" }
+            if ("$($Params.arg)" -like '--many*') { return [pscustomobject]@{ code = 0; timedout = $false; out = "  90210 right jobs of the good programs`nPASS: every job of every good program came out right"; err = ''; ms = 200 } }
             @{ code = 0; timedout = $false; out = $w.hwmd5; err = $w.hwerr; ms = 200 } }
     }
     ConvertFrom-Json (ConvertTo-Json ([pscustomobject]$r) -Depth 6)
 }
 
 # The victims and the attacker of a siege; world.siege says what goes wrong.
+# Direct3D 11: as UmdD3D11Fixes in world.reg says; world.d11 breaks it.
+function Get-MockProgram($w, [string]$Exe, [string]$Arg) {
+    $on = $w.reg.'DEVKEY|UmdD3D11Fixes' -and $w.d11 -ne 'deaf'
+    if (-not $on) { return [pscustomobject]@{ code = 3; timedout = $false; out = "adapter 0: Mali-G610`nfeature level 10_1`nnot at 11_0"; err = ''; ms = 200 } }
+    $bad = $w.d11 -eq $(Split-Path (Split-Path $Exe) -Leaf) -and $Exe -like '*d3d11gaps*' -and $Arg -notlike '*only=*'
+    if ($w.d11 -eq 'afterhang' -and $Exe -like '*cstest*' -and @($w.did) -contains 'exe:m5test') { $bad = $true }
+    $l = @('adapter 0: Mali-G610', 'feature level 11_0', 'PASS event query (6 words)') + $(if ($bad) { 'FAIL discard: 3 of 260 words' }) + "done, $([int]$bad) failed"
+    [pscustomobject]@{ code = [int]$bad; timedout = $false; out = $l -join "`n"; err = ''; ms = 4000 }
+}
+function Get-MockVideo($w) {
+    $on = [bool]$w.reg.'DEVKEY|UmdD3D11Fixes'
+    @{ clips = @(foreach ($n in 'web-av1.mp4', 'web-h264.mp4', 'web-hevc.mp4', 'web-vp9.webm') {
+        $o = @{ name = $n; play = 'playing'; decoder = 'D3D11VideoDecoder'; platform = $true; frames = 330; dropped = 2; err = ''; fps = 59.8; p99 = 24.0; over100 = 0; log = @() }
+        if ($n -like '*hevc*') { $o.play = 'NotSupportedError: no supported sources'; $o.decoder = ''; $o.platform = $false; $o.frames = 0; $o.dropped = 0 }
+        if ($on -and $n -like '*vp9*') { switch ($w.d11) { 'software' { $o.decoder = 'VpxVideoDecoder'; $o.platform = $false } 'drops' { $o.dropped = 90 } 'novideo' { $o.err = '3 PIPELINE_ERROR_DECODE' } 'still' { $o.over100 = 9 } } }
+        $o }) }
+}
+
 function Get-MockSiege($w, $Params, $pace) {
     $s = $w.siege; $k = $Params.kind; $n = [int]$Params.rounds
     $hit = $s -and ($s.kind -eq $k)
@@ -188,3 +208,4 @@ function Invoke-Exe([string]$Exe, [string]$Arg, [int]$Sec, [string]$Dir = '') {
 function Find-Tool([string]$Given, [string]$Name) { $n = $Name -replace '\.exe$'; if ((Get-World).absent -contains $n) { '' } else { $n } }
 function Find-Clips { Join-Path $PSScriptRoot 'clips' }
 function Find-Edge { 'edge' }
+function Find-D3d11 { $d = Join-Path $PSScriptRoot 'd3d11'; if ((Get-World).absent -contains 'd3d11') { '' } else { $d } }
