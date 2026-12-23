@@ -24,3 +24,8 @@ reason = "screenshot in the docs"
 rule = "large"
 path = "docs/imgs/tspi4m-2026-12-22-furmark.png"
 reason = "screenshot in the docs"
+
+[[allow]]
+rule = "binary"
+path = "tests/kmd-fuzz/corpus*"
+reason = "inputs of the fuzzers"

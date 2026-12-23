@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* The few Windows types the frontend's shader files see. */
 #ifndef COMPAT_WINDOWS_H
 #define COMPAT_WINDOWS_H

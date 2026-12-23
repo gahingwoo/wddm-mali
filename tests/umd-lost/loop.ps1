@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # A test program over the emulated Mali (MALIKM_FAKE), once for each request
 # to the kernel driver at which its device is lost, or a request fails:
 #

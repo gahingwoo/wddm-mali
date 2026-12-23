@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* Compressed scan-out of a primary on the RK3588 (docs/SCANOUT.md): the
  * VOP2 reads the Mali-G610's AFBC frame itself. Behind AfbcScanOut (Device
  * Parameters, docs/SETTINGS.md), off by default; with it off nothing here

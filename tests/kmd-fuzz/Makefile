@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # The checks at the kernel drivers' boundary with user mode, on the host.
 # Three programs, each with a fuzzer's entry (NAME-fuzz, clang), the same
 # without libFuzzer (NAME-replay, any compiler) and fixed tests (NAME-test):

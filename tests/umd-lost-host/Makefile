@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # The Mali UMD's kernel side (win32-compat/malikm_drm.c) when the adapter
 # goes away: every kernel call of a program fails in turn. See test.c.
 # `make run UAPI=dir` where dir/drm-uapi holds Mesa's drm.h, drm_mode.h,

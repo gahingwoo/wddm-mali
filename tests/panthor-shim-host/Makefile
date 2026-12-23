@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # The Panthor shim (win32-compat/malikm_panthor.c, its maliwddm side) on
 # maliwddm's CSF backend (drivers/malicsf/csf_wddm.c) and the simulated G610:
 # what panvk's CSF queue does, call by call.

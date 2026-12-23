@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # Shader model 5 compute shaders through the D3D11 frontend's translator
 # (mesa-patches/0123) and Mesa's TGSI interpreter, on the host.
 #

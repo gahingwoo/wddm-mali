@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # maliwddm's scan-out slots and windows (drivers/maliwddm/scanout.c) on the
 # host: the driver's own functions, cut out of the file as tests/kmd-fuzz
 # does, over a display that latches a window's address at the frame start.

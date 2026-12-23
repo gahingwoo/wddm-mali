@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # maliwddm's own framebuffers across restarts: drivers/maliwddm/fbkeep.c and
 # hpd.c's MwHpdReserve and MwHpdDisplayStop, unchanged, on a pretend VOP2,
 # physical memory and registry. `make run`.

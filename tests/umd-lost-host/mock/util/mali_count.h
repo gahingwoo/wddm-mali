@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* Mesa patch's util/mali_count.h: the names, and a merge flag to test with. */
 #pragma once
 #include <stdint.h>
