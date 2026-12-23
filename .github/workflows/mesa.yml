@@ -1204,6 +1204,26 @@ jobs:
             $env:D3D10UMD_UMDFIXES = '0'
             Run-Xaml "$gpu-nofixes" 'xamlcalls.exe' "`"$dll`" frames=30"
           }
+          # No question goes on for ever (0178): not when the fence never
+          # comes, and not when the device is lost at any point.
+          foreach ($gpu in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $gpu
+            $env:MALIKM_FAKE_STUCK = '1'
+            Run-Xaml "$gpu-stuck" 'TextInputHost.exe' "`"$dll`" frames=3 wait=15000 `"only=paint loop of`""
+            Remove-Item Env:MALIKM_FAKE_STUCK
+            $m = [regex]::Match((Get-Content "xaml-$gpu-stuck.txt" -Raw), 'PASS paint loop of the touch keyboard \((\d+) ms\)')
+            if (-not $m.Success -or [int]$m.Groups[1].Value -lt 9000) { $bad += "${gpu}: the fence that never comes was not tested" }
+            $removed = 0
+            foreach ($n in 30..330 | Where-Object { $_ % 15 -eq 0 }) {
+              $env:MALIKM_FAKE_LOST = "$n"
+              $o = (& .\xaml\TextInputHost.exe $dll frames=30 'only=paint loop' 2>&1 | Out-String)
+              if ($LASTEXITCODE -lt 0 -or $o -match 'HANG|never done' -or $o -notmatch '(?m)^done,') { $bad += "$gpu, device lost at request ${n}: $LASTEXITCODE"; Write-Host $o }
+              if ($o -match '(?i)887A000[57]') { $removed++ }
+            }
+            Remove-Item Env:MALIKM_FAKE_LOST
+            Write-Host "== ${gpu}: $removed runs were told that the device was removed"
+            if (-not $removed) { $bad += "${gpu}: no run saw the lost device" }
+          }
           Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDFIXES, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
           foreach ($g in 'g52', 'g610') {
             if (-not (Select-String -Path "xaml-$g-keyboard.txt", "xaml-$g-keyboard.err" -Pattern 'malikm-fake: submit' -Quiet)) { $bad += "${g}: nothing was submitted" }

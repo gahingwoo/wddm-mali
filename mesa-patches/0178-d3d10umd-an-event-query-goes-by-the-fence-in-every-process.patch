@@ -1,0 +1,140 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: an event query goes by the fence in every process
+
+0177 ended the endless FALSE: where the corrections do not apply, an event
+query now reads TRUE. It does so at once, before the GPU has done the work, so
+a program that reuses a buffer or a glyph atlas after it writes into what the
+GPU still reads. An event query now takes the way D3D11_FIX_QUERIES has for
+it, a fence after the End, in every process and on every chip. The other
+queries, and the other corrections, stay as 0174 left them.
+
+A question with DONOTFLUSH about work nobody submitted submits it after 50 ms.
+256 questions were four seconds for a program that asks once a frame.
+
+No query is asked about for ever: a fence that has not come in 3 s is waited
+for, which finds a lost adapter or a reset that a mere look does not, and
+after 10 s it counts as done, with a line in the log.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -111,13 +111,32 @@
+    return 0;
+ }
+ 
++/* How long an application may ask with DO_NOT_FLUSH about work that nobody
++ * submits, before it is submitted for it. */
++#define QUERY_NO_FLUSH_NS 50000000
++
+ /*
+- * D3D11_FIX_QUERIES: whether the GPU is past everything that came before
+- * the query's End, without waiting. The first question submits what is
+- * recorded, unless the application asked with DO_NOT_FLUSH; then only
+- * what was submitted since the End counts. (An application that never
+- * submits and never lets GetData do it would ask for ever; after many
+- * times it is done for it, as other work would on most drivers.)
++ * No query is asked about for ever, whatever became of its work. A question
++ * is a look at the fence with no time to wait, and such a look finds out
++ * neither that the adapter is gone nor that the GPU was reset and the
++ * fence's work thrown away with its signal: only a real wait does (the
++ * shim's WLOST_LOOK_MS, 500 ms). So a fence older than QUERY_LOOK_NS, more
++ * than Windows gives the GPU, is waited for, for QUERY_LOOK_WAIT_NS; and one
++ * older than QUERY_GIVE_UP_NS counts as done. That is the longest the shim
++ * waits for the GPU too.
++ */
++#define QUERY_LOOK_NS 3000000000ll
++#define QUERY_LOOK_WAIT_NS 600000000ll
++#define QUERY_GIVE_UP_NS 10000000000ll
++
++/*
++ * Whether the GPU is past everything that came before the query's End,
++ * without waiting. The first question submits what is recorded, unless the
++ * application asked with DO_NOT_FLUSH; then only what was submitted since
++ * the End counts. (An application that never submits and never lets GetData
++ * do it would ask for ever; after many times, or a few frames, it is done
++ * for it, as other work would on most drivers. 256 times alone are four
++ * seconds for a program that asks once a frame.)
+  */
+ static bool
+ QueryFinished(Device *pDevice, Query *pQuery, bool flush)
+@@ -128,14 +147,29 @@
+    if (pQuery->finished)
+       return true;
+    if (!pQuery->fence) {
+-      if (!flush && pQuery->flush_count == pDevice->flush_count && ++pQuery->polls < 256)
++      if (!flush && pQuery->flush_count == pDevice->flush_count && ++pQuery->polls < 256 &&
++          os_time_get_nano() - (int64_t)pQuery->cpu_time < QUERY_NO_FLUSH_NS)
+          return false;
+       pDevice->flush_count++;
+       pipe->flush(pipe, &pQuery->fence, 0);
++      pQuery->fence_time = os_time_get_nano();
+    }
+    /* No fence: nothing to wait for. */
+-   if (pQuery->fence && !screen->fence_finish(screen, NULL, pQuery->fence, 0))
+-      return false;
++   if (pQuery->fence && !screen->fence_finish(screen, NULL, pQuery->fence, 0)) {
++      const int64_t age = os_time_get_nano() - (int64_t)pQuery->fence_time;
++
++      if (age < QUERY_LOOK_NS)
++         return false;
++      if (!screen->fence_finish(screen, NULL, pQuery->fence, QUERY_LOOK_WAIT_NS)) {
++         static volatile LONG said = 0;
++
++         if (age < QUERY_GIVE_UP_NS)
++            return false;
++         if (InterlockedIncrement(&said) <= 16)
++            DebugPrintf("query: its fence did not come in %u ms; taken as done\n",
++                        (unsigned)(age / 1000000));
++      }
++   }
+    screen->fence_reference(screen, &pQuery->fence, NULL);
+    pQuery->finished = true;
+    return true;
+@@ -308,8 +342,7 @@
+    pQuery->finished = false;
+    pQuery->polls = 0;
+    pQuery->flush_count = pDevice->flush_count;
+-   if (pQuery->pipe_type == PIPE_QUERY_TIMESTAMP)
+-      pQuery->cpu_time = os_time_get_nano();
++   pQuery->cpu_time = os_time_get_nano();
+    if (pQuery->pipe_type == PIPE_QUERY_PIPELINE_STATISTICS) {
+       const uint64_t *now = (const uint64_t *)&pDevice->counted;
+       uint64_t *n = (uint64_t *)&pQuery->counted;
+@@ -429,13 +462,18 @@
+    }
+ 
+    /*
+-    * Without D3D11_FIX_QUERIES an event reads FALSE at once on Panfrost,
+-    * which knows no PIPE_QUERY_GPU_FINISHED, a disjoint query gives the
+-    * timer's frequency for timestamps that are nanoseconds, and every
+-    * other result is waited for. With it a query is done when a fence
+-    * after it is, and the results are read then.
++    * Without D3D11_FIX_QUERIES a disjoint query gives the timer's
++    * frequency for timestamps that are nanoseconds, and every result but
++    * an event's is waited for. With it a query is done when a fence after
++    * it is, and the results are read then.
++    *
++    * An event always goes by the fence. Panfrost knows no
++    * PIPE_QUERY_GPU_FINISHED, so the other way answered S_OK with FALSE
++    * each time, for ever: in every process without the corrections, which
++    * is the whole shell (IsShellProcess, the touch keyboard among it), and
++    * a program that looks at the BOOL waited without end.
+     */
+-   if (pDevice->fixes & D3D11_FIX_QUERIES) {
++   if ((pDevice->fixes & D3D11_FIX_QUERIES) || pQuery->pipe_type == PIPE_QUERY_GPU_FINISHED) {
+       union pipe_query_result r;
+ 
+       if (!QueryFinished(pDevice, pQuery, !(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH))) {
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -778,6 +778,7 @@
+    /* D3D11_FIX_QUERIES (Query.cpp): what the GPU has passed when all that
+     * came before the End is done; Device::flush_count at the End. */
+    struct pipe_fence_handle *fence;
++   uint64_t fence_time;          /* when it was made */
+    UINT flush_count, polls;
+    bool finished;
+    uint64_t cpu_time;

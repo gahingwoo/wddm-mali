@@ -5,12 +5,13 @@
  * can make it wait for ever if the driver never says "done". Nothing here
  * looks at pixels, so it also runs where nothing executes the jobs.
  *
- *   xamlcalls <umd.dll | hw | warp> [frames=N] [only=<text>]
+ *   xamlcalls <umd.dll | hw | warp> [frames=N] [wait=MS] [only=<text>]
  *
  *   umd.dll  D3D_DRIVER_TYPE_SOFTWARE with that DLL (CI)
  *   hw       the adapter whose description names the Mali
  *   warp     the reference
  *   frames=  how many frames the steps that draw frames draw (120)
+ *   wait=    how long one wait may take (2000)
  *   only=    the steps whose name has this text
  *
  * maliumd looks at the program's name: copy this file to TextInputHost.exe
@@ -44,7 +45,7 @@
 
 /* What the GPU may take for one of these small pieces of work. Longer is
  * what a person calls "stuck". */
-#define DONE_MS 2000
+static DWORD g_wait = 2000;
 
 enum { PASS, FAIL, SKIP };
 
@@ -180,9 +181,9 @@ WaitEvent(Step &s, ID3D11DeviceContext *c, ID3D11Query *q, UINT flags, const cha
          return PASS;
       if (hr == S_OK)
          said_false++;
-      if (GetTickCount64() - t0 > DONE_MS)
-         return Say(s, FAIL, "%s: never done, asked %u times in %u ms, %u of the answers S_OK with FALSE",
-                    what, asked, DONE_MS, said_false);
+      if (GetTickCount64() - t0 > g_wait)
+         return Say(s, FAIL, "%s: never done, asked %u times in %lu ms, %u of the answers S_OK with FALSE",
+                    what, asked, g_wait, said_false);
       Sleep(1);
    }
 }
@@ -198,8 +199,8 @@ static int
 WaitHandle(Step &s, HANDLE h, const char *what)
 {
    s.at = what;
-   if (WaitForSingleObject(h, DONE_MS) != WAIT_OBJECT_0)
-      return Say(s, FAIL, "%s: not signalled in %u ms", what, DONE_MS);
+   if (WaitForSingleObject(h, g_wait) != WAIT_OBJECT_0)
+      return Say(s, FAIL, "%s: not signalled in %lu ms", what, g_wait);
    return PASS;
 }
 
@@ -234,8 +235,53 @@ EventFlush(Step &s)
    return PASS;
 }
 
+/*
+ * The touch keyboard's paint loop (EdgeHTML in TextInputHost.exe:
+ * CPaintController::CanPaintNow, CDXSystem::IsReadyForNextFrame): a frame is
+ * painted once the query of the frame before last is done, S_OK and not
+ * FALSE, asked without a flush and with Sleep(3) between. It asks for as long
+ * as it takes, and the keyboard takes no key meanwhile.
+ */
+static int
+PaintLoop(Step &s, bool flush)
+{
+   ID3D11Query *ring[3];
+   for (UINT i = 0; i < 3; i++)
+      CALL(s, MakeEvent(s.v, &ring[i]));
+   for (UINT n = 0; n < g_frames; n++) {
+      const ULONGLONG t0 = GetTickCount64();
+      UINT asked = 0, said_false = 0;
+      while (n >= 2) {
+         BOOL ready = FALSE;
+         s.at = "the paint loop's GetData, frame n - 2";
+         HRESULT hr = s.v.c->GetData(ring[(n - 2) % 3], &ready, sizeof ready, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+         if (FAILED(hr))
+            return Say(s, FAIL, "frame %u: GetData 0x%08lx", n, (unsigned long)hr);
+         if (hr == S_OK && ready)
+            break;
+         asked++;
+         said_false += hr == S_OK;
+         if (GetTickCount64() - t0 > g_wait)
+            return !flush && g_warp ? Say(s, SKIP, "nobody submits, and WARP does not either") :
+                   Say(s, FAIL, "frame %u is never painted: never done, asked %u times, %u of the answers S_OK with FALSE",
+                       n, asked, said_false);
+         Sleep(3);
+      }
+      Clear(s.v, n);
+      s.v.c->End(ring[n % 3]);
+      if (flush)
+         s.v.c->Flush();
+   }
+   for (UINT i = 0; i < 3; i++)
+      ring[i]->Release();
+   return PASS;
+}
+
+static int PaintFlushed(Step &s) { return PaintLoop(s, true); }
+static int PaintNoFlush(Step &s) { return PaintLoop(s, false); }
+
 /* Direct3D lets a driver say "not yet" for ever here. A program that asks
- * once a frame and draws nothing more must still get on: WARP lets it. */
+ * once a frame and draws nothing more must still get on. */
 static int
 EventNoFlush(Step &s)
 {
@@ -251,7 +297,7 @@ EventNoFlush(Step &s)
       if (hr == S_OK && done)
          break;
       if (GetTickCount64() - t0 > 500)
-         return Say(s, FAIL, "not done after %u frames, last 0x%08lx", i, (unsigned long)hr);
+         return Say(s, g_warp ? SKIP : FAIL, "not done after %u frames, last 0x%08lx", i, (unsigned long)hr);
       Sleep(16);
    }
    q->Release();
@@ -270,7 +316,7 @@ EventNoData(Step &s)
    HRESULT hr;
    s.at = "GetData without a buffer";
    while ((hr = s.v.c->GetData(q, NULL, 0, 0)) != S_OK) {
-      if (FAILED(hr) || GetTickCount64() - t0 > DONE_MS)
+      if (FAILED(hr) || GetTickCount64() - t0 > g_wait)
          return Say(s, FAIL, "last answer 0x%08lx", (unsigned long)hr);
       Sleep(1);
    }
@@ -381,8 +427,8 @@ MapNoWait(Step &s)
       s.at = "Map, DO_NOT_WAIT";
       while ((hr = s.v.c->Map(st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) ==
              DXGI_ERROR_WAS_STILL_DRAWING) {
-         if (GetTickCount64() - t0 > DONE_MS)
-            return Say(s, FAIL, "still drawing after %u ms", DONE_MS);
+         if (GetTickCount64() - t0 > g_wait)
+            return Say(s, FAIL, "still drawing after %lu ms", g_wait);
          Sleep(1);
       }
       if (FAILED(hr))
@@ -488,6 +534,73 @@ Atlas(Step &s, DXGI_FORMAT format, UINT row)
 static int AtlasA8(Step &s) { return Atlas(s, DXGI_FORMAT_A8_UNORM, 32); }
 static int AtlasBC3(Step &s) { return Atlas(s, DXGI_FORMAT_BC3_UNORM, 8 * 16); }
 
+/* ------------------------------- the event query, in its plain cases */
+
+/* End, then the question with DONOTFLUSH after a Flush, and without. */
+static int
+EventBoth(Step &s, Dev &v, Quad *quad, ID3D11ShaderResourceView *srv, const char *what)
+{
+   ID3D11Query *q;
+   CALL(s, MakeEvent(v, &q));
+   for (UINT i = 0; i < 10; i++) {
+      if (quad)
+         DrawQuad(v, *quad, srv);
+      v.c->End(q);
+      if (i & 1)
+         v.c->Flush();
+      EVENT(s, v.c, q, i & 1 ? D3D11_ASYNC_GETDATA_DONOTFLUSH : 0, what);
+   }
+   q->Release();
+   return PASS;
+}
+
+static int
+EventDraw(Step &s)
+{
+   Quad quad;
+   ID3D11Texture2D *tex;
+   ID3D11ShaderResourceView *srv;
+   int r = MakeQuad(s, quad);
+   if (r != PASS)
+      return r;
+   D3D11_TEXTURE2D_DESC t = {};
+   t.Width = t.Height = 16;
+   t.MipLevels = t.ArraySize = 1;
+   t.Format = DXGI_FORMAT_A8_UNORM;
+   t.SampleDesc.Count = 1;
+   t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   CALL(s, s.v.d->CreateTexture2D(&t, NULL, &tex));
+   CALL(s, s.v.d->CreateShaderResourceView(tex, NULL, &srv));
+   r = EventBoth(s, s.v, &quad, srv, "after a draw");
+   srv->Release();
+   tex->Release();
+   quad.vs->Release();
+   quad.ps->Release();
+   quad.smp->Release();
+   return r;
+}
+
+static int
+EventEmpty(Step &s)
+{
+   s.v.c->Flush();
+   return EventBoth(s, s.v, NULL, NULL, "after an empty batch");
+}
+
+static int
+EventSecond(Step &s)
+{
+   Dev o;
+   CALL(s, MakeDevice(o));
+   Clear(s.v, 1);               /* work of the first, not submitted */
+   Clear(o, 1);
+   int r = EventBoth(s, o, NULL, NULL, "on a second device");
+   if (r == PASS)
+      r = EventBoth(s, s.v, NULL, NULL, "on the first device after it");
+   FreeDevice(o);
+   return r;
+}
+
 /* ------------------------------------------- hidden and shown again */
 
 static int
@@ -557,13 +670,13 @@ Shared(Step &s, bool nt)
    for (UINT i = 0; i < g_frames; i++) {
       const float c[4] = { 0, 1, 0, 1 };
       s.at = "AcquireSync, the first device";
-      HRESULT hr = ma->AcquireSync(0, DONE_MS);
+      HRESULT hr = ma->AcquireSync(0, g_wait);
       if (hr != S_OK)
          return Say(s, FAIL, "round %u, first device: AcquireSync 0x%08lx", i, (unsigned long)hr);
       s.v.c->ClearRenderTargetView(ra, c);
       CALL(s, ma->ReleaseSync(1));
       s.at = "AcquireSync, the second device";
-      hr = mb->AcquireSync(1, DONE_MS);
+      hr = mb->AcquireSync(1, g_wait);
       if (hr != S_OK)
          return Say(s, FAIL, "round %u, second device: AcquireSync 0x%08lx", i, (unsigned long)hr);
       o.c->ClearRenderTargetView(rb, c);
@@ -862,7 +975,12 @@ static const struct {
    const char *name;
    int (*run)(Step &s);
 } kSteps[] = {
-   { "event query, nothing drawn", EventIdle },
+   { "paint loop of the touch keyboard", PaintFlushed },
+   { "paint loop, work nobody submits", PaintNoFlush },
+   { "event query, after a draw", EventDraw },
+   { "event query, after an empty batch", EventEmpty },
+   { "event query, on a second device", EventSecond },
+   { "event query, nothing ever drawn", EventIdle },
    { "event query, flushed", EventFlush },
    { "event query, DONOTFLUSH and no Flush", EventNoFlush },
    { "event query, no buffer", EventNoData },
@@ -913,12 +1031,14 @@ main(int argc, char **argv)
    setvbuf(stdout, NULL, _IONBF, 0);
    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
    if (argc < 2) {
-      printf("xamlcalls <umd.dll | hw | warp> [frames=N] [only=<text>]\n");
+      printf("xamlcalls <umd.dll | hw | warp> [frames=N] [wait=MS] [only=<text>]\n");
       return 2;
    }
    for (int i = 2; i < argc; i++) {
       if (!strncmp(argv[i], "frames=", 7))
          g_frames = (UINT)atoi(argv[i] + 7);
+      else if (!strncmp(argv[i], "wait=", 5))
+         g_wait = (DWORD)atoi(argv[i] + 5);
       else if (!strncmp(argv[i], "only=", 5))
          only = argv[i] + 5;
    }
@@ -960,7 +1080,7 @@ main(int argc, char **argv)
       const ULONGLONG t0 = GetTickCount64();
       HANDLE t = CreateThread(NULL, 0, StepThread, s, 0, NULL);
       /* Longer than a step whose waits all take as long as they may. */
-      const DWORD limit = 20000 + g_frames * 50;
+      const DWORD limit = 20000 + g_wait + g_frames * 100;
       DWORD r = FAIL;
       if (WaitForSingleObject(t, limit) != WAIT_OBJECT_0) {
          printf("HANG %s: %lu ms in %s\n", s->name, limit, s->at);

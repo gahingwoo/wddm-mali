@@ -4802,7 +4802,23 @@ static void pt_fake_group_lost(uint8_t *b);
  * answers maliwddm's shim gives then (wddm_lost_drm, ptw_lost). N-: it also
  * refuses every submission and new group, as the shim did when dwm.exe
  * crashed: Panfrost then tries to make its queue again, and cannot.
+ *
+ * MALIKM_FAKE_STUCK=1: no fence is ever seen signalled by a wait with a time
+ * limit, as after a reset that threw the work away with its signal.
  */
+static int
+fake_stuck(const MALIKM_DRM_HEADER *h)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("MALIKM_FAKE_STUCK");
+      on = e && *e == '1';
+   }
+   return on && h->Nr == MALIKM_NR_SYNCOBJ_WAIT &&
+          ((const struct drm_syncobj_wait *)(h + 1))->timeout_nsec != MALIKM_TIMEOUT_INFINITE;
+}
+
 static uint32_t ffail_at, ffail_n, flost_at;
 static int ffail_one, flost_refuse;
 
@@ -4931,6 +4947,10 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
    case IOCTL_MALIKM_DRM:
       if (flost && fake_lost_drm(h))
          break;
+      if (fake_stuck(h)) {
+         h->Result = -MK_ETIME;
+         break;
+      }
       if (pt_fake_g610())
          h->Result = pt_fake_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
       else
