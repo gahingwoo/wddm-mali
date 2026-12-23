@@ -203,6 +203,23 @@ int main(void)
     submit(2, 0x20);
     CHECK(done_fence == 2 && chains == 0 && bringups == 0 && !A.GpuUp, "without a GPU: %d chains, %d resets", chains, bringups);
 
+    /* Stopped while it is being tried again: that is the end of the tries,
+     * its registers and page tables go next. */
+    fresh();
+    submit(1, 0xbad);
+    broken = -1;
+    armed(3);
+    submit(2, 0x20);
+    CHECK(A.GpuLost && done_fence == 1, "lost, and the queue waits");
+    SyncGpuStop(&A);
+    broken = 0;
+    bringups = 0;
+    now += 10000000;
+    armed(5);
+    submit(3, 0x30);
+    SyncReset(&A);
+    CHECK(bringups == 0 && chains == 1 && !A.GpuUp, "after StopGpu: %d resets, %d chains", bringups, chains);
+
     printf(fails ? "jobqueue-host: %d FAILED\n" : "jobqueue-host: all passed\n", fails);
     return fails != 0;
 }

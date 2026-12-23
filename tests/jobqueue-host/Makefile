@@ -10,8 +10,9 @@ FUNCS = type:MW_SYNC type:MW_PREEMPT Bucket Sample JobEnded NotifyCompleted Fenc
 
 run: jobqueue-host
 	./jobqueue-host
-queue.inc: Makefile ../kmd-fuzz/cut.py $(KMD)/command.c
+queue.inc: Makefile ../kmd-fuzz/cut.py $(KMD)/command.c $(KMD)/adapter.c
 	python3 ../kmd-fuzz/cut.py $(KMD)/command.c '#defines' $(FUNCS) > $@.new
+	python3 ../kmd-fuzz/cut.py $(KMD)/adapter.c SyncGpuStop >> $@.new
 	mv $@.new $@
 jobqueue-host: test.c queue.inc $(wildcard $(KMD)/*.h ../kmd-fuzz/wdk/*.h)
 	$(CC) $(CFLAGS) -o $@ test.c
