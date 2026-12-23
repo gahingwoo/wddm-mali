@@ -45,6 +45,7 @@ Limits:
 | Primitive restart, indirect arguments | read on the CPU: waits for the GPU if the GPU wrote them |
 | Tessellation | waits for the GPU when the worst case is over 4 MB a draw, or when a geometry shader, capture or a counting query follows |
 | Layers | one draw for each layer |
+| `fill_front`, `fill_back` | lines and points for triangles, also after the program's own geometry and tessellation shaders, with culling and depth offset. One mode for both sides |
 
 For feature level 11_0 the buffer writes are not asked for: that is 11_1.
 
