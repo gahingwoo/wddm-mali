@@ -63,6 +63,12 @@ static void temperature(void)
     CHECK(MwTaskmgrShows(10) == 1, "1.0 C shows 1");
     CHECK(MwTaskmgrShows(679) == 67, "67.9 C shows 67 (truncated), got %ld", MwTaskmgrShows(679));
 
+    /* The TaishanPi 4M, 2026-12-24: 46.2 C answered at WDDM 2.0. */
+    CHECK(MwTaskmgrShowsOn(26100, 462, 0) == -1, "26100 without the caps: N/A");
+    CHECK(MwTaskmgrShowsOn(26100, 462, MW_PD_TEMP_MAX_DC) == 46, "26100 with them");
+    CHECK(MwTaskmgrShowsOn(22631, 462, 0) == 46 && MwTaskmgrShowsOn(19045, 462, 0) == 46, "before 24H2: 25 alone");
+    CHECK(MwTaskmgrShowsOn(26100, 0, MW_PD_TEMP_MAX_DC) == -1, "no reading");
+
     /* Every valid TSADC code gives a temperature Task Manager shows. */
     for (unsigned long a = 0; a <= 0x200; a++) {
         unsigned long b = 0x1FF - (a & 0xFF);

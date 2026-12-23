@@ -104,6 +104,20 @@ MW_PD_INLINE long MwTaskmgrShows(unsigned long Temperature)
     return c == 0 ? -1 : (long)c;
 }
 
+/* The same on Windows Build. From 26100 on Task Manager asks DXCore, which
+ * gives a temperature only for an adapter whose ADAPTERPERFDATA_CAPS dxgkrnl
+ * has, and dxgkrnl asks a driver for those (26) from a reported WDDM 2.4 on:
+ * TemperatureMax reads 0 below it, and the page says N/A whatever 25
+ * answers (docs/dev/G610-M4.md, Temperature). */
+#define MW_PD_TASKMGR_CAPS_BUILD    26100u
+
+MW_PD_INLINE long MwTaskmgrShowsOn(unsigned long Build, unsigned long Temperature, unsigned long TemperatureMax)
+{
+    if (Build >= MW_PD_TASKMGR_CAPS_BUILD && TemperatureMax == 0)
+        return -1;
+    return MwTaskmgrShows(Temperature);
+}
+
 /* The GPU clock from CRU_CLKSEL_CON165 (adapter.c): mux [7:5], divider
  * minus one [4:0]; bit 8 is the PVTPLL path, whose rate this driver does
  * not know. Pll is MwGpuPll (Hz per mux value, 0 for one never taken).

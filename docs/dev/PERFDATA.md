@@ -25,7 +25,8 @@ Read from `dxgkrnl.sys` 10.0.22621.2428 and `Taskmgr.exe` 10.0.22621.2361
   and caches the answer. It does not call during a D3 transition.
 - Task Manager makes one `D3DKMTQueryAdapterInfo` call per GPU: type 62,
   64 bytes, `PhysicalAdapterIndex` 0. On failure, or a temperature below
-  1.0 C, it hides the "GPU Temperature" row. It has no test for a
+  1.0 C, it hides the "GPU Temperature" row (22621; from 26100 on it says N/A
+  unless dxgkrnl has the caps of query 26, see section 3). It has no test for a
   dedicated or integrated adapter, despite Microsoft's 2019 announcement
   ("dedicated GPU", "WDDM 2.4"); what decides is whether the driver
   answers.
@@ -103,7 +104,8 @@ boot at 1.3, then the default returns.
 
 ## 4. How to check
 
-Task Manager at the default 2.0:
+Task Manager at the default 2.0, up to Windows 23H2 (22631). On 24H2 (26100)
+and later it says N/A at 2.0, and `m5test temp` says so too:
 
 1. No `WddmProbe` value (`wddm-probe default` if unsure), full reboot.
 2. `C:\mali\m5test.exe temp 5` prints every second
