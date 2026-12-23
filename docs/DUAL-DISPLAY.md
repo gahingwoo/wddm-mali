@@ -173,6 +173,20 @@ Under `Device Parameters\maliwddm`, with those in [HDMI-HPD.md](HDMI-HPD.md):
 | `Upd_Path` | Last changed UpdateActiveVidPnPresentPath: target \| source << 8 \| rotation << 16 \| clone << 24. |
 | `Per2_*` | Source 1's snapshot: Flips, Scanned, Copied, CopySkips, NotMapped, Invisible, Vsyncs, ToFbs, Blts, Target, State (active \| visible << 1 \| on a primary << 2), Fb, PanelVp, Src0Target. |
 
+## Checking several screens
+
+`tools/windows/four-displays.ps1` (artifact `m3test-arm64`, with
+`fourscreens.exe` next to it) checks every screen at once, from SSH or on the
+desktop, as an administrator:
+
+    powershell -ExecutionPolicy Bypass -File C:\mali\four-displays.ps1 -Extend -Row
+
+Each screen shows its number, its mode and a bar that moves. The report has
+the screens with mode and position, the frame rate of each, the driver's
+flips and vsyncs a second for each source, scan-out faults and display
+events. `-Each` also runs each screen alone, `-ListOnly` shows no picture.
+Not run on a board.
+
 ## Known issues
 
 - Not run. The least certain step is the panel's move to VP2; VP2 has

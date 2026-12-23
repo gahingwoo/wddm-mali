@@ -135,6 +135,14 @@ jobs:
           # ccdtest: what CCD knows of the targets, and a topology change (HDMI hot-plug).
           cl /nologo /W4 /WX /O2 tools\windows\ccdtest.c user32.lib /Fe:out\ccdtest.exe
           if ($LASTEXITCODE) { throw 'ccdtest build failed' }
+          # fourscreens: test pictures and the frame rate on every screen, and the
+          # script around it. Runs here on whatever screen the runner has.
+          cl /nologo /W4 /WX /O2 /EHsc tools\windows\fourscreens.cpp /Fe:out\fourscreens.exe
+          if ($LASTEXITCODE) { throw 'fourscreens build failed' }
+          Copy-Item tools\windows\four-displays.ps1 out
+          powershell -NoProfile -ExecutionPolicy Bypass -File out\four-displays.ps1 -Row -Seconds 5 -Out "$env:RUNNER_TEMP\four"
+          if ($LASTEXITCODE -notin 0, 1, 2) { throw "four-displays.ps1: exit code $LASTEXITCODE" }
+          if (-not (Select-String -Quiet 'files in|nobody is logged on' "$env:RUNNER_TEMP\four\report.txt")) { throw 'four-displays.ps1 did not reach its end' }
           # etwrec: start/stop a DxgKrnl ETW session (WinPE has no working wpr).
           cl /nologo /W4 /WX /O2 tools\windows\etwrec.c advapi32.lib /Fe:out\etwrec.exe
           if ($LASTEXITCODE) { throw 'etwrec build failed' }
@@ -157,6 +165,8 @@ jobs:
             out/etwrec.exe
             out/d3dprobe.exe
             out/ccdtest.exe
+            out/fourscreens.exe
+            out/four-displays.ps1
 
   malikm-host:
     name: malikm on a simulated G52 (Linux, ASan/UBSan)
