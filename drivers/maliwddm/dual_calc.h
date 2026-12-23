@@ -44,7 +44,7 @@
 #define MW_DUAL_PANEL           0u      /* target (child) 0 on a DSI boot: the panel */
 #define MW_DUAL_HDMI            1u      /* target (child) 1: HDMI */
 #define MW_DUAL_SOURCES         2u
-#define MW_DUAL_SOURCES_MAX     3u      /* RK3588 UsbcDp next to HdmiExtend: panel, HDMI, DP */
+#define MW_DUAL_SOURCES_MAX     4u      /* RK3588: three with HdmiExtend and UsbcDp, four with Displays4 */
 #define MW_DUAL_NONE            0xFFu
 
 #define MW_PANEL_VP0            0u      /* the firmware's arrangement, and the single display's */

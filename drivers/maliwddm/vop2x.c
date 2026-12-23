@@ -101,7 +101,8 @@ void MwVxStart(MW_ADAPTER *A)
         X->C[i].Esmart = 4;
         X->G[i].Vp = VX_NONE;
     }
-    X->Soc = Is88(A) || (MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY) && !A->Hdmi.R68);
+    /* Displays4: no window is left for a cursor, and four ports. */
+    X->Soc = !A->Hdmi.Four && (Is88(A) || (MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY) && !A->Hdmi.R68));
     X->CurSetting = X->Soc ? MwSetting(A, L"HwCursor", 0) : 0;
     X->GamSetting = X->Soc ? MwSetting(A, L"VopGamma", 0) : 0;
     MwLog(A, L"Vx_Cursor", X->CurSetting);
@@ -231,7 +232,7 @@ static ULONG SrcPort(MW_ADAPTER *A, ULONG Src, BOOLEAN ForCursor, unsigned *Esm,
         if (ForCursor && A->Scaled)
             return VX_WHY_SCALED;
     } else {
-        const MW_SRC2 *s = Src == 1 ? &A->Hdmi.S2 : &A->Hdmi.S3;
+        const MW_SRC2 *s = &A->Hdmi.X[Src - 1];
         if (!MwDualSrcOk(A, Src) || !s->Active || s->WinMst == 0)
             return VX_WHY_NOPATH;
         mst = s->WinMst;

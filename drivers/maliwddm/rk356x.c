@@ -705,7 +705,7 @@ NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pit
     st = Controller(A, T);
     /* One source (no HdmiExtend): HDMI is source 0's now, and the panel,
      * which Windows was told is gone, shows black. */
-    if (H->R68Dsi && !H->Extend) {
+    if (H->R68Dsi && H->Sources < 2) {
         PanelWin(A, FALSE, 0, 0);
         A->Win0Mst = R68_ESMART(H->R68HdmiEsmart) + R68_WIN_YRGB_MST;
         A->Win0Cfg = MwCfgDone(0);
@@ -729,7 +729,7 @@ NTSTATUS MwR68DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     Wr(H->R68Vop, R68_ESMART(H->R68HdmiEsmart) + R68_WIN_REGION0_CTRL, 0);
     CfgDone(A, 0);
     PanelWin(A, TRUE, FbAddr, Pitch);
-    if (!H->Extend) {
+    if (H->Sources < 2) {
         A->Win0Mst = R68_ESMART(0) + R68_WIN_YRGB_MST;
         A->Win0Cfg = MwCfgDone(H->R68PanelVp);
     }
@@ -964,9 +964,9 @@ BOOLEAN MwR68Isr(MW_ADAPTER *A)
         if (got & 7u) {
             /* The addresses first, then CFG_DONE (MwR68Latch). */
             shown[0] = (ULONG64)(A->CopyThread != NULL ? A->ShownAddr : A->ScanAddr).QuadPart;
-            shown[1] = (ULONG64)H->S2.ShownAddr.QuadPart;
+            shown[1] = (ULONG64)H->X[0].ShownAddr.QuadPart;
             vp[0] = A->Win0Cfg & 7u;
-            vp[1] = H->S2.Active ? H->S2.WinCfg & 7u : 0;
+            vp[1] = H->X[0].Active ? H->X[0].WinCfg & 7u : 0;
             KeMemoryBarrier();
             cfg = Rd(H->R68Vop, R68_CFG_DONE);
             for (ULONG i = 0; i < 2; i++)

@@ -12,7 +12,7 @@ CUT = ../kmd-fuzz/cut.py
 all: scan-host scan-old copy-host
 
 scan.inc: $(CUT) $(KMD)/scanout.c $(KMD)/hpd.c
-	python3 $(CUT) $(KMD)/scanout.c '#defines' W CfgDone Entry Table TableFor Enter Zap SlotLeft WinMoves WinShows \
+	python3 $(CUT) $(KMD)/scanout.c '#defines' W CfgDone Entry Table TableFor Enter Zap SlotLeft WinMoves WinShows AnyShows \
 	    IsTen TenWindow WinFormat MwScanToFb MwScanWhy MwScanUsable MwScanFlip MwScanXWhy MwScanXFlip MwScanXToFb \
 	    ScaledPrimary SlotFor MwScanMap FlippedMeanwhile XFlippedMeanwhile LeaveX CopyOwed MwScanLeave MwScanUnmap > $@.new
 	python3 $(CUT) $(KMD)/hpd.c MwRepaint >> $@.new

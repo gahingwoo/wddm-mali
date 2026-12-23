@@ -206,6 +206,8 @@ jobs:
         run: make -C tests/rk3568-host run
       - name: maliwddm's RK3588 HDMI hot-plug (rk3588_hdmi_calc.h)
         run: make -C tests/rk3588-host run
+      - name: the RK3588 VOP2 register model, four ports at once (tests/four-model)
+        run: make -C tests/four-model run
       - name: maliwddm's own framebuffers across restarts, on a pretend VOP2 (fbkeep.c)
         run: make -C tests/fbkeep-host run
       - name: maliwddm's VOP2 hardware cursor and gamma LUT (vop2x_calc.h)
@@ -214,6 +216,10 @@ jobs:
         run: make -C tests/deep-host run
       - name: maliwddm's windows when primaries are released, 1 to 3 sources (scanout.c)
         run: make -C tests/scan-host run
+      - name: maliwddm's HDMI outputs, one as before and two at once (hdmi.c, hdmiport.c)
+        run: make -C tests/four-host run
+      - name: maliwddm's display half whole, Displays4 and the writes without it (four.c, hpd.c, scanout.c, dp.c)
+        run: make -C tests/displays4-host run
       - name: maliwddm's compressed scan-out on the RK3588, AfbcScanOut (afbc_calc.h)
         run: make -C tests/afbc-host run
       - name: the UMD's video backend and the VDPU383 register builders, fake decoder, against vdpu383test's registers (video/vdec.c)

@@ -1,0 +1,4 @@
+*.o
+*.inc
+legacy
+displays4-host

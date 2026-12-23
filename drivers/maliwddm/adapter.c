@@ -1696,8 +1696,9 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 
     /* Render-only: no sources and no children, and the firmware framebuffer
      * stays with Basic Display, which keeps the desktop up. */
-    /* Two with HdmiExtend on a DSI boot (hpd.c MwHpdStart decides). */
-    *Sources = MW_RENDER_ONLY ? 0 : (a->Hdmi.Extend ? (a->Hdmi.Sources3 ? 3 : 2) : 1);
+    /* hpd.c MwHpdStart decides: two with HdmiExtend, up to four with
+     * Displays4. */
+    *Sources = MW_RENDER_ONLY ? 0 : max(a->Hdmi.Sources, 1u);
     *Children = MW_RENDER_ONLY ? 0 : a->Hdmi.Children;
     MwPcwAttach(a);
     /* zero-copy decode: the callback vdpu383.sys calls (vdecexport.c) */
@@ -1874,7 +1875,7 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     UNREFERENCED_PARAMETER(Action);
-    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.R88 && a->Hdmi.Extend)
+    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.R88 && MwDualOn(a))
         MwHpdChildPower(a, Uid, State == PowerDeviceD0);    /* RK3588 HdmiExtend: the panel's child only */
     else if (Uid != DISPLAY_ADAPTER_HW_ID)
         MwBacklightPower(a, State == PowerDeviceD0);
@@ -1968,6 +1969,9 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
         else if (InterlockedIncrement(&a->Hdmi.R68IrqIdle) == 1000)
             MwR68IrqVsync(a, FALSE);
     }
+    /* Displays4: the RK3588's HDMI hot plug lines (hdmiport.c). */
+    if (a->Hdmi.HpdIrqOn && MwHdmiHpdIsr(a))
+        mine = TRUE;
 #endif
     MwRing(MW_RING_ISR, mine, 0);
     MwProfEnd(&a->Prof[MW_DDI_ISR], t0);

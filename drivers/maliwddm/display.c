@@ -511,6 +511,8 @@ NTSTATUS APIENTRY MwStopDeviceAndReleasePostDisplayOwnership(IN_CONST_PVOID Mini
     MW_ADAPTER *dev = (MW_ADAPTER *)MiniportDeviceContext;
     UNREFERENCED_PARAMETER(TargetId);
     *DisplayInfo = dev->Fb;
+    if (dev->Hdmi.Four)
+        MwFourHandBack(dev, DisplayInfo);
     MwAdapterStop(dev);
     return STATUS_SUCCESS;
 }
@@ -581,8 +583,9 @@ NTSTATUS APIENTRY MwQueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, 
 
     if (dev->Hdmi.Expose)
         InterlockedIncrement(&dev->Hdmi.DescCalls);
-    /* HDMI's EDID from DDC, and UsbcDp's DP child's from AUX (hpd.c). */
-    if (dev->Hdmi.Expose && (ChildUid == dev->Hdmi.HdmiChild || (dev->Hdmi.Dp.On && ChildUid == dev->Hdmi.Dp.Child)))
+    /* HDMI's EDID from DDC, and UsbcDp's DP child's from AUX (hpd.c); a
+     * child that is no output is refused there. */
+    if (dev->Hdmi.Expose && MwOutOfChild(dev, ChildUid) != MW_OUT_PANEL)
         return MwHpdQueryDeviceDescriptor(dev, ChildUid, DeviceDescriptor);
     /* The panel's, built at start (PanelEdid, hpd.c). */
     if (dev->Hdmi.Expose && dev->Hdmi.Dsi && ChildUid == 0 && dev->Hdmi.PanelEdidSize != 0) {
@@ -1039,6 +1042,13 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
         dev->Hdmi.LastUpdPath = upd;
         MwLog(dev, L"Upd_Path", upd);
     }
+    if (dev->Hdmi.Four) {
+        if (deg == ~0u && r != D3DKMDT_VPPR_UNINITIALIZED && r != D3DKMDT_VPPR_NOTSPECIFIED &&
+            r != D3DKMDT_VPPR_UNPINNED)
+            return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+        MwFourRotate(dev, Arg->VidPnPresentPathInfo.VidPnSourceId, deg);
+        return STATUS_SUCCESS;
+    }
     if (MwSrcIn(dev, Arg->VidPnPresentPathInfo.VidPnSourceId) != 0)
         return STATUS_SUCCESS;          /* the panel's source is the driver's 0 wherever Windows put it */
     if (deg == ~0u && r != D3DKMDT_VPPR_UNINITIALIZED && r != D3DKMDT_VPPR_NOTSPECIFIED &&
@@ -1132,8 +1142,9 @@ NTSTATUS APIENTRY MwSystemDisplayEnable(IN_CONST_PVOID MiniportDeviceContext,
                                OUT UINT *Width, OUT UINT *Height, OUT D3DDDIFORMAT *ColorFormat)
 {
     MW_ADAPTER *dev = (MW_ADAPTER *)MiniportDeviceContext;
-    UNREFERENCED_PARAMETER(TargetId);
     UNREFERENCED_PARAMETER(Flags);
+    if (dev->Hdmi.Four && !MwFourBugScreen(dev, TargetId))
+        return STATUS_UNSUCCESSFUL;
     if (dev->FbVa == NULL)
         return STATUS_UNSUCCESSFUL;
     dev->Hdmi.ToFbFrom = 7;

@@ -261,7 +261,10 @@ void MwScanStart(MW_ADAPTER *A)
     A->Win0Vir = MW_ESMART0_VIR;
     A->Win0Cfg = 0x00018001;
     A->ScanR88 = A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588 && MwSetting(A, L"Rk3588Scan", 1) != 0;
-    MwAfbcSettings(A);
+    if (A->Hdmi.Four)
+        RtlZeroMemory(&A->Afbc, sizeof(A->Afbc));       /* a port has one window there */
+    else
+        MwAfbcSettings(A);
     A->VopPa = 0x27D00000u;
     A->VopMapSize = 0x8000u;
     A->VopMmu0 = 0x7E00u;
@@ -279,8 +282,10 @@ void MwScanStart(MW_ADAPTER *A)
     }
     /* HdmiExtend: room for both sources' primaries (DWM keeps three or so
      * per source). Without it the six there always were. */
-    A->ScanSlotCount = (A->Hdmi.ExtendSetting || A->Hdmi.Dp.Setting) && A->Hdmi.Level >= 3 ? MW_SCAN_SLOTS_MAX
+    A->ScanSlotCount = (A->Hdmi.ExtendSetting || A->Hdmi.Dp.Setting) && A->Hdmi.Level >= 3 ? MW_SCAN_SLOTS_DUAL
                                                                                              : MW_SCAN_SLOTS;
+    if (A->Hdmi.Four)
+        A->ScanSlotCount = MW_SCAN_SLOTS_MAX;
     /* The RK3576's VOP2 only (malisoc.h). Elsewhere ScanReady stays FALSE:
      * every flip is copied into the firmware's framebuffer (command.c),
      * no smaller source modes, and nothing in this file runs. */
@@ -351,6 +356,11 @@ void MwScanStart(MW_ADAPTER *A)
         if (r > A->ScanSlotBytes)
             A->ScanSlotBytes = r;
     }
+    for (ULONG o = 0; A->Hdmi.Four && o < MW_OUTS; o++) {
+        ULONG r = (ULONG)((A->Hdmi.Out[o].FbBytes + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
+        if (A->Hdmi.Out[o].FbVa != NULL && r > A->ScanSlotBytes)
+            A->ScanSlotBytes = r;
+    }
     /* AfbcScanOut: a compressed primary has headers and whole blocks on top
      * (1920x1080 linear fits 8 MB, compressed it does not). */
     if (A->Afbc.Setting != 0) {
@@ -364,7 +374,7 @@ void MwScanStart(MW_ADAPTER *A)
     /* RK3566: also every buffer the firmware's windows read, and a guard
      * of 64 KB after each framebuffer (rk356x.c WindowsAtStart). */
     {
-        ULONG64 idPa[2 + MW_R68_WINS + MW_KEEP_MAX], idEnd[2 + MW_R68_WINS + MW_KEEP_MAX];
+        ULONG64 idPa[2 + MW_R68_WINS + MW_KEEP_MAX + MW_OUTS], idEnd[2 + MW_R68_WINS + MW_KEEP_MAX + MW_OUTS];
         ULONG ids = 0;
         /* A framebuffer an earlier start left that a window still reads
          * (fbkeep.c): HDMI's, while the panel is source 0. */
@@ -373,6 +383,16 @@ void MwScanStart(MW_ADAPTER *A)
                 idPa[ids] = A->Hdmi.Keep[i].B.Pa;
                 idEnd[ids++] = A->Hdmi.Keep[i].B.Pa + A->Hdmi.Keep[i].B.Bytes;
             }
+        /* Displays4: every output's own framebuffer, the panel's when it
+         * is not dxgkrnl's. */
+        for (ULONG o = 0; A->Hdmi.Four && o < MW_OUTS; o++) {
+            const MW_OUT *out = &A->Hdmi.Out[o];
+            ULONG64 b = (ULONG64)out->FbPa.QuadPart;
+            if (out->FbVa == NULL || b == fb || b + out->FbBytes > 0x100000000ull)
+                continue;
+            idPa[ids] = b & ~0xFFFull;
+            idEnd[ids++] = (b + out->FbBytes + PAGE_SIZE - 1) & ~0xFFFull;
+        }
         if (A->Hdmi.R68 || A->ScanR88) {
             idPa[ids] = fb & ~0xFFFull;
             idEnd[ids++] = fb + A->FbSize + 0x10000;
@@ -456,7 +476,9 @@ void MwScanStart(MW_ADAPTER *A)
         A->ScanSlot[i] = NULL;
         A->ScanSlotLeft[i] = 0;
     }
-    A->ScanWinIova = A->Hdmi.S2.WinIova = A->Hdmi.S3.WinIova = 0;
+    A->ScanWinIova = 0;
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+        A->Hdmi.X[x].WinIova = 0;
     A->ScanSaved = A->ScanSlotWaits = 0;
     A->ScanReady = TRUE;
     A->Vx.BufMapped = cur != 0;
@@ -563,10 +585,21 @@ void MwCopyRow8(void *Dst, const void *Src, ULONG N, const MW_ALLOCATION *P)
         RtlCopyMemory(Dst, Src, (SIZE_T)N * 4);
 }
 
+/* Does any source's window. */
+static BOOLEAN AnyShows(const MW_ADAPTER *A, ULONG Iova)
+{
+    if (WinShows(A->ScanShowing, A->ScanWinIova, Iova))
+        return TRUE;
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+        if (WinShows(A->Hdmi.X[x].Showing, A->Hdmi.X[x].WinIova, Iova))
+            return TRUE;
+    return FALSE;
+}
+
 /* Back to the firmware framebuffer. Any IRQL. */
 void MwScanToFb(MW_ADAPTER *A)
 {
-    if (!A->ScanReady || !A->ScanShowing || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!A->ScanReady || !A->ScanShowing || MwFlipHeld(A, A->Win0Cfg) || A->Hdmi.Hold)
         return;
     if (!A->Hdmi.Switch && A->WinVir != A->Fb.Pitch / 4) {
         A->WinVir = A->Fb.Pitch / 4;
@@ -593,7 +626,7 @@ ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
      * the second display gets its copy too (hpd.c MwHpdCloneCopy). */
     if (A->Hdmi.Clone)
         return MW_SCAN_WHY_OFF;
-    if (!A->ScanOn || !A->ScanPaging)
+    if (!A->ScanOn || !A->ScanPaging || A->Win0Mst == 0)     /* 0: Displays4, source 0 on no output */
         return MW_SCAN_WHY_OFF;
     if (P == NULL || P->ScanIova == 0 || !P->Mapped)
         return MW_SCAN_WHY_NOT_MAPPED;
@@ -644,10 +677,9 @@ static void CopyAgain(MW_ADAPTER *A)
 {
     if (A->ScanAlloc != NULL)
         InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
-    if (A->Hdmi.S2.ScanAlloc != NULL)
-        InterlockedExchange(&A->Hdmi.S2.ShownSeq, A->Hdmi.S2.FlipSeq - 1);
-    if (A->Hdmi.S3.ScanAlloc != NULL)
-        InterlockedExchange(&A->Hdmi.S3.ShownSeq, A->Hdmi.S3.FlipSeq - 1);
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+        if (A->Hdmi.X[x].ScanAlloc != NULL)
+            InterlockedExchange(&A->Hdmi.X[x].ShownSeq, A->Hdmi.X[x].FlipSeq - 1);
 }
 
 /* The current primaries into the framebuffers, by the copy thread: those
@@ -658,11 +690,11 @@ static void R68AskCopy(MW_ADAPTER *A)
 {
     InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
     if (MwDualOn(A))
-        InterlockedExchange(&A->Hdmi.S2.ShownSeq, A->Hdmi.S2.FlipSeq - 1);
+        InterlockedExchange(&A->Hdmi.X[0].ShownSeq, A->Hdmi.X[0].FlipSeq - 1);
     if (A->CopyThread == NULL)
         return;
-    if (MwDualOn(A) && A->Hdmi.S2.Active)
-        InterlockedExchange(&A->Hdmi.S2.CopyBusy, 1);
+    if (MwDualOn(A) && A->Hdmi.X[0].Active)
+        InterlockedExchange(&A->Hdmi.X[0].CopyBusy, 1);
     InterlockedExchange(&A->CopyBusy, 1);
     KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -671,7 +703,7 @@ static void R68AskCopy(MW_ADAPTER *A)
 static ULONG R68ScanVps(const MW_ADAPTER *A)
 {
     return (A->ScanShowing ? A->Win0Cfg & 7u : 0) |
-           (A->Hdmi.Extend && A->Hdmi.S2.Showing ? A->Hdmi.S2.WinCfg & 7u : 0);
+           (MwDualOn(A) && A->Hdmi.X[0].Showing ? A->Hdmi.X[0].WinCfg & 7u : 0);
 }
 
 /* RK3566: a page fault of either instance stops the fetch of both ports,
@@ -691,7 +723,7 @@ static void R68FaultOff(MW_ADAPTER *A)
         return;
     /* Translation off and a window still on a slot's IO address: a mode
      * set (Hold, Busy) kept MwScanToFb from moving it. Until it is moved. */
-    if (!A->ScanPaging && (A->ScanShowing || (MwDualOn(A) && A->Hdmi.S2.Showing))) {
+    if (!A->ScanPaging && (A->ScanShowing || (MwDualOn(A) && A->Hdmi.X[0].Showing))) {
         A->Hdmi.ToFbFrom = 7;
         MwScanToFb(A);
         MwScan2ToFb(A);
@@ -769,7 +801,7 @@ void MwScanPoll(MW_ADAPTER *A)
         MwLog(A, L"R68_Guard", H->R68Guard);
     }
     if (H->R68Guard == MW_R68_GUARD_TRYING &&
-        MwR68Proven(KeQueryInterruptTime() / 10000, A->ScanOn && A->ScanPaging && A->ScanFlips + H->S2.ScanFlips != 0,
+        MwR68Proven(KeQueryInterruptTime() / 10000, A->ScanOn && A->ScanPaging && A->ScanFlips + H->X[0].ScanFlips != 0,
                     &H->R68GoodSince)) {
         H->R68Guard = MW_R68_GUARD_CLEAR;
         MwSetSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_CLEAR);
@@ -978,7 +1010,7 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     ULONG iova;
 
-    if (!MwScanUsable(A, P) || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!MwScanUsable(A, P) || MwFlipHeld(A, A->Win0Cfg) || A->Hdmi.Hold)
         return FALSE;
     iova = P->ScanIova;
     if (iova == 0)
@@ -1040,7 +1072,7 @@ ULONG MwScanXWhy(MW_ADAPTER *A, const MW_SRC2 *S, MW_ALLOCATION *P)
 
 ULONG MwScan2Why(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
-    return MwScanXWhy(A, &A->Hdmi.S2, P);
+    return MwScanXWhy(A, &A->Hdmi.X[0], P);
 }
 
 /* At the level SetVidPnSourceAddress is. */
@@ -1048,7 +1080,7 @@ BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
 {
     ULONG iova;
 
-    if (MwScanXWhy(A, S, P) != 0 || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (MwScanXWhy(A, S, P) != 0 || MwFlipHeld(A, S->WinCfg) || A->Hdmi.Hold)
         return FALSE;
     iova = P->ScanIova;
     if (iova == 0)
@@ -1066,13 +1098,14 @@ BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
 
 BOOLEAN MwScan2Flip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
-    return MwScanXFlip(A, &A->Hdmi.S2, P);
+    return MwScanXFlip(A, &A->Hdmi.X[0], P);
 }
 
 /* An extra source's window back on its framebuffer. Any IRQL. */
 void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
 {
-    if (!A->Hdmi.Extend || !A->ScanReady || !S->Showing || S->WinMst == 0 || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!MwDualOn(A) || !A->ScanReady || !S->Showing || S->WinMst == 0 || MwFlipHeld(A, S->WinCfg) ||
+        A->Hdmi.Hold)
         return;
     WinFormat(A, S->WinMst, FALSE);
     WinMoves(A, &S->WinIova, 0);
@@ -1082,13 +1115,11 @@ void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
     S->ToFbs++;
 }
 
-/* Source 1's window back on its framebuffer, and source 2's (RK3588
- * UsbcDp next to HdmiExtend). Any IRQL. */
+/* Every extra source's window back on its framebuffer. Any IRQL. */
 void MwScan2ToFb(MW_ADAPTER *A)
 {
-    MwScanXToFb(A, &A->Hdmi.S2);
-    if (A->Hdmi.Sources3)
-        MwScanXToFb(A, &A->Hdmi.S3);
+    for (ULONG s = 1; s < A->Hdmi.Sources; s++)
+        MwScanXToFb(A, &A->Hdmi.X[s - 1]);
 }
 
 /* A window onto a framebuffer whatever it showed, for a commit that has
@@ -1215,9 +1246,7 @@ static int SlotFor(MW_ADAPTER *A, MW_ALLOCATION *P)
         if (A->ScanSlot[i] != NULL)
             continue;
         /* Still there: a mode set held the window (Hdmi.Busy). */
-        if (WinShows(A->ScanShowing, A->ScanWinIova, iova) ||
-            WinShows(A->Hdmi.S2.Showing, A->Hdmi.S2.WinIova, iova) ||
-            WinShows(A->Hdmi.S3.Showing, A->Hdmi.S3.WinIova, iova))
+        if (AnyShows(A, iova))
             left = now;
         if (s < 0 || left < best) {
             s = i;
@@ -1341,11 +1370,13 @@ void MwScanLeave(MW_ADAPTER *A, MW_ALLOCATION *P)
 
     if (P->Mdl == NULL)
         return;                         /* no pages: left already */
-    if (!CopyOwed(A, P) && A->Hdmi.S2.ScanAlloc != P && A->Hdmi.S3.ScanAlloc != P &&
-        !WinShows(A->ScanShowing, A->ScanWinIova, iova) &&
-        !WinShows(A->Hdmi.S2.Showing, A->Hdmi.S2.WinIova, iova) &&
-        !WinShows(A->Hdmi.S3.Showing, A->Hdmi.S3.WinIova, iova))
-        return;
+    if (!CopyOwed(A, P) && !AnyShows(A, iova)) {
+        BOOLEAN cur = FALSE;
+        for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+            cur = cur || A->Hdmi.X[x].ScanAlloc == P;
+        if (!cur)
+            return;
+    }
     ExAcquireFastMutex(&A->CopyLock);
     if (CopyOwed(A, P)) {
         MwShowSave(A, P);
@@ -1363,8 +1394,8 @@ void MwScanLeave(MW_ADAPTER *A, MW_ALLOCATION *P)
             FlippedMeanwhile(A, seq);
         }
     }
-    LeaveX(A, &A->Hdmi.S2, P, iova);
-    LeaveX(A, &A->Hdmi.S3, P, iova);
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+        LeaveX(A, &A->Hdmi.X[x], P, iova);
     ExReleaseFastMutex(&A->CopyLock);
 }
 
@@ -1374,7 +1405,13 @@ void MwScanLeave(MW_ADAPTER *A, MW_ALLOCATION *P)
 void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     ULONG iova = P->ScanIova;
-    LONG seq = A->FlipSeq, seq2 = A->Hdmi.S2.FlipSeq, seq3 = A->Hdmi.S3.FlipSeq;
+    LONG seq = A->FlipSeq, seqX[MW_SRC_EXTRA];
+    BOOLEAN on = A->ScanWinIova == iova;
+
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++) {
+        seqX[x] = A->Hdmi.X[x].FlipSeq;
+        on = on || A->Hdmi.X[x].WinIova == iova;
+    }
 
     if (!A->ScanReady || iova == 0)
         return;
@@ -1382,21 +1419,18 @@ void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
     KeMemoryBarrier();
     /* A mode set takes a window off without saying so (hpd.c UseFb, BindX,
      * DualBind): the slot counts as left now. */
-    if (A->ScanWinIova == iova || A->Hdmi.S2.WinIova == iova || A->Hdmi.S3.WinIova == iova)
+    if (on)
         SlotLeft(A, iova);
     if (WinShows(A->ScanShowing, A->ScanWinIova, iova)) {
         A->Hdmi.ToFbFrom = 4;
         MwScanToFb(A);
         FlippedMeanwhile(A, seq);
     }
-    if (WinShows(A->Hdmi.S2.Showing, A->Hdmi.S2.WinIova, iova)) {
-        MwScanXToFb(A, &A->Hdmi.S2);
-        XFlippedMeanwhile(A, &A->Hdmi.S2, seq2);
-    }
-    if (WinShows(A->Hdmi.S3.Showing, A->Hdmi.S3.WinIova, iova)) {
-        MwScanXToFb(A, &A->Hdmi.S3);
-        XFlippedMeanwhile(A, &A->Hdmi.S3, seq3);
-    }
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+        if (WinShows(A->Hdmi.X[x].Showing, A->Hdmi.X[x].WinIova, iova)) {
+            MwScanXToFb(A, &A->Hdmi.X[x]);
+            XFlippedMeanwhile(A, &A->Hdmi.X[x], seqX[x]);
+        }
     /* The entries stay. The window moves at the next frame start, and
      * until then the VOP2 is still reading this primary: with the entries
      * cleared it faulted (IOMMU status 0x40b, seen when dwm.exe was ended

@@ -1,0 +1,12 @@
+dsi                          caf170b27ce7d48d
+dsi-hdmi0                    b5bb3f19d5a36f39
+dsi-hdmi1                    fc5e0d51d9903cd6
+hdmi0                        00962bfc813832f1
+hdmi1                        dd6c469e104d5fff
+dsi-hdmi0-dp1                06d1c711dbdd2d5a
+hdmi0-dp1                    23840c81020b7506
+dsi-dp2-late                 29e53fe77b548daf
+dsi-both-dp2                 ab8cf279b97b8fd4
+dsi-hdmi1-dp2-dup            2f063a586175fc10
+dsi-hdmi0-exclusive          239eb42039a68f0a
+dsi-hdmi0-cursor-afbc        84240611ee35af0f
