@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* major/minor of a dev_t, for panvk's VK_EXT_physical_device_drm answers.
  * There are no device numbers on Windows; panvk leaves them 0 there. */
 #pragma once

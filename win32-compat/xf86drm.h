@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The subset of libdrm Panfrost calls, for Windows. Prototypes match libdrm's
  * xf86drm.h; the implementations (malikm_drm.c) turn them into DeviceIoControl

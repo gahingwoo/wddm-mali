@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* mmap of a Mali buffer object, through the kernel driver (malikm_drm.c).
  * Any other fd fails with ENODEV; there is no anonymous or file mapping. */
 #pragma once

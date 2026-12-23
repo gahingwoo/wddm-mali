@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Waiting on fences goes through the Mali driver; poll() only waits on the
  * shim's sync files (malikm_poll_hook, below). */
 #pragma once

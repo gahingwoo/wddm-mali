@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* BSD-style ioctl request encoding, for include/drm-uapi/drm.h on Windows. */
 #pragma once
 #define IOCPARM_MASK 0x1fff

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The interface between the Mali kernel driver (drivers/malikm) and the
  * user-mode libdrm shim (win32-compat/xf86drm.h). Shared by both.

@@ -25,4 +25,4 @@ Rockchip 开发板的 Windows 显卡驱动：支持 RK3576 和 RK3566 的 Mali-G
 
 ## 许可证
 
-GPL-2.0，见 [LICENSE](LICENSE)。取自 Mesa 的代码保留它自己的许可证，大多是 MIT。
+GPL-2.0，见 [LICENSE](LICENSE)；文件头写明 GPL-2.0-or-later 的按文件头。取自 Mesa 的代码保留它自己的许可证，大多是 MIT。

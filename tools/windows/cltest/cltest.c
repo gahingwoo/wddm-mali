@@ -27,7 +27,7 @@
  * Exit codes: 0 pass, 1 wrong results, 2 an OpenCL call failed, 3 no device
  * that matches.
  *
- * SPDX-License-Identifier: GPL-2.0
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #define CL_TARGET_OPENCL_VERSION 300
