@@ -30,10 +30,10 @@ index ecec702..c4b92cc 100644
        goto fail;
 diff --git a/src/gallium/drivers/llvmpipe/lp_geom.c b/src/gallium/drivers/llvmpipe/lp_geom.c
 new file mode 100644
-index 0000000..d6d2fcc
+index 0000000..078fda2
 --- /dev/null
 +++ b/src/gallium/drivers/llvmpipe/lp_geom.c
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Test only, never in a build that ships: with GEOM_TEST=33 or 40 llvmpipe
@@ -99,6 +99,7 @@ index 0000000..d6d2fcc
 +      nir_lower_dround_even | nir_lower_dmod | nir_lower_dsub |
 +      nir_lower_ddiv | nir_lower_dsign | nir_lower_dminmax | nir_lower_dsat |
 +      nir_lower_fp64_full_software;
++   options.float_mul_add64 = 0;
 +   options.max_unroll_iterations_fp64 = 32;
 +   if (gl40) {
 +      for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; ++i)
