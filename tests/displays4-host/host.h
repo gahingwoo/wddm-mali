@@ -17,6 +17,7 @@ typedef struct {
     const UCHAR *dpEdid;
     int dpTrainFail;
     ULONG ramMb;                /* contiguous memory there is */
+    ULONG boardMb;              /* the board's memory */
     int allocFail;              /* fail that many large allocations, then succeed */
 } BOARD;
 extern BOARD Bd;

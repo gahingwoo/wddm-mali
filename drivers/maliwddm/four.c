@@ -310,7 +310,8 @@ void MwFourStart(MW_ADAPTER *A)
     MwHdmiPortsStart(A);
     for (ULONG o = MW_OUT_HDMI0; o <= MW_OUT_HDMI1; o++) {
         H->Out[o].Present = TRUE;
-        H->Out[o].Child = n++;
+        H->Out[o].Child = n;
+        H->Port[o - MW_OUT_HDMI0].Child = n++;
         ext++;
     }
     H->Dp.On = FALSE;
@@ -389,7 +390,7 @@ BOOLEAN MwFourConnected(MW_ADAPTER *A, ULONG Out)
         return TRUE;
     if (Out >= MW_OUTS || H->Out[Out].FbVa == NULL)
         return FALSE;
-    return Out == MW_OUT_DP ? H->Dp.Connected : H->Port[Out - MW_OUT_HDMI0].Connected;
+    return Out == MW_OUT_DP ? H->Dp.Connected : H->Port[Out - MW_OUT_HDMI0].Plug.Told != 0;
 }
 
 /* The timings of an output, for hpd.c's MwHpdTargetModes. At most

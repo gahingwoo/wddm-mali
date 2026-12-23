@@ -314,3 +314,17 @@ backlight's index. `docs/acpi/0001-gpu-asl-hdmi-blocks.patch` is the ACPI
 alternative: an optional private `HDMB` package for GPU0 naming the blocks
 and the HPD interrupt (GSIV 399), not as `_CRS` entries (the patch says
 why).
+
+## RK3588: both HDMI ports at once (`Displays4`)
+
+With `Displays4` 1 HDMI0 and HDMI1 are two outputs (`hdmiport.c`). Each has its own hot plug, EDID, mode list, depth,
+scrambling, PHY clock, errors and lock. With it 0 there is one HDMI output, as described above.
+
+- A monitor is told to Windows after `HdmiHpdDebounceMs` without a change. Unplugs of both ports go first.
+- A monitor that was swapped faster than that is told as gone and there again when its EDID is another one.
+- The trace has the same names as with one output, with `H0_` or `H1_` in front: `H1_Hpd`, `H1_Mset_Status`,
+  `H1_Edid_Id`. `H1_Err` is the last failed mode set: the step in bits 31:24, the status below.
+- The hot plug interrupts are used when the firmware lists GSIV 392 and 393 in GPU0's `_CRS` (`Hpd_IrqOn` 1). Without
+  them the ports are read every `HdmiHpdPollMs`.
+
+Not tested on a board. Host test: `make -C tests/four-host run`.

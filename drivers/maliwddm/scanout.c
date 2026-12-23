@@ -261,7 +261,10 @@ void MwScanStart(MW_ADAPTER *A)
     A->Win0Vir = MW_ESMART0_VIR;
     A->Win0Cfg = 0x00018001;
     A->ScanR88 = A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588 && MwSetting(A, L"Rk3588Scan", 1) != 0;
-    MwAfbcSettings(A);
+    if (A->Hdmi.Four)
+        RtlZeroMemory(&A->Afbc, sizeof(A->Afbc));       /* a port has one window there */
+    else
+        MwAfbcSettings(A);
     A->VopPa = 0x27D00000u;
     A->VopMapSize = 0x8000u;
     A->VopMmu0 = 0x7E00u;
@@ -353,6 +356,11 @@ void MwScanStart(MW_ADAPTER *A)
         if (r > A->ScanSlotBytes)
             A->ScanSlotBytes = r;
     }
+    for (ULONG o = 0; A->Hdmi.Four && o < MW_OUTS; o++) {
+        ULONG r = (ULONG)((A->Hdmi.Out[o].FbBytes + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
+        if (A->Hdmi.Out[o].FbVa != NULL && r > A->ScanSlotBytes)
+            A->ScanSlotBytes = r;
+    }
     /* AfbcScanOut: a compressed primary has headers and whole blocks on top
      * (1920x1080 linear fits 8 MB, compressed it does not). */
     if (A->Afbc.Setting != 0) {
@@ -366,7 +374,7 @@ void MwScanStart(MW_ADAPTER *A)
     /* RK3566: also every buffer the firmware's windows read, and a guard
      * of 64 KB after each framebuffer (rk356x.c WindowsAtStart). */
     {
-        ULONG64 idPa[2 + MW_R68_WINS + MW_KEEP_MAX], idEnd[2 + MW_R68_WINS + MW_KEEP_MAX];
+        ULONG64 idPa[2 + MW_R68_WINS + MW_KEEP_MAX + MW_OUTS], idEnd[2 + MW_R68_WINS + MW_KEEP_MAX + MW_OUTS];
         ULONG ids = 0;
         /* A framebuffer an earlier start left that a window still reads
          * (fbkeep.c): HDMI's, while the panel is source 0. */
@@ -375,6 +383,16 @@ void MwScanStart(MW_ADAPTER *A)
                 idPa[ids] = A->Hdmi.Keep[i].B.Pa;
                 idEnd[ids++] = A->Hdmi.Keep[i].B.Pa + A->Hdmi.Keep[i].B.Bytes;
             }
+        /* Displays4: every output's own framebuffer, the panel's when it
+         * is not dxgkrnl's. */
+        for (ULONG o = 0; A->Hdmi.Four && o < MW_OUTS; o++) {
+            const MW_OUT *out = &A->Hdmi.Out[o];
+            ULONG64 b = (ULONG64)out->FbPa.QuadPart;
+            if (out->FbVa == NULL || b == fb || b + out->FbBytes > 0x100000000ull)
+                continue;
+            idPa[ids] = b & ~0xFFFull;
+            idEnd[ids++] = (b + out->FbBytes + PAGE_SIZE - 1) & ~0xFFFull;
+        }
         if (A->Hdmi.R68 || A->ScanR88) {
             idPa[ids] = fb & ~0xFFFull;
             idEnd[ids++] = fb + A->FbSize + 0x10000;
@@ -581,7 +599,7 @@ static BOOLEAN AnyShows(const MW_ADAPTER *A, ULONG Iova)
 /* Back to the firmware framebuffer. Any IRQL. */
 void MwScanToFb(MW_ADAPTER *A)
 {
-    if (!A->ScanReady || !A->ScanShowing || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!A->ScanReady || !A->ScanShowing || MwFlipHeld(A, A->Win0Cfg) || A->Hdmi.Hold)
         return;
     if (!A->Hdmi.Switch && A->WinVir != A->Fb.Pitch / 4) {
         A->WinVir = A->Fb.Pitch / 4;
@@ -608,7 +626,7 @@ ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
      * the second display gets its copy too (hpd.c MwHpdCloneCopy). */
     if (A->Hdmi.Clone)
         return MW_SCAN_WHY_OFF;
-    if (!A->ScanOn || !A->ScanPaging)
+    if (!A->ScanOn || !A->ScanPaging || A->Win0Mst == 0)     /* 0: Displays4, source 0 on no output */
         return MW_SCAN_WHY_OFF;
     if (P == NULL || P->ScanIova == 0 || !P->Mapped)
         return MW_SCAN_WHY_NOT_MAPPED;
@@ -992,7 +1010,7 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     ULONG iova;
 
-    if (!MwScanUsable(A, P) || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!MwScanUsable(A, P) || MwFlipHeld(A, A->Win0Cfg) || A->Hdmi.Hold)
         return FALSE;
     iova = P->ScanIova;
     if (iova == 0)
@@ -1062,7 +1080,7 @@ BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
 {
     ULONG iova;
 
-    if (MwScanXWhy(A, S, P) != 0 || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (MwScanXWhy(A, S, P) != 0 || MwFlipHeld(A, S->WinCfg) || A->Hdmi.Hold)
         return FALSE;
     iova = P->ScanIova;
     if (iova == 0)
@@ -1086,7 +1104,8 @@ BOOLEAN MwScan2Flip(MW_ADAPTER *A, MW_ALLOCATION *P)
 /* An extra source's window back on its framebuffer. Any IRQL. */
 void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
 {
-    if (!MwDualOn(A) || !A->ScanReady || !S->Showing || S->WinMst == 0 || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!MwDualOn(A) || !A->ScanReady || !S->Showing || S->WinMst == 0 || MwFlipHeld(A, S->WinCfg) ||
+        A->Hdmi.Hold)
         return;
     WinFormat(A, S->WinMst, FALSE);
     WinMoves(A, &S->WinIova, 0);

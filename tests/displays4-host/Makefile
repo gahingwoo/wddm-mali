@@ -7,7 +7,7 @@ KMD ?= ../../drivers/maliwddm
 CFLAGS = $(OPT) -std=gnu11 -w -D_KERNEL_MODE -DMW_NO_MEMCOUNT -Iwdk -DKMD_H='"$(KMD)/maliwddm.h"' -DKMD_H2='"$(KMD)/wddm2.h"' -I$(KMD) -I$(KMD)/../../include -I$(KMD)/../g610probe
 CUT = python3 ../kmd-fuzz/cut.py
 OUT ?= .
-DRV = $(filter-out four.c outwin.c hdmiport.c,hpd.c scanout.c hdmi.c dp.c display.c vop2x.c afbc.c backlight.c fbkeep.c usbcport.c hdmisink.c rk356x.c) \
+DRV = hpd.c scanout.c hdmi.c dp.c display.c vop2x.c afbc.c backlight.c fbkeep.c usbcport.c hdmisink.c rk356x.c \
       $(notdir $(wildcard $(KMD)/four.c $(KMD)/outwin.c $(KMD)/hdmiport.c))
 OBJ = $(DRV:%.c=$(OUT)/%.drv.o)
 HDR = $(wildcard $(KMD)/*.h wdk/*.h ../kmd-fuzz/wdk/*.h) host.h
@@ -16,7 +16,7 @@ $(OUT)/%.drv.o: $(KMD)/%.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(OUT)/cmd.inc: $(KMD)/command.c $(KMD)/memory.c
 	$(CUT) $(KMD)/command.c type:MW_VSYNC '#defines' PtMs PtPa PtNonZero PtBefore PtAfter Synchronize SyncVsync \
-	    MwFlipDegrees FlushGpuCaches ShowPrimary MwShowSave VsyncTick VsyncDpc VsyncWant VsyncExNext VsyncExArm \
+	    $(shell grep -q MwFlipDegreesX $(KMD)/command.c && echo MwFlipDegreesX FourDue) MwFlipDegrees FlushGpuCaches ShowPrimary MwShowSave VsyncTick VsyncDpc VsyncWant VsyncExNext VsyncExArm \
 	    VsyncExCancel VsyncExCallback CopyThread MwCopyForget MwControlInterrupt > $@.new
 	$(CUT) $(KMD)/memory.c MwDescribeAllocation >> $@.new
 	mv $@.new $@

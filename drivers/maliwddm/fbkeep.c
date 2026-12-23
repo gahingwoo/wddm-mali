@@ -283,9 +283,9 @@ void MwFbKeepTrim(MW_ADAPTER *A)
 void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
 {
     MW_HDMI *H = &A->Hdmi;
-    MW_KEEP_BUF b[MW_KEEP_MAX + 2], stay[MW_KEEP_MAX + 2];
-    MW_KEEP_STOP s[MW_KEEP_MAX + 2];
-    BOOLEAN keep[MW_KEEP_MAX + 2];
+    MW_KEEP_BUF b[MW_KEEP_MAX + 2 + MW_OUTS], stay[MW_KEEP_MAX + 2 + MW_OUTS];
+    MW_KEEP_STOP s[MW_KEEP_MAX + 2 + MW_OUTS];
+    BOOLEAN keep[MW_KEEP_MAX + 2 + MW_OUTS];
     MW_KEEP_SEEN seen;
     ULONG n = 0, k = 0, lost = 0, pages = 0;
     BOOLEAN shown = H->ModeSets != 0 || H->Dp.ModeSets != 0, listed = H->Keeps != 0, written;
@@ -305,6 +305,15 @@ void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
         b[n] = KeepOwn(H->Dp.ResVa, H->Dp.ResPa, H->Dp.ResBytes);
         s[n].Touched = shown;
         s[n++].InUse = DpUsed;
+    }
+    /* Displays4: one for each external output (four.c). */
+    for (ULONG o = MW_OUT_HDMI0; H->Four && o < MW_OUTS; o++) {
+        if (H->Out[o].FbVa == NULL)
+            continue;
+        b[n] = KeepOwn(H->Out[o].FbVa, H->Out[o].FbPa, H->Out[o].FbBytes);
+        s[n].Touched = H->Out[o].ModeSets != 0;
+        s[n++].InUse = MwFourFbUsed(A, o);
+        H->Out[o].FbVa = NULL;
     }
     H->Keeps = 0;
     H->ResVa = NULL;

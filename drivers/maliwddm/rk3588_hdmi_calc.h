@@ -243,6 +243,24 @@ MW_HC_INLINE unsigned MwR88FwOutput(mwh_u32 IfEn, unsigned *Port)
     return n == 1 ? kind : MW_R88_FW_NONE;
 }
 
+/* Displays4: output Kind (MW_R88_FW_HDMI0, _HDMI1, or _DSI with Dsi the
+ * host) in DSP_IF_EN: is it on, and on which video port. HDMI's muxes are
+ * the port's number; rk3588_get_mipi_port_mux: 0 VP2, 1 VP3, and for the
+ * second DSI host 3 VP1. */
+MW_HC_INLINE int MwR88OutVp(mwh_u32 IfEn, unsigned Kind, unsigned Dsi, unsigned *Vp)
+{
+    unsigned m;
+
+    if (Kind != MW_R88_FW_DSI) {
+        unsigned p = Kind == MW_R88_FW_HDMI1;
+        *Vp = (IfEn >> R88H_IF_HDMI_MUX_SHIFT(p)) & 3;
+        return (IfEn & R88H_IF_HDMI_EN(p)) != 0;
+    }
+    m = Dsi ? (IfEn >> 21) & 3 : (IfEn >> 20) & 1;
+    *Vp = m == 0 ? 2 : m == 1 ? 3 : 1;
+    return (IfEn & (Dsi ? R88H_IF_MIPI1 : R88H_IF_MIPI0)) != 0 && m != 2;
+}
+
 /* DSP_IF_EN with HDMI Port alone on VP2: every HDMI and MIPI output that
  * was on VP2 off (one output at a time, as the firmware has it), HDMI
  * Port on with its mux at VP2. Outputs on other ports are left alone. */
@@ -373,6 +391,16 @@ MW_HC_INLINE mwh_u32 MwR88HpdRaw(mwh_u32 Status1, mwh_u32 Con2, unsigned Port)
 /* dclk_vop0_src while VP0 waits in standby for the PHY's clock: GPLL / 8
  * (148.5 MHz from 1188 MHz), well under VP0's 600 MHz. Hiword-masked. */
 #define R88H_DCLK_VOP0_SRC_SAFE  ((0x1FFu << 16) | (0u << 7) | 7u)
+
+/* Displays4, any of VP0 to VP2: dclk_vop<vp>_src's gate, CLKGATE_CON(52)
+ * bits 10, 11, 12; and its mux and divider at GPLL / 8 while the port waits
+ * in standby for the PHY's clock: CLKSEL_CON(111) mux 8:7, divider 6:0
+ * (VP0), mux 15:14, divider 13:9 (VP1), CLKSEL_CON(112) mux 6:5, divider
+ * 4:0 (VP2). Hiword-masked (clk-rk3588.c DCLK_VOP0_SRC .. DCLK_VOP2_SRC). */
+#define R88H_DCLK_VOP_SRC_GATE_BIT(vp) (1u << (10u + (vp)))
+#define R88H_DCLK_VOP_SRC_SEL(vp) ((vp) == 2 ? 112u : 111u)
+#define R88H_DCLK_VOP_SRC_SAFE(vp) ((vp) == 0 ? R88H_DCLK_VOP0_SRC_SAFE : \
+                                    (vp) == 1 ? ((0xFE00u << 16) | (7u << 9)) : ((0x7Fu << 16) | 7u))
 
 /* The Esmart windows' fixed data on the RK3588 (rk3588_vop_win_data):
  * layer_sel_id, AXI bus and read ids. */

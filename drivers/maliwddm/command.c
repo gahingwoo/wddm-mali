@@ -358,6 +358,14 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     return STATUS_SUCCESS;
 }
 
+/* What a Rotate present into Dst is turned by: its source's path. */
+static UINT PresentDegrees(MW_ADAPTER *A, MW_ALLOCATION *Dst)
+{
+    ULONG src = A->Hdmi.Four && Dst != NULL && (Dst->Flags & MW_ALLOC_PRIMARY) ? MwDualSourceOfAlloc(A, Dst) : 0;
+
+    return src != 0 ? MwDualSrc(A, src)->RotDeg : A->RotDeg;
+}
+
 /* Presents are done by the CPU at submission (MwSubmitCommand): a blt from
  * the source allocation's pages, or a colour fill, into the primary (the
  * POST framebuffer) or the destination allocation's pages. Render records
@@ -413,11 +421,11 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
          * driver turns it for the path ("Supporting Rotation in a Display
          * Miniport Driver"; only when the flag is set, whatever the path).
          * Only a present into the framebuffer is turned (DoPresent). */
-        op->Rotate = Arg->Flags.Rotate ? a->RotDeg : 0;
         /* A present's allocation list has fixed slots; an unused one has
          * no allocation. */
         op->Src = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
         op->Dst = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+        op->Rotate = Arg->Flags.Rotate ? PresentDegrees(a, op->Dst) : 0;
         /* Which allocations those were, for the look-up at submission. */
         op->SrcSerial = op->Src != NULL ? op->Src->Serial : 0;
         op->DstSerial = op->Dst != NULL ? op->Dst->Serial : 0;
@@ -952,7 +960,8 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     if (dsrc != 0) {
         /* HdmiExtend: a primary of source 1's (or 2's, RK3588 UsbcDp)
          * goes to that source's framebuffer, unrotated (rotation is
-         * source 0's). */
+         * source 0's; Displays4: each source has its own). */
+        UINT lw, lh;
         MW_SRC2 *s2 = MwDualSrc(A, dsrc);
         if (s2->FbVa == NULL) {
             A->PresentSkips++;
@@ -960,11 +969,13 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         }
         MwScanXToFb(A, s2);
         dst = s2->FbVa;
-        dstW = (LONG)s2->FbW;
-        dstH = (LONG)s2->FbH;
-        dstPitch = (LONG)s2->FbPitch;
         sw = s2->FbW;
         sh = s2->FbH;
+        rot = A->Hdmi.Four ? Op->Rotate : 0;
+        MwRotLogicalSize(rot, sw, sh, &lw, &lh);
+        dstW = (LONG)lw;
+        dstH = (LONG)lh;
+        dstPitch = (LONG)s2->FbPitch;
         s2->Blts++;
     } else if (Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) && A->FbVa != NULL) {
         UINT lw, lh;
@@ -1589,6 +1600,14 @@ static BOOLEAN SyncVsync(PVOID Context)
  * off (the default) trusts DWM to have turned it.
  *
  * Any IRQL; reads only. */
+UINT MwFlipDegreesX(const MW_SRC2 *S, const MW_ALLOCATION *P)
+{
+    UINT deg = S->RotDeg;
+
+    return P != NULL && (deg == 90 || deg == 270) && P->Width == S->FbH && P->Height == S->FbW &&
+           P->Width != P->Height ? deg : 0;
+}
+
 UINT MwFlipDegrees(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     UINT deg = A->RotDeg, sw = MwScrW(A), sh = MwScrH(A);
@@ -1810,7 +1829,7 @@ extra:
     }
     /* An IOMMU fault turns scan-out off (scanout.c); look every 8th tick,
      * on the RK3566 at every one (it stops both screens). */
-    if ((a->Vsyncs & 7) == 0 || a->Hdmi.R68)
+    if ((a->Vsyncs & 7) == 0 || a->Hdmi.R68 || (a->Hdmi.Four && (++a->Hdmi.FourTicks & 7) == 0))
         MwScanCheck(a);
     if (V->Srcs & 1u)
         a->Vsyncs++;
@@ -1819,6 +1838,20 @@ extra:
 }
 
 static LONGLONG VsyncWant(const MW_ADAPTER *A);
+
+/* Displays4: the sources whose vsync is due now, and when the timer is to
+ * come next (Hdmi.FourNext). A source without a path has none. */
+static ULONG FourDue(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    unsigned long long want[MW_OUTS];
+
+    want[0] = A->PathActive ? MwVsyncChoose(TRUE, H->RefNum, H->RefDen, 0, 1, 1) : 0;
+    for (ULONG s = 1; s < MW_OUTS; s++)
+        want[s] = s < H->Sources && H->X[s - 1].Active
+                      ? MwVsyncChoose(TRUE, H->X[s - 1].RefNum, H->X[s - 1].RefDen, 0, 1, 1) : 0;
+    return MwFourVsync(H->FourVs, want, MW_OUTS, KeQueryInterruptTime(), &H->FourNext);
+}
 
 /* The timer's tick: every source, but for those whose port raises its own
  * frame starts (RK3566, Rk356xVopIrq). */
@@ -1832,8 +1865,11 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 
     if (a->Stopping || !a->VsyncOn)
         return;
+    if (a->Hdmi.Four && a->VsyncArmed != 0)
+        v.Srcs = FourDue(a);            /* each source at its own rate */
     if (!a->Hdmi.R68) {
-        VsyncTick(&v);
+        if (v.Srcs != 0)
+            VsyncTick(&v);
         return;
     }
     KeAcquireSpinLockAtDpcLevel(&a->Hdmi.R68VsLock);
@@ -1901,6 +1937,15 @@ static void VsyncExNext(MW_ADAPTER *A)
         return;
     A->VsyncN++;
     due = A->VsyncBase + A->VsyncN * p;
+    if (A->Hdmi.Four) {
+        /* The first source that is due; with none, a look every 16 ms. */
+        due = A->Hdmi.FourNext != 0 ? (LONGLONG)A->Hdmi.FourNext : now + 160000;
+        if (due <= now)
+            due = now + 1000;
+        ExInitializeSetTimerParameters(&sp);
+        ExSetTimer(A->VsyncEx, -(due - now), 0, &sp);
+        return;
+    }
     if (due <= now) {
         /* Missed one or more (a debugger, a long DPC): next one ahead. */
         A->VsyncN = (now - A->VsyncBase) / p + 1;
@@ -1959,7 +2004,7 @@ static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
     InterlockedIncrement(&a->VsyncInCb);
     if (!a->Stopping && a->VsyncOn && a->VsyncArmed != 0) {
         VsyncDpc(NULL, a, NULL, NULL);
-        if ((a->Vsyncs & 63) == 0 && MwVsyncRearm((mwv_u64)a->VsyncArmed, (mwv_u64)VsyncWant(a)))
+        if (!a->Hdmi.Four && (a->Vsyncs & 63) == 0 && MwVsyncRearm((mwv_u64)a->VsyncArmed, (mwv_u64)VsyncWant(a)))
             (void)VsyncExArm(a);
         else
             VsyncExNext(a);

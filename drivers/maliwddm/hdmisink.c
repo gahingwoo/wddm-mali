@@ -100,6 +100,9 @@ void MwSinkClose(MW_ADAPTER *A)
 static void Build(MW_ADAPTER *A, ULONG Port, BOOLEAN Connected, RK_HDMI_SINK_STATE *S)
 {
     MW_HDMI *H = &A->Hdmi;
+    /* Displays4: each port has its own (hdmiport.c). */
+    const UCHAR *edid = H->Four ? H->Port[Port].Edid : H->Edid;
+    const ULONG *size = H->Four ? &H->Port[Port].EdidSize : &H->EdidSize;
     MW_ELD_INFO in;
     UCHAR eld[MW_ELD_MAX];
 
@@ -111,13 +114,13 @@ static void Build(MW_ADAPTER *A, ULONG Port, BOOLEAN Connected, RK_HDMI_SINK_STA
     if (!Connected)
         return;
     KeWaitForSingleObject(&H->StateLock, Executive, KernelMode, FALSE, NULL);
-    if (H->EdidSize >= 128) {
-        const UCHAR *e = H->Edid;
+    if (*size >= 128) {
+        const UCHAR *e = edid;
         S->EdidValid = 1;
         S->ManufacturerId = (USHORT)(e[8] | e[9] << 8);
         S->ProductId = (USHORT)(e[10] | e[11] << 8);
         S->Serial = (ULONG)e[12] | (ULONG)e[13] << 8 | (ULONG)e[14] << 16 | (ULONG)e[15] << 24;
-        S->EldSize = MwEldFromEdid(e, H->EdidSize, 0, eld, &in);
+        S->EldSize = MwEldFromEdid(e, *size, 0, eld, &in);
         RtlCopyMemory(S->Eld, eld, sizeof(S->Eld));
         RtlCopyMemory(S->Name, in.Name, min(sizeof(S->Name), sizeof(in.Name)));
         S->Name[sizeof(S->Name) - 1] = 0;
@@ -161,6 +164,21 @@ void MwSinkPoll(MW_ADAPTER *A)
 
     if (!H->SinkOn || H->SinkObj == NULL)
         return;
+    if (H->Four) {
+        for (ULONG p = 0; p < 2; p++) {
+            MW_HDMI_PORT *P = &H->Port[p];
+            ULONG gen = P->EdidGen;
+
+            conn = P->Started && P->Plug.Told;
+            if (conn == P->SinkConn && gen == P->SinkEdidGen)
+                continue;
+            P->SinkConn = conn;
+            P->SinkEdidGen = gen;
+            Build(A, p, conn, &s);
+            Publish(A, &s);
+        }
+        return;
+    }
     if (port >= ARRAYSIZE(H->SinkPub))
         return;
     if (conn == H->SinkConn && port == H->SinkPort && H->EdidGen == H->SinkEdidGen)

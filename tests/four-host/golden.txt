@@ -1,0 +1,126 @@
+RK3576: map, HPD                 14      0 10f7523cf0a0434a
+EDID                           3615   1038 54f385487de44169
+1080p60                         464    345 0f59131484f6bcc0
+720p60                          451    340 fa3a67b633c4379e
+2160p30                         459    346 55bb716dcb47ef9b
+2160p60                         572    385 9a486edc98a6af82
+scrambling fine                  63     21 2166387cb413f5f0
+scrambling lost                 101     36 e2dbeb79e2ee1996
+EDID, 10 bits                  3615   1038 76fd91948fc7d461
+1080p60, 10 bits                451    340 4478173d6084d455
+1080p60, back to 8              785    527 ef8d6a9ecd58422d
+1080p60, no PLL (fails)         668    374 83c35a2d133125a6
+1080p60, no lanes (fails)      1040    644 4f00981928900064
+2160p60, unplugged              503    351 59b3f15fc0513965
+EDID, unplugged                  30     12 ab57b33b06a4fab6
+1080p60, bars, no audio         413    315 3534d6adb89ee616
+DDC reset                         6      2 9dca5cf2e03e7c33
+raw status                        3      0 61970274f1f45259
+EDID, no SCDC                  3615   1038 93864db95ba3e527
+2160p60 without SCDC (fails)     73     41 c05554b1a096c85b
+1080p60 without SCDC            392    317 0d0cf53eb3a1a69e
+panel on VP0                     58     31 a23a1798e205fba5
+panel to VP2                     81     58 6e1ae5efbc76bdf5
+1080p60 next to it              391    316 e59be6371afe4e37
+VP2 parked                       25     22 42b3e5f3d33df2fe
+EDID, no answer               10067     27 c55dfa9588e30b3f
+RK3588 boot 0, extend 1          63      0 d720ba078a507f82
+EDID                           3376   1046 d1869d118c9941b1
+1080p60                         464    349 583cb8e407b71ef1
+720p60                          455    344 8ea46121bc578bde
+2160p30                         463    350 8b66ff8b080c5c6f
+2160p60                         570    389 9d065e4a6879acf4
+scrambling fine                  62     21 288189979f00db77
+scrambling lost                  98     36 640d1377cca1f391
+EDID, 10 bits                  3358   1035 746cc24e778f898c
+1080p60, 10 bits                455    344 2b1837d35fe851df
+1080p60, back to 8              795    534 e45a8fab88fd82f7
+1080p60, no PLL (fails)         680    380 f138252789d9eed2
+1080p60, no lanes (fails)      1050    652 7278367bda5e7f32
+2160p60, unplugged              500    355 251ed22b812af38c
+EDID, unplugged                  28      9 1466c993db3e2c17
+1080p60, bars, no audio         417    319 73ed6eef9fc058e3
+DDC reset                         8      2 1fa29f5a23478d8b
+raw status                        4      0 36b3522d2fcaf578
+readback                         79      0 2418febc18026444
+windows                          35     20 fcf6fe1dca777b62
+back to the panel                20      9 6224d91a05940044
+the other port                    3      0 9b9b605d1374cd63
+EDID                           3359   1035 a651b33376bd50fe
+1080p60                         399    321 4cb43f403ca453ef
+720p60                          399    321 495563d52e299a50
+1080p60, no hold               1398    321 e39ced8fcf6282d5
+RK3588 boot 0, extend 0          63      0 d720ba078a507f82
+EDID                           3375   1045 544d5cb2f41849c5
+1080p60                         442    333 b237ec513c3221a0
+720p60                          442    333 d92cbe448493ff92
+2160p30                         450    339 07da490a64e97f3f
+2160p60                         557    378 1fc1ab49d8cdfda4
+scrambling fine                  62     21 288189979f00db77
+scrambling lost                  98     36 640d1377cca1f391
+EDID, 10 bits                  3358   1035 746cc24e778f898c
+1080p60, 10 bits                442    333 79ec50749feb875b
+1080p60, back to 8              769    512 166d99fdf36f85e1
+1080p60, no PLL (fails)         654    358 3868fffafd205a3e
+1080p60, no lanes (fails)      1024    630 88a8b4f8fd0fecf2
+2160p60, unplugged              487    344 5aeedd9d4cfabedc
+EDID, unplugged                  28      9 1466c993db3e2c17
+1080p60, bars, no audio         404    308 418942d231312f09
+DDC reset                         8      2 1fa29f5a23478d8b
+raw status                        4      0 7433f35a16924ed8
+readback                          0      0 cbf29ce484222325
+windows                          23     16 02ab20417c94c045
+back to the panel                45     32 76babbc8630ec465
+the other port                    3      0 9b9b605d1374cd63
+EDID                           3359   1035 a651b33376bd50fe
+1080p60                         386    310 39a59b537f0748cc
+720p60                          386    310 2f8ae79954cf450b
+1080p60, no hold               1385    310 f81503367dadf4ea
+RK3588 boot 1, extend 0          58      0 27881f05befc6a02
+EDID                           3378   1046 4ef20535b03e8ffd
+1080p60                         442    333 eeeb1bd53668b53a
+720p60                          442    333 5f91c9d56e5703b0
+2160p30                         450    339 c48ff4f252b9cdd1
+2160p60                         557    378 1fdd1e1e1e4eac30
+scrambling fine                  63     21 3847aee0e37074ee
+scrambling lost                  99     36 a42e2fb46ba9388c
+EDID, 10 bits                  3359   1035 8640b7d541bc2526
+1080p60, 10 bits                442    333 7bd2fe1bc4f97025
+1080p60, back to 8              769    512 76cda6ce4f8d1f0f
+1080p60, no PLL (fails)         654    358 170dcabbc5cea216
+1080p60, no lanes (fails)      1024    630 25dbf4f06fc8947a
+2160p60, unplugged              487    344 daca630a7c304bdc
+EDID, unplugged                  29      9 d4c94dd8ec47e00d
+1080p60, bars, no audio         404    308 0755a8daf48254a7
+DDC reset                         9      2 0c147ff5463d0f32
+raw status                        4      0 7433f35a16924ed8
+readback                          0      0 cbf29ce484222325
+the other port                    3      0 e67018316713c14d
+EDID                           3358   1035 0b8f3ff7a0f91244
+1080p60                         386    310 87d2e174baf9b642
+720p60                          386    310 87708c1a5c55fadd
+1080p60, no hold               1385    310 2496011afa8f06d0
+RK3588 boot 2, extend 0          58      0 7c7eb55f8155b61b
+EDID                           3375   1045 544d5cb2f41849c5
+1080p60                         442    333 b237ec513c3221a0
+720p60                          442    333 d92cbe448493ff92
+2160p30                         450    339 07da490a64e97f3f
+2160p60                         557    378 1fc1ab49d8cdfda4
+scrambling fine                  62     21 288189979f00db77
+scrambling lost                  98     36 640d1377cca1f391
+EDID, 10 bits                  3358   1035 746cc24e778f898c
+1080p60, 10 bits                442    333 79ec50749feb875b
+1080p60, back to 8              769    512 166d99fdf36f85e1
+1080p60, no PLL (fails)         654    358 3868fffafd205a3e
+1080p60, no lanes (fails)      1024    630 88a8b4f8fd0fecf2
+2160p60, unplugged              487    344 5aeedd9d4cfabedc
+EDID, unplugged                  28      9 1466c993db3e2c17
+1080p60, bars, no audio         404    308 418942d231312f09
+DDC reset                         8      2 1fa29f5a23478d8b
+raw status                        4      0 7433f35a16924ed8
+readback                          0      0 cbf29ce484222325
+the other port                    3      0 9b9b605d1374cd63
+EDID                           3359   1035 a651b33376bd50fe
+1080p60                         386    310 493f3584775ca68c
+720p60                          386    310 c5ff379ae864d68b
+1080p60, no hold               1385    310 f96b67f5b659c2da

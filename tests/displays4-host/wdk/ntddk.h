@@ -93,3 +93,9 @@ typedef uint64_t KAFFINITY;
 #define KeGetCurrentThread() NULL
 #define KeSetPriorityThread(t, p) ((void)0)
 #define KeTryToAcquireSpinLockAtDpcLevel(l) (MkLock(&(l)->Held), TRUE)
+/* DPCs are not run: the poll thread polls anyway (hdmiport.c). */
+typedef struct { PHYSICAL_ADDRESS BaseAddress; LARGE_INTEGER NumberOfBytes; } PHYSICAL_MEMORY_RANGE, *PPHYSICAL_MEMORY_RANGE;
+PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void);
+#define ExFreePool(p) free(p)
+#include <stdlib.h>
+#define STATUS_GRAPHICS_MONITOR_NOT_CONNECTED           ((NTSTATUS)0xC01E0338)

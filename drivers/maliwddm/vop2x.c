@@ -101,7 +101,8 @@ void MwVxStart(MW_ADAPTER *A)
         X->C[i].Esmart = 4;
         X->G[i].Vp = VX_NONE;
     }
-    X->Soc = Is88(A) || (MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY) && !A->Hdmi.R68);
+    /* Displays4: no window is left for a cursor, and four ports. */
+    X->Soc = !A->Hdmi.Four && (Is88(A) || (MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY) && !A->Hdmi.R68));
     X->CurSetting = X->Soc ? MwSetting(A, L"HwCursor", 0) : 0;
     X->GamSetting = X->Soc ? MwSetting(A, L"VopGamma", 0) : 0;
     MwLog(A, L"Vx_Cursor", X->CurSetting);

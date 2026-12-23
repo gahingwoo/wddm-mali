@@ -96,6 +96,8 @@
     <ClCompile Include="rk356x.c" />
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />
+    <ClCompile Include="hdmiport.c" />
+    <ClCompile Include="four.c" />
     <ClCompile Include="hpd.c" />
     <ClCompile Include="fbkeep.c" />
     <ClCompile Include="dp.c" />

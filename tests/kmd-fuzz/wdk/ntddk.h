@@ -126,7 +126,7 @@ static inline PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID n
 typedef struct { int Held; } FAST_MUTEX, KSPIN_LOCK, KMUTEX;
 typedef struct { int Signalled, Auto; } KEVENT, *PKEVENT;
 typedef struct { int N, Down; } EX_RUNDOWN_REF;
-typedef struct { int x; } KTIMER, KDPC, *PKDPC;
+typedef struct _KDPC { int x; } KTIMER, KDPC, *PKDPC;
 typedef PVOID PEX_TIMER, PIO_WORKITEM, PKTHREAD, PETHREAD;
 enum { NotificationEvent, SynchronizationEvent };
 enum { Executive };

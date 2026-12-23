@@ -750,3 +750,12 @@ BOOLEAN ExAcquireRundownProtection(EX_RUNDOWN_REF *r) { return FALSE; }
 void ExReleaseRundownProtection(EX_RUNDOWN_REF *r) { }
 HANDLE PsGetCurrentProcessId(void) { return (HANDLE)4; }
 void MwAllocNoPages(MW_ADAPTER *A, MW_ALLOCATION *a) { a->Mdl = NULL; }
+
+PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void)
+{
+    PPHYSICAL_MEMORY_RANGE r = calloc(3, sizeof(*r));
+    ULONG mb = Bd.boardMb ? Bd.boardMb : 16384;
+    r[0].NumberOfBytes.QuadPart = 0xF0000000ll;
+    r[1].NumberOfBytes.QuadPart = ((LONGLONG)mb << 20) - 0xF0000000ll;
+    return r;
+}
