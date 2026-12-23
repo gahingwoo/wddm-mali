@@ -6,14 +6,22 @@
  * conservative depth, deferred contexts, multisample loads
  * (mesa-patches/0141 to 0144, UmdD3D11Fixes, docs/D3D11-FL11.md).
  *
- *   d3d11gaps <umd.dll | hw | warp> [nocheck] [formats] [only=<text>]
+ *   d3d11gaps <umd.dll | hw | warp> [nocheck] [formats] [list]
+ *             [only=<text>] [known=<case>]
  *
  *   umd.dll  D3D_DRIVER_TYPE_SOFTWARE with that DLL (CI)
  *   hw       the adapter whose description names the Mali
  *   warp     WARP against itself
  *   nocheck  run everything, compare nothing (nothing executes the jobs)
- *   formats  also list each format whose answer differs from WARP's
- *   only=    the cases whose name has this text
+ *   formats  also list each format whose answer differs from WARP's, and
+ *            what each lacks of Microsoft's table for 11_0
+ *   only=    the cases whose name has this text; more than one may be given
+ *   known=   a case that is known to fail on the driver: KNOWN, not FAIL
+ *   list     a failure is listed as MISS and does not make the exit code:
+ *            for a build that is known to lack something
+ *
+ * The cases of fl11cases.h that need geometry or hull and domain shaders
+ * SKIP on a driver without them. Most of that file needs UmdD3D11Fixes 64.
  *
  * maliumd gives feature level 11_0 with compute shaders to a process named
  * d3d11gaps.exe when UmdCompute is 1 and UmdD3D11Fixes is not 0, so the
@@ -935,6 +943,8 @@ Multisample(Dev &v)
                           "   return uint4(w, h, n, c); }\n", { Srv(v, t) });
 }
 
+#include "fl11cases.h"
+
 static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
    { "event query", Event },
    { "timestamps", Timestamps },
@@ -957,6 +967,7 @@ static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
    { "depth from a pixel shader", DepthOut },
    { "deferred context", Deferred },
    { "multisample load", Multisample },
+   FL11_CASES
 };
 
 static HRESULT
@@ -1004,8 +1015,9 @@ Create(const char *what, Dev *v)
 int
 main(int argc, char **argv)
 {
-   const char *what = argc > 1 ? argv[1] : "hw", *only = NULL;
-   bool formats = false;
+   const char *what = argc > 1 ? argv[1] : "hw";
+   std::vector<std::string> only, known;
+   bool formats = false, list = false;
    int fails = 0;
    Dev dut = {}, ref = {};
 
@@ -1013,8 +1025,11 @@ main(int argc, char **argv)
    for (int i = 2; i < argc; i++) {
       g_nocheck |= !strcmp(argv[i], "nocheck");
       formats |= !strcmp(argv[i], "formats");
+      list |= !strcmp(argv[i], "list");
       if (!strncmp(argv[i], "only=", 5))
-         only = argv[i] + 5;
+         only.push_back(argv[i] + 5);
+      if (!strncmp(argv[i], "known=", 6))
+         known.push_back(argv[i] + 6);
    }
    HRESULT hr = Create(what, &dut);
    if (FAILED(hr)) {
@@ -1030,11 +1045,14 @@ main(int argc, char **argv)
       printf("FAIL no WARP device to compare with\n");
       return 1;
    }
-   if (formats)
+   if (formats) {
       ListFormats(dut, ref);
+      Requirements(dut);
+   }
 
    for (auto &c : kCases) {
-      if (only && !strstr(c.name, only))
+      if (!only.empty() && std::none_of(only.begin(), only.end(), [&](const std::string &o) {
+             return strstr(c.name, o.c_str()) != NULL; }))
          continue;
       printf("---- %s\n", c.name);
       g_err.clear();
@@ -1046,6 +1064,7 @@ main(int argc, char **argv)
          continue;
       }
       Words got = c.run(dut);
+      const bool expected = std::find(known.begin(), known.end(), c.name) != known.end();
       if (g_skip) {
          printf("SKIP %s: %s\n", c.name, g_skip);
          continue;
@@ -1064,14 +1083,14 @@ main(int argc, char **argv)
       if (g_nocheck)
          printf("RUN  %s: %u of %u words as WARP's\n", c.name, (unsigned)want.size() - bad, (unsigned)want.size());
       else if (bad) {
-         printf("FAIL %s: %u of %u words, first %u: 0x%08x, WARP 0x%08x\n", c.name, bad,
+         printf("%s %s: %u of %u words, first %u: 0x%08x, WARP 0x%08x\n", expected ? "KNOWN" : "FAIL", c.name, bad,
                 (unsigned)want.size(), at, at < got.size() ? got[at] : 0, want[at]);
          for (UINT i = at, n = 0; i < want.size() && i < got.size() && n < 12; i++)
             if (got[i] != want[i]) {
                printf("     word %u: 0x%08x, WARP 0x%08x\n", i, got[i], want[i]);
                n++;
             }
-         fails++;
+         fails += !expected;
       } else
          printf("PASS %s (%u words)\n", c.name, (unsigned)want.size());
    }
@@ -1082,5 +1101,5 @@ main(int argc, char **argv)
       fails++;
    }
    printf("done, %d failed\n", fails);
-   return fails ? 1 : 0;
+   return fails && !list ? 1 : 0;
 }

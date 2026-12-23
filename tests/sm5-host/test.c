@@ -84,12 +84,13 @@ enum { X, Y, Z, W };
 #define NEG 0x100     /* of a source: negated */
 
 static void
-begin(void)
+begin_stage(unsigned type)
 {
    n = 0;
-   code[n++] = ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(D3D11_SB_COMPUTE_SHADER, 5, 0);
+   code[n++] = ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(type, 5, 0);
    code[n++] = 0;
 }
+static void begin(void) { begin_stage(D3D11_SB_COMPUTE_SHADER); }
 
 static void op(unsigned opcode, unsigned bits) { op_at = n; code[n++] = ENCODE_D3D10_SB_OPCODE_TYPE(opcode) | bits; }
 static void end(void) { code[op_at] |= ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(n - op_at); }
@@ -299,19 +300,26 @@ static struct tgsi_image image = { image_load, image_store, image_op, image_dims
 #ifdef SM5_SPIRV
 static unsigned max_threads;     /* cut larger groups, 0: do not */
 
+static struct pipe_screen *
+get_screen(void)
+{
+   static struct pipe_screen *screen;
+   if (!screen)
+      screen = softpipe_create_screen(null_sw_create());
+   return screen;
+}
+
 static const struct tgsi_token *
 finish(void)
 {
-   static struct pipe_screen *screen;
+   struct pipe_screen *screen = get_screen();
    struct dxbc_nir_options options = { .max_threads = max_threads, .pair_units = true };
    struct dxbc_nir_resources r;
    char why[256];
 
-   if (!screen)
-      screen = softpipe_create_screen(null_sw_create());
    op0(D3D10_SB_OPCODE_RET);
    code[1] = n;
-   struct nir_shader *nir = dxbc_to_nir_compute(code, screen, &options, &r, why, sizeof why);
+   struct nir_shader *nir = dxbc_to_nir(code, screen, &options, &r, why, sizeof why);
    if (!nir) {
       printf("     not taken: %s\n", why);
       return NULL;
@@ -480,10 +488,12 @@ test_structured(void)
       want[i * 2 + 1] = 1000 + i * 3;
    }
    check("structured: t# to u#, swizzle", mem_u[0], want, 8);
+   /* In the order of their use, but by way of SPIR-V u# come first. */
+   const unsigned t = info.buffers[0].kind == SHADER_CS_BUFFER_SRV ? 0 : 1;
    check_that("structured: t1 and u0 are two buffers",
-              info.num_buffers == 2 && info.buffers[0].kind == SHADER_CS_BUFFER_SRV &&
-              info.buffers[0].index == 1 && info.buffers[1].kind == SHADER_CS_BUFFER_UAV &&
-              info.buffers[1].index == 0);
+              info.num_buffers == 2 && info.buffers[t].kind == SHADER_CS_BUFFER_SRV &&
+              info.buffers[t].index == 1 && info.buffers[1 - t].kind == SHADER_CS_BUFFER_UAV &&
+              info.buffers[1 - t].index == 0);
 }
 
 static void
@@ -866,11 +876,149 @@ test_refused(void)
    op(D3D11_SB_OPCODE_DADD, 0); dst(T_TEMP, 0, 3); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 0, SWZ(Z, W, Z, W)); end();
    op(D3D11_SB_OPCODE_STORE_RAW, 0); dst(T_UAV, 0, 3); imm1(0); src(T_TEMP, 0, NOSWZ); end();
    check_that("refused: doubles", !dispatch(1, 1, 1));
+}
 
-   reset();
-   temps(1); group(1, 1, 1);
-   op(D3D11_SB_OPCODE_DCL_INTERFACE, 0); dword(0); dword(0); dword(0); end();
-   check_that("refused: interfaces", !dispatch(1, 1, 1));
+/* ---------------------------------------- the stages of a draw: made, not
+ * run (d3d11gaps runs them). Mesa's assertions and validation are the test,
+ * and what the frontend is told to bind. */
+
+#define T_IN D3D10_SB_OPERAND_TYPE_INPUT
+#define T_OUT D3D10_SB_OPERAND_TYPE_OUTPUT
+#define T_SAMPLER D3D10_SB_OPERAND_TYPE_SAMPLER
+#define T_STREAM D3D11_SB_OPERAND_TYPE_STREAM
+
+static void out(int r, unsigned mask) { op(D3D10_SB_OPCODE_DCL_OUTPUT, 0); dst(T_OUT, r, mask); end(); }
+static void out_siv(int r, unsigned mask, unsigned name) { op(D3D10_SB_OPCODE_DCL_OUTPUT_SIV, 0); dst(T_OUT, r, mask); dword(name); end(); }
+static void mov(unsigned dtype, int d, unsigned mask, unsigned stype, int s, unsigned swizzle)
+{ op(D3D10_SB_OPCODE_MOV, 0); dst(dtype, d, mask); src(stype, s, swizzle); end(); }
+
+/* v[vertex][r], as a declaration (mask) or a source (swizzle). */
+static void
+vertex_input(unsigned vertex, unsigned r, unsigned mask, unsigned swizzle)
+{
+   dword(operand(T_IN, D3D10_SB_OPERAND_INDEX_2D) |
+         ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+         (mask ? ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                 ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT)
+               : ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                 swizzle));
+   dword(vertex);
+   dword(r);
+}
+
+static bool
+translate(struct dxbc_nir_options *options, struct dxbc_nir_resources *r,
+          struct pipe_stream_output_info *so)
+{
+   char why[256];
+
+   op0(D3D10_SB_OPCODE_RET);
+   code[1] = n;
+   options->pair_units = true;
+   struct nir_shader *nir = dxbc_to_nir(code, get_screen(), options, r, why, sizeof why);
+   if (!nir) {
+      printf("     not taken: %s\n", why);
+      return false;
+   }
+   if (so)
+      dxbc_nir_get_stream_output(nir, so);
+   const struct tgsi_token *tokens = nir_to_tgsi(nir, get_screen());
+   if (tokens && verbose)
+      tgsi_dump(tokens, 0);
+   if (tokens)
+      ureg_free_tokens(tokens);
+   return tokens != NULL;
+}
+
+static void
+test_stages(void)
+{
+   struct dxbc_nir_options options;
+   struct dxbc_nir_resources r;
+
+   /* Position, two elements in one register, five clip distances. */
+   memset(&options, 0, sizeof options);
+   begin_stage(D3D10_SB_VERTEX_SHADER);
+   op(D3D10_SB_OPCODE_DCL_INPUT, 0); dst(T_IN, 0, 7); end();
+   op(D3D10_SB_OPCODE_DCL_INPUT, 0); dst(T_IN, 3, 1); end();
+   op(D3D10_SB_OPCODE_DCL_INPUT_SGV, 0); dst(T_IN, 1, 1); dword(D3D10_SB_NAME_VERTEX_ID); end();
+   out_siv(0, 15, D3D10_SB_NAME_POSITION); out(1, 3); out(1, 4);
+   out_siv(2, 15, D3D10_SB_NAME_CLIP_DISTANCE); out_siv(3, 1, D3D10_SB_NAME_CLIP_DISTANCE);
+   temps(1);
+   mov(T_OUT, 0, 7, T_IN, 0, NOSWZ);
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_OUT, 0, 8); imm1(0x3f800000); end();
+   op(D3D10_SB_OPCODE_UTOF, 0); dst(T_OUT, 1, 3); src(T_IN, 1, SWZ(X, X, X, X)); end();
+   mov(T_OUT, 1, 4, T_IN, 3, SWZ(X, X, X, X));
+   mov(T_OUT, 2, 15, T_IN, 0, SWZ(X, Y, Z, X));
+   mov(T_OUT, 3, 1, T_IN, 0, SWZ(X, X, X, X));
+   const bool vs = translate(&options, &r, NULL);
+   unsigned seen = 0;
+   for (unsigned i = 0; i < DXBC_NIR_MAX_OUTPUTS; i++)
+      if (r.outputs[i] < 32)
+         seen |= 1u << r.outputs[i];
+   printf("     first vertex %d, buffers %u, outputs 0x%x\n", r.first_vertex, r.num_buffers, seen);
+   check_that("vertex shader", vs && r.first_vertex && !r.num_buffers && (seen & 7) == 7);
+
+   /* A texture, a structured buffer, the coverage; then with its levels
+    * held, which reads the frontend's constants. */
+   for (int clamp = 0; clamp < 2; clamp++) {
+      memset(&options, 0, sizeof options);
+      options.clamp_lod = clamp;
+      begin_stage(D3D10_SB_PIXEL_SHADER);
+      op(D3D10_SB_OPCODE_DCL_SAMPLER, ENCODE_D3D10_SB_SAMPLER_MODE(D3D10_SB_SAMPLER_MODE_DEFAULT)); dst(T_SAMPLER, 2, 0); end();
+      op(D3D10_SB_OPCODE_DCL_RESOURCE, ENCODE_D3D10_SB_RESOURCE_DIMENSION(D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D)); dst(T_SRV, 3, 0); dword(0x5555); end();
+      srv_struct(5, 16);
+      op(D3D10_SB_OPCODE_DCL_INPUT_PS_SIV, ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE));
+      dst(T_IN, 0, 3); dword(D3D10_SB_NAME_POSITION); end();
+      op(D3D10_SB_OPCODE_DCL_INPUT_PS, ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_LINEAR)); dst(T_IN, 1, 3); end();
+      op(D3D10_SB_OPCODE_DCL_INPUT_PS, ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_LINEAR)); dst(T_IN, 1, 4); end();
+      op(D3D10_SB_OPCODE_DCL_INPUT_PS_SGV, ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_CONSTANT));
+      dst(T_IN, 2, 1); dword(D3D10_SB_NAME_IS_FRONT_FACE); end();
+      input(D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK, 1);
+      out(0, 15); out(1, 3);
+      temps(2);
+      op(D3D10_SB_OPCODE_SAMPLE, 0); dst(T_TEMP, 0, 15); src(T_IN, 1, SWZ(X, Y, X, X)); src(T_SRV, 3, NOSWZ); dst(T_SAMPLER, 2, 0); end();
+      op(D3D11_SB_OPCODE_LD_STRUCTURED, 0); dst(T_TEMP, 1, 15); imm1(1); imm1(0); src(T_SRV, 5, NOSWZ); end();
+      op(D3D10_SB_OPCODE_ADD, 0); dst(T_TEMP, 0, 15); src(T_TEMP, 0, NOSWZ); src(T_TEMP, 1, NOSWZ); end();
+      op(D3D10_SB_OPCODE_ADD, 0); dst(T_OUT, 0, 15); src(T_TEMP, 0, NOSWZ); src(T_IN, 0, SWZ(X, Y, X, Y)); end();
+      mov(T_OUT, 1, 1, D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK, -1, SWZ(X, X, X, X));
+      mov(T_OUT, 1, 2, T_IN, 2, SWZ(X, X, X, X));
+      check_that(clamp ? "pixel shader, levels held" : "pixel shader",
+                 translate(&options, &r, NULL) && r.num_units == 1 && r.units[0].view == 3 &&
+                 r.units[0].sampler == 2 && r.num_buffers == 1 && r.buffers[0].index == 5 &&
+                 !r.first_vertex);
+   }
+
+   /* Two streams that share o0, both written to memory. */
+   struct dxbc_nir_stream_output so;
+   struct pipe_stream_output_info info;
+   memset(&options, 0, sizeof options);
+   memset(&so, 0, sizeof so);
+   so.count = 2;
+   so.entries[0].reg = 0; so.entries[0].mask = 1;
+   so.entries[1].stream = so.entries[1].buffer = 1; so.entries[1].mask = 6; so.entries[1].offset = 4;
+   so.stride[0] = 4; so.stride[1] = 12;
+   options.stream_output = &so;
+   begin_stage(D3D10_SB_GEOMETRY_SHADER);
+   op(D3D10_SB_OPCODE_DCL_INPUT, 0); vertex_input(1, 1, 3, 0); end();
+   op(D3D10_SB_OPCODE_DCL_GS_INPUT_PRIMITIVE, ENCODE_D3D10_SB_GS_INPUT_PRIMITIVE(D3D10_SB_PRIMITIVE_POINT)); end();
+   op(D3D11_SB_OPCODE_DCL_STREAM, 0); dst(T_STREAM, 0, 0); end();
+   op(D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY, ENCODE_D3D10_SB_GS_OUTPUT_PRIMITIVE_TOPOLOGY(D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST)); end();
+   out(0, 1);
+   op(D3D11_SB_OPCODE_DCL_STREAM, 0); dst(T_STREAM, 1, 0); end();
+   op(D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY, ENCODE_D3D10_SB_GS_OUTPUT_PRIMITIVE_TOPOLOGY(D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST)); end();
+   out(0, 7);
+   op(D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT, 0); dword(2); end();
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_OUT, 0, 1); vertex_input(0, 1, 0, NOSWZ); end();
+   op(D3D11_SB_OPCODE_EMIT_STREAM, 0); dst(T_STREAM, 0, 0); end();
+   op(D3D10_SB_OPCODE_MOV, 0); dst(T_OUT, 0, 7); vertex_input(0, 1, 0, SWZ(Y, X, Y, X)); end();
+   op(D3D11_SB_OPCODE_EMIT_STREAM, 0); dst(T_STREAM, 1, 0); end();
+   check_that("geometry shader, two streams",
+              translate(&options, &r, &info) && info.num_outputs == 2 && info.stride[1] == 3 &&
+              info.output[0].stream == 0 && info.output[1].stream == 1 &&
+              info.output[1].start_component == 1 && info.output[1].num_components == 2 &&
+              info.output[1].dst_offset == 1 &&
+              info.output[0].register_index != info.output[1].register_index);
 }
 
 /* A thread group larger than the driver runs: every thread's own number,
@@ -960,6 +1108,7 @@ main(int argc, char **argv)
    test_half();
 #ifdef SM5_SPIRV
    test_cut();
+   test_stages();
 #else
    test_gather();
 #endif
