@@ -838,6 +838,14 @@ static void DpPoll(MW_ADAPTER *A)
             InterlockedOr(&H->Busy, DpHold(H));
             (void)MwDpRetrain(A);
             InterlockedAnd(&H->Busy, ~DpHold(H));
+        } else if (!D->R88 && D->Live && !DpBusy(H)) {
+            /* RK3576: switched off here, and the whole mode set again by
+             * SigPoll, right after this, as at a wake. */
+            H->Sig[MW_SIG_DP].T = D->Wire;
+            InterlockedOr(&H->Busy, DpHold(H));
+            MwDpPark(A);
+            InterlockedAnd(&H->Busy, ~DpHold(H));
+            H->Sig[MW_SIG_DP].Off = !D->Live;
         }
         Unlock(&H->HwLock);
         MwLog(A, L"Dp_AuxResets", D->AuxResets);

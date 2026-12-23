@@ -598,6 +598,38 @@ static void sound(int first, int second, int want)
     }
 }
 
+/* The RK3576's DP monitor pulled and plugged in, with the path kept or gone
+ * in a commit that switches everything off: its link has to be trained
+ * again, and no later commit does it, as the timing is still on VP1. */
+static void dp_replug(void)
+{
+    MW_TIMING t = mode(1920, 1080, 148500), u = mode(1280, 720, 74250);
+    int sets;
+
+    start(0, 0, 1, 0);
+    H->R88 = FALSE;
+    commit(&t, &u);
+    run(20000);
+    sets = mon[1].sets;
+    mon[1].plugged = 0;
+    run(5000);
+    CHECK(lost(1) == 1, "the unplug is reported");
+    mon[1].plugged = 1;
+    run(5000);
+    commit(&t, &u);
+    CHECK(mon[1].last && mon[1].sets == sets + 1, "plugged in again: %d mode sets, the monitor stays black", mon[1].sets - sets);
+    CHECK(mon[1].signal && MwTimingEqual(&mon[1].t, &u) && H->Dp.Live && !H->Sig[MW_SIG_DP].Off, "with its mode");
+    run(20000);
+    CHECK(mon[1].sets == sets + 1, "once");
+    /* Without a path there is nothing to bring back. */
+    commit(&t, NULL);
+    mon[1].plugged = 0;
+    run(5000);
+    mon[1].plugged = 1;
+    run(5000);
+    CHECK(!mon[1].signal && mon[1].sets == sets + 1, "a parked output stays off");
+}
+
 /* Unplugged, swapped or plugged in while off. */
 static void plugs(void)
 {
@@ -765,6 +797,7 @@ int main(void)
     sound(QUIET, 1, 1);
     sound(1, QUIET, 0);
     sound(1, 2, 0);
+    dp_replug();
     for (int i = 0; i < 8; i++)
         sleep_wake(i & 1, i >> 1 & 1, i >> 2);
     plugs();
