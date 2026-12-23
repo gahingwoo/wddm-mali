@@ -1043,10 +1043,10 @@ index 0000000..c75969a
 +)
 diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
 new file mode 100644
-index 0000000..c7d916b
+index 0000000..4b4d311
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2342 @@
+@@ -0,0 +1,2365 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1268,18 +1268,19 @@ index 0000000..c7d916b
 +
 +/* ----------------------------------------------------------- one draw */
 +
-+struct draw {
-+   struct u_geom *g;
-+   struct geom_ubo ubo;
-+   struct util_dynarray buffers; /* struct u_geom_buffer, holding references */
-+   bool compute_used, vertex_used, failed;
-+};
-+
 +struct alloc {
 +   struct pipe_resource *res; /* no reference */
 +   unsigned offset;
 +   uint64_t gpu;
 +   void *cpu;
++};
++
++struct draw {
++   struct u_geom *g;
++   struct geom_ubo ubo, ubo_bound;
++   struct alloc ubo_alloc; /* what ubo_bound is in */
++   struct util_dynarray buffers; /* struct u_geom_buffer, holding references */
++   bool compute_used, vertex_used, failed;
 +};
 +
 +static void
@@ -1382,11 +1383,29 @@ index 0000000..c7d916b
 +static void
 +bind_ubo(struct draw *d, mesa_shader_stage to)
 +{
++   struct u_geom *g = d->g;
++
++   /* In a buffer: some drivers take no user pointers */
++   if (!d->ubo_alloc.res || memcmp(&d->ubo, &d->ubo_bound, sizeof(d->ubo))) {
++      d->ubo_alloc = alloc(
++         d, sizeof(d->ubo),
++         MAX2(g->pipe->screen->caps.constant_buffer_offset_alignment, 16),
++         true);
++      if (!d->ubo_alloc.cpu) {
++         d->ubo_alloc.res = NULL;
++         d->failed = true;
++         return;
++      }
++      memcpy(d->ubo_alloc.cpu, &d->ubo, sizeof(d->ubo));
++      d->ubo_bound = d->ubo;
++   }
++
 +   const struct pipe_constant_buffer cb = {
-+      .user_buffer = &d->ubo,
++      .buffer = d->ubo_alloc.res,
++      .buffer_offset = d->ubo_alloc.offset,
 +      .buffer_size = sizeof(d->ubo),
 +   };
-+   d->g->base.set_constant_buffer(d->g->pipe, to, d->g->drv.ubo, &cb);
++   g->base.set_constant_buffer(g->pipe, to, g->drv.ubo, &cb);
 +}
 +
 +static void
@@ -1402,10 +1421,12 @@ index 0000000..c7d916b
 +   if (!x || !y)
 +      return;
 +
++   d->compute_used = true;
 +   bind_stage(g, from, MESA_SHADER_COMPUTE);
 +   bind_ubo(d, MESA_SHADER_COMPUTE);
++   if (d->failed)
++      return;
 +   g->base.bind_compute_state(g->pipe, cs);
-+   d->compute_used = true;
 +
 +   const struct pipe_grid_info info = {
 +      .work_dim = 3,
@@ -1691,6 +1712,8 @@ index 0000000..c7d916b
 +   for (unsigned i = 0; i < layers; ++i) {
 +      d->ubo.layer = layers > 1 ? i : ~0;
 +      bind_ubo(d, MESA_SHADER_VERTEX);
++      if (d->failed)
++         break;
 +      set_layer(g, i);
 +      g->inside = true;
 +      g->drv.draw(g->pipe, info, 0, indirect, range, 1,
@@ -3503,10 +3526,19 @@ index 67011f5..1543f35 100644
  subdir('winsys/sw/null')
  if with_dri
 diff --git a/src/poly/geometry.h b/src/poly/geometry.h
-index b732add..70b4950 100644
+index b732add..3cc5998 100644
 --- a/src/poly/geometry.h
 +++ b/src/poly/geometry.h
-@@ -124,6 +124,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+@@ -12,6 +12,8 @@
+ 
+ #ifdef __OPENCL_VERSION__
+ #include "compiler/libcl/libcl_vk.h"
++#else
++#include "util/compiler.h" /* uint, where the C library has none */
+ #endif
+ 
+ #pragma once
+@@ -124,6 +126,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
     uint offs =
        atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
  
@@ -3514,7 +3546,7 @@ index b732add..70b4950 100644
     /* Use printf+abort because assert is stripped from release builds. */
     if (heap->bottom >= heap->size) {
        printf(
-@@ -132,6 +133,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+@@ -132,6 +135,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
  
        abort();
     }
