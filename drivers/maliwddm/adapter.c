@@ -2560,9 +2560,8 @@ static ULONG UmdFlags(MW_ADAPTER *A)
      * no stale or ghost rectangles were seen. */
     if (MwSetting(A, L"UmdCopyBatch", 1) != 0)
         f |= MW_UMD_FLAG_COPY_BATCH;
-    /* Off unless 1, not run on a board. Only where the shim can wait for
-     * one submission of an OpenGL program (Panthor's path). */
-    if (MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"UmdGlPresent", 0) == 1)
+    /* Off unless 1, not run on a board. */
+    if (MwSetting(A, L"UmdGlPresent", 0) == 1)
         f |= MW_UMD_FLAG_GL_ASYNC;
     return f;
 }

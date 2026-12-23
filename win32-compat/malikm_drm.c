@@ -1340,6 +1340,64 @@ wselect(struct wdev *d)
 static int sstate;
 /* malikm_wait_exact(): a wait for a submission is for that one. */
 static int wexact;
+static int s_done(int w, uint64_t seq);
+static int s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite);
+
+/*
+ * malikm_wait_exact on the Mali-G52 (Panfrost's uAPI), for an OpenGL program:
+ * which submission a syncobj stands for. Without it a syncobj is a number
+ * and a wait is for everything. Only the newest are kept; one that is not
+ * here is waited for as before, so a lost entry costs time, nothing else.
+ * Under wddm_lock.
+ */
+#define WSYNCS 64
+static struct {
+   uint32_t handle;             /* 0: free */
+   uint8_t dev;
+   uint64_t seq;
+} wsyncs[WSYNCS];
+
+/* Waits can be for one submission here: malikm_wait_exact was called, the
+ * device is the process's own, and its submissions have their events (without
+ * them "done" could be said too early, w_render_inner). */
+static int
+wexact_jm(void)
+{
+   return wexact && !ddi.on && ddi.last_event && !ddi.last_unsignalled;
+}
+
+static int
+wsync_find(uint32_t handle)
+{
+   for (int i = 0; i < WSYNCS && handle; i++)
+      if (wsyncs[i].handle == handle)
+         return i;
+   return -1;
+}
+
+/* handle stands for submission seq of the current device; 0: it is gone. */
+static void
+wsync_set(uint32_t handle, uint64_t seq)
+{
+   static unsigned next;
+   int i = wsync_find(handle);
+
+   if (!wexact || ddi.on || !handle || (i < 0 && !seq))
+      return;
+   if (i < 0)
+      i = (int)(next++ % WSYNCS);
+   wsyncs[i].handle = seq ? handle : 0;
+   wsyncs[i].dev = (uint8_t)(wactive - wdevs);
+   wsyncs[i].seq = seq;
+}
+
+/* Milliseconds of GetTickCount64 at which a wait of ns from now is over. */
+static ULONGLONG
+wexact_end(int64_t ns)
+{
+   return GetTickCount64() +
+      (ns == MALIKM_TIMEOUT_INFINITE || ns <= 0 ? 0 : (ULONGLONG)((ns + 999999) / 1000000));
+}
 
 /* The device a DRM call on this fd is for. Under wddm_lock. */
 static void
@@ -4355,6 +4413,17 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          }
          /* No event for it, or no limit: the whole queue, as before. */
       }
+      if (wexact_jm()) {
+         const uint64_t seq = bo->used;
+         if (s_done(1, seq))
+            return 0;
+         if (a->timeout_ns == 0)
+            return -MK_ETIMEDOUT;
+         /* The lock is dropped in here: bo is not to be used after it. */
+         int r = s_wait_seq(1, (unsigned)(wactive - wdevs), seq, wexact_end(a->timeout_ns),
+                            a->timeout_ns == MALIKM_TIMEOUT_INFINITE);
+         return r == -MK_ETIME ? -MK_ETIMEDOUT : r;
+      }
       return wddm_idle_within(a->timeout_ns, -MK_ETIMEDOUT, "wait-bo");
    }
    case MALIKM_NR_PANFROST_SUBMIT: {
@@ -4500,6 +4569,51 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    }
 }
 
+/* wddm_drm for an OpenGL program (and the Direct3D one, for which nothing
+ * is different): the syncobjs that stand for one submission (wsyncs). Under
+ * wddm_lock. */
+static int
+gl_drm(uint32_t nr, uint8_t *b, uint32_t size)
+{
+   int r, i;
+
+   if (!wexact || ddi.on)
+      return wddm_drm(nr, b, size);
+   switch (nr) {
+   case MALIKM_NR_PANFROST_SUBMIT:
+      r = wddm_drm(nr, b, size);
+      if (r == 0)
+         wsync_set(((struct drm_panfrost_submit *)b)->out_sync, wseq);
+      return r;
+   case MALIKM_NR_SYNCOBJ_IMPORT_SEQ: {
+      MALIKM_SYNCOBJ_SEQ *q = (void *)b;
+      wsync_set(q->Handle, q->Seq == MALIKM_SEQ_LATEST ? wseq : q->Seq);
+      return 0;
+   }
+   case MALIKM_NR_SYNCOBJ_DESTROY:
+      wsync_set(((struct drm_syncobj_destroy *)b)->handle, 0);
+      return 0;
+   case MALIKM_NR_SYNCOBJ_WAIT: {
+      struct drm_syncobj_wait *a = (void *)b;
+      /* One, as Panfrost waits for them; more: for everything, as before. */
+      if (a->count_handles == 1 && wexact_jm() && !wactive->lost &&
+          (i = wsync_find(*(const uint32_t *)(b + a->handles))) >= 0) {
+         const uint64_t seq = wsyncs[i].seq;
+         const unsigned dev = wsyncs[i].dev;
+
+         a->first_signaled = 0;
+         if (dev == (unsigned)(wactive - wdevs) && a->timeout_nsec == 0)
+            return s_done(1, seq) ? 0 : -MK_ETIME;
+         return s_wait_seq(1, dev, seq, wexact_end(a->timeout_nsec),
+                           a->timeout_nsec == MALIKM_TIMEOUT_INFINITE);
+      }
+      return wddm_drm(nr, b, size);
+   }
+   default:
+      return wddm_drm(nr, b, size);
+   }
+}
+
 static int sync_layer(int w, uint32_t nr, uint8_t *b, uint32_t size);
 
 /* One request, for the current device. Under wddm_lock. */
@@ -4561,7 +4675,7 @@ wddm_run(DWORD code, void *buf, DWORD len)
                                  len >= sizeof(*h) ? (uint32_t)(len - sizeof(*h)) : 0);
       else
          h->Result = sstate ? sync_layer(1, h->Nr, (uint8_t *)(h + 1), h->Size)
-                            : wddm_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
+                            : gl_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
       break;
    default:
       h->Result = -MK_ENOSYS;

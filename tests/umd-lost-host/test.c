@@ -1077,10 +1077,10 @@ gl_overlap(int exact)
 {
    struct dev d = {.fd = -1};
    uint32_t first, second;
-   ULONGLONG t0;
+   struct buf old = {0};
+   ULONGLONG t0, one, both;             /* when the first frame is done, and the second */
+   unsigned r0;
 
-   if (!k.g610)
-      return;                           /* the G52's path has no wait for one */
    if (exact)
       malikm_wait_exact();
    CHECK(screen_up(&d) == 0 && context_up(&d) == 0);
@@ -1090,21 +1090,37 @@ gl_overlap(int exact)
    waited_locked = 0;
    k_each_ms = 5000;
    t0 = now_ms;
+   r0 = k.renders;
    CHECK(draw(&d) == 0);
+   one = 5000 * (k.renders - r0);       /* the G52's two chains may be two renders */
    d.sync = second;
+   if (!k.g610) {                       /* buffers of its own, for WAIT_BO */
+      old = d.b[1];
+      CHECK(buf_new(&d, &d.b[1], 8192) == 0);
+   }
    CHECK(draw(&d) == 0);
+   both = 5000 * (k.renders - r0);
+   CHECK(one >= 5000 && both > one);
    CHECK(drmSyncobjWait(d.fd, &first, 1, INT64_MAX, 0, NULL) == 0);
    if (exact) {
-      CHECK(now_ms - t0 >= 5000 && now_ms - t0 < 6000);
+      CHECK(now_ms - t0 >= one && now_ms - t0 < one + 1000);
+      if (!k.g610) {
+         /* the first frame's buffer is free, the second's is not */
+         CHECK(wait_buf(&d, &old, 0) == 0);
+         CHECK(wait_buf(&d, &d.b[1], 0) == ETIMEDOUT);
+         CHECK(now_ms - t0 < one + 1000);
+      }
       CHECK(drmSyncobjWait(d.fd, &second, 1, 0, 0, NULL) != 0);
       CHECK(!waited_locked);
    } else {
-      CHECK(now_ms - t0 >= 10000);
+      CHECK(now_ms - t0 >= both);
       CHECK(waited_locked);
    }
    CHECK(drmSyncobjWait(d.fd, &second, 1, INT64_MAX, 0, NULL) == 0);
-   CHECK(now_ms - t0 >= 10000 && now_ms - t0 < 11000);
+   CHECK(now_ms - t0 >= both && now_ms - t0 < both + 1000);
    k_each_ms = 0;
+   if (old.h)
+      buf_free(&d, &old);
    CHECK(drmSyncobjDestroy(d.fd, first) == 0);
    screen_down(&d);
 }

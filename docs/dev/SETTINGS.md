@@ -45,7 +45,7 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
 | `UmdCopyBatch` | 1 | A GPU copy becomes a draw in the open batch, with no flush. |
-| `UmdGlPresent` | 0 | RK3588 only. 1: an OpenGL program's `SwapBuffers` does not wait for the GPU; a thread draws the frame into the window when it is done. Up to one frame more delay. Not run on a board. See [PERF.md](PERF.md#opengl). |
+| `UmdGlPresent` | 0 | 1: an OpenGL program's `SwapBuffers` does not wait for the GPU; a thread draws the frame into the window when it is done. On the G52 a question whether one buffer is in use then also no longer waits for the whole queue. Up to one frame more delay. Not run on a board. See [PERF.md](PERF.md#opengl). |
 
 The last five reach running processes within about two seconds.
 

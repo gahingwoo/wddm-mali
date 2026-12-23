@@ -337,7 +337,7 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
 #define MW_UMD_FLAG_COPY_BATCH  0x8     /* UmdCopyBatch (on unless 0): a GPU copy is a draw in
                                          * the batches the UMD has open, not two flushes and
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
-#define MW_UMD_FLAG_GL_ASYNC    0x10    /* UmdGlPresent (off unless 1, RK3588 only): SwapBuffers
+#define MW_UMD_FLAG_GL_ASYNC    0x10    /* UmdGlPresent (off unless 1): SwapBuffers
                                          * does not wait for the frame (docs/PERF.md, "OpenGL") */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
