@@ -553,7 +553,6 @@ static void OsKfree(void *Ctx, void *P)
 }
 
 /* Op: MW_HXO_*, who takes it. */
-_Acquires_lock_(c->Lock)
 static void LockFor(MW_CSF *c, ULONG Op)
 {
     ULONG64 t0 = Tick(), had;
@@ -574,13 +573,11 @@ static void LockFor(MW_CSF *c, ULONG Op)
         MwHx(MW_HX_LOCK, MW_HX_PID(), c->LockWaitUs, had);
 }
 
-_Acquires_lock_(((MW_CSF *)Ctx)->Lock)
 static void OsLock(void *Ctx)
 {
     LockFor(C(Ctx), MW_HXO_OTHER);
 }
 
-_Releases_lock_(((MW_CSF *)Ctx)->Lock)
 static void OsUnlock(void *Ctx)
 {
     MW_CSF *c = C(Ctx);
