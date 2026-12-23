@@ -579,6 +579,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$rel\driver", "$rel\symbols" | Out-Null
           Copy-Item pkg\maliwddm\* "$rel\driver\"
           Copy-Item wddm-mali-g52-test.cer $rel
+          Copy-Item LICENSE, LICENSES.txt, THIRD_PARTY.md $rel
           Copy-Item wddm-mali-g52-test.cer pkg\maliwddm\
           # The WDDM version probe (docs/WDDM2.md, P1).
           Copy-Item tools\windows\wddm-probe.cmd $rel
