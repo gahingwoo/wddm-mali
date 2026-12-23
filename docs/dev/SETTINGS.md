@@ -191,7 +191,8 @@ writes them; the numbers are in `drivers/maliwddm/stage.h`.
 
 The driver writes these itself; do not set them: `WddmProbeArmed`,
 `WddmProbeConfirmed`, `WddmProbeFellBack`, `WddmProbeFellBackBuild`,
-`WddmProbeFellBackBoot`, `WddmProbeFellBackReason`, `WddmProbeStage`,
+`WddmProbeFellBackBoot`, `WddmProbeFellBackReason`,
+`WddmProbeFellBackIgnored`, `WddmProbeStage`,
 `WddmProbeHardMisses`, `WddmProbeSoftMisses`, `WddmProbeLastMiss`,
 `WddmProbeArmFailed`, `WddmProbeUnknown`, `ProbeBoots`, and the journal
 under `Services\maliwddm\Probe\Boot<n>`.
