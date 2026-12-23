@@ -1338,6 +1338,8 @@ wselect(struct wdev *d)
  * (malikm_syncobj_state); at the end of this file. It is also how the shim
  * knows a Vulkan program. */
 static int sstate;
+/* malikm_wait_exact(): a wait for a submission is for that one. */
+static int wexact;
 
 /* The device a DRM call on this fd is for. Under wddm_lock. */
 static void
@@ -2164,6 +2166,7 @@ typedef char wumd_flag_copy_gpu[(MALI_COUNT_FLAG_COPY_GPU == MW_UMD_FLAG_COPY_GP
 typedef char wumd_flag_readback[(MALI_COUNT_FLAG_READBACK_1 == MW_UMD_FLAG_READBACK_1) ? 1 : -1];
 typedef char wumd_flag_merge[(MALI_COUNT_FLAG_MERGE_SUBMIT == MW_UMD_FLAG_MERGE_SUBMIT) ? 1 : -1];
 typedef char wumd_flag_copy_batch[(MALI_COUNT_FLAG_COPY_BATCH == MW_UMD_FLAG_COPY_BATCH) ? 1 : -1];
+typedef char wumd_flag_gl_async[(MALI_COUNT_FLAG_GL_ASYNC == MW_UMD_FLAG_GL_ASYNC) ? 1 : -1];
 typedef char wumd_flag_valid[(MALI_COUNT_FLAG_VALID == MW_UMD_FLAG_VALID) ? 1 : -1];
 
 /* The UMD's counters (util/mali_count.h) to maliwddm, at most once a
@@ -4986,6 +4989,17 @@ malikm_syncobj_state(int on)
    sstate = on != 0;
 }
 
+/* An OpenGL program with UmdGlPresent (mesa-patches/0171) keeps a frame on
+ * the GPU while it waits for the one before. s_wait_seq then waits as it does
+ * for Vulkan; without this it waits for everything submitted, with
+ * wddm_lock held, and the two frames could never overlap. For the rest of
+ * the process. */
+void
+malikm_wait_exact(void)
+{
+   wexact = 1;
+}
+
 int
 malikm_adapter_luid(void *luid)
 {
@@ -5095,8 +5109,8 @@ s_idle(int w, unsigned dev)
  * Wait until submission seq of device dev is done; -MK_ETIME when the time is
  * up first (end, in GetTickCount64's milliseconds, unless infinite).
  *
- * For the drivers whose syncobjs keep their state (Vulkan). s_idle, which the
- * others use, waits for everything the device has submitted, for as long as
+ * For the drivers whose syncobjs keep their state (Vulkan), and for OpenGL
+ * with malikm_wait_exact. s_idle, which the others use, waits for everything the device has submitted, for as long as
  * that takes, and with wddm_lock held: a vkWaitForFences of one millisecond
  * came back when the last frame in flight was done, and no other thread of
  * the program could allocate, map or submit meanwhile. Here it is the
@@ -5114,8 +5128,9 @@ s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite)
 
    if (!w)
       return 0;
-   if (!sstate)
+   if (!sstate && (!wexact || ddi.on))
       return s_idle(w, dev);
+   unsigned long long t0 = malikm_perf_now();
    wselect(&wdevs[dev]);
    wmerge_flush();
    while (!s_done(w, seq)) {
@@ -5161,6 +5176,8 @@ s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite)
       if (w_device_state() > 1 || ptw_reset_since())
          sdone[dev] = wseq;
    }
+   if (!sstate)
+      mali_count_add(MALI_COUNT_GPU_WAIT, 0, t0);
    /* As after an idle, when this was the last of it. */
    if (r == 0 && wdead_n && (wactive->lost || sdone[dev] >= wseq))
       wdead_flush();

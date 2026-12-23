@@ -284,6 +284,7 @@ void MwAllocUnpin(MW_ALLOCATION *P) { NEED(P->Pins > 0); P->Pins--; }
 ULONG MwCsfGpuId(const MW_CSF *C) { return C ? 0xa8670005u : 0; }
 ULONG64 MwCsfShaderPresent(const MW_CSF *C) { return C ? 0x50005 : 0; }
 ULONG MwCsfBusy(MW_CSF *C) { (void)C; return 0; }
+ULONG64 MwCsfBusyTime(MW_CSF *C) { (void)C; return 0; }
 NTSTATUS MwCsfProbePrimary(MW_ADAPTER *a, MW_CSF_PROBE_DATA *D) { (void)a; memset(D, 0, sizeof(*D)); return 0; }
 
 void MwScanToFb(MW_ADAPTER *a) { a->ScanShowing = FALSE; }

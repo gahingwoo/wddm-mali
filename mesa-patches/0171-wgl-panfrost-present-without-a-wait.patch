@@ -1,0 +1,469 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] wgl: Panfrost's present without a wait, off by default
+
+SwapBuffers waited for the GPU to finish the frame, then for the CPU to copy
+it out of uncached memory into the window, and only then could the program
+begin the next frame: in that time the GPU had nothing of it to do.
+
+With UmdGlPresent 1 in maliwddm's settings, or MALI_WGL_PRESENT=async for
+one program, SwapBuffers submits the frame with a copy into one of two linear
+buffers and returns, and a thread waits for it and draws it into the window.
+The program is held back only when two frames are on their way.
+
+Both ways count their copies for "m5test perf", and write a line of times
+every five seconds when C:\mali\glstats exists.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+index a5ef138..3a5770a 100644
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -74,6 +74,8 @@
+ #include "util/xmlconfig.h"
+ #include "util/u_inlines.h"
+ #include "util/format/u_format.h"
++#include "util/mali_count.h"
++#include "util/os_time.h"
+ 
+ /* Arm Mali through Panfrost (wddm-mali-g52). The libdrm shim in libpankmod
+  * (win32-compat/malikm_drm.c) has no runtime device in an OpenGL process:
+@@ -81,6 +83,7 @@
+  * makes one device and context for the process. */
+ int malikm_open(void);
+ void malikm_expect_adapter(unsigned ms);
++void malikm_wait_exact(void);
+ void glsl_type_singleton_init_or_ref(void);
+ 
+ /* Panfrost reads its driconf options from the screen config, which the
+@@ -157,6 +160,371 @@ wgl_panfrost_create_screen(void)
+ static SRWLOCK wgl_pan_present_lock = SRWLOCK_INIT;
+ static struct pipe_context *wgl_pan_present_ctx;
+ 
++/*
++ * The statistics of the presents, for a comparison of the two ways below:
++ * one line every five seconds in C:\\mali\\glstats\\<exe>-<pid>.txt, when
++ * that directory exists at the first present. All under wgl_pan_q_lock.
++ *
++ * "gap" is the time from the moment a frame was known to be finished to the
++ * submission of the next one, 0 when that was made while the frame before was
++ * still running: how long the GPU had no frame of this program to work on.
++ */
++struct wgl_pan_stats {
++   uint64_t since;             /* when this interval began, 0: not yet */
++   uint64_t gap, wait, submit, copy;
++   unsigned frames, queued;
++};
++static struct wgl_pan_stats wgl_pan_st;
++static uint64_t wgl_pan_done_at;        /* when the last frame was finished, 0: none */
++
++static SRWLOCK wgl_pan_q_lock = SRWLOCK_INIT;
++
++static HANDLE
++wgl_pan_stats_file(void)
++{
++   static bool tried;
++   static HANDLE file = INVALID_HANDLE_VALUE;
++
++   if (!tried) {
++      tried = true;
++      if (GetFileAttributesA("C:\\mali\\glstats") != INVALID_FILE_ATTRIBUTES) {
++         char exe[MAX_PATH], path[MAX_PATH + 48];
++         const char *base = exe;
++         DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
++         exe[n < sizeof exe ? n : sizeof exe - 1] = 0;
++         for (const char *c = exe; *c; c++)
++            if (*c == '\\' || *c == '/')
++               base = c + 1;
++         snprintf(path, sizeof path, "C:\\mali\\glstats\\%s-%lu.txt", base,
++                  (unsigned long)GetCurrentProcessId());
++         file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++      }
++   }
++   return file;
++}
++
++/* A frame was submitted at t. Under wgl_pan_q_lock. */
++static void
++wgl_pan_stats_frame(uint64_t t, bool queued, bool async, unsigned w, unsigned h)
++{
++   struct wgl_pan_stats *s = &wgl_pan_st;
++   static uint64_t hz;
++   HANDLE f = wgl_pan_stats_file();
++
++   if (f == INVALID_HANDLE_VALUE)
++      return;
++   if (!hz) {
++      LARGE_INTEGER q;
++      QueryPerformanceFrequency(&q);
++      hz = (uint64_t)q.QuadPart;
++   }
++   if (!s->since) {
++      memset(s, 0, sizeof(*s));
++      s->since = t;
++      return;
++   }
++   s->frames++;
++   if (queued)
++      s->queued++;
++   else if (wgl_pan_done_at && t > wgl_pan_done_at)
++      s->gap += t - wgl_pan_done_at;
++   if (t - s->since < 5 * hz)
++      return;
++
++   const double ms = 1000.0 / (double)hz, n = s->frames;
++   char line[320];
++   DWORD done;
++   int len = snprintf(line, sizeof line,
++                      "%lu %s %ux%u: %u frames, %.2f fps; ms a frame: gap %.2f, wait %.2f, submit %.2f,"
++                      " copy %.2f; %u submitted behind a running frame\r\n",
++                      (unsigned long)GetTickCount(), async ? "async" : "map", w, h, s->frames,
++                      n * (double)hz / (double)(t - s->since), (double)s->gap * ms / n,
++                      (double)s->wait * ms / n, (double)s->submit * ms / n, (double)s->copy * ms / n,
++                      s->queued);
++   if (len > 0)
++      WriteFile(f, line, len < (int)sizeof line ? (DWORD)len : (DWORD)sizeof line - 1, &done, NULL);
++   memset(s, 0, sizeof(*s));
++   s->since = t;
++}
++
++static void
++wgl_pan_draw_bits(HDC hDC, const void *bits, unsigned pitch, unsigned w, unsigned h)
++{
++   BITMAPINFO bmi = {0};
++   bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
++   bmi.bmiHeader.biWidth = (LONG)(pitch / 4);
++   bmi.bmiHeader.biHeight = -(LONG)h; /* top-down */
++   bmi.bmiHeader.biPlanes = 1;
++   bmi.bmiHeader.biBitCount = 32;
++   bmi.bmiHeader.biCompression = BI_RGB;
++   StretchDIBits(hDC, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, bits, &bmi,
++                 DIB_RGB_COLORS, SRCCOPY);
++}
++
++/*
++ * The present without a wait (UmdGlPresent 1 in maliwddm's settings, or
++ * MALI_WGL_PRESENT=async for one program; off by default).
++ *
++ * The map path makes the program wait until the GPU has finished the frame,
++ * then until the CPU has copied it, and only then does the program begin the
++ * next one: in that time the GPU has nothing of it to do. Here SwapBuffers
++ * submits the frame with a copy into a linear buffer and returns. A thread
++ * waits for that copy and draws it into the window. The program is held back
++ * only when two frames are on their way, so there is one for the GPU to go on
++ * with while the CPU copies the one before.
++ *
++ * What it costs: a frame may be shown one frame later than it was, and
++ * something the program draws with GDI after SwapBuffers can be painted over.
++ */
++#define WGL_PAN_FRAMES 2
++
++enum wgl_pan_slot_state {
++   WGL_PAN_FREE,
++   WGL_PAN_FILLING,            /* the program's thread has it */
++   WGL_PAN_PENDING,            /* submitted, the thread waits for it */
++   WGL_PAN_COPYING,            /* finished, being drawn into the window */
++};
++
++static struct wgl_pan_slot {
++   enum wgl_pan_slot_state state;
++   struct pipe_resource *res;
++   const uint8_t *cpu;         /* the buffer's own mapping, as long as it lives */
++   unsigned stride;
++   struct pipe_fence_handle *fence;
++   HWND hwnd;
++   uint64_t seq;               /* submission order */
++} wgl_pan_slots[WGL_PAN_FRAMES];
++static uint64_t wgl_pan_seq;
++static CONDITION_VARIABLE wgl_pan_q_free = CONDITION_VARIABLE_INIT;
++static CONDITION_VARIABLE wgl_pan_q_work = CONDITION_VARIABLE_INIT;
++static struct pipe_screen *wgl_pan_q_screen;
++
++static DWORD WINAPI
++wgl_pan_presenter(LPVOID arg)
++{
++   struct pipe_screen *screen = wgl_pan_q_screen;
++
++   (void)arg;
++   AcquireSRWLockExclusive(&wgl_pan_q_lock);
++   for (;;) {
++      struct wgl_pan_slot *s = NULL;
++
++      for (unsigned i = 0; i < WGL_PAN_FRAMES; i++)
++         if (wgl_pan_slots[i].state == WGL_PAN_PENDING && (!s || wgl_pan_slots[i].seq < s->seq))
++            s = &wgl_pan_slots[i];
++      if (!s) {
++         SleepConditionVariableSRW(&wgl_pan_q_work, &wgl_pan_q_lock, INFINITE, 0);
++         continue;
++      }
++      ReleaseSRWLockExclusive(&wgl_pan_q_lock);
++
++      /* The slot is this thread's until it is free again. */
++      bool ready = screen->fence_finish(screen, NULL, s->fence, OS_TIMEOUT_INFINITE);
++      uint64_t t0 = mali_count_now();
++
++      AcquireSRWLockExclusive(&wgl_pan_q_lock);
++      s->state = WGL_PAN_COPYING;
++      wgl_pan_done_at = t0;
++      ReleaseSRWLockExclusive(&wgl_pan_q_lock);
++
++      if (ready) {
++         const unsigned w = s->res->width0, h = s->res->height0;
++         /* From the cache: the window's own (CS_OWNDC) is the program's
++          * thread's. None: the window is gone, and so is the frame. */
++         HDC dc = GetDCEx(s->hwnd, NULL, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN);
++         if (dc) {
++            wgl_pan_draw_bits(dc, s->cpu, s->stride, w, h);
++            GdiFlush();
++            ReleaseDC(s->hwnd, dc);
++            mali_count_add(MALI_COUNT_PRESENT_READBACK, (uint64_t)w * h * 4, t0);
++         }
++      }
++
++      AcquireSRWLockExclusive(&wgl_pan_q_lock);
++      wgl_pan_st.copy += mali_count_now() - t0;
++      s->state = WGL_PAN_FREE;
++      WakeAllConditionVariable(&wgl_pan_q_free);
++   }
++}
++
++/* The thread is there, or could be started. Under wgl_pan_q_lock. */
++static bool
++wgl_pan_presenter_on(struct pipe_screen *screen)
++{
++   static int started;         /* 1 running, -1 could not be */
++
++   if (!started) {
++      HMODULE self;
++      HANDLE t = NULL;
++
++      wgl_pan_q_screen = screen;
++      /* The thread runs in this DLL for as long as the process lives. */
++      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                             (LPCSTR)&wgl_pan_slots, &self))
++         t = CreateThread(NULL, 0, wgl_pan_presenter, NULL, 0, NULL);
++      started = t ? 1 : -1;
++      if (t) {
++         CloseHandle(t);
++         /* Waits are for the frame asked about, not for all of them. */
++         malikm_wait_exact();
++      }
++   }
++   return started > 0 && wgl_pan_q_screen == screen;
++}
++
++/* Every frame on its way has been drawn: before one that is drawn at once. */
++static void
++wgl_pan_drain(void)
++{
++   AcquireSRWLockExclusive(&wgl_pan_q_lock);
++   for (;;) {
++      bool busy = false;
++      for (unsigned i = 0; i < WGL_PAN_FRAMES; i++)
++         busy |= wgl_pan_slots[i].state != WGL_PAN_FREE;
++      if (!busy)
++         break;
++      SleepConditionVariableSRW(&wgl_pan_q_free, &wgl_pan_q_lock, INFINITE, 0);
++   }
++   ReleaseSRWLockExclusive(&wgl_pan_q_lock);
++}
++
++static bool
++wgl_pan_async_on(void)
++{
++   static int env = -1;        /* 0 map, 1 async, 2 the KMD's setting */
++
++   if (env < 0) {
++      const char *e = getenv("MALI_WGL_PRESENT");
++      env = e && !strcmp(e, "async") ? 1 : e && !strcmp(e, "map") ? 0 : 2;
++   }
++   if (env < 2)
++      return env == 1;
++
++   /* All ones until the KMD has answered. */
++   const uint32_t f = mali_count_flags();
++   return f != 0xffffffffu && (f & MALI_COUNT_FLAG_VALID) && (f & MALI_COUNT_FLAG_GL_ASYNC);
++}
++
++/* The slot's buffer, linear and mapped, of this size. By the program's
++ * thread, with its context. */
++static bool
++wgl_pan_slot_buffer(struct pipe_screen *screen, struct pipe_context *pipe, struct wgl_pan_slot *s,
++                    unsigned w, unsigned h)
++{
++   struct pipe_transfer *xfer = NULL;
++
++   if (s->res && s->res->width0 == w && s->res->height0 == h)
++      return true;
++   pipe_resource_reference(&s->res, NULL);
++   s->cpu = NULL;
++
++   struct pipe_resource t = {0};
++   t.target = PIPE_TEXTURE_2D;
++   t.format = PIPE_FORMAT_B8G8R8A8_UNORM;
++   t.width0 = w;
++   t.height0 = h;
++   t.depth0 = 1;
++   t.array_size = 1;
++   t.usage = PIPE_USAGE_STAGING;
++   t.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
++   s->res = screen->resource_create(screen, &t);
++   if (!s->res)
++      return false;
++
++   /* DIRECTLY fails for a buffer that is not linear. Panfrost keeps a
++    * buffer's mapping until the buffer goes, so the address outlives the
++    * transfer, which belongs to a context the program may delete. */
++   const uint8_t *map = pipe_texture_map(pipe, s->res, 0, 0,
++                                         PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY,
++                                         0, 0, w, h, &xfer);
++   if (map) {
++      s->cpu = map;
++      s->stride = xfer->stride;
++      pipe_texture_unmap(pipe, xfer);
++   }
++   if (!map || (s->stride & 3)) {
++      pipe_resource_reference(&s->res, NULL);
++      s->cpu = NULL;
++      return false;
++   }
++   return true;
++}
++
++/* true: the frame is submitted and on its way to the window. false: nothing
++ * was done, draw it the other way. */
++static bool
++wgl_pan_present_async(struct pipe_screen *screen, struct pipe_context *pipe,
++                      struct pipe_resource *res, HDC hDC)
++{
++   const unsigned w = res->width0, h = res->height0;
++   HWND hwnd = WindowFromDC(hDC);
++   struct wgl_pan_slot *s = NULL;
++   uint64_t t0 = mali_count_now(), t1, t2;
++
++   if (!hwnd || res->nr_samples > 1 ||
++       (res->format != PIPE_FORMAT_B8G8R8A8_UNORM && res->format != PIPE_FORMAT_B8G8R8X8_UNORM))
++      return false;
++
++   AcquireSRWLockExclusive(&wgl_pan_q_lock);
++   if (!wgl_pan_presenter_on(screen)) {
++      ReleaseSRWLockExclusive(&wgl_pan_q_lock);
++      return false;
++   }
++   for (;;) {
++      for (unsigned i = 0; i < WGL_PAN_FRAMES && !s; i++)
++         if (wgl_pan_slots[i].state == WGL_PAN_FREE)
++            s = &wgl_pan_slots[i];
++      if (s)
++         break;
++      SleepConditionVariableSRW(&wgl_pan_q_free, &wgl_pan_q_lock, INFINITE, 0);
++   }
++   s->state = WGL_PAN_FILLING;
++   ReleaseSRWLockExclusive(&wgl_pan_q_lock);
++   t1 = mali_count_now();
++
++   bool ok = wgl_pan_slot_buffer(screen, pipe, s, w, h);
++   if (ok) {
++      struct pipe_blit_info b = {0};
++
++      b.src.resource = res;
++      b.src.format = res->format;
++      b.src.box.width = w;
++      b.src.box.height = h;
++      b.src.box.depth = 1;
++      b.dst.resource = s->res;
++      b.dst.format = s->res->format;
++      b.dst.box = b.src.box;
++      b.mask = PIPE_MASK_RGBA;
++      b.filter = PIPE_TEX_FILTER_NEAREST;
++      pipe->blit(pipe, &b);
++      screen->fence_reference(screen, &s->fence, NULL);
++      pipe->flush(pipe, &s->fence, PIPE_FLUSH_END_OF_FRAME);
++      ok = s->fence != NULL;
++   }
++   t2 = mali_count_now();
++
++   AcquireSRWLockExclusive(&wgl_pan_q_lock);
++   if (ok) {
++      bool queued = false;
++
++      for (unsigned i = 0; i < WGL_PAN_FRAMES; i++)
++         queued |= wgl_pan_slots[i].state == WGL_PAN_PENDING;
++      s->hwnd = hwnd;
++      s->seq = ++wgl_pan_seq;
++      s->state = WGL_PAN_PENDING;
++      wgl_pan_st.wait += t1 - t0;
++      wgl_pan_st.submit += t2 - t1;
++      wgl_pan_stats_frame(t2, queued, true, w, h);
++      WakeConditionVariable(&wgl_pan_q_work);
++   } else {
++      s->state = WGL_PAN_FREE;
++      WakeAllConditionVariable(&wgl_pan_q_free);
++   }
++   ReleaseSRWLockExclusive(&wgl_pan_q_lock);
++   return ok;
++}
++
+ /*
+  * Present for Panfrost: read the colour buffer back and draw it into the
+  * window with GDI, as the software path does with its display target. The
+@@ -186,7 +554,16 @@ wgl_panfrost_present(struct pipe_screen *screen, struct pipe_context *pipe,
+       }
+    }
+ 
++   if (wgl_pan_async_on() && wgl_pan_present_async(screen, pipe, res, hDC)) {
++      if (own)
++         ReleaseSRWLockExclusive(&wgl_pan_present_lock);
++      return;
++   }
++   wgl_pan_drain();
++
++   const uint64_t t0 = mali_count_now();
+    const uint8_t *map = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ, 0, 0, w, h, &xfer);
++   const uint64_t t1 = mali_count_now();
+    if (map) {
+       const void *bits = map;
+       void *conv = NULL;
+@@ -201,20 +578,18 @@ wgl_panfrost_present(struct pipe_screen *screen, struct pipe_context *pipe,
+                                   res->format, map, xfer->stride, 0, 0, w, h);
+          bits = conv;
+       }
+-      if (bits) {
+-         BITMAPINFO bmi = {0};
+-         bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+-         bmi.bmiHeader.biWidth = (LONG)(pitch / 4);
+-         bmi.bmiHeader.biHeight = -(LONG)h; /* top-down */
+-         bmi.bmiHeader.biPlanes = 1;
+-         bmi.bmiHeader.biBitCount = 32;
+-         bmi.bmiHeader.biCompression = BI_RGB;
+-         StretchDIBits(hDC, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, bits, &bmi,
+-                       DIB_RGB_COLORS, SRCCOPY);
+-      }
++      if (bits)
++         wgl_pan_draw_bits(hDC, bits, pitch, w, h);
+       free(conv);
+       pipe_texture_unmap(pipe, xfer);
++      mali_count_add(MALI_COUNT_PRESENT_READBACK, (uint64_t)w * h * 4, t1);
+    }
++   AcquireSRWLockExclusive(&wgl_pan_q_lock);
++   wgl_pan_st.wait += t1 - t0;
++   wgl_pan_st.copy += mali_count_now() - t1;
++   wgl_pan_stats_frame(t0, false, false, w, h);
++   wgl_pan_done_at = t1;
++   ReleaseSRWLockExclusive(&wgl_pan_q_lock);
+    if (own)
+       ReleaseSRWLockExclusive(&wgl_pan_present_lock);
+ }
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index 4a33bf1..93771c6 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -45,6 +45,7 @@ enum mali_count_kind {
+ #define MALI_COUNT_FLAG_READBACK_1 0x2u
+ #define MALI_COUNT_FLAG_MERGE_SUBMIT 0x4u
+ #define MALI_COUNT_FLAG_COPY_BATCH 0x8u  /* UmdCopyBatch: GPU copies inside the open batches */
++#define MALI_COUNT_FLAG_GL_ASYNC   0x10u /* UmdGlPresent: SwapBuffers does not wait for the frame */
+ #define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
+ struct mali_count {

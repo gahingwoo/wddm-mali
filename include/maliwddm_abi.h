@@ -327,7 +327,7 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
 /* MW_ESCAPE_UMD: in, the UMD's counts since its previous report; out, the
  * switches the KMD's settings give (UmdCopyOnGpu, UmdReadbackOneCopy,
  * UmdMergeSubmit and UmdCopyBatch in Device Parameters, each on
- * unless 0). */
+ * unless 0, and UmdGlPresent, off unless 1). */
 #define MW_ESCAPE_UMD           7
 #define MW_UMD_FLAG_COPY_GPU    0x1     /* copies between textures may run on the GPU */
 #define MW_UMD_FLAG_READBACK_1  0x2     /* a read-back present copies once, straight into the surface */
@@ -337,6 +337,8 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
 #define MW_UMD_FLAG_COPY_BATCH  0x8     /* UmdCopyBatch (on unless 0): a GPU copy is a draw in
                                          * the batches the UMD has open, not two flushes and
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
+#define MW_UMD_FLAG_GL_ASYNC    0x10    /* UmdGlPresent (off unless 1, RK3588 only): SwapBuffers
+                                         * does not wait for the frame (docs/PERF.md, "OpenGL") */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {

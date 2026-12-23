@@ -175,11 +175,22 @@ k_call(const char *name, int close)
 static int k_state = 1;                 /* D3DKMTGetDeviceState: 1 active, 2 reset */
 static ULONGLONG k_busy_until;          /* the GPU is on something long */
 static uint32_t k_gen;                  /* the KMD's reset generation */
+static unsigned k_each_ms;              /* not 0: each submission takes this long, one after the other */
+static ULONGLONG k_next_at;             /* when the oldest is done */
 static void
 k_run(void)
 {
    if (now_ms < k_busy_until || k_state != 1)
       return;
+   if (k_each_ms) {
+      while (k.nq && now_ms >= k_next_at) {
+         k.q[0]->set = 1;
+         CloseHandle(k.q[0]);
+         memmove(&k.q[0], &k.q[1], --k.nq * sizeof(k.q[0]));
+         k_next_at += k_each_ms;
+      }
+      return;
+   }
    for (unsigned i = 0; i < k.nq; i++) {
       if (!k.dead)
          k.q[i]->set = 1;
@@ -194,6 +205,8 @@ k_signal(HANDLE ev)
    if (k.nq == KQUEUE)
       k_run();
    ((struct event *)ev)->refs++;
+   if (!k.nq)
+      k_next_at = now_ms + k_each_ms;
    k.q[k.nq++] = ev;
 }
 
@@ -597,7 +610,19 @@ kmt_render(void *p)
                 &r->NewAllocationListSize, &r->pNewPatchLocationList, &r->NewPatchLocationListSize);
    return st;
 }
-static NTSTATUS kmt_idle(void *p) { int32_t st = k_call("WaitForIdle", 0); (void)p; k_run(); return st; }
+static NTSTATUS
+kmt_idle(void *p)
+{
+   int32_t st = k_call("WaitForIdle", 0);
+   (void)p;
+   while (st >= 0 && k_each_ms && k.nq) {
+      waited_locked |= wddm_lock.held;
+      now_ms++;
+      k_run();
+   }
+   k_run();
+   return st;
+}
 static NTSTATUS
 kmt_signal(void *p)
 {
@@ -1036,6 +1061,57 @@ s_gl(void)
    CHECK(now_ms - t0 < 5000 + WRESTART_MS);
 }
 
+/* The same with waits for one submission (UmdGlPresent). */
+static void
+s_gl_exact(void)
+{
+   malikm_wait_exact();
+   s_gl();
+}
+
+/* Two frames of an OpenGL program on the GPU: with malikm_wait_exact a wait
+ * for the first ends while the second runs, and other threads get in
+ * meanwhile; without it the wait is for both. */
+static void
+gl_overlap(int exact)
+{
+   struct dev d = {.fd = -1};
+   uint32_t first, second;
+   ULONGLONG t0;
+
+   if (!k.g610)
+      return;                           /* the G52's path has no wait for one */
+   if (exact)
+      malikm_wait_exact();
+   CHECK(screen_up(&d) == 0 && context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   first = d.sync;
+   CHECK(drmSyncobjCreate(d.fd, 0, &second) == 0);
+   waited_locked = 0;
+   k_each_ms = 5000;
+   t0 = now_ms;
+   CHECK(draw(&d) == 0);
+   d.sync = second;
+   CHECK(draw(&d) == 0);
+   CHECK(drmSyncobjWait(d.fd, &first, 1, INT64_MAX, 0, NULL) == 0);
+   if (exact) {
+      CHECK(now_ms - t0 >= 5000 && now_ms - t0 < 6000);
+      CHECK(drmSyncobjWait(d.fd, &second, 1, 0, 0, NULL) != 0);
+      CHECK(!waited_locked);
+   } else {
+      CHECK(now_ms - t0 >= 10000);
+      CHECK(waited_locked);
+   }
+   CHECK(drmSyncobjWait(d.fd, &second, 1, INT64_MAX, 0, NULL) == 0);
+   CHECK(now_ms - t0 >= 10000 && now_ms - t0 < 11000);
+   k_each_ms = 0;
+   CHECK(drmSyncobjDestroy(d.fd, first) == 0);
+   screen_down(&d);
+}
+
+static void t_gl_overlap(void) { gl_overlap(1); }
+static void t_gl_no_overlap(void) { gl_overlap(0); }
+
 /* Vulkan's submissions are not to vanish: VK_ERROR_DEVICE_LOST. */
 static void
 s_vk(void)
@@ -1451,7 +1527,8 @@ int
 main(int argc, char **argv)
 {
    static const struct { const char *name; void (*f)(void); int each; } s[] = {
-      {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"vk", s_vk, 1},
+      {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
+      {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},

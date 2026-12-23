@@ -2547,6 +2547,10 @@ static ULONG UmdFlags(MW_ADAPTER *A)
      * no stale or ghost rectangles were seen. */
     if (MwSetting(A, L"UmdCopyBatch", 1) != 0)
         f |= MW_UMD_FLAG_COPY_BATCH;
+    /* Off unless 1, not run on a board. Only where the shim can wait for
+     * one submission of an OpenGL program (Panthor's path). */
+    if (MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"UmdGlPresent", 0) == 1)
+        f |= MW_UMD_FLAG_GL_ASYNC;
     return f;
 }
 
@@ -2600,6 +2604,8 @@ static ULONG ScanState(const MW_ADAPTER *A)
 
 static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
 {
+    ULONG64 csfBusy = 0;
+
     D->GpuUp = A->GpuUp;
     D->Renders = A->Renders;
     D->Presents = A->Presents;
@@ -2609,6 +2615,8 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
     {
         MW_CSF *c = MwCsfGet(A);
         D->Queued = c != NULL ? MwCsfBusy(c) : A->QCount;
+        if (c != NULL)
+            csfBusy = MwCsfBusyTime(c);     /* 100 ns */
         MwCsfPut(A, c);
     }
     D->Running = A->Running;
@@ -2650,7 +2658,10 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
         D->PerfHz = A->PerfHz;
         D->FlipCopyTicks = A->FlipCopyTicks;
         D->FlipWaitTicks = A->FlipWaitTicks;
-        D->JobTicks = A->JobTicks;
+        /* On a CSF Mali no chain is timed: the time anything was submitted
+         * and not done, the clock governor's busy time. */
+        D->JobTicks = MwSocHas(A, MK_SOC_CAP_CSF) ?
+            (csfBusy / 10000000) * A->PerfHz + (csfBusy % 10000000) * A->PerfHz / 10000000 : A->JobTicks;
         D->PresentBltTicks = A->PresentBltTicks;
         D->VsyncTicks = A->VsyncTicks;
         D->FlipCopyMaxUs = TicksToUs(A, A->FlipCopyMaxTicks);
