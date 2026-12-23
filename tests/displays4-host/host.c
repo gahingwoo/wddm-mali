@@ -22,6 +22,8 @@ static unsigned char *base;
 
 /* ---- registers ---- */
 
+#define VOP(o) ((HwBoot == BOOT_R76_DSI ? 0x27D00000u : 0xFDD90000u) + (o))
+
 HWW *HwLog;
 unsigned HwLogN;
 static unsigned logCap;
@@ -40,6 +42,9 @@ static ULONG paOf(volatile void *p)
 static int hiword(ULONG pa)
 {
     ULONG b = pa & ~0xFFFu;
+    if (pa < 0x30000000u)               /* the RK3576: its CRUs, GRFs and IOC */
+        return (b >= 0x27200000u && b < 0x27230000u && (pa & 0xFFF) >= 0x300) || b == 0x2601A000u || b == 0x26032000u ||
+               b == 0x2604A000u || pa == 0x2ADD0004u;
     return (pa >= 0xFD7C0000u && pa < 0xFD800000u && (pa & 0xFFFF) >= 0x280 && (pa & 0xFFFF) < 0xC00) ||
            b == 0xFD58C000u || b == 0xFD5A4000u || b == 0xFD5A6000u || b == 0xFD5A8000u || b == 0xFD5E0000u ||
            b == 0xFD5E4000u;
@@ -49,7 +54,7 @@ static int hiword(ULONG pa)
 static struct { UCHAR ptr; } scdc[2];
 static void ddc(int p, ULONG ctl)
 {
-    ULONG b = p ? 0xFDEA0000u : 0xFDE80000u;
+    ULONG b = HwBoot == BOOT_R76_DSI ? 0x27DA0000u : p ? 0xFDEA0000u : 0xFDE80000u;
     ULONG slave = (ctl & 0xfe0) >> 5, reg = (ctl >> 12) & 0xFF, seg = (HwRd(b + 0xf8) & 0x7f80) >> 7, off;
     if (!Bd.hpd[p]) {
         HwPut(b + 0x3020, 4);
@@ -114,15 +119,15 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     HwLog[HwLogN++].v = v;
     if (hiword(pa))
         n = (old & ~(v >> 16)) | (v & (v >> 16) & 0xFFFF);
-    if ((pa & ~0xFFFFu) == 0xFDD90000u) {
+    if ((pa & ~0xFFFFu) == VOP(0)) {
         ULONG o = pa & 0xFFFF;
         if (o >= 0xA0 && o < 0xE0 && (o & 0xF) == 4) {          /* VP_INT_CLR */
             HwPut(pa + 8, HwRd(pa + 8) & ~(v & 0xFFFF));
-            if (!(HwRd(0xFDD90C00u + ((o - 0xA0) >> 4) * 0x100) >> 31))
+            if (!(HwRd(VOP(0xC00) + ((o - 0xA0) >> 4) * 0x100) >> 31))
                 HwPut(pa + 8, HwRd(pa + 8) | 1);                 /* a running port starts frames */
         } else if (o >= 0xC00 && o < 0x1000 && (o & 0xFF) == 0) {
             if (v >> 31)
-                HwPut(0xFDD900ACu + ((o - 0xC00) >> 8) * 0x10, HwRd(0xFDD900ACu + ((o - 0xC00) >> 8) * 0x10) | 0x40);
+                HwPut(VOP(0xAC) + ((o - 0xC00) >> 8) * 0x10, HwRd(VOP(0xAC) + ((o - 0xC00) >> 8) * 0x10) | 0x40);
         } else if (o == 0x7E08 || o == 0x7F08) {
             ULONG s = HwRd(pa - 4);
             s = v == 0 ? s | 1 : v == 1 ? s & ~1u : v == 2 ? s | 4 : v == 3 ? s & ~4u : v == 5 ? s & ~2u : s;
@@ -131,10 +136,10 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     }
     if (pa == DP + 0xD00)
         n = old & ~v;
-    if (pa == 0xFDE80000u + 0x3028 || pa == 0xFDEA0000u + 0x3028)
+    if (pa == 0xFDE80000u + 0x3028 || pa == 0xFDEA0000u + 0x3028 || pa == 0x27DA0000u + 0x3028)
         HwPut(pa - 8, HwRd(pa - 8) & ~v);
     HwPut(pa, n);
-    if (pa == 0xFDE800F4u || pa == 0xFDEA00F4u)
+    if (pa == 0xFDE800F4u || pa == 0xFDEA00F4u || pa == 0x27DA00F4u)
         if (v & 0x1e)
             ddc(pa == 0xFDEA00F4u, v);
     if (pa == DP + 0xB00)
@@ -144,7 +149,6 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
 }
 void KeStallExecutionProcessor(ULONG us) { Now += us * 10ull; }
 
-#define VOP(o) (0xFDD90000u + (o))
 #define FBPA 0xED000000u
 static MW_DP_RBV unusedRbv;
 
@@ -179,6 +183,22 @@ void HwReset(int boot)
     memset(dpcd, 0, sizeof(dpcd));
     memcpy(dpcd, caps, 16);
     dpcd[0x200] = 1;
+    if (boot == BOOT_R76_DSI) {
+        /* The TaishanPi 3M with its panel on VP0, Esmart0 (DUAL-DISPLAY.md). */
+        HwPut(0x27380570u, 1u << 11 | 1u << 15);        /* PD_VOP, PD_VO0 */
+        HwPut(0x26032080u, 0xF);                        /* the HDPTX PHY locks and gets ready */
+        HwPut(0x2ADD0000u, 4u << 24); HwPut(0x2ADD0004u, 0x3); HwPut(0x2ADD0010u, 1000); HwPut(0x2ADD0014u, 800);
+        memset(&post, 0, sizeof(post));
+        post.PhysicAddress.QuadPart = FBPA;
+        post.ColorFormat = D3DDDIFMT_A8R8G8B8;
+        post.Width = 800; post.Height = 1280; post.Pitch = 3200;
+        lit(0, 0, 800, 1280, 908, 8, 56, 1317, 6, 22, FBPA);
+        HwPut(VOP(0x604), 0xFFF2u);
+        HwPut(VOP(0x180), 0x80010003u);
+        HwPut(VOP(0xD00), 0x80000000u);
+        HwPut(VOP(0xE00), 0x80000000u);
+        return;
+    }
     HwPut(0xFD8D8290u, 0x70000);                        /* PD_VOP, PD_VO0, PD_VO1 */
     HwPut(0xFD7C0000u + 0x1C0, 198); HwPut(0xFD7C0000u + 0x1C4, 2 | 1 << 6);     /* GPLL 1188 */
     HwPut(0xFD7C0000u + 0x1A0, 125); HwPut(0xFD7C0000u + 0x1A4, 2 | 0 << 6);     /* CPLL 1500 */
@@ -355,7 +375,7 @@ void MmFreeContiguousMemorySpecifyCache(PVOID p, SIZE_T n, MEMORY_CACHING_TYPE c
         if (blk[i].n && base + blk[i].pa == p) {
             NEED(blk[i].n == n);
             /* Nothing on the screen may read it. */
-            for (int e = 0; e < 4 && HwRd(0xFDD97E04u) % 2 == 0; e++)
+            for (int e = 0; e < 4 && HwBoot != BOOT_R76_DSI && HwRd(0xFDD97E04u) % 2 == 0; e++)
                 if ((HwRd(VOP(0x1810 + e * 0x200)) & 1) && !(HwRd(VOP(0xC00) + ((HwRd(VOP(0x608)) >> (24 + 2 * e)) & 3) * 0x100) >> 31)) {
                     ULONG a = HwRd(VOP(0x1814 + e * 0x200));
                     CHECK(a < blk[i].pa || a >= blk[i].pa + blk[i].n, "freed memory that Esmart%d reads (%x)", e, a);
@@ -493,11 +513,11 @@ static CM_RESOURCE_LIST res;
 static NTSTATUS cbInfo(HANDLE h, DXGK_DEVICE_INFO *i)
 {
     res.Count = 1;
-    res.List[0].PartialResourceList.Count = HwBoot == BOOT_DSI_VP2 || HwBoot == BOOT_DSI_VP3 ? 2 : 1;
+    res.List[0].PartialResourceList.Count = HwBoot == BOOT_DSI_VP2 || HwBoot == BOOT_DSI_VP3 || HwBoot == BOOT_R76_DSI ? 2 : 1;
     for (int k = 0; k < 2; k++) {
         res.List[0].PartialResourceList.PartialDescriptors[k].Type = CmResourceTypeMemory;
-        res.List[0].PartialResourceList.PartialDescriptors[k].u.Memory.Start.QuadPart = k ? 0xFEBD0000ll : 0xFB000000ll;
-        res.List[0].PartialResourceList.PartialDescriptors[k].u.Memory.Length = k ? 0x10 : 0x200000;
+        res.List[0].PartialResourceList.PartialDescriptors[k].u.Memory.Start.QuadPart = !k ? 0xFB000000ll : HwBoot == BOOT_R76_DSI ? 0x2ADD0000ll : 0xFEBD0000ll;
+        res.List[0].PartialResourceList.PartialDescriptors[k].u.Memory.Length = !k ? 0x200000 : HwBoot == BOOT_R76_DSI ? 0x1000 : 0x10;
     }
     i->TranslatedResourceList = &res;
     return 0;
@@ -668,8 +688,8 @@ int AdapterStart(void)
     ULONG n;
     if (Ad == NULL) {
         Ad = calloc(1, sizeof(*Ad));
-        s.Id = MK_SOC_RK3588;
-        s.Caps = MK_SOC_CAP_CSF;
+        s.Id = HwBoot == BOOT_R76_DSI ? MK_SOC_RK3576 : MK_SOC_RK3588;
+        s.Caps = HwBoot == BOOT_R76_DSI ? MK_SOC_CAP_RK3576_DISPLAY : MK_SOC_CAP_CSF;
         Ad->Gpu.Soc = &s;
         Ad->Pdo = &pdo;
         Ad->PerfHz = 10000000;

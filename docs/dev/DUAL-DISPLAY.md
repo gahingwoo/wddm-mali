@@ -26,7 +26,8 @@ delete the value and reboot to turn it off. Settings: see
 
 The panel moves to VP2 only while both are in use and goes back to VP0
 through the panel restore when HDMI is unplugged or "PC screen only" is
-chosen. With HDMI unplugged the hardware is as it is without `HdmiExtend`.
+chosen, and when the driver stops (`Dual_HandBack`), so that the next one
+finds it where the firmware had it. With HDMI unplugged the hardware is as it is without `HdmiExtend`.
 
 | From | To | Steps (`MwDualSteps`) |
 |---|---|---|

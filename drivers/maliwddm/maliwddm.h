@@ -1854,6 +1854,7 @@ BOOLEAN MwFourFbUsed(MW_ADAPTER *A, ULONG Out);
 void MwFourRotate(MW_ADAPTER *A, ULONG Src, UINT Deg);
 BOOLEAN MwFourBugScreen(MW_ADAPTER *A, ULONG Target);
 void MwFourHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D);
+void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D);     /* hpd.c, RK3576 HdmiExtend */
 /* A mode set holds flips to the window whose config done is Cfg. */
 static __inline BOOLEAN MwFlipHeld(const MW_ADAPTER *A, ULONG Cfg)
 {

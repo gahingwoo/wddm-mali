@@ -3299,6 +3299,28 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     return STATUS_SUCCESS;
 }
 
+/* RK3576 with HdmiExtend: the screen goes to another driver, or to the next
+ * start of this one. Both take the panel to be where the firmware had it,
+ * on VP0 through Esmart0: a start that found it on VP2 drove HDMI's window
+ * for the panel's, and an HDMI desktop handed over was not known for a panel
+ * boot at all. So it goes back there, HDMI dark, and D is its framebuffer.
+ * Nobody commits meanwhile. PASSIVE_LEVEL. Trace: Dual_HandBack. */
+void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
+{
+    MW_HDMI *H = &A->Hdmi;
+    NTSTATUS st;
+
+    if (H->R88 || H->R68 || H->Four || !H->Dsi || !MwDualOn(A) || H->PanelVp == MW_PANEL_VP0)
+        return;
+    st = DualSteps(A, MW_PANEL_VP0, FALSE, NULL, 0);
+    MwLog(A, L"Dual_HandBack", (ULONG)st);
+    if (!NT_SUCCESS(st))
+        return;
+    DualBind(A, 1, MW_DUAL_NONE, 0, 0, NULL, 0);
+    DualBind(A, 0, MW_DUAL_PANEL, H->FwFb.Width, H->FwFb.Height, &H->Panel, 0);
+    *D = A->Fb;
+}
+
 /* ---- source 1's (and 2's) flips, visibility and copies ---- */
 
 /* SetVidPnSourceAddress for source 1 (or 2, RK3588 UsbcDp): scanned out at
