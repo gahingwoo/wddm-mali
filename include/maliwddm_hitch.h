@@ -19,7 +19,7 @@
 #include "maliwddm_abi.h"
 
 #define MW_ESCAPE_HITCH         12
-#define MW_HITCH_VERSION        1
+#define MW_HITCH_VERSION        2       /* 2: MW_HX_QUEUED and later, what B of ROUND, LOCK, HELD and HEAP says */
 
 #define MW_HITCH_RING           8192    /* a power of two */
 #define MW_HITCH_CAP            2048    /* events in one capture */
@@ -44,18 +44,52 @@
 #define MW_HX_PREEMPTED         6       /* A preemption fence, B the last fence done: the answer */
 #define MW_HX_DDI               7       /* A us, B MW_DDI_*: a slow call; paging from 0.1 ms */
 #define MW_HX_WAKE              8       /* A us: the worker was called and did not run */
-#define MW_HX_ROUND             9       /* A us, B us of it waiting for the lock: a slow worker round */
-#define MW_HX_LOCK              10      /* A us: a wait for the GPU core's lock */
-#define MW_HX_HELD              11      /* A us: the lock was held this long */
+#define MW_HX_ROUND             9       /* A us, B MwHxRoundB: a slow worker round */
+#define MW_HX_LOCK              10      /* A us, B who had it, MW_HXO_* | process << 32: a wait for the GPU core's lock */
+#define MW_HX_HELD              11      /* A us, B MwHxHeldB: the lock was held this long */
 #define MW_HX_VSYNC             12      /* A us since the last one, B flips so far */
 #define MW_HX_FLIP              13      /* A source, B address */
 #define MW_HX_VSYNCCTL          14      /* A us, B 1 on, 0 off: DxgkDdiControlInterrupt */
 #define MW_HX_REG               15      /* A us, B 0 a value, 1 a batch, 2 the watchdog: a flush of the hive */
 #define MW_HX_IRQ               16      /* A job lines */
-#define MW_HX_HEAP              17      /* A tiler heap chunks added so far */
+#define MW_HX_HEAP              17      /* A tiler heap chunks added so far, B us the round spent on memory */
 #define MW_HX_CLOCK             18      /* A MHz: the GPU clock changed */
 #define MW_HX_MARK              19      /* A us: a program saw a hitch that ended here */
-#define MW_HX_CODES             20
+#define MW_HX_QUEUED            20      /* A us, B fence | MW_HX_QUEUED_DWM: from the program's Render to SubmitCommand */
+#define MW_HX_DPC               21      /* A us: a completion waited this long for the DPC that tells dxgkrnl */
+#define MW_HX_BELL              22      /* A so far: a job the firmware had not fetched after 100 ms, its doorbell rung again */
+#define MW_HX_CODES             23
+
+#define MW_HX_QUEUED_DWM        0x100000000ull  /* QUEUED's B: dwm.exe's */
+
+/* Who has the core's lock (LOCK, HELD, the trace value CsfHoldMaxOp). */
+#define MW_HXO_OTHER            0
+#define MW_HXO_WORKER           1       /* a round of the worker */
+#define MW_HXO_MAP              2       /* VidMm maps an allocation */
+#define MW_HXO_UNMAP            3
+#define MW_HXO_FLUSH            4       /* the GPU's caches, for a copy on the CPU */
+#define MW_HXO_RESET            5
+#define MW_HXO_GONE             6       /* a device or context goes */
+#define MW_HXO_SPACE            7       /* G610ProcessAs */
+#define MW_HXO_DRM              0x80    /* | the request's number: a program's ioctl */
+
+/* What it was spent on (HELD, CsfHoldMaxPart). */
+#define MW_HXP_REST             0       /* none of these: page tables, or the thread was not run */
+#define MW_HXP_MEM              1       /* memory from Windows, or back to it */
+#define MW_HXP_ACK              2       /* the firmware's answer */
+#define MW_HXP_FLUSH            3       /* the GPU's cache flush */
+#define MW_HXP_COUNT            4
+
+/* The step of a worker round (ROUND, CsfRoundMaxStep). */
+#define MW_HXS_LOCK             0       /* waiting for the core's lock */
+#define MW_HXS_SUBMIT           1
+#define MW_HXS_POLL             2       /* the firmware's events, heap growth, what is done */
+#define MW_HXS_RECOVER          3
+#define MW_HXS_PREEMPT          4
+#define MW_HXS_CLOCK            5
+#define MW_HXS_NOTIFY           6       /* DMA_COMPLETED to dxgkrnl */
+#define MW_HXS_REST             7
+#define MW_HXS_COUNT            8
 
 #define MW_HX_DWM               0x80000000u     /* SUBMIT's B: from dwm.exe */
 #define MW_HX_PAGING            0x200u          /* SUBMIT's B: a paging buffer (MW_SUB_PAGING) */
@@ -145,6 +179,18 @@ static __inline mw_u64 MwHxUs(mw_u64 Ticks, mw_u64 Hz)
 static __inline mw_u64 MwHxTicks(mw_u32 Ms, mw_u64 Hz)
 {
     return Hz * Ms / 1000u;
+}
+
+/* ROUND's B: us waiting for the lock, the longest step, its us (at most 16 s). */
+static __inline mw_u64 MwHxRoundB(mw_u32 LockUs, mw_u32 Step, mw_u32 StepUs)
+{
+    return LockUs | (mw_u64)(Step & 0xFFu) << 32 | (mw_u64)(StepUs > 0xFFFFFFu ? 0xFFFFFFu : StepUs) << 40;
+}
+
+/* HELD's B: who, the part most was spent on, its us. */
+static __inline mw_u64 MwHxHeldB(mw_u32 Op, mw_u32 Part, mw_u32 PartUs)
+{
+    return (Op & 0xFFu) | (mw_u64)(Part & 0xFFu) << 8 | (mw_u64)PartUs << 32;
 }
 
 #ifdef MW_HX_INC
@@ -564,4 +610,202 @@ static __inline mw_u32 MwHxWhy(const MW_HITCH_SUM *S)
     if (S->DwmGapUs <= 40000 && S->VsyncGapUs <= 40000 && S->DwmLateUs < half && S->LenUs >= 80000)
         v |= MW_HV_RUNNING;
     return v;
+}
+
+/* ---- the guilty step ----
+ * MwHxSum has the longest of everything, which says nothing of a frame that
+ * waited six times for 60 ms. Here every microsecond of the hitch goes to
+ * one step: the one dwm's oldest unfinished buffer was in, or, with none,
+ * what kept dwm from sending one. */
+#define MW_HB_LOCK      0       /* the worker waited for the core's lock */
+#define MW_HB_WORKER    1       /* the worker was ready and not run */
+#define MW_HB_ROUND     2       /* the worker was in one slow round */
+#define MW_HB_ORDER     3       /* done on the GPU, an older buffer's fence before it */
+#define MW_HB_SHARED    4       /* on the GPU, with another program's work there */
+#define MW_HB_GPU       5       /* on the GPU, alone */
+#define MW_HB_HANDOVER  6       /* submitted, not given to the GPU */
+#define MW_HB_SCHED     7       /* in dxgkrnl's queue, not yet submitted */
+#define MW_HB_DPC       8       /* reported, the DPC not run */
+#define MW_HB_VSYNC     9       /* nothing sent, and no vsync for two periods */
+#define MW_HB_PAGING    10      /* nothing sent, a paging call going on */
+#define MW_HB_DDI       11      /* nothing sent, a slow call of dwm's into the driver */
+#define MW_HB_REG       12      /* nothing sent, the SYSTEM hive being flushed */
+#define MW_HB_DWM       13      /* nothing sent, for no reason this driver knows */
+#define MW_HB_COUNT     14
+
+#define MW_HB_BUFS      1024
+#define MW_HB_HELD_US   10000   /* a buffer held back this long by the order counts */
+
+typedef struct _MW_HITCH_BLAME {
+    mw_u32 Us[MW_HB_COUNT];
+    mw_u32 Guilty;              /* the largest */
+    mw_u32 Held;                /* dwm's buffers held back by an older fence, one after the other */
+    mw_u32 HeldBy;              /* the process of the one that held the last of them */
+} MW_HITCH_BLAME;
+
+/* The caller's scratch memory, about 90 KB. */
+typedef struct _MW_HITCH_WORK {
+    mw_u64 Cut[2 * MW_HITCH_CAP + 2];
+    struct { mw_u64 Sub, Start, Fin, Done; mw_u32 Pid, Dwm; } Buf[MW_HB_BUFS];
+    mw_u32 Cuts, Bufs;
+} MW_HITCH_WORK;
+
+/* The us an event covers that ends at its tick; 0 for one that is a moment. */
+static __inline mw_u32 MwHxSpan(const MW_HITCH_EVENT *E)
+{
+    switch (E->Code & 0xFFFFu) {
+    case MW_HX_DDI:
+    case MW_HX_WAKE:
+    case MW_HX_ROUND:
+    case MW_HX_VSYNC:
+    case MW_HX_REG:
+    case MW_HX_QUEUED:
+    case MW_HX_DPC:
+        return E->A;
+    default:
+        return 0;
+    }
+}
+
+static __inline void MwHxCut(MW_HITCH_WORK *W, mw_u64 T, mw_u64 Start, mw_u64 End)
+{
+    if (T > Start && T < End && W->Cuts < 2 * MW_HITCH_CAP + 2)
+        W->Cut[W->Cuts++] = T;
+}
+
+/* The step at S, a time at which no event is (between two cuts). */
+static __inline mw_u32 MwHxStepAt(const MW_HITCH_EVENT *Ev, mw_u32 N, const MW_HITCH_WORK *W, mw_u64 S,
+                                  mw_u64 Hz, mw_u32 DwmPid)
+{
+    mw_u32 i, best = W->Bufs, on = 0, shared = 0, lock = 0;
+
+    for (i = 0; i < W->Bufs; i++) {
+        if (W->Buf[i].Sub > S || W->Buf[i].Done <= S)
+            continue;
+        if (W->Buf[i].Dwm) {
+            if (best == W->Bufs || W->Buf[i].Sub < W->Buf[best].Sub)
+                best = i;
+        } else if (W->Buf[i].Start <= S && W->Buf[i].Fin > S) {
+            shared = 1;
+        }
+    }
+    for (i = 0; i < N; i++) {
+        mw_u32 us = MwHxSpan(&Ev[i]), code = Ev[i].Code & 0xFFFFu;
+
+        if (us == 0 || Ev[i].Tick <= S || Ev[i].Tick - Hz * us / 1000000u > S)
+            continue;
+        if (code == MW_HX_DDI && Ev[i].B != MW_DDI_PAGING && Ev[i].Pid != DwmPid)
+            continue;           /* another program's call */
+        if (code == MW_HX_QUEUED && !(Ev[i].B & MW_HX_QUEUED_DWM))
+            continue;
+        if (code == MW_HX_VSYNC && us < 34000)
+            continue;           /* a period */
+        if (code == MW_HX_DDI && Ev[i].B == MW_DDI_PAGING)
+            code = MW_HX_CODES;
+        on |= 1u << code;
+        if (code == MW_HX_ROUND && (Ev[i].B & 0xFFFFFFFFu) >= us / 2)
+            lock = 1;
+    }
+    if (best < W->Bufs) {
+        if (lock)
+            return MW_HB_LOCK;
+        if (on & 1u << MW_HX_WAKE)
+            return MW_HB_WORKER;
+        if (on & 1u << MW_HX_ROUND)
+            return MW_HB_ROUND;
+        if (W->Buf[best].Fin <= S)
+            return MW_HB_ORDER;
+        if (W->Buf[best].Start <= S)
+            return shared ? MW_HB_SHARED : MW_HB_GPU;
+        return MW_HB_HANDOVER;
+    }
+    if (on & 1u << MW_HX_QUEUED)
+        return MW_HB_SCHED;
+    if (on & 1u << MW_HX_DPC)
+        return MW_HB_DPC;
+    if (on & 1u << MW_HX_VSYNC)
+        return MW_HB_VSYNC;
+    if (on & 1u << MW_HX_CODES)
+        return MW_HB_PAGING;
+    if (on & 1u << MW_HX_DDI)
+        return MW_HB_DDI;
+    if (on & 1u << MW_HX_REG)
+        return MW_HB_REG;
+    return MW_HB_DWM;
+}
+
+/* Ev sorted by Tick. */
+static __inline void MwHxBlame(const MW_HITCH_EVENT *Ev, mw_u32 N, mw_u64 Start, mw_u64 End, mw_u64 Hz,
+                               MW_HITCH_WORK *W, MW_HITCH_BLAME *B)
+{
+    mw_u64 ticks[MW_HB_COUNT], at = Start;
+    mw_u32 i, k, gap, dwm = 0;
+
+    for (i = 0; i < sizeof(*B) / sizeof(mw_u32); i++)
+        ((mw_u32 *)B)[i] = 0;
+    for (i = 0; i < MW_HB_COUNT; i++)
+        ticks[i] = 0;
+    W->Cuts = W->Bufs = 0;
+    if (Hz == 0 || End <= Start)
+        return;
+    for (i = 0; i < N; i++) {
+        const MW_HITCH_EVENT *e = &Ev[i];
+        mw_u64 span = Hz * MwHxSpan(e) / 1000000u;
+
+        MwHxCut(W, e->Tick, Start, End);
+        if (span != 0 && span < e->Tick)
+            MwHxCut(W, e->Tick - span, Start, End);
+        if ((e->Code & 0xFFFFu) != MW_HX_SUBMIT || (e->B & MW_HX_PAGING) || W->Bufs == MW_HB_BUFS)
+            continue;
+        k = W->Bufs++;
+        W->Buf[k].Sub = e->Tick;
+        W->Buf[k].Pid = e->Pid;
+        W->Buf[k].Dwm = (e->B & MW_HX_DWM) != 0;
+        if (W->Buf[k].Dwm)
+            dwm = e->Pid;
+        /* Not there: after the hitch. The worker can be quicker than the
+         * record of the submission, so a time before it is as good. */
+        W->Buf[k].Start = MwHxFind(Ev, N, MW_HX_START, e->A);
+        W->Buf[k].Fin = MwHxFind(Ev, N, MW_HX_FINISH, e->A);
+        W->Buf[k].Done = MwHxFind(Ev, N, MW_HX_DONE, e->A);
+        if (W->Buf[k].Done == 0)
+            W->Buf[k].Done = ~0ull;
+        if (W->Buf[k].Fin == 0)
+            W->Buf[k].Fin = W->Buf[k].Done;
+        if (W->Buf[k].Start == 0)
+            W->Buf[k].Start = W->Buf[k].Fin;
+    }
+    W->Cut[W->Cuts < 2 * MW_HITCH_CAP + 2 ? W->Cuts++ : W->Cuts - 1] = End;
+    for (gap = W->Cuts / 2; gap != 0; gap /= 2)         /* Shell's sort */
+        for (i = gap; i < W->Cuts; i++) {
+            mw_u64 v = W->Cut[i];
+
+            for (k = i; k >= gap && W->Cut[k - gap] > v; k -= gap)
+                W->Cut[k] = W->Cut[k - gap];
+            W->Cut[k] = v;
+        }
+    for (i = 0; i < W->Cuts; i++) {
+        if (W->Cut[i] <= at)
+            continue;
+        ticks[MwHxStepAt(Ev, N, W, at, Hz, dwm)] += W->Cut[i] - at;
+        at = W->Cut[i];
+    }
+    for (i = 0; i < MW_HB_COUNT; i++) {
+        B->Us[i] = (mw_u32)MwHxUs(ticks[i], Hz);
+        if (B->Us[i] > B->Us[B->Guilty])
+            B->Guilty = i;
+    }
+    /* How often, and whose. Buffers done together were held together. */
+    at = 0;
+    for (i = 0; i < W->Bufs; i++) {
+        if (!W->Buf[i].Dwm || W->Buf[i].Done == ~0ull || W->Buf[i].Done <= Start || W->Buf[i].Fin >= End ||
+            W->Buf[i].Fin >= W->Buf[i].Done || MwHxUs(W->Buf[i].Done - W->Buf[i].Fin, Hz) < MW_HB_HELD_US ||
+            W->Buf[i].Done == at)
+            continue;
+        at = W->Buf[i].Done;
+        B->Held++;
+        for (k = 0; k < i; k++)
+            if (!W->Buf[k].Dwm && W->Buf[k].Fin > W->Buf[i].Fin && W->Buf[k].Sub < at)
+                B->HeldBy = W->Buf[k].Pid;
+    }
 }

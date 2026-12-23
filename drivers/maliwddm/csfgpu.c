@@ -119,6 +119,17 @@ struct _MW_CSF {
     ULONG64 LockAt;                     /* when the core's lock was taken, by its holder */
     ULONG LockWaitUs;                   /* and how long its holder waited for it */
     ULONG RoundWaitUs;                  /* the same, of the worker's last round */
+    /* Always on, in memory: what the longest hold of the lock and the
+     * longest round were spent on (MW_HXO_*, MW_HXP_*, MW_HXS_*). The first
+     * group is the holder's, the second the worker's. */
+    volatile ULONG LockOp, LockPid;
+    ULONG PartUs[MW_HXP_COUNT];
+    ULONG HoldMaxUs, HoldMaxOp, HoldMaxPid, HoldMaxPart, HoldMaxPartUs;
+    ULONG64 StepAt;
+    ULONG Step, StepUs[MW_HXS_COUNT];
+    ULONG64 RoundEnd;                   /* when the worker last went to wait */
+    ULONG RoundMaxUs, RoundMaxStep, RoundMaxStepUs, RoundMaxWaitUs;
+    ULONG BellsSeen;                    /* Dev.doorbell_retries at the last round */
     ULONG OomSeen;                      /* Dev.oom_grown at the last round */
     int LanesResult;                    /* csf_wddm_set_lanes at boot (G610Csg) */
     int NodesResult;                    /* csf_wddm_set_nodes at boot (G610Csg 3) */
@@ -339,18 +350,53 @@ static u32 WaitBits(MW_CSF *c, volatile LONG *Bits, PKEVENT Ev, u32 RawOff, u32 
     return got;
 }
 
+static ULONG64 Tick(void)
+{
+    return (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+}
+
+static ULONG UsSince(ULONG64 T0)
+{
+    LARGE_INTEGER hz;
+    ULONG64 now = (ULONG64)KeQueryPerformanceCounter(&hz).QuadPart, us;
+
+    us = now > T0 ? MwHxUs(now - T0, (ULONG64)hz.QuadPart) : 0;
+    return us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (ULONG)us;
+}
+
+/* The index of the largest. */
+static ULONG Largest(const ULONG *Us, ULONG N)
+{
+    ULONG best = 0;
+
+    for (ULONG i = 1; i < N; i++)
+        if (Us[i] > Us[best])
+            best = i;
+    return best;
+}
+
 static u32 PlatWaitJob(void *Ctx, u32 Mask, u32 Ms)
 {
     MW_CSF *c = C(Ctx);
+    ULONG64 t0;
+    u32 got;
 
-    return WaitBits(c, &c->JobBits, &c->JobEvent, JOB_INT_RAWSTAT, JOB_INT_CLEAR, Mask, Ms);
+    if (Mask == 0)              /* what the ISR saw, no wait: every round */
+        return WaitBits(c, &c->JobBits, &c->JobEvent, JOB_INT_RAWSTAT, JOB_INT_CLEAR, Mask, Ms);
+    t0 = Tick();
+    got = WaitBits(c, &c->JobBits, &c->JobEvent, JOB_INT_RAWSTAT, JOB_INT_CLEAR, Mask, Ms);
+    c->PartUs[MW_HXP_ACK] += UsSince(t0);
+    return got;
 }
 
 static u32 PlatWaitGpu(void *Ctx, u32 Mask, u32 Ms)
 {
     MW_CSF *c = C(Ctx);
+    ULONG64 t0 = Tick();
+    u32 got = WaitBits(c, &c->GpuBits, &c->GpuEvent, GPU_INT_RAWSTAT, GPU_INT_CLEAR, Mask, Ms);
 
-    return WaitBits(c, &c->GpuBits, &c->GpuEvent, GPU_INT_RAWSTAT, GPU_INT_CLEAR, Mask, Ms);
+    c->PartUs[MW_HXP_FLUSH] += UsSince(t0);
+    return got;
 }
 
 static u32 TimerHz(void)
@@ -371,14 +417,13 @@ typedef struct _CSF_MEM_OS {
     MEMORY_CACHING_TYPE Cache;
 } CSF_MEM_OS;
 
-static int OsMemAlloc(void *Ctx, u64 Size, u32 Flags, struct csf_mem *M)
+static int MemAlloc(u64 Size, u32 Flags, struct csf_mem *M)
 {
     PHYSICAL_ADDRESS low, high, skip;
     CSF_MEM_OS *o;
     PPFN_NUMBER pfn;
     SIZE_T i, n = (SIZE_T)(Size >> PAGE_SHIFT);
 
-    UNREFERENCED_PARAMETER(Ctx);
     RtlZeroMemory(M, sizeof(*M));
     o = (CSF_MEM_OS *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*o), CSF_TAG);
     M->pa = (u64 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, n * sizeof(u64), CSF_TAG);
@@ -424,11 +469,22 @@ fail:
     return -MK_ENOMEM;
 }
 
+/* With the core's lock held, as nearly every call of the core's: the time
+ * goes to the hold (OsUnlock). */
+static int OsMemAlloc(void *Ctx, u64 Size, u32 Flags, struct csf_mem *M)
+{
+    ULONG64 t0 = Tick();
+    int r = MemAlloc(Size, Flags, M);
+
+    C(Ctx)->PartUs[MW_HXP_MEM] += UsSince(t0);
+    return r;
+}
+
 static void OsMemFree(void *Ctx, struct csf_mem *M)
 {
     CSF_MEM_OS *o = (CSF_MEM_OS *)M->os;
+    ULONG64 t0 = Tick();
 
-    UNREFERENCED_PARAMETER(Ctx);
     if (o) {
         if (M->kva)
             MmUnmapLockedPages(M->kva, o->Mdl);
@@ -439,6 +495,7 @@ static void OsMemFree(void *Ctx, struct csf_mem *M)
     if (M->pa)
         ExFreePoolWithTag(M->pa, CSF_TAG);
     RtlZeroMemory(M, sizeof(*M));
+    C(Ctx)->PartUs[MW_HXP_MEM] += UsSince(t0);
 }
 
 /* No process maps the core's objects under WDDM: buffers are allocations,
@@ -495,40 +552,56 @@ static void OsKfree(void *Ctx, void *P)
     ExFreePoolWithTag(P, CSF_TAG);
 }
 
-static ULONG64 Tick(void)
+/* Op: MW_HXO_*, who takes it. */
+static void LockFor(MW_CSF *c, ULONG Op)
 {
-    return (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
-}
+    ULONG64 t0 = Tick(), had;
 
-static void OsLock(void *Ctx)
-{
-    MW_CSF *c = C(Ctx);
-    ULONG64 t0 = Tick(), now;
-
+    /* Who has it now, if anybody: read without it, for the record only. */
+    had = c->LockOp | (ULONG64)c->LockPid << 32;
     KeEnterCriticalRegion();
     (void)ExAcquireResourceExclusiveLite(&c->Lock, TRUE);
     /* The core may take it again inside itself: the outer times count. */
     if (ExIsResourceAcquiredSharedLite(&c->Lock) > 1)
         return;
-    now = Tick();
-    c->LockAt = now;
-    c->LockWaitUs = 0;
-    if (MwHitchOn != NULL) {
-        c->LockWaitUs = (ULONG)MwHxUs(now - t0, MwHitchHz());
-        if (c->LockWaitUs >= 500)
-            MwHx(MW_HX_LOCK, MW_HX_PID(), c->LockWaitUs, 0);
-    }
+    c->LockAt = Tick();
+    c->LockWaitUs = UsSince(t0);
+    c->LockOp = Op;
+    c->LockPid = MW_HX_PID();
+    RtlZeroMemory(c->PartUs, sizeof(c->PartUs));
+    if (c->LockWaitUs >= 500)
+        MwHx(MW_HX_LOCK, MW_HX_PID(), c->LockWaitUs, had);
+}
+
+static void OsLock(void *Ctx)
+{
+    LockFor(C(Ctx), MW_HXO_OTHER);
 }
 
 static void OsUnlock(void *Ctx)
 {
     MW_CSF *c = C(Ctx);
-    ULONG64 at = c->LockAt;
     BOOLEAN last = ExIsResourceAcquiredSharedLite(&c->Lock) <= 1;
+    ULONG us = 0, op = 0, part = 0, partUs = 0;
 
+    if (last) {
+        us = UsSince(c->LockAt);
+        op = c->LockOp;
+        partUs = c->PartUs[MW_HXP_MEM] + c->PartUs[MW_HXP_ACK] + c->PartUs[MW_HXP_FLUSH];
+        c->PartUs[MW_HXP_REST] = us > partUs ? us - partUs : 0;
+        part = Largest(c->PartUs, MW_HXP_COUNT);
+        partUs = c->PartUs[part];
+        if (us > c->HoldMaxUs) {
+            c->HoldMaxUs = us;
+            c->HoldMaxOp = op;
+            c->HoldMaxPid = c->LockPid;
+            c->HoldMaxPart = part;
+            c->HoldMaxPartUs = partUs;
+        }
+    }
     ExReleaseResourceLite(&c->Lock);
-    if (last)
-        MwHxSince(MW_HX_HELD, MW_HX_PID(), at, 2000, 0);
+    if (last && us >= 2000)
+        MwHx(MW_HX_HELD, MW_HX_PID(), us, MwHxHeldB(op, part, partUs));
     KeLeaveCriticalRegion();
 }
 
@@ -721,6 +794,15 @@ static BOOLEAN TakeIn(MW_CSF *c, MW_CSF_IN *Out, ULONG64 Limit)
     return got;
 }
 
+/* The worker goes on to Next (MW_HXS_*); the time since the last call was
+ * the step's before it. */
+static void Step(MW_CSF *c, ULONG Next)
+{
+    c->StepUs[c->Step] += UsSince(c->StepAt);
+    c->StepAt = Tick();
+    c->Step = Next;
+}
+
 static void Work(MW_CSF *c)
 {
     MW_CSF_IN *in = &c->WorkIn;
@@ -743,8 +825,9 @@ static void Work(MW_CSF *c)
     KeReleaseSpinLock(&c->InLock, irql);
 
     MwAt(MW_ST_WORKER, MW_AT_SUBMIT);
-    OsLock(c);
+    LockFor(c, MW_HXO_WORKER);
     c->RoundWaitUs = c->LockWaitUs;
+    Step(c, MW_HXS_SUBMIT);
     while (TakeIn(c, in, limit)) {
         u32 n = in->Count <= CSF_WDDM_MAX_CMDS ? in->Count : 0;
         int r;
@@ -777,6 +860,7 @@ static void Work(MW_CSF *c)
         MwHx(MW_HX_START, 0, in->Node ? in->Fence | MW_HX_DESKTOP_FENCE : in->Fence, n);
     }
     MwAt(MW_ST_WORKER, MW_AT_POLL);
+    Step(c, MW_HXS_POLL);
     before = csf_wddm_busy(&c->W);
     for (k = 0; k < CSF_WDDM_NODES; k++)
         before_node[k] = csf_wddm_busy_node(&c->W, k);
@@ -791,6 +875,7 @@ static void Work(MW_CSF *c)
         u32 f = 0;
 
         MwAt(MW_ST_WORKER, MW_AT_RECOVER);
+        Step(c, MW_HXS_RECOVER);
         if (csf_wddm_recover(&c->W, &f)) {
             fence = f;
             done = 1;
@@ -800,6 +885,7 @@ static void Work(MW_CSF *c)
     }
     if (preempt) {
         MwAt(MW_ST_WORKER, MW_AT_PREEMPT);
+        Step(c, MW_HXS_PREEMPT);
         int r = csf_wddm_preempt(&c->W);   /* counts what it handed back */
 
         if (r == -MK_EBUSY && ++c->PreemptRetries < PREEMPT_RETRIES) {
@@ -817,7 +903,11 @@ static void Work(MW_CSF *c)
     }
     if (c->Dev.oom_grown != c->OomSeen) {
         c->OomSeen = c->Dev.oom_grown;
-        MwHx(MW_HX_HEAP, 0, c->OomSeen, 0);
+        MwHx(MW_HX_HEAP, 0, c->OomSeen, c->PartUs[MW_HXP_MEM]);
+    }
+    if (c->Dev.doorbell_retries != c->BellsSeen) {
+        c->BellsSeen = c->Dev.doorbell_retries;
+        MwHx(MW_HX_BELL, 0, c->BellsSeen, 0);
     }
     popped = before - csf_wddm_busy(&c->W);
     /* Under the lock: a reset (which zeroes Busy) is either before or after. */
@@ -843,6 +933,7 @@ static void Work(MW_CSF *c)
      * the DMA buffers of every lane; buffers a preemption handed back
      * count again once they are submitted again. */
     MwAt(MW_ST_WORKER, MW_AT_CLOCK);
+    Step(c, MW_HXS_CLOCK);
     if (c->Hooks.Tick != NULL)
         c->Hooks.Tick(c->Hooks.Owner, MwCsfBusyTime(c));
     /* Said under the lock too: a reset takes it before it reads the last
@@ -853,6 +944,7 @@ static void Work(MW_CSF *c)
     (void)fence;
     /* Each node's newest done fence (a node's own order). */
     MwAt(MW_ST_WORKER, MW_AT_NOTIFY);
+    Step(c, MW_HXS_NOTIFY);
     for (k = 0; k < CSF_WDDM_NODES; k++)
         if (mask & (1u << k)) {
             c->Completions++;
@@ -861,6 +953,7 @@ static void Work(MW_CSF *c)
             c->Hooks.Completed(c->Hooks.Owner, k ? MW_CSF_DESKTOP_NODE : 0, c->W.node_completed[k]);
         }
     OsUnlock(c);
+    Step(c, MW_HXS_REST);
     /* After the completions: DMA_PREEMPTED names the last one. */
     if (preempt && c->Hooks.Preempted != NULL)
         c->Hooks.Preempted(c->Hooks.Owner, serial);
@@ -948,7 +1041,7 @@ NTSTATUS MwCsfFlushCaches(MW_CSF *c)
 
     if (c == NULL || !c->LockReady)
         return STATUS_DEVICE_NOT_READY;
-    OsLock(c);
+    LockFor(c, MW_HXO_FLUSH);
     r = csf_gpu_flush(&c->Dev);
     OsUnlock(c);
     return r == 0 ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
@@ -978,21 +1071,38 @@ static VOID Worker(PVOID Ctx)
         {
             ULONG64 t0 = KeQueryInterruptTime(), r0 = Tick();
             LONG64 called = InterlockedExchange64(&c->WakeTick, 0);
-            ULONG ms;
+            ULONG ms, us, step;
 
+            /* Called while it was in its last round: that round's time, not
+             * a wait for a processor. Until 2026-12-23 it counted here too,
+             * and a round of 143 ms showed as a CsfWakeMaxUs of 143 ms. */
+            if (called != 0 && (ULONG64)called < c->RoundEnd)
+                called = (LONG64)c->RoundEnd;
             if (called != 0 && r0 > (ULONG64)called) {
-                LARGE_INTEGER hz;
-                ULONG64 us;
-
-                (void)KeQueryPerformanceCounter(&hz);
-                us = MwHxUs(r0 - (ULONG64)called, (ULONG64)hz.QuadPart);
+                us = UsSince((ULONG64)called);
                 if (us > c->WakeMaxUs)
-                    c->WakeMaxUs = us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (ULONG)us;
+                    c->WakeMaxUs = us;
                 if (us >= 2000)
                     MwHx(MW_HX_WAKE, 0, us, 0);
             }
+            RtlZeroMemory(c->StepUs, sizeof(c->StepUs));
+            c->Step = MW_HXS_LOCK;
+            c->StepAt = r0;
             Work(c);
-            MwHxSince(MW_HX_ROUND, 0, r0, 2000, c->RoundWaitUs);
+            Step(c, MW_HXS_REST);
+            c->RoundEnd = c->StepAt;
+            us = UsSince(r0);
+            if (us >= 2000 || us > c->RoundMaxUs) {
+                step = Largest(c->StepUs, MW_HXS_COUNT);
+                if (us > c->RoundMaxUs) {
+                    c->RoundMaxUs = us;
+                    c->RoundMaxStep = step;
+                    c->RoundMaxStepUs = c->StepUs[step];
+                    c->RoundMaxWaitUs = c->RoundWaitUs;
+                }
+                if (us >= 2000)
+                    MwHx(MW_HX_ROUND, 0, us, MwHxRoundB(c->RoundWaitUs, step, c->StepUs[step]));
+            }
             /* A round should take well under a millisecond: what it was
              * kept from by (a lock, a registry flush) shows here. */
             ms = (ULONG)((KeQueryInterruptTime() - t0) / 10000);
@@ -1239,6 +1349,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     if (!r && c->Hooks.ProcessAs)
         pr = csf_wddm_set_process_as(&c->W);
     OsUnlock(c);
+    c->HoldMaxUs = 0;           /* bringing the firmware up is no hitch */
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);
     Log(c, L"CsfIsolate", c->W.isolate);
     Log(c, L"G610Csg", c->Hooks.Csg);
@@ -1399,7 +1510,7 @@ void MwCsfContextGone(MW_CSF *c, const void *Ctx)
 {
     if (c == NULL || !c->LockReady)
         return;
-    OsLock(c);
+    LockFor(c, MW_HXO_GONE);
     csf_wddm_context_gone(&c->W, Ctx);
     OsUnlock(c);
 }
@@ -1442,7 +1553,7 @@ NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOO
         return STATUS_INSUFFICIENT_RESOURCES;
     for (ULONG i = 0; i < Pages; i++)
         pa[i] = (u64)Pfn[i] << PAGE_SHIFT;
-    OsLock(c);
+    LockFor(c, MW_HXO_MAP);
     /* read, write, execute, and GPU-cached unless asked not to */
     r = csf_wddm_map(&c->W, Va, pa, Pages, Uncached ? CSF_BIND_MAP_UNCACHED : 0);
     if (c->Hooks.FlushMode & 4)
@@ -1456,7 +1567,7 @@ NTSTATUS MwCsfMap(MW_CSF *c, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOO
 
 void MwCsfUnmap(MW_CSF *c, ULONG64 Va)
 {
-    OsLock(c);
+    LockFor(c, MW_HXO_UNMAP);
     csf_wddm_unmap(&c->W, Va);
     if (c->Hooks.FlushMode & 4)
         (void)csf_gpu_flush(&c->Dev);
@@ -1481,7 +1592,7 @@ NTSTATUS MwCsfJoin(MW_CSF *c, const void *Owner, ULONG Pid)
 
     if (c == NULL || !c->W.process_as)
         return STATUS_SUCCESS;
-    OsLock(c);
+    LockFor(c, MW_HXO_SPACE);
     r = csf_wddm_join(&c->W, Owner, (const void *)(ULONG_PTR)Pid);
     OsUnlock(c);
     return SpaceStatus(r);
@@ -1493,7 +1604,7 @@ NTSTATUS MwCsfOpen(MW_CSF *c, const void *Owner, ULONG64 Va)
 
     if (c == NULL || !c->W.process_as)
         return STATUS_SUCCESS;
-    OsLock(c);
+    LockFor(c, MW_HXO_SPACE);
     r = csf_wddm_open(&c->W, Owner, Va);
     OsUnlock(c);
     return SpaceStatus(r);
@@ -1503,7 +1614,7 @@ void MwCsfClose(MW_CSF *c, const void *Owner, ULONG64 Va)
 {
     if (c == NULL || !c->W.process_as)
         return;
-    OsLock(c);
+    LockFor(c, MW_HXO_SPACE);
     csf_wddm_close(&c->W, Owner, Va);
     OsUnlock(c);
 }
@@ -1512,7 +1623,7 @@ void MwCsfForget(MW_CSF *c, ULONG64 Va)
 {
     if (c == NULL || !c->W.process_as)
         return;
-    OsLock(c);
+    LockFor(c, MW_HXO_SPACE);
     csf_wddm_forget(&c->W, Va);
     OsUnlock(c);
 }
@@ -1523,7 +1634,7 @@ ULONG MwCsfReset(MW_CSF *c)
     ULONG gen;
     int r;
 
-    OsLock(c);
+    LockFor(c, MW_HXO_RESET);
     KeAcquireSpinLock(&c->InLock, &irql);
     c->InCount = 0;
     c->InHead = 0;
@@ -1547,7 +1658,7 @@ NTSTATUS MwCsfResetEngine(MW_CSF *c, ULONG *AbortedFence)
     u32 aborted = 0;
     int r;
 
-    OsLock(c);
+    LockFor(c, MW_HXO_RESET);
     KeAcquireSpinLock(&c->InLock, &irql);
     c->InCount = 0;
     c->InHead = 0;
@@ -1575,7 +1686,7 @@ NTSTATUS MwCsfResetEngineNode(MW_CSF *c, ULONG Node, ULONG *AbortedFence)
 
     if (c->W.nodes < 2)
         return MwCsfResetEngine(c, AbortedFence);
-    OsLock(c);
+    LockFor(c, MW_HXO_RESET);
     /* That node's buffers the worker has not taken go; the other node's
      * stay, in their order. */
     KeAcquireSpinLock(&c->InLock, &irql);
@@ -1643,7 +1754,7 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
     case MW_CSF_OP_DRM:
         if (d->Size > Size - sizeof(*d))
             return STATUS_INVALID_PARAMETER;
-        OsLock(c);
+        LockFor(c, MW_HXO_DRM | (d->Nr & 0x7F));
         d->Result = csf_wddm_drm(&c->W, Owner, d->Nr, (u8 *)(d + 1), d->Size);
         OsUnlock(c);
         return STATUS_SUCCESS;
@@ -1685,7 +1796,7 @@ void MwCsfOwnerGone(MW_CSF *c, const void *Owner)
 
     if (c == NULL)
         return;
-    OsLock(c);
+    LockFor(c, MW_HXO_GONE);
     /* Its buffers the worker has not taken run nothing: the memory they
      * name goes, and the next device may get this one's address and be
      * another process's. Their fences still complete. */
@@ -1776,6 +1887,17 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfOomRefused", d->oom_refused);
     Log(c, L"CsfWorkMaxMs", c->WorkMaxMs);
     Log(c, L"CsfWakeMaxUs", c->WakeMaxUs);
+    /* docs/PERF.md, "The longest since the start". */
+    Log(c, L"CsfRoundMaxUs", c->RoundMaxUs);
+    Log(c, L"CsfRoundMaxStep", c->RoundMaxStep);
+    Log(c, L"CsfRoundMaxStepUs", c->RoundMaxStepUs);
+    Log(c, L"CsfRoundMaxWaitUs", c->RoundMaxWaitUs);
+    Log(c, L"CsfHoldMaxUs", c->HoldMaxUs);
+    Log(c, L"CsfHoldMaxOp", c->HoldMaxOp);
+    Log(c, L"CsfHoldMaxPid", c->HoldMaxPid);
+    Log(c, L"CsfHoldMaxPart", c->HoldMaxPart);
+    Log(c, L"CsfHoldMaxPartUs", c->HoldMaxPartUs);
+    Log(c, L"CsfDoorbellRetries", d->doorbell_retries);
     Log(c, L"CsfTraceDropped", c->TraceDropped);
     Log(c, L"CsfLanes", w->lanes);
     Log(c, L"CsfPrioRotations", d->prio_rotations);

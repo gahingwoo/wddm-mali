@@ -1991,6 +1991,7 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
         a->DpcTicks += d;
         if (d > a->DpcMaxTicks)
             a->DpcMaxTicks = d;
+        MwHxSince(MW_HX_DPC, 0, (ULONG64)noticed, 1000, 0);
     }
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
     InterlockedExchange64(&a->LastDpcTick, (LONG64)MwTick());

@@ -365,11 +365,20 @@ same to `C:\mali\hitch-<date>.txt`. By hand:
 | `hitch.ps1 -Runs 2 -Open -Slow` | also watches FurMark's window open, and prints what dwm.exe did in each long frame |
 | `m5test hitch on [ms]`, `off`, `clear` | record waits of `ms` (60) and more until the next start; the setting `HitchMs` does it from every start |
 | `m5test hitch watch [s [ms [nowindow]]]` | times DwmFlush with a small window moving, and has the driver keep every gap of `ms` or more |
+| `m5test hitch count` | how many were captured, one line |
 | `m5test hitch` | a summary of each of the eight longest, and the timeline of the longest; `sum`: no timeline, `all`: every one, a number: that one |
 
 Without `watch` the driver captures by itself: a DMA buffer of dwm's from
 its submission to its fence, a flip to the vsync that reports it, a gap
-between vsyncs. How to read the lines after `->`:
+between vsyncs.
+
+`GUILTY` is the step that most of the hitch went to. Every microsecond of it
+is given to one step: the one dwm's oldest unfinished DMA buffer was in, or,
+with none, what kept dwm from sending one. A frame that waits six times for
+60 ms shows here and not in the longest single waits below it. "dwm waited
+n time(s) one after the other for an older fence" counts those.
+
+How to read the lines after `->`:
 
 | It says | Look at |
 |---|---|
@@ -386,6 +395,30 @@ These are places to look, not proof. An event line's time is when it
 ended. With `G610Csg` 3 the desktop node's fences have bit 31 set
 (0x80000000 and up): each node numbers its own, and dwm's buffers are all
 on that node.
+
+#### Hunting a rare one
+
+    powershell -ExecutionPolicy Bypass -File C:\mali\hitch-hunt.ps1 -Minutes 60
+
+Elevated, in the desktop's session. It runs FurMark over and over, looks
+every 5 s whether the desktop stood still for 150 ms (`-Ms`), and writes each
+hitch with its timeline, the driver's counters, the busiest processes and the
+free memory to `C:\mali\hunt-<date>\nnn.txt`. `hunt.txt` ends with how often
+each step was the guilty one.
+
+#### The longest since the start
+
+Kept whether the recorder is on or not, written every 30 s while jobs run:
+
+| Trace value | Meaning |
+|---|---|
+| `CsfRoundMaxUs` | the worker's longest round; `CsfRoundMaxWaitUs` of it waiting for the core's lock |
+| `CsfRoundMaxStep`, `CsfRoundMaxStepUs` | its longest step: 0 the lock, 1 giving work to the GPU, 2 the firmware's events, 3 recovery, 4 preemption, 5 the clock, 6 telling dxgkrnl, 7 after the lock |
+| `CsfHoldMaxUs`, `CsfHoldMaxPid` | the longest the core's lock was held, and by which process |
+| `CsfHoldMaxOp` | for what: 1 the worker, 2 a map, 3 an unmap, 4 a cache flush, 5 a reset, 6 a device or context going, 7 `G610ProcessAs`, 128 and more a program's request (its number is the rest) |
+| `CsfHoldMaxPart`, `CsfHoldMaxPartUs` | what most of it was: 0 page tables, or the thread was not run, 1 memory from Windows, 2 the firmware's answer, 3 the GPU's cache flush |
+| `CsfWakeMaxUs` | the longest the worker was ready and not run; before 2026-12-23 it counted a slow round too |
+| `CsfDoorbellRetries` | jobs the firmware had not fetched after 100 ms |
 
 ### The slow-operation log
 

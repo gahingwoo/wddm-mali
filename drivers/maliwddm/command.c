@@ -342,6 +342,7 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
      * 2026-11-27), and, once the window's surfaces had been destroyed, a
      * blt between freed allocations (the bugcheck 0x7E of that day). */
     RtlZeroMemory(&priv->Present, sizeof(priv->Present));
+    priv->Tick = MwTick();
 
     PatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
     MarkDmaBuffer(&Arg->pDmaBuffer);
@@ -403,6 +404,7 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(priv, sizeof(*priv));
     priv->Reserved = MW_DMA_MAGIC;
+    priv->Tick = MwTick();
     if (Arg->Flags.Blt || Arg->Flags.ColorFill) {
         MW_PRESENT_OP *op = &priv->Present;
         op->Kind = Arg->Flags.ColorFill ? MW_PRESENT_FILL : MW_PRESENT_BLT;
@@ -2460,6 +2462,12 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
      * (csfgpu.c); its fence comes back through CsfCompleted. With the
      * GPU off, the G52 queue below completes everything at once. */
     sub.Node = Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode ? MW_DESKTOP_NODE : 0;
+    /* How long dxgkrnl kept it (its scheduler, the residency of what it
+     * names): the time between the program's call and this one. */
+    if (sub.Ctx != NULL && !(sub.Info & MW_SUB_NOPRIV) && priv->Tick != 0)
+        MwHxSince(MW_HX_QUEUED, sub.Ctx->Device->Pid, priv->Tick, 1000,
+                  (sub.Node == MW_DESKTOP_NODE ? sub.FenceId | MW_HX_DESKTOP_FENCE : sub.FenceId) |
+                      (sub.Ctx->Device->HighPriority ? MW_HX_QUEUED_DWM : 0));
     {
         MW_CSF *c = MwCsfGet(a);
         if (c != NULL) {

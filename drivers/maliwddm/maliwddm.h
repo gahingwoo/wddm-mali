@@ -613,6 +613,7 @@ typedef struct _MW_DMA_PRIVATE {
     ULONG Reserved;
     MW_COMMAND Commands[MW_MAX_COMMANDS];
     MW_PRESENT_OP Present;
+    ULONG64 Tick;               /* when the program gave it to dxgkrnl, for the hitch recorder */
 } MW_DMA_PRIVATE;
 
 /* A submission the hardware works through, one job chain at a time. */

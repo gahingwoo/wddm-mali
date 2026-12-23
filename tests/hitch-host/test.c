@@ -277,6 +277,128 @@ static void test_nodes(void)
     CHECK_EQ(MwHxFind(e, 4, MW_HX_DONE, 899 | MW_HX_DESKTOP_FENCE), 2);
 }
 
+static MW_HITCH_BLAME blame(const MW_HITCH *h, unsigned i)
+{
+    static MW_HITCH_WORK w;
+    const MW_HITCH_CAPTURE *c = &h->Cap[i];
+    MW_HITCH_BLAME b;
+    unsigned long long all = 0;
+
+    MwHxBlame(c->Ev, c->Info.Count, c->Info.Start, c->Info.End, h->Hz, &w, &b);
+    for (unsigned k = 0; k < MW_HB_COUNT; k++)
+        all += b.Us[k];
+    CHECK_EQ(all, c->Info.End - c->Info.Start);         /* every us once */
+    return b;
+}
+
+/* One frame of dwm's that waits six times, each time for another frame of
+ * FurMark's of 54 ms. No single wait is a quarter of it, so MwHxWhy has
+ * nothing to say; the sum has. */
+static void test_blame_waits(void)
+{
+    MW_HITCH *h = fresh(150);
+    mw_u64 t = 5000 * MS, at = t;
+    MW_HITCH_SUM s;
+    MW_HITCH_BLAME b;
+    mw_u32 f = desktop(h, 4000 * MS, t, 100, 1);
+
+    for (unsigned k = 0; k < 6; k++, at += 54 * MS) {
+        mw_u32 other = f + 1 + 2 * k;
+
+        ev(h, at, MW_HX_SUBMIT, 77, other, 1);
+        ev(h, at + 50, MW_HX_START, 0, other, 1);
+        ev(h, at + 1000, MW_HX_SUBMIT, 40, other + 1, DWM | 1);
+        MwHxSubmitted(h, other + 1, 1, at + 1000);
+        ev(h, at + 1100, MW_HX_START, 0, other + 1, 1);
+        ev(h, at + 4 * MS, MW_HX_FINISH, 0, other + 1, 1);
+        for (unsigned v = 1; v <= 3; v++)
+            ev(h, at + v * 16 * MS, MW_HX_VSYNC, 0, 16667, 0);
+        ev(h, at + 53 * MS, MW_HX_FINISH, 0, other, 0);
+        ev(h, at + 53 * MS, MW_HX_DONE, 0, other + 1, 0);
+        MwHxCompleted(h, other + 1, at + 53 * MS);
+    }
+    CHECK_EQ(h->TrigNext, 0);                           /* no buffer of 150 ms */
+    MwHxWait(h, MW_HITCH_MARK, 0, t, at);
+    MwHxService(h, at + 100 * MS, 0);
+    CHECK_EQ(h->Held, 1);
+    s = sum(h, 0);
+    CHECK_EQ(MwHxWhy(&s), 0);
+    b = blame(h, 0);
+    CHECK_EQ(b.Guilty, MW_HB_ORDER);
+    CHECK_EQ(b.Us[MW_HB_ORDER], 6 * 49 * MS);
+    CHECK_EQ(b.Us[MW_HB_SHARED], 6 * 2900);
+    CHECK_EQ(b.Us[MW_HB_HANDOVER], 6 * 100);
+    CHECK_EQ(b.Us[MW_HB_DWM], 6 * 2 * MS);
+    CHECK_EQ(b.Held, 6);
+    CHECK_EQ(b.HeldBy, 77);
+}
+
+/* One buffer at 20 ms, done at 220, and each of the things that can have
+ * kept it; then the ones before it was sent. */
+static void test_blame_steps(void)
+{
+    static const struct { mw_u32 code, pid, a; mw_u64 b, at; mw_u32 want; } c[] = {
+        { MW_HX_WAKE, 0, 190 * MS, 0, 215, MW_HB_WORKER },
+        { MW_HX_ROUND, 0, 190 * MS, 0, 215, MW_HB_ROUND },
+        { MW_HX_ROUND, 0, 190 * MS, 180 * MS, 215, MW_HB_LOCK },
+        { MW_HX_REG, 4, 190 * MS, 1, 215, MW_HB_GPU },          /* beside it, not in its way */
+        { MW_HX_QUEUED, 40, 300 * MS, MW_HX_QUEUED_DWM | 900, 600, MW_HB_SCHED },
+        { MW_HX_QUEUED, 77, 300 * MS, 900, 600, MW_HB_DWM },    /* FurMark's own */
+        { MW_HX_DPC, 0, 300 * MS, 0, 600, MW_HB_DPC },
+        { MW_HX_VSYNC, 0, 300 * MS, 0, 600, MW_HB_VSYNC },
+        { MW_HX_DDI, 4, 300 * MS, MW_DDI_PAGING, 600, MW_HB_PAGING },
+        { MW_HX_DDI, 40, 300 * MS, MW_DDI_CREATE_ALLOC, 600, MW_HB_DDI },
+        { MW_HX_DDI, 77, 300 * MS, MW_DDI_CREATE_ALLOC, 600, MW_HB_DWM },
+        { MW_HX_REG, 4, 300 * MS, 1, 600, MW_HB_REG },
+    };
+
+    for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        MW_HITCH *h = fresh(60);
+        mw_u64 t = 5000 * MS, end = c[i].at > 300 ? 610 : 225;
+        MW_HITCH_BLAME b;
+
+        ev(h, t + 20 * MS, MW_HX_SUBMIT, 40, 500, DWM | 1);
+        ev(h, t + 21 * MS, MW_HX_START, 0, 500, 1);
+        if (c[i].at <= 300)
+            ev(h, t + c[i].at * MS, c[i].code, c[i].pid, c[i].a, c[i].b);
+        ev(h, t + 220 * MS, MW_HX_FINISH, 0, 500, 0);
+        ev(h, t + 220 * MS, MW_HX_DONE, 0, 500, 0);
+        if (c[i].at > 300)
+            ev(h, t + c[i].at * MS, c[i].code, c[i].pid, c[i].a, c[i].b);
+        ev(h, t + (end + 5) * MS, MW_HX_SUBMIT, 40, 501, DWM | 1);     /* dwm's next: which process it is */
+        MwHxWait(h, MW_HITCH_MARK, 0, t + (end == 610 ? 230 : 0) * MS, t + end * MS);
+        MwHxService(h, t + 900 * MS, 0);
+        CHECK_EQ(h->Held, 1);
+        b = blame(h, 0);
+        if (b.Guilty != c[i].want)
+            fprintf(stderr, "case %u\n", i);
+        CHECK_EQ(b.Guilty, c[i].want);
+        CHECK_EQ(b.Held, 0);
+    }
+}
+
+/* What B of a round and a hold is made of; a capture full of events. */
+static void test_blame_words(void)
+{
+    MW_HITCH *h = fresh(60);
+    mw_u64 b = MwHxRoundB(123456, MW_HXS_CLOCK, 0x1234567);
+    MW_HITCH_BLAME all;
+
+    CHECK_EQ(b & 0xFFFFFFFFu, 123456);
+    CHECK_EQ((b >> 32) & 0xFF, MW_HXS_CLOCK);
+    CHECK_EQ(b >> 40, 0x1234567 > 0xFFFFFF ? 0xFFFFFF : 0x1234567);
+    b = MwHxHeldB(MW_HXO_DRM | 5, MW_HXP_MEM, 70000);
+    CHECK_EQ(b & 0xFF, MW_HXO_DRM | 5);
+    CHECK_EQ((b >> 8) & 0xFF, MW_HXP_MEM);
+    CHECK_EQ(b >> 32, 70000);
+    for (unsigned i = 0; i < MW_HITCH_CAP; i++)
+        ev(h, 5000 * MS + i * 100, i % 2 ? MW_HX_SUBMIT : MW_HX_DDI, 40, i % 2 ? i : 60, i % 2 ? DWM : MW_DDI_PAGING);
+    MwHxWait(h, MW_HITCH_MARK, 0, 5000 * MS, 5200 * MS);
+    MwHxService(h, 5900 * MS, 0);
+    all = blame(h, 0);
+    CHECK_EQ(all.Us[MW_HB_HANDOVER] > 0, 1);
+}
+
 /* Writers on four threads against a reader: no torn event is captured. */
 static MW_HITCH *shared;
 
@@ -329,6 +451,9 @@ int main(void)
     test_overflow();
     test_out();
     test_nodes();
+    test_blame_waits();
+    test_blame_steps();
+    test_blame_words();
     test_threads();
     printf("hitch-host: %d checks, %d failed\n", checks, failures);
     return failures != 0;
