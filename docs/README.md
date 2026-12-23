@@ -2,6 +2,7 @@
 
 | File | What it covers |
 |---|---|
+| [dev/overview.md](dev/overview.md) | Start here: the parts and how they talk to each other |
 | [SETTINGS.md](SETTINGS.md) | Every registry switch, with its default and meaning |
 | [M3.md](M3.md) | Mesa and Panfrost on Windows, `malikm`, the shim, GPU bring-up, tests without a board |
 | [M5.2-PLAN.md](M5.2-PLAN.md) | `maliwddm`'s memory and submission model |
