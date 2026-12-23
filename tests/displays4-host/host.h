@@ -16,6 +16,7 @@ typedef struct {
     int dp;                     /* a DP sink answers */
     const UCHAR *dpEdid;
     int dpTrainFail;
+    int usbcpd;                 /* rkusbcpd runs the USB-C port */
     ULONG ramMb;                /* contiguous memory there is */
     ULONG boardMb;              /* the board's memory */
     int allocFail;              /* fail that many large allocations, then succeed */
@@ -25,6 +26,8 @@ extern BOARD Bd;
 #define BOOT_HDMI0      1       /* today's firmware, HDMI0 on VP2 */
 #define BOOT_DSI_VP3    2       /* the four display firmware, the panel on VP3 */
 #define BOOT_HDMI1      3
+#define BOOT_F_HDMI0    4       /* the four display firmware without a panel: HDMI0 on VP0 */
+#define BOOT_F_HDMI1    5       /* HDMI1 on VP2 through Esmart3 */
 void HwReset(int boot);         /* what the firmware left */
 ULONG HwRd(ULONG pa);
 void HwPut(ULONG pa, ULONG v);  /* behind the driver's back */
@@ -37,6 +40,12 @@ extern unsigned HwLogN;
 extern int HwQuiet;             /* registers of the PHYs and controllers out of the printout */
 void HwLogReset(void);
 extern void (*HwOnWrite)(ULONG pa, ULONG v);
+extern ULONG (*HwOnRead)(ULONG pa, ULONG v);
+extern void (*HwOnDelay)(void);
+unsigned MmLive(void);
+void RunVsync(ULONG Ms);
+void ForgetKept(void);
+void UsbC(int in);
 
 /* ---- dxgkrnl and the rest ---- */
 extern MW_ADAPTER *Ad;

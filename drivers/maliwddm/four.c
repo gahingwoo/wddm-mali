@@ -94,7 +94,7 @@ BOOLEAN MwFourFind(MW_ADAPTER *A)
     MwLog(A, L"D4_PanelVp", H->FourPanelVp);
     for (ULONG n = 0; n < 4; n++) {
         ULONG port = (ps >> R88H_PORT_SEL_ESMART_SHIFT(n)) & 3;
-        BOOLEAN on = VR(H, R88H_ESMART(n) + R88H_WIN_REGION0_CTRL) & 1;
+        BOOLEAN on = (VR(H, R88H_ESMART(n) + R88H_WIN_REGION0_CTRL) & 1) != 0;
         if (on && VR(H, R88H_ESMART(n) + R88H_WIN_YRGB_MST) == fb && win == 4)
             win = n;
         for (ULONG o = 0; o < MW_OUTS; o++)
@@ -581,10 +581,21 @@ static void Park(MW_ADAPTER *A, ULONG O)
     MwLog(A, L"D4_Park", O << 8 | vp);
     Hold(H, vp);
     if (O == MW_OUT_DP) {
-        /* A stream the firmware or an earlier start left on another port
-         * stops with it too; its port goes to standby below. */
         Lock(&H->HwLock);
         MwDpPark(A);
+        if (H->R88IfEn & R88D_IF_DP0) {
+            /* dp.c touched nothing: the adapter is pulled and its PHY
+             * away, or DP was not started here. The port is let go of all
+             * the same: another output may get it. */
+            H->R88IfEn = MwR88IfEnDpOff(H->R88IfEn);
+            VW(H, R88H_DSP_IF_EN, H->R88IfEn);
+            VW(H, R88H_VP(vp) + R88H_VP_DSP_CTRL, R88H_DSP_STANDBY);
+            VW(H, MW_VOP_CFG_DONE, MwCfgDone(vp));
+            H->Dp.Live = FALSE;
+            H->Dp.Rate = 0;
+            RtlZeroMemory(&H->Dp.Wire, sizeof(H->Dp.Wire));
+            MwLog(A, L"D4_DpForced", vp);
+        }
         Unlock(&H->HwLock);
     } else {
         MwHdmiPortPark(A, O - MW_OUT_HDMI0);

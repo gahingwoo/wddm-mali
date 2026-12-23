@@ -222,7 +222,7 @@ static void rk3588(int Kind, int Extend)
     if (Extend) {
         NEED(H->R88DualWhy == 0);
         H->R88HdmiVp = R88H_EXT_VP;
-        H->Extend = TRUE;
+        H->Sources = 2;
         H->PanelVp = MW_PANEL_VP2;
     }
     for (H->Source = 0; H->Source < 3; H->Source++)

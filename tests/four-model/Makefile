@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # The RK3588 VOP2 register model (vop2_model.h) and its tests, with the driver's own arithmetic. `make run`.
 CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror

@@ -107,6 +107,7 @@ BOOLEAN MwAfbcUsable(MW_ADAPTER *a, const MW_ALLOCATION *P) { return FALSE; }
 void MwHpdBlackEvent(MW_ADAPTER *a, LONG Why) { }
 void MwR68CfgDone(MW_ADAPTER *a, PUCHAR Va, ULONG Val) { }
 UINT MwFlipDegrees(MW_ADAPTER *a, MW_ALLOCATION *P) { return 0; }
+UINT MwFlipDegreesX(const MW_SRC2 *S, const MW_ALLOCATION *P) { return 0; }
 
 static MW_ALLOCATION *in_save;          /* a flip to it comes in the middle of a copy */
 

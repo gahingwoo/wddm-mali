@@ -204,6 +204,10 @@ LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER hz) { static LONGLONG t =
 #define MmFreeContiguousMemorySpecifyCache      MkContigFree
 #define KEEP_KERNEL(Va) ((Va) >= 0x10000)
 #include "../../drivers/maliwddm/fbkeep.c"
+/* Displays4 has its own (tests/displays4-host). */
+NTSTATUS MwFourReserve(MW_ADAPTER *A) { return STATUS_SUCCESS; }
+void MwFourStop(MW_ADAPTER *A) { }
+BOOLEAN MwFourFbUsed(MW_ADAPTER *A, ULONG Out) { return FALSE; }
 #include "hpd.inc"
 
 /* ---- a restart ---- */

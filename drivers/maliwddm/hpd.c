@@ -3320,8 +3320,12 @@ static BOOLEAN DualPixels(MW_SRC2 *s, MW_ALLOCATION *p)
         /* Displays4: the desktop the right way up, turned for the screen
          * (command.c ShowPrimary does source 0's). */
         ULONG rp = p->Pitch ? p->Pitch : p->Width * 4;
-        MW_ROT_RECT l = { 0, 0, (long)p->Width, (long)p->Height };
+        MW_ROT_RECT l;
 
+        l.Left = 0;
+        l.Top = 0;
+        l.Right = (long)p->Width;
+        l.Bottom = (long)p->Height;
         if (!MwPixelsFit(p->Width, p->Height, rp, MwAllocKvaBytes(p))) {
             s->CopySkips++;
             return TRUE;

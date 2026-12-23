@@ -60,6 +60,7 @@ void MwDcCleanInvalidate(PVOID Va, SIZE_T n)
 
 NTSTATUS MwCsfFlushCaches(MW_CSF *C) { return STATUS_SUCCESS; }
 UINT MwFlipDegrees(MW_ADAPTER *a, MW_ALLOCATION *P) { return 0; }
+UINT MwFlipDegreesX(const MW_SRC2 *S, const MW_ALLOCATION *P) { return 0; }
 ULONG MwScanWhy(MW_ADAPTER *a, MW_ALLOCATION *P) { return MW_SCAN_WHY_OFF; }
 void MwAfbcDeny(MW_ADAPTER *a, ULONG Why) { }
 void MwScanToFb(MW_ADAPTER *a) { }

@@ -19,9 +19,9 @@ static void mon(UCHAR e[256], const MW_TIMING *t, UCHAR serial, int four)
     e[8] = 0x05; e[9] = 0xE3; e[12] = serial; e[126] = 1;
     sum(e);
     c[0] = 2; c[1] = 3; c[3] = 0x40;
-    c[n++] = 0x40 | (four ? 4 : 3);                     /* video: 1080p60, 720p60, 1080p30 */
+    c[n++] = 0x40 | (four ? 5 : 3);                     /* video: 1080p60, 720p60, 1080p30 */
     c[n++] = 16; c[n++] = 4; c[n++] = 34;
-    if (four) c[n++] = 97;                              /* 3840x2160 at 60 */
+    if (four) { c[n++] = 97; c[n++] = 95; }             /* 3840x2160 at 60 and 30 */
     c[n++] = 0x23; c[n++] = 9; c[n++] = 7; c[n++] = 7;  /* audio */
     c[n++] = 0x67; c[n++] = 3; c[n++] = 12; c[n++] = 0; c[n++] = 0x10; c[n++] = 0; c[n++] = 0; c[n++] = 60;   /* HDMI, 300 MHz */
     if (four) { c[n++] = 0x67; c[n++] = 0xD8; c[n++] = 0x5D; c[n++] = 0xC4; c[n++] = 1; c[n++] = 120; c[n++] = 0x80; c[n++] = 0; }

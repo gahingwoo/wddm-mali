@@ -100,7 +100,8 @@ static void aux(ULONG cmd)
     HwPut(DP + 0xD00, HwRd(DP + 0xD00) | 2);
 }
 
-ULONG READ_REGISTER_ULONG(volatile ULONG *p) { return HwRd(paOf(p)); }
+ULONG (*HwOnRead)(ULONG pa, ULONG v);
+ULONG READ_REGISTER_ULONG(volatile ULONG *p) { ULONG pa = paOf(p), v = HwRd(pa); return HwOnRead ? HwOnRead(pa, v) : v; }
 
 void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
 {
@@ -206,13 +207,19 @@ void HwReset(int boot)
         }
     } else {
         post.Width = 1920; post.Height = 1080;
-        lit(2, 2, 1920, 1080, 2200, 44, 192, 1125, 5, 41, FBPA);
-        HwPut(VOP(0x28), boot == BOOT_HDMI1 ? 1u << 5 | 2u << 18 : 1u << 3 | 2u << 16);
+        int f = boot >= BOOT_F_HDMI0, one = boot == BOOT_HDMI1 || boot == BOOT_F_HDMI1, vp = boot == BOOT_F_HDMI0 ? 0 : 2;
+        lit(vp, boot == BOOT_F_HDMI0 ? 0 : boot == BOOT_F_HDMI1 ? 3 : 2, 1920, 1080, 2200, 44, 192, 1125, 5, 41, FBPA);
+        HwPut(VOP(0x28), one ? 1u << 5 | vp << 18 : 1u << 3 | vp << 16);
+        if (f) {
+            HwPut(VOP(0x604), 0x46571302u);
+            HwPut(VOP(0x608), 0xB4B47531u);
+        }
     }
     post.Pitch = post.Width * 4;
 }
 
 /* ---- time, locks, threads ---- */
+void (*HwOnDelay)(void);
 
 ULONG64 KeQueryInterruptTime(void) { return Now; }
 LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER hz)
@@ -222,7 +229,7 @@ LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER hz)
     t.QuadPart = (LONGLONG)Now;
     return t;
 }
-NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN a, PLARGE_INTEGER t) { Now += (ULONG64)-t->QuadPart; return 0; }
+NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN a, PLARGE_INTEGER t) { Now += (ULONG64)-t->QuadPart; if (HwOnDelay) HwOnDelay(); return 0; }
 void MkLock(int *Held) { NEED(!*Held); *Held = 1; }
 void MkUnlock(int *Held) { NEED(*Held); *Held = 0; }
 
@@ -349,7 +356,7 @@ void MmFreeContiguousMemorySpecifyCache(PVOID p, SIZE_T n, MEMORY_CACHING_TYPE c
             NEED(blk[i].n == n);
             /* Nothing on the screen may read it. */
             for (int e = 0; e < 4 && HwRd(0xFDD97E04u) % 2 == 0; e++)
-                if (HwRd(VOP(0x1810 + e * 0x200)) & 1) {
+                if ((HwRd(VOP(0x1810 + e * 0x200)) & 1) && !(HwRd(VOP(0xC00) + ((HwRd(VOP(0x608)) >> (24 + 2 * e)) & 3) * 0x100) >> 31)) {
                     ULONG a = HwRd(VOP(0x1814 + e * 0x200));
                     CHECK(a < blk[i].pa || a >= blk[i].pa + blk[i].n, "freed memory that Esmart%d reads (%x)", e, a);
                 }
@@ -437,13 +444,24 @@ NTSTATUS ZwSetValueKey(HANDLE h, PUNICODE_STRING n, ULONG t, ULONG ty, PVOID v, 
     snprintf(keep[i].n, 24, "%s", nar(n->Buffer)); memcpy(keep[i].d, v, len); keep[i].t = ty; keep[i].len = len;
     return 0;
 }
-void ForgetKept(void) { memset(keep, 0, sizeof(keep)); memset(blk, 0, sizeof(blk)); used = 0; }
+void ForgetKept(void) { nev = 0;  memset(keep, 0, sizeof(keep)); memset(blk, 0, sizeof(blk)); used = 0; }
 
 /* ---- callbacks of other drivers ---- */
 NTSTATUS ExCreateCallback(PVOID *cb, OBJECT_ATTRIBUTES *o, BOOLEAN c, BOOLEAN m) { *cb = (PVOID)16; return 0; }
-PVOID ExRegisterCallback(PVOID cb, CALLBACK_FUNCTION *f, PVOID c) { return (PVOID)16; }
-void ExUnregisterCallback(PVOID r) { }
-void ExNotifyCallback(PVOID cb, PVOID a, PVOID b) { }
+static CALLBACK_FUNCTION *cbF; static PVOID cbC;
+PVOID ExRegisterCallback(PVOID cb, CALLBACK_FUNCTION *f, PVOID c) { cbF = f; cbC = c; return (PVOID)16; }
+void ExUnregisterCallback(PVOID r) { cbF = NULL; }
+static RK_USBC_PORT_STATE usbc;
+void ExNotifyCallback(PVOID cb, PVOID a, PVOID b)
+{ if (a == RK_USBC_PORT_QUERY && Bd.usbcpd) { RK_USBC_PORT_STATE *s = b; *s = usbc; s->Size = sizeof(*s); s->Version = 1; } }
+/* rkusbcpd: an adapter plugged in or pulled out. */
+void UsbC(int in)
+{
+    memset(&usbc.Attached, 0, sizeof(usbc) - offsetof(RK_USBC_PORT_STATE, Attached));
+    usbc.Size = sizeof(usbc); usbc.Version = 1; usbc.Generation++;
+    if (in) { usbc.PhyGeneration++; usbc.Attached = 1; usbc.DpConfigured = 1; usbc.DpLanes = 4; usbc.Hpd = 1; }
+    if (cbF) cbF(cbC, in ? RK_USBC_PORT_PHY_DONE : RK_USBC_PORT_STATE_CHANGED, &usbc);
+}
 
 /* ---- the parts of the driver that are not here ---- */
 ULONG MwDdiInterface = 0x5023, MwStepNow, MwWddm2RotOffset = 1;
@@ -453,7 +471,15 @@ void MwDcClean(PVOID v, SIZE_T n) { }
 PUCHAR MwAllocKva(MW_ALLOCATION *a, PMDL m) { return base + a->GpuVa; }
 SIZE_T MwAllocKvaBytes(const MW_ALLOCATION *a) { return a->Size; }
 
-void MwAdapterStop(MW_ADAPTER *A) { }
+extern void MwCopyThreadStop(MW_ADAPTER *A);
+void MwAdapterStop(MW_ADAPTER *A)
+{
+    A->Stopping = TRUE;
+    MwCopyThreadStop(A);
+    MwHpdStop(A);
+    MwDisplayStop(A);
+    MwBacklightStop(A);
+}
 extern NTSTATUS MwCopyThreadStart(MW_ADAPTER *A);
 
 /* ---- dxgkrnl ---- */
@@ -675,19 +701,16 @@ int AdapterStart(void)
     }
     return 1;
 }
-extern void MwCopyThreadStop(MW_ADAPTER *A);
+/* release: another driver gets the screen, as dxgkrnl does it when one is
+ * updated or disabled. */
 void AdapterStop(int release)
 {
     DXGK_DISPLAY_INFORMATION d = Ad->Fb;
-    Ad->Stopping = TRUE;
-    MwCopyThreadStop(Ad);
-    MwHpdStop(Ad);
-    MwDisplayStop(Ad);
-    MwBacklightStop(Ad);
+    if (release)
+        MwStopDeviceAndReleasePostDisplayOwnership(Ad, 0, &d);
+    else
+        MwAdapterStop(Ad);
     post = d;
-    memset(&post.TargetId, 0, sizeof(post.TargetId));
-    MmLive();
-    /* what StopDevice leaves of the adapter is what the next start finds */
 }
 
 /* ---- primaries ---- */

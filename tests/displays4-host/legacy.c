@@ -6,8 +6,6 @@
  */
 #include "host.h"
 #include "edid.h"
-void RunVsync(ULONG Ms);
-void ForgetKept(void);
 static ULONG64 h;
 static UCHAR e1080[256], e1440[256], e2160[256];
 static void mix(ULONG64 v) { for (int i = 0; i < 8; i++) h = (h ^ ((v >> (8 * i)) & 0xFF)) * 0x100000001B3ull; }
