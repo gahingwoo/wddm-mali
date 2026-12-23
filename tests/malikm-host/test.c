@@ -377,6 +377,26 @@ static void suite(const MK_SOC *soc)
         CHECK(sim.soft_stops == soft0 + 1 && sim.hard_stops == hard0 + 1 && sim.started_while_active == 0,
               "stops %u/%u, started while active %u", sim.soft_stops - soft0, sim.hard_stops - hard0,
               sim.started_while_active);
+
+        /* The GPU stopped with a chain part way (the adapter disabled or
+         * updated in the middle of a frame): its owner frees the page tables
+         * and the pages next, so not one tile more may run. An idle GPU is
+         * not reset. */
+        ULONG resets0 = sim.resets;
+        MkGpuStop(&dev.Gpu);
+        CHECK(sim.resets == resets0, "an idle GPU was reset at the stop");
+        CHECK(NT_SUCCESS(MkGpuInit(&dev.Gpu)), "started again");
+        memset((void *)count, 0, tiles * 4);
+        cpu[0] = cpu[1] = 0;
+        sim_tile_budget = 10;
+        MkJobStart(&dev.Gpu, 0, va, FALSE);
+        MkGpuStop(&dev.Gpu);
+        ULONG tiles0 = sim.tiles;
+        sim_run(0, 50);
+        CHECK(sim.tiles == tiles0, "%u tiles drawn after the GPU was stopped", sim.tiles - tiles0);
+        CHECK(!MkIsr(&dev.Gpu), "an interrupt of the stopped GPU");
+        sim_tile_budget = 0;
+        CHECK(NT_SUCCESS(MkGpuInit(&dev.Gpu)), "started again after that");
     }
 
     /* A second program: its handles are its own, but the GPU has one

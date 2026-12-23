@@ -2777,7 +2777,8 @@ static BOOLEAN SyncReset(PVOID Context)
     MwHitchForget();
     a->ResetGen++;
     /* A CSF Mali that did not start, or has stopped: no job manager there. */
-    if (a->Gpu.Regs != NULL && !MwSocHas(a, MK_SOC_CAP_CSF)) {
+    /* Nor one StopDevice has stopped (StopGpu): it stays so. */
+    if (a->Gpu.Regs != NULL && a->Gpu.Ready && !MwSocHas(a, MK_SOC_CAP_CSF)) {
         a->Gpu.Resets++;
         a->GpuUp = MkGpuBringup(&a->Gpu);
     }

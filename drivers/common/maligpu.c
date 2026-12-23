@@ -183,6 +183,14 @@ void MkGpuStop(MK_GPU *Gpu)
     MK_WR(Gpu, MMU_INT_MASK, 0);
     MK_WR(Gpu, GPU_INT_MASK, 0);
     Gpu->Ready = FALSE;
+    /* A chain still running would go on reading the page tables and writing
+     * its buffers, which the caller frees next: only a reset ends it now. */
+    for (ULONG s = 0; s < 3; s++)
+        if (MK_RD(Gpu, JS_SLOT(s) + JS_STATUS) == JS_STATUS_ACTIVE) {
+            (void)SoftReset(Gpu);
+            MK_WR(Gpu, GPU_INT_MASK, 0);
+            break;
+        }
 }
 
 /* ---- page tables ---- */
