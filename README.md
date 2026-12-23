@@ -170,4 +170,5 @@ CM5-IO board.
 ## License
 
 GPL-2.0, see [LICENSE](LICENSE). Code taken from Mesa keeps its own
-licence, mostly MIT.
+licence, mostly MIT. [THIRD_PARTY.md](THIRD_PARTY.md) lists the other code
+in the driver package.
