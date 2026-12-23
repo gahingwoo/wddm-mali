@@ -27,6 +27,12 @@ driver working on the Orange Pi 5 Pro with Windows 11 25H2.
 
 ![TaishanPi 4M: the WebGL Aquarium in Edge at 60 fps, 500 fish, next to Task Manager's GPU page](docs/imgs/tspi4m-2026-12-22-edge-webgl.png)
 
+## Known issue
+
+With driver packages 0.8.0 and 0.8.1 the first setup of Windows can stop at a
+white page, and the touch keyboard can stop answering. 0.8.2 fixes both.
+[At the white page right now?](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/troubleshooting.md#white-page-in-the-first-setup)
+
 ## Change it
 
 [Developer documentation](docs/dev/README.md): how it works, status with

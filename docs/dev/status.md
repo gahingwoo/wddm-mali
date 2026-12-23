@@ -95,7 +95,9 @@ on the G610 from 2026-12-16. G610 support is a work in progress.
 
 On the RK3588, packages 0.8.0 and 0.8.1 have no HDMI hot-plug, second display
 or video decode; they come with 0.9.0. 0.7.0 and 0.8.0 have security problems
-in this driver, fixed in 0.8.1.
+in this driver, fixed in 0.8.1. In 0.8.0 and 0.8.1 a Direct3D 11 event query
+never reads TRUE: the first setup of Windows can stop at a white page and the
+touch keyboard can stop answering, fixed in 0.8.2 (Mesa patch 0177).
 
 ## Milestones
 
