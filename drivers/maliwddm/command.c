@@ -2499,7 +2499,7 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
     sub.Node = Arg->NodeOrdinal == MW_DESKTOP_NODE && a->DeskNode ? MW_DESKTOP_NODE : 0;
     /* How long dxgkrnl kept it (its scheduler, the residency of what it
      * names): the time between the program's call and this one. */
-    if (sub.Ctx != NULL && !(sub.Info & MW_SUB_NOPRIV) && priv->Tick != 0)
+    if (sub.Ctx != NULL && priv != NULL && !(sub.Info & MW_SUB_NOPRIV) && priv->Tick != 0)
         MwHxSince(MW_HX_QUEUED, sub.Ctx->Device->Pid, priv->Tick, 1000,
                   (sub.Node == MW_DESKTOP_NODE ? sub.FenceId | MW_HX_DESKTOP_FENCE : sub.FenceId) |
                       (sub.Ctx->Device->HighPriority ? MW_HX_QUEUED_DWM : 0));

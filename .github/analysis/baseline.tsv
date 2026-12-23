@@ -22,10 +22,6 @@ codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	E
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/command.c	noise	ExAllocatePool2 zeroes; three pointers and a size have no padding, and the block never leaves the driver	mine = (MW_ALLOC_KVA *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*mine), MW_TAG);
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/vdecexport.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	n = (MW_VDEC_EXPORT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*n), MW_TAG);
 codeql	cpp/paddingbyteinformationdisclosure	1	drivers/maliwddm/wddm2x.c	noise	ExAllocatePool2 zeroes; the block never leaves the driver	MW_PROCESS *p = (MW_PROCESS *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), MW_TAG);
-prefast	C26110	1	drivers/maliwddm/csfgpu.c	annotation	unlock helper: its caller holds the lock	ExReleaseResourceLite(&c->Lock);
-prefast	C26135	1	drivers/maliwddm/csfgpu.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	KeLeaveCriticalRegion();
-prefast	C26135	1	drivers/maliwddm/csfgpu.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	MwHx(MW_HX_LOCK, MW_HX_PID(), c->LockWaitUs, 0);
-prefast	C26135	1	drivers/maliwddm/csfgpu.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	return;
 prefast	C26135	1	drivers/maliwddm/hpd.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	KeReleaseMutex(M, FALSE);
 prefast	C26135	1	drivers/maliwddm/vop2x.c	annotation	lock helper without _Acquires_lock_ / _Releases_lock_	KeReleaseMutex(&A->Hdmi.HwLock, FALSE);
 prefast	C26165	1	drivers/maliwddm/vop2x.c	noise	Hdmi.Switch, set once at start, decides both the lock and the unlock	if (A->Hdmi.Switch)
