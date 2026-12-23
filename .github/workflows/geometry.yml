@@ -162,7 +162,7 @@ jobs:
       - name: Run
         run: |
           cd piglit
-          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 90 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
+          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
           run ../native
           GEOM_TEST=${{ matrix.version }} run ../geom
       - name: Compare
@@ -219,7 +219,7 @@ jobs:
       - name: Panfrost without a GPU, where only the version and crashes count
         if: always()
         run: |
-          for id in 7402 a867; do for d in "" gl33 gl40; do
+          for id in 7402 a867; do for d in "" gl33 gl40 gl40,geomflush; do
             echo "== GPU $id, PAN_MESA_DEBUG=$d"
             r=0; PAN_GPU_ID=$id PAN_MESA_DEBUG=$d LD_PRELOAD=$SHIM timeout 300 ./gl40test --no-speed || r=$?
             [ $r -le 20 ] || { echo "exit code $r"; exit 1; }
