@@ -628,7 +628,6 @@ function Get-ClipList {
 function Step-decode([string]$Codec, [bool]$Ten) {
     $chip = $script:Cfg.chip; $what = $(if ($Ten) { '10-bit video' } else { $Codec })
     if ($chip -eq 'RK3566') { return Skip 'no hardware decode on the RK3566' }
-    if ($Ten -and $chip -ne 'RK3588') { return Skip "no 10-bit decode on the $chip" }
     if (-not $script:Cfg.ffmpeg) { return Skip 'ffmpeg.exe not found (-Ffmpeg)' }
     if ((Read-Setting 'UmdVideo' 2) -notin 2, 3) { return Skip 'hardware decode is off (UmdVideo)' }
     if ($Ten -and (Read-Setting 'UmdVideo10Bit' 0) -ne 1) { return Skip 'off by default (UmdVideo10Bit)' }

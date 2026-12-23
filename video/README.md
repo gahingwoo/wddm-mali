@@ -5,8 +5,8 @@ directory to `src/gallium/frontends/d3d10umd/video`). The design and the
 board test are in [docs/dev/VIDEO-DECODE.md](../docs/dev/VIDEO-DECODE.md).
 
 - `vdec.c`, `vdec.h`: DXVA H.264, HEVC Main, VP9 profile 0 and AV1 Main
-  (8 bit) pictures, and on the RK3588's VDPU381 HEVC Main 10 and VP9
-  profile 2 (NV15 surfaces at MPP's pitch, unpacked to P010 by
+  (8 bit) pictures, and with `ten_bit` HEVC Main 10, VP9 profile 2 and on
+  the RK3576 AV1 10 bit (NV15 surfaces, unpacked to P010 by
   `vdec_picture_to_p010`) decoded through vdpu383.sys's bring-up interface, one
   decoder surface per DXVA surface index; each call an escape to maliwddm
   (`vdec_kmd.h`, docs/dev/CHROMIUM-VIDEO.md C2), or straight to the device when
@@ -41,7 +41,9 @@ board test are in [docs/dev/VIDEO-DECODE.md](../docs/dev/VIDEO-DECODE.md).
   `\\.\VPU981`) and `vdpu383_check.h` (its register and address check)
   are from woa-rockchip 2744c52 (every file of `vdpu383/` equals that
   tree); vdec.c sends AV1 there on the RK3588. Keep the files
-  identical to that tree; sha256 at the copy:
+  identical to that tree; one is ahead of it: `lib/vdpu383_hevc.c` takes
+  HEVC Main 10 (the check in `v383_hevc_build` alone), as woa-rockchip
+  f3da101 (branch `parity-rk3576`). sha256 at the copy:
 
 ```
 27bd92dc0dc14c883c9ed948dab5f1ce671722f4a9c6bf244a53e9a1aa75e76a  lib/v383_dxva.h
@@ -58,7 +60,7 @@ cf24326cee6393f6622351da2277e9afe120cefbab530ec9d4213463d5bb4055  lib/vdpu381_vp
 b0f11e30ce3be64ce3eccb2197d2262302206d28791e58766abc350528fc1bdc  lib/vdpu381_hevc.c
 d9b3260b794d11ac0c0458a5f58195da81fe1e8300a34ecc5d22eafff0172029  lib/v38x_nv15.h
 2b008ae34c932bdd3c92eb66da7931ea4c69a9962f3e8c8cbedc57fc6a2861ed  lib/vdpu383_cabac.c
-467549c6070ab54b075e8bae97280db958c542de2ff0eb7a23c46eb1300e803a  lib/vdpu383_hevc.c
+00bfb711e8b0451ec584bf8e2fb1d6905496634f1111dab4f88613b14e4674a6  lib/vdpu383_hevc.c
 8655afacb2ebaa4b103f5deb93ff2e458ebb3afa066478ba43b00f9c81c1d6ba  lib/vdpu383_hevc.h
 e55453b5b7769294f5180fc1893a7442c92fc8685fc0853166daf6aa50f4a89c  lib/vdpu383_hevc_cabac.c
 c383fb96f8e9f1a0b6fcd026e344789a017e21e3872323d2683c95952a2d1613  lib/vdpu383_vp9.c

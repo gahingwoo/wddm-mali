@@ -14,8 +14,8 @@ picked by the output format (FindProfile); the profile is listed once.
 Its pictures (VDEC_FMT_P010) are copied into the P010 texture as NV12
 ones are, without the NV15 unpack.
 
-RK3576: nothing changes (vdec_codec_available is the old answer there,
-and nothing 10-bit is offered on the VDPU383).
+RK3576: vdec_codec_available is the old answer there; 10 bit follows
+vdec_ten_bit_possible.
 
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
@@ -39,7 +39,7 @@ index 6ffcf33..634d9e1 100644
   *               output, when the decoder is the RK3588's VDPU381
 - *               (vdec_ten_bit_possible); the KMD sets it on the RK3588 only.
 + *               (vdec_ten_bit_possible), and AV1 Main with P010 output
-+ *               where its AV1 decoder is; the KMD sets it on the RK3588 only.
++ *               or, on the RK3576, HEVC, VP9 and AV1 on its VDPU383.
   * A UMD from before these bits sees a value above 3 and offers nothing.
   */
  #define VIDEO_CODECS_ALL 0xFu
@@ -50,9 +50,9 @@ index 6ffcf33..634d9e1 100644
 - * VDPU383 writes another 10-bit layout, so nothing 10-bit is listed there;
 - * AV1 takes NV12 only (a player asks for P010 for a 10-bit stream, is told
 - * no, and decodes it in software).
-+ * VDPU383 writes another 10-bit layout, so nothing 10-bit is listed there,
-+ * and its AV1 takes NV12 only (a player asks for P010 for a 10-bit stream,
-+ * is told no, and decodes it in software). The RK3588's AV1 decoder
++ * VDPU383 writes NV15 as well, for AV1 too: all three there, the same way.
++ * Without UmdVideo10Bit a player asks for P010 for a 10-bit stream, is
++ * told no, and decodes it in software. The RK3588's AV1 decoder
 + * (vdec_codec_available) writes P010 itself: AV1 Main takes P010 there
 + * too, with UmdVideo10Bit, each picture copied into the texture as an
 + * NV12 one is. One GUID, two entries: the profile is listed once, the

@@ -606,7 +606,7 @@ jobs:
             $codecRuns += [pscustomobject]@{ Tag = $tag; Stream = $f[0]; Frames = $f[1]; Want = $f[2]; Got = $md5; Exit = $c }
           }
           # 0108: UmdVideo10Bit lists HEVC Main 10 and VP9 profile 2 with P010
-          # on the VDPU381 only; on the VDPU383 (the RK3576) nothing changes.
+          # on the VDPU381; on the VDPU383 (the RK3576) also AV1 Main.
           $env:D3D10UMD_UMDVIDEO = '4194306'
           $p10_383 = Run-Exe 'probe10bit383' 'vdectest.exe' "`"$dll`" --probe"
           $env:D3D10UMD_VDEC_FAKE_IP = '381'
@@ -693,7 +693,8 @@ jobs:
               $o -notmatch 'through a second device: not run') { throw "the decoder texture as Chromium makes it, through ANGLE's plane views, failed ($chrtex)" }
           if ($t['decode'] -notmatch 'decoder profiles: 4') { throw 'UmdVideo 2 with the decoder: expected 4 profiles (H.264, HEVC, VP9, AV1)' }
           $o = $t['probe10bit383']
-          if ($p10_383 -ne 0 -or $o -notmatch 'decoder profiles: 4' -or $o -match 'P010 yes') { throw "UmdVideo10Bit on the VDPU383: expected the 4 8-bit profiles and no P010 ($p10_383)" }
+          if ($p10_383 -ne 0 -or $o -notmatch 'decoder profiles: 6' -or $o -notmatch 'AV1 Main NV12 yes P010 yes' -or
+              $o -notmatch 'HEVC Main 10 NV12 no P010 yes' -or $o -notmatch 'VP9 profile 2 NV12 no P010 yes') { throw "UmdVideo10Bit on the VDPU383: expected HEVC Main 10, VP9 profile 2 and AV1 Main with P010 ($p10_383)" }
           $o = $t['probe10bit381']
           # (no AV1 decoder: no AV1 profile, 0109)
           if ($p10_381 -ne 0 -or $o -notmatch 'decoder profiles: 5' -or $o -match 'AV1 Main NV12' -or $o -notmatch 'HEVC Main 10 NV12 no P010 yes' -or

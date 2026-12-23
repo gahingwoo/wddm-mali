@@ -2199,10 +2199,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                    (MwUmdVideoZeroCopy(A) ? 0 : MW_UMD_VIDEO_NO_ZERO_COPY) |
                    (MwSetting(A, L"UmdVideoAsync", MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ?
                     MW_UMD_VIDEO_ASYNC : 0) |
-                   /* 10 bit: the VDPU381's NV15 and the AV1 decoder's P010;
-                    * the RK3576's VDPU383 writes another layout the UMD
-                    * does not unpack */
-                   (MwSocHas(A, MK_SOC_CAP_VDPU381) && MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
+                   /* 10 bit: the VDPU383's and the VDPU381's NV15, unpacked
+                    * by the UMD, and the RK3588 AV1 decoder's P010 */
+                   (MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
                     MW_UMD_VIDEO_10BIT : 0) |
                    (MwSetting(A, L"UmdVideoProcessor", 0) == 1 ? MW_UMD_VIDEO_PROCESSOR : 0);
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */

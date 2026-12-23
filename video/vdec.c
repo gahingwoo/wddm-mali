@@ -36,13 +36,14 @@
  * co-located motion vectors and the CDF buffers) belongs to the decoder
  * object, so two decoders in one process never share it.
  *
- * 10 bit (vdec_options.ten_bit, the VDPU381 only): HEVC Main 10 and VP9
- * profile 2 decode into NV15 surfaces of the decoder's own at MPP's row
- * pitch (v381_nv15_hor_stride: a 64-aligned pitch decodes 352-wide VP9
- * wrong on the board), never into the application's texture, which is
- * P010; the caller unpacks each picture into it (vdec_picture_to_p010).
- * vdpu383test lays its 10-bit surfaces out the same way. AV1 10 bit (the
- * RK3588's AV1 decoder) needs no unpacking: that decoder writes P010.
+ * 10 bit (vdec_options.ten_bit): HEVC Main 10 and VP9 profile 2, and on
+ * the VDPU383 AV1 Main 10 bit, decode into NV15 surfaces of the decoder's
+ * own, never into the application's texture, which is P010; the caller
+ * unpacks each picture into it (vdec_picture_to_p010). Both decoders write
+ * NV15 (mainline rkvdec's only 10-bit 4:2:0 format), at row pitches of
+ * their own (nv15_pitch). vdpu383test lays its 10-bit surfaces out the
+ * same way. AV1 10 bit on the RK3588 (its AV1 decoder) needs no
+ * unpacking: that decoder writes P010.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -629,7 +630,16 @@ int vdec_available(void)
 
 int vdec_ten_bit_possible(void)
 {
-    return vdec_available() && g_ip == 381;
+    return vdec_available() && (g_ip == 381 || g_ip == 383);
+}
+
+/* Row pitch of a 10-bit (NV15) surface: MPP's odd multiple of 256 bytes on
+ * the VDPU381 (a 64-aligned pitch decodes 352-wide VP9 wrong there), the
+ * row's bytes rounded up to 64 on the VDPU383 (vdpu383test's, bit exact on
+ * the TaishanPi 3M: VP9 profile 2 and AV1 10 bit, 2026-11-25). */
+static unsigned nv15_pitch(unsigned width, unsigned codec)
+{
+    return g_ip == 381 ? v381_nv15_hor_stride(width, codec) : ((width * 10 + 7) / 8 + 63) & ~63u;
 }
 
 /*
@@ -888,8 +898,8 @@ static int setup_geometry(vdec *d, unsigned w, unsigned h, unsigned key, unsigne
     d->width = w;
     d->height = h;
     d->frame_mbs_only = key;
-    /* 10 bit: NV15 rows at MPP's pitch (vdpu383test's, v38x_nv15.h) */
-    d->hor = d->opt.ten_bit ? v381_nv15_hor_stride(w, V381_NV15_HEVC) : align_up(w, 64);
+    /* 10 bit: NV15 rows */
+    d->hor = d->opt.ten_bit ? nv15_pitch(w, V381_NV15_HEVC) : align_up(w, 64);
     d->ver = align_up(h, 16);
     /* Zero copy decided for each stream geometry, from the texture of its
      * first picture: the surfaces' layout becomes the texture's. Rows as
@@ -1682,11 +1692,10 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         set_err(err, errlen, "VP9 %ux%u: the VDPU381 decodes VP9 from 32x32", width, height);
         return NULL;
     }
-    /* 10 bit: HEVC Main 10 and VP9 profile 2 on the VDPU381 only (the
-     * VDPU383's 10-bit layout is another), AV1 on the RK3588's AV1 decoder
-     * (there when the VDPU381 is, checked above) */
+    /* 10 bit: HEVC Main 10, VP9 profile 2 and AV1 (on the RK3588 with its
+     * AV1 decoder, checked above); H.264 High 10 is not a D3D11 profile */
     if (opt && opt->ten_bit && (!vdec_ten_bit_possible() || codec == VDEC_CODEC_H264)) {
-        set_err(err, errlen, "10 bit: HEVC, VP9 and AV1 on the RK3588 only (codec %u, decoder %u)",
+        set_err(err, errlen, "10 bit: HEVC, VP9 and AV1 only (codec %u, decoder %u)",
                 (unsigned)codec, g_ip);
         return NULL;
     }
@@ -1731,7 +1740,7 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         d->aux_len = aux;
         d->width = d->max_w;
         d->height = d->max_h;
-        d->hor = d->opt.ten_bit ? v381_nv15_hor_stride(d->max_w, V381_NV15_VP9) : align_up(d->max_w, 64);
+        d->hor = d->opt.ten_bit ? nv15_pitch(d->max_w, V381_NV15_VP9) : align_up(d->max_w, 64);
         d->ver = align_up(d->max_h, 64);
         d->surf_size = align_up(d->hor * d->ver * 3 / 2, 4096);
         if (buf_alloc_zero((g_ip == 381 ? v381_rcb_size(d->max_w, d->max_h) :
@@ -1779,7 +1788,8 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         d->aux_len = aux;
         d->width = d->max_w;
         d->height = d->max_h;
-        d->hor = align_up(d->max_w, 64);
+        /* the pitch is the same for every codec here (the VDPU383) */
+        d->hor = d->opt.ten_bit ? nv15_pitch(d->max_w, V381_NV15_VP9) : align_up(d->max_w, 64);
         d->ver = align_up(d->max_h, 64);
         d->colmv_off = align_up(d->hor * d->ver * 3 / 2, 4096);
         d->cdf_off = d->colmv_off + colmv;
@@ -2459,8 +2469,8 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
     }
-    /* Main, 8 bit; on the RK3588's AV1 decoder 10 bit too, a decoder of
-     * one depth (vdec_options.ten_bit): its surfaces are sized for it */
+    /* Main, 8 bit or, with ten_bit, 10: a decoder of one depth, its
+     * surfaces are sized for it */
     if (pp->bitdepth != (d->opt.ten_bit ? 10u : 8u) || pp->seq_profile != 0) {
         set_err(err, errlen, d->opt.ten_bit ? "AV1 decoder for Main 10 bit (bit depth %u, profile %u)"
                                             : "AV1 Main 8 bit only (bit depth %u, profile %u)",

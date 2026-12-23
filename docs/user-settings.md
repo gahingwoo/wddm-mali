@@ -10,7 +10,7 @@ to change them.
 | `HdmiHpd` | 3 | `RKCP7402` | TaishanPi 3M with the DSI screen connected: a plugged-in HDMI monitor takes over the desktop, with sound |
 | `HdmiDuplicate` | 1 | `RKCP7410` | TaishanPi 4M: Win+P "Duplicate" with the DSI screen |
 | `UsbcDp` | 1 or 2 | `RKCP7410` | TaishanPi 4M: a monitor on USB-C; 1 plugged in before power-on, 2 at any time (needs firmware newer than v1.1-tspi4m.1) |
-| `UmdVideo10Bit` | 1 | `RKCP7410` | TaishanPi 4M: 10-bit HEVC, VP9 and AV1 video on the chip |
+| `UmdVideo10Bit` | 1 | `RKCP7402`, `RKCP7410` | 10-bit HEVC, VP9 and AV1 video on the chip. Tested on the TaishanPi 4M, not on the RK3576 boards |
 | `UmdVideoProcessor` | 1 | `RKCP7402`, `RKCP7410` | More exact colours where a browser or player lets the driver convert the video, and mpv's `d3d11vpp` filter. Not tested on a board |
 | `GpuDvfsPreset` | 3 | `RKCP7410` | TaishanPi 4M: a cooler, slower GPU (594 MHz at most). Not tested on a board |
 

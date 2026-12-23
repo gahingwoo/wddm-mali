@@ -10,14 +10,15 @@
  * (vdpu383test-reglog.patch, README.md). `make run`.
  *
  *   vdec-host STREAM [--frames N] [--reglog-md5 MD5] [--av1-synth 0|1] [--log FILE] [--zero-copy]
- *             [--import-fail N] [--tex-rows-align N] [--kmd [--revoke-at N]] [--ip 381|981 [--ten-bit]]
+ *             [--import-fail N] [--tex-rows-align N] [--kmd [--revoke-at N]] [--ip 381|981] [--ten-bit]
  *
- * --ten-bit (with --ip 381): a 10-bit decoder (vdec_options.ten_bit) for an
- * HEVC Main 10 or VP9 profile 2 stream. Every picture must come out as NV15
- * at MPP's pitch (v381_nv15_hor_stride), never in a texture (--zero-copy
- * gives targets that must all be refused), and is checked through
- * vdec_picture_to_p010: the fake's pattern as P010 words. The RK3576's
- * VDPU383 (every run without --ip 381) must refuse 10-bit decoders.
+ * --ten-bit: a 10-bit decoder (vdec_options.ten_bit) for an HEVC Main 10 or
+ * VP9 profile 2 stream, and on the VDPU383 (no --ip) an AV1 Main 10-bit one.
+ * Every picture must come out as NV15 at the decoder's pitch (the VDPU381's
+ * is MPP's, v381_nv15_hor_stride; the VDPU383's the row's bytes rounded up
+ * to 64), never in a texture (--zero-copy gives targets that must all be
+ * refused), and is checked through vdec_picture_to_p010: the fake's pattern
+ * as P010 words.
  * With --ip 981, an AV1 Main 10-bit stream: the AV1 decoder writes P010
  * itself, so every picture must come out as VDEC_FMT_P010 at its rows
  * (the picture's width 16-aligned, two bytes a sample, 64-aligned), the
@@ -104,6 +105,7 @@ static int async_mode;
 static int kmd;
 /* --ten-bit */
 static int ten_bit;
+static unsigned g_test_ip = 383;        /* --ip */
 static unsigned g_codec;
 static V383_DXVA_PicParams_HEVC last_hevc_pp;
 static fk_process proc_a = { 100, 1 }, proc_b = { 200, 1 };
@@ -189,17 +191,21 @@ static int decoded(unsigned slot, unsigned status, int rc, const vdec_picture *o
     CHECK(slot < MAX_SLOTS);
     CHECK(out->stride >= out->width && out->stride % 64 == 0);
     CHECK(out->luma_rows >= out->height);
-    if (ten_bit && g_codec == VDEC_CODEC_AV1) {
+    if (ten_bit && g_codec == VDEC_CODEC_AV1 && g_test_ip == 981) {
         /* P010 in the AV1 decoder's own surface */
         CHECK(out->format == VDEC_FMT_P010 && !out->in_target && out->data != NULL);
         CHECK(out->stride == align_to(align_to(max_w, 16) * 2, 64));
     } else if (ten_bit) {
-        /* NV15 in the decoder's own surface, MPP's pitch: HEVC from the
-         * picture's width aligned to 64, VP9 from the decoder's */
+        /* NV15 in the decoder's own surface. On the VDPU381 MPP's pitch:
+         * HEVC from the picture's width aligned to 64, VP9 from the
+         * decoder's */
         CHECK(out->format == VDEC_FMT_NV15 && !out->in_target && out->data != NULL);
-        CHECK(out->stride == (g_codec == VDEC_CODEC_HEVC ? v381_nv15_hor_stride(out->width, V381_NV15_HEVC)
-                                                         : v381_nv15_hor_stride(max_w, V381_NV15_VP9)));
-        CHECK(out->stride % 256 == 0 && (out->stride / 256) % 2 == 1);
+        if (g_test_ip == 383)
+            CHECK(out->stride == align_to(((g_codec == VDEC_CODEC_HEVC ? out->width : max_w) * 10 + 7) / 8, 64));
+        else
+            CHECK(out->stride == (g_codec == VDEC_CODEC_HEVC ? v381_nv15_hor_stride(out->width, V381_NV15_HEVC) :
+                                  v381_nv15_hor_stride(max_w, V381_NV15_VP9)) &&
+                  out->stride % 256 == 0 && (out->stride / 256) % 2 == 1);
     } else {
         CHECK(out->format == VDEC_FMT_NV12);
     }
@@ -762,10 +768,11 @@ int main(int argc, char **argv)
     codec = av1_probe(data, n) ? VDEC_CODEC_AV1 : vp9_probe(data, n) ? VDEC_CODEC_VP9 :
             hevc_probe(data, n) ? VDEC_CODEC_HEVC : VDEC_CODEC_H264;
     g_codec = codec;
+    g_test_ip = ip;
     opts.ten_bit = (unsigned)ten_bit;
-    /* 10-bit decoders: the RK3588 only, HEVC and VP9 on the VDPU381, AV1
-     * when its AV1 decoder is there (--ip 981) */
-    CHECK(vdec_ten_bit_possible() == (ip == 381 || ip == 981));
+    /* 10-bit decoders: HEVC and VP9 on both SoCs, AV1 on the RK3576 and
+     * where the RK3588's AV1 decoder is there (--ip 981) */
+    CHECK(vdec_ten_bit_possible());
     {
         static const vdec_codec cs[] = { VDEC_CODEC_H264, VDEC_CODEC_HEVC, VDEC_CODEC_VP9, VDEC_CODEC_AV1 };
         vdec_options o = opts;
@@ -775,8 +782,8 @@ int main(int argc, char **argv)
         o.ten_bit = 1;
         for (k = 0; k < 4; k++) {
             vdec *x = vdec_create(cs[k], 176, 144, &o, e, sizeof(e));
-            CHECK((x != NULL) == ((ip == 381 || ip == 981) && (cs[k] == VDEC_CODEC_HEVC || cs[k] == VDEC_CODEC_VP9 ||
-                                                               (cs[k] == VDEC_CODEC_AV1 && ip == 981))));
+            CHECK((x != NULL) == (cs[k] == VDEC_CODEC_HEVC || cs[k] == VDEC_CODEC_VP9 ||
+                                  (cs[k] == VDEC_CODEC_AV1 && ip != 381)));
             if (!x)
                 printf("10-bit %u decoder refused (%s)\n", (unsigned)cs[k], e);
             vdec_destroy(x);

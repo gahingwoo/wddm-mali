@@ -443,11 +443,11 @@ typedef char mw_umd_info_size[sizeof(MW_UMD_ADAPTER_INFO) == 16 * sizeof(mw_u32)
  * application's texture are queued to a worker thread (video/vdec.c,
  * Mesa patch 0106) instead of waited for one by one. */
 #define MW_UMD_VIDEO_ASYNC          (1u << 21)
-/* UmdVideo10Bit 1 (default 0; the RK3588 only, never set elsewhere): HEVC
- * Main 10 and VP9 profile 2 with P010 output on the VDPU381, the NV15
- * pictures unpacked into P010 by the UMD (video/vdec.c, Mesa patch 0108);
- * AV1 Main with P010 output on the AV1 decoder, which writes P010 itself
- * (Mesa patch 0109). */
+/* UmdVideo10Bit 1 (default 0): HEVC Main 10 and VP9 profile 2 with P010
+ * output, on the RK3576 AV1 Main too, the NV15 pictures unpacked into P010
+ * by the UMD (video/vdec.c, Mesa patch 0108); on the RK3588 AV1 Main with
+ * P010 output on the AV1 decoder, which writes P010 itself (Mesa patch
+ * 0109). */
 #define MW_UMD_VIDEO_10BIT          (1u << 22)
 /* UmdVideoProcessor 1 (default 0): the D3D11 video processor of
  * VideoBlit.cpp (Mesa patch 0176): NV12 and P010 out, streams blended,
