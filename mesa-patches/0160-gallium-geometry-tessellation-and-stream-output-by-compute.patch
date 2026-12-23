@@ -202,10 +202,10 @@ index 0000000..5368eed
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
 new file mode 100644
-index 0000000..c18f158
+index 0000000..e9227a9
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,770 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -277,6 +277,9 @@ index 0000000..c18f158
 +
 +   NIR_PASS(_, nir, nir_remove_dead_variables, io, NULL);
 +   NIR_PASS(_, nir, nir_lower_system_values);
++
++   /* xfb_info says it all, and this would count as a write to memory */
++   nir->info.has_transform_feedback_varyings = false;
 +   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 +   return nir;
 +}
@@ -303,6 +306,11 @@ index 0000000..c18f158
 +   PARAM(load_base_instance, base_instance)
 +   PARAM(load_draw_id, draw_id)
 +   PARAM(load_provoking_last, provoking_last)
++
++   case nir_intrinsic_ro_to_rw_poly:
++      /* One mapping for both */
++      nir_def_replace(&intr->def, intr->src[0].ssa);
++      return true;
 +
 +   case nir_intrinsic_load_rasterization_stream:
 +      b->cursor = nir_before_instr(&intr->instr);
@@ -614,12 +622,14 @@ index 0000000..c18f158
 +{
 +   nir_shader *nir = lower_io(tes);
 +
-+   if (primitive_id) {
++   if (primitive_id || compute) {
 +      nir_builder b =
 +         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
 +      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
 +                       .src_type = nir_type_uint32,
-+                       .io_semantics.location = GEOM_PRIMITIVE_ID_SLOT,
++                       .io_semantics.location =
++                          compute ? VARYING_SLOT_PRIMITIVE_ID
++                                  : GEOM_PRIMITIVE_ID_SLOT,
 +                       .io_semantics.num_slots = 1);
 +      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 +   }
@@ -833,8 +843,27 @@ index 0000000..c18f158
 +   return finish_compute(nir, ubo, 1);
 +}
 +
++/* After tessellation gl_PrimitiveIDIn is the patch, which the evaluation shader
++ * wrote. As upstream in 2d817e536808 (poly: Use the patch index as the geometry
++ * shader primitive ID). */
++static bool
++lower_patch_id(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_primitive_id)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def,
++                   nir_load_per_vertex_input(
++                      b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0),
++                      .dest_type = nir_type_uint32,
++                      .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
++                      .io_semantics.num_slots = 1));
++   return true;
++}
++
 +bool
-+geom_build_gs(const nir_shader *source, unsigned ubo,
++geom_build_gs(const nir_shader *source, unsigned ubo, bool after_tess,
 +              struct geom_gs_shaders *out)
 +{
 +   memset(out, 0, sizeof(*out));
@@ -847,6 +876,10 @@ index 0000000..c18f158
 +
 +   NIR_PASS(_, gs, nir_shader_intrinsics_pass, prepare_gs_output,
 +            nir_metadata_control_flow, NULL);
++   if (after_tess) {
++      NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_patch_id,
++               nir_metadata_control_flow, NULL);
++   }
 +   nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
 +
 +   const bool xfb = gs->xfb_info != NULL;
@@ -945,7 +978,7 @@ index 0000000..c18f158
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.h b/src/gallium/auxiliary/geom/geom_nir.h
 new file mode 100644
-index 0000000..fb29392
+index 0000000..331ac32
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.h
 @@ -0,0 +1,103 @@
@@ -1032,7 +1065,7 @@ index 0000000..fb29392
 +nir_shader *geom_build_tes(const nir_shader *tes, unsigned ubo, bool compute,
 +                           bool primitive_id, uint64_t *outputs);
 +
-+bool geom_build_gs(const nir_shader *gs, unsigned ubo,
++bool geom_build_gs(const nir_shader *gs, unsigned ubo, bool after_tess,
 +                   struct geom_gs_shaders *out);
 +
 +/* A fragment shader that takes gl_PrimitiveID from GEOM_PRIMITIVE_ID_SLOT */
@@ -1094,10 +1127,10 @@ index 0000000..c75969a
 +)
 diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
 new file mode 100644
-index 0000000..a3feb5f
+index 0000000..bb077e4
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2366 @@
+@@ -0,0 +1,2379 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1127,6 +1160,7 @@ index 0000000..a3feb5f
 +#include "poly/prim.h"
 +#include "util/format/u_format.h"
 +#include "util/hash_table.h"
++#include "util/set.h"
 +#include "util/simple_mtx.h"
 +#include "util/u_blitter.h"
 +#include "util/u_draw.h"
@@ -1196,7 +1230,7 @@ index 0000000..a3feb5f
 +   uint64_t tes_outputs;
 +
 +   /* Geometry */
-+   struct geom_gs *gs;
++   struct geom_gs *gs[2]; /* [1]: after tessellation */
 +   bool gs_failed;
 +
 +   /* Vertex and evaluation: the geometry shader that passes on what this one
@@ -1227,8 +1261,9 @@ index 0000000..a3feb5f
 +   uint32_t pad[3];
 +};
 +
++/* A query that u_geom answers. The others are the driver's own: a driver looks
++ * at them itself, for a conditional clear or blit. */
 +struct geom_query {
-+   struct pipe_query *query; /* the driver's, or NULL if it is ours */
 +   enum pipe_query_type type;
 +   unsigned index;
 +   bool active;
@@ -1278,7 +1313,8 @@ index 0000000..a3feb5f
 +   float outer[4], inner[2];
 +   unsigned patch_vertices;
 +
-+   struct geom_query *cond;
++   struct set *our_queries; /* struct geom_query * */
++   struct pipe_query *cond;
 +   bool cond_invert;
 +
 +   struct util_dynarray queries; /* struct geom_query *, counting ones */
@@ -1595,14 +1631,14 @@ index 0000000..a3feb5f
 +}
 +
 +static struct geom_gs *
-+get_gs(struct u_geom *g, struct geom_shader *shader)
++get_gs(struct u_geom *g, struct geom_shader *shader, bool after_tess)
 +{
-+   if (shader->gs || shader->gs_failed)
-+      return shader->gs;
++   if (shader->gs[after_tess] || shader->gs_failed)
++      return shader->gs[after_tess];
 +
 +   struct geom_gs_shaders s;
 +   struct geom_gs *gs = CALLOC_STRUCT(geom_gs);
-+   if (!gs || !geom_build_gs(shader->nir, g->drv.ubo, &s)) {
++   if (!gs || !geom_build_gs(shader->nir, g->drv.ubo, after_tess, &s)) {
 +      FREE(gs);
 +      shader->gs_failed = true;
 +      return NULL;
@@ -1621,7 +1657,7 @@ index 0000000..a3feb5f
 +   gs->main = s.main ? create_compute(g, s.main) : NULL;
 +   gs->xfb = s.xfb ? create_compute(g, s.xfb) : NULL;
 +   gs->rast = create_vertex(g, s.rast);
-+   shader->gs = gs;
++   shader->gs[after_tess] = gs;
 +   return gs;
 +}
 +
@@ -1795,10 +1831,11 @@ index 0000000..a3feb5f
 + */
 +static void
 +draw_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp,
-+        enum mesa_prim prim, unsigned count, unsigned instances, bool draws)
++        enum mesa_prim prim, unsigned count, unsigned instances, bool draws,
++        bool after_tess)
 +{
 +   struct u_geom *g = d->g;
-+   struct geom_gs *gs = get_gs(g, shader);
++   struct geom_gs *gs = get_gs(g, shader, after_tess);
 +   if (!gs) {
 +      d->failed = true;
 +      return;
@@ -2148,7 +2185,7 @@ index 0000000..a3feb5f
 +      dispatch(d, tes->tes_cs, MESA_SHADER_TESS_EVAL, 1, total, 1);
 +
 +      draw_gs(d, gs ? gs : get_passthrough_gs(g, tes, prim), &evp, prim, total,
-+              1, gs != NULL);
++              1, gs != NULL, true);
 +      if (gs)
 +         return;
 +   }
@@ -2299,6 +2336,8 @@ index 0000000..a3feb5f
 +   return res;
 +}
 +
++static struct geom_query *our_query(struct u_geom *g, struct pipe_query *query);
++
 +static bool
 +condition_fails(struct u_geom *g)
 +{
@@ -2306,23 +2345,11 @@ index 0000000..a3feb5f
 +      return false;
 +
 +   union pipe_query_result result = {0};
-+   if (!g->pipe->get_query_result(g->pipe, (struct pipe_query *)g->cond, true,
-+                                  &result))
++   if (!g->pipe->get_query_result(g->pipe, g->cond, true, &result))
 +      return false;
 +
-+   bool nonzero;
-+   switch (g->cond->type) {
-+   case PIPE_QUERY_OCCLUSION_PREDICATE:
-+   case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
-+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
-+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
-+      nonzero = result.b;
-+      break;
-+   default:
-+      nonzero = result.u64 != 0;
-+      break;
-+   }
-+   return nonzero == g->cond_invert;
++   /* A boolean result is the low byte of the zeroed union */
++   return (result.u64 != 0) == g->cond_invert;
 +}
 +
 +static void
@@ -2384,11 +2411,7 @@ index 0000000..a3feb5f
 +   if (!variant)
 +      goto out;
 +
-+   /* Four vertices of an instanced draw share their instance ID, as Mali's
-+    * own vertex shading has it: pad to that. The extra ones are not used. */
-+   const uint64_t verts = info.instance_count > 1
-+                             ? align64(draw.count, 4)
-+                             : draw.count;
++   const uint64_t verts = draw.count;
 +   if (verts * info.instance_count > INT32_MAX)
 +      goto out;
 +
@@ -2438,7 +2461,7 @@ index 0000000..a3feb5f
 +      struct geom_shader *last =
 +         gs ? gs : get_passthrough_gs(g, vs, info.mode);
 +      draw_gs(&d, last, &vp, info.mode, draw.count, info.instance_count,
-+              draws);
++              draws, false);
 +   }
 +
 +out:
@@ -2510,6 +2533,9 @@ index 0000000..a3feb5f
 +      mesa_prim_has_adjacency(info->mode) || (g->nr_so && vs && vs->xfb);
 +
 +   if (!ours && !(counting(g) && indirect && indirect->buffer)) {
++      if (our_query(g, g->cond) && condition_fails(g))
++         return;
++
 +      if (counting(g)) {
 +         for (unsigned i = 0; i < num_draws; ++i) {
 +            g->block->cpu_primitives +=
@@ -2641,20 +2667,23 @@ index 0000000..a3feb5f
 +   }
 +   util_dynarray_fini(&s->variants);
 +
-+   void *compute[] = {
-+      s->cs,
-+      s->tes_cs,
-+      s->gs ? s->gs->count : NULL,
-+      s->gs ? s->gs->pre : NULL,
-+      s->gs ? s->gs->main : NULL,
-+      s->gs ? s->gs->xfb : NULL,
-+   };
++   void *compute[2 + 2 * 4] = {s->cs, s->tes_cs};
++   void *vertex[2 + 2] = {s->tes_vs[0], s->tes_vs[1]};
++   for (unsigned i = 0; i < ARRAY_SIZE(s->gs); ++i) {
++      if (!s->gs[i])
++         continue;
++      compute[2 + i * 4] = s->gs[i]->count;
++      compute[3 + i * 4] = s->gs[i]->pre;
++      compute[4 + i * 4] = s->gs[i]->main;
++      compute[5 + i * 4] = s->gs[i]->xfb;
++      vertex[2 + i] = s->gs[i]->rast;
++   }
++
 +   for (unsigned i = 0; i < ARRAY_SIZE(compute); ++i) {
 +      if (compute[i])
 +         g->base.delete_compute_state(pipe, compute[i]);
 +   }
 +
-+   void *vertex[] = {s->tes_vs[0], s->tes_vs[1], s->gs ? s->gs->rast : NULL};
 +   for (unsigned i = 0; i < ARRAY_SIZE(vertex); ++i) {
 +      if (vertex[i])
 +         g->base.delete_vs_state(pipe, vertex[i]);
@@ -2665,7 +2694,8 @@ index 0000000..a3feb5f
 +   for (unsigned i = 0; i < ARRAY_SIZE(s->passthrough_tcs); ++i)
 +      geom_delete_shader(pipe, s->passthrough_tcs[i]);
 +
-+   FREE(s->gs);
++   FREE(s->gs[0]);
++   FREE(s->gs[1]);
 +   ralloc_free(s->nir);
 +   FREE(s);
 +}
@@ -2950,6 +2980,9 @@ index 0000000..a3feb5f
 +{
 +   struct u_geom *g = find_geom(pipe);
 +
++   if (our_query(g, g->cond) && condition_fails(g))
++      return;
++
 +   for (unsigned i = 0; i < MAX2(g->layers, 1); ++i) {
 +      set_layer(g, i);
 +      g->base.clear(pipe, buffers, color_clear_mask, stencil_clear_mask,
@@ -3055,10 +3088,22 @@ index 0000000..a3feb5f
 +   }
 +}
 +
++static struct geom_query *
++our_query(struct u_geom *g, struct pipe_query *query)
++{
++   return query && _mesa_set_search(g->our_queries, query)
++             ? (struct geom_query *)query
++             : NULL;
++}
++
 +static struct pipe_query *
 +geom_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
 +{
 +   struct u_geom *g = find_geom(pipe);
++
++   if (!is_ours(type))
++      return g->base.create_query(pipe, type, index);
++
 +   struct geom_query *q = CALLOC_STRUCT(geom_query);
 +   if (!q)
 +      return NULL;
@@ -3066,14 +3111,7 @@ index 0000000..a3feb5f
 +   q->type = type;
 +   q->index = index;
 +   util_dynarray_init(&q->blocks, NULL);
-+
-+   if (!is_ours(type)) {
-+      q->query = g->base.create_query(pipe, type, index);
-+      if (!q->query) {
-+         FREE(q);
-+         return NULL;
-+      }
-+   }
++   _mesa_set_add(g->our_queries, q);
 +   return (struct pipe_query *)q;
 +}
 +
@@ -3098,15 +3136,19 @@ index 0000000..a3feb5f
 +geom_destroy_query(struct pipe_context *pipe, struct pipe_query *query)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   struct geom_query *q = (struct geom_query *)query;
++   struct geom_query *q = our_query(g, query);
 +
-+   if (q->query)
-+      g->base.destroy_query(pipe, q->query);
++   if (g->cond == query)
++      g->cond = NULL;
++   if (!q) {
++      g->base.destroy_query(pipe, query);
++      return;
++   }
++
++   _mesa_set_remove_key(g->our_queries, q);
 +   stop_counting(g, q);
 +   drop_blocks(g, q);
 +   util_dynarray_fini(&q->blocks);
-+   if (g->cond == q)
-+      g->cond = NULL;
 +   FREE(q);
 +}
 +
@@ -3114,10 +3156,10 @@ index 0000000..a3feb5f
 +geom_begin_query(struct pipe_context *pipe, struct pipe_query *query)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   struct geom_query *q = (struct geom_query *)query;
++   struct geom_query *q = our_query(g, query);
 +
-+   if (q->query)
-+      return g->base.begin_query(pipe, q->query);
++   if (!q)
++      return g->base.begin_query(pipe, query);
 +
 +   drop_blocks(g, q);
 +   if (!q->active) {
@@ -3132,10 +3174,10 @@ index 0000000..a3feb5f
 +geom_end_query(struct pipe_context *pipe, struct pipe_query *query)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   struct geom_query *q = (struct geom_query *)query;
++   struct geom_query *q = our_query(g, query);
 +
-+   if (q->query)
-+      return g->base.end_query(pipe, q->query);
++   if (!q)
++      return g->base.end_query(pipe, query);
 +
 +   stop_counting(g, q);
 +   new_block(g);
@@ -3147,10 +3189,10 @@ index 0000000..a3feb5f
 +                      bool wait, union pipe_query_result *result)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   struct geom_query *q = (struct geom_query *)query;
++   struct geom_query *q = our_query(g, query);
 +
-+   if (q->query)
-+      return g->base.get_query_result(pipe, q->query, wait, result);
++   if (!q)
++      return g->base.get_query_result(pipe, query, wait, result);
 +
 +   uint64_t generated[MAX_STREAMS] = {0}, emitted[MAX_STREAMS] = {0};
 +   uint64_t overflow[MAX_STREAMS] = {0}, any = 0;
@@ -3194,10 +3236,10 @@ index 0000000..a3feb5f
 +                               struct pipe_resource *res, unsigned offset)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   struct geom_query *q = (struct geom_query *)query;
++   struct geom_query *q = our_query(g, query);
 +
-+   if (q->query) {
-+      g->base.get_query_result_resource(pipe, q->query, flags, type, index, res,
++   if (!q) {
++      g->base.get_query_result_resource(pipe, query, flags, type, index, res,
 +                                        offset);
 +      return;
 +   }
@@ -3226,9 +3268,11 @@ index 0000000..a3feb5f
 +                      bool condition, enum pipe_render_cond_flag mode)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   g->cond = (struct geom_query *)query;
++   g->cond = query;
 +   g->cond_invert = condition;
-+   g->base.render_condition(pipe, g->cond ? g->cond->query : NULL, condition,
++
++   /* The driver knows nothing of ours: see condition_fails() */
++   g->base.render_condition(pipe, our_query(g, query) ? NULL : query, condition,
 +                            mode);
 +}
 +
@@ -3248,6 +3292,7 @@ index 0000000..a3feb5f
 +   g->patch_vertices = 3;
 +   g->queries_enabled = true;
 +   util_dynarray_init(&g->queries, NULL);
++   g->our_queries = _mesa_pointer_set_create(NULL);
 +
 +   simple_mtx_lock(&table_lock);
 +   if (!table)
@@ -3375,6 +3420,7 @@ index 0000000..a3feb5f
 +
 +   block_unref(g, g->block);
 +   util_dynarray_fini(&g->queries);
++   _mesa_set_destroy(g->our_queries, NULL);
 +   pipe_resource_reference(&g->fixed, NULL);
 +   if (g->upload)
 +      u_upload_destroy(g->upload);
@@ -3415,7 +3461,7 @@ index 0000000..a3feb5f
 +      util_blitter_save_framebuffer(blitter, &g->fb);
 +   }
 +   if (blitter->saved_render_cond_query)
-+      blitter->saved_render_cond_query = (struct pipe_query *)g->cond;
++      blitter->saved_render_cond_query = g->cond;
 +}
 +
 +void
