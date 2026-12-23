@@ -40,6 +40,9 @@ the steps are in
 [INSTALL.txt](drivers/maliwddm/INSTALL.txt).
 
 Everything is built in GitHub CI; there is no local Windows toolchain.
+How to build, test and send a change, in one evening:
+[CONTRIBUTING](CONTRIBUTING.md). How the parts fit together:
+[overview](docs/dev/overview.md).
 
 ## Acknowledgements
 

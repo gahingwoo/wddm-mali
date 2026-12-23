@@ -8,6 +8,7 @@ the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 
 | File | What it covers |
 |---|---|
+| [overview.md](overview.md) | Start here: the parts and how they talk to each other |
 | [status.md](status.md) | What works on each chip, tested or not, with its setting; the hardware in short |
 | [SETTINGS.md](SETTINGS.md) | Every registry switch, with its default and meaning |
 | [M3.md](M3.md) | Mesa and Panfrost on Windows, `malikm`, the shim, GPU bring-up, tests without a board |
@@ -41,3 +42,12 @@ the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 | [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) | What Chrome and Edge need for hardware decode |
 | [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results on the G52, the Mali-G610 |
 | [OPENCL.md](OPENCL.md) | OpenCL through rusticl on Panfrost: the ICD, board results |
+
+## Static analysis
+
+`static-analysis.yml` checks the drivers on pull requests and every Monday
+with MSVC `/analyze`, InfVerif, ApiValidator and CodeQL. It fails on a finding
+that [baseline.tsv](../../.github/analysis/baseline.tsv) does not have. Fix a real
+defect. For anything else, copy its line from the run's `static-analysis-*`
+artifact into `baseline.tsv` with a class (`annotation`, `noise` or
+`accepted`) and a reason.
