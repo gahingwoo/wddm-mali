@@ -674,7 +674,7 @@ function Step-displays {
     if ($r.error) { return Fail $r.error }
     if ($r.connected -lt 2) { return Skip 'one screen connected' }
     if (-not $r.topology) { return Skip 'the display arrangement is not one that can be put back' }
-    $dup = $script:Cfg.chip -eq 'RK3588' -and [int](Read-Setting 'HdmiDuplicate' 0) -ge 1
+    $dup = [int](Read-Setting 'HdmiDuplicate' 0) -ge 1
     $e = @(); $done = @()
     Add-Journal 'topology' @{ id = $r.topology }
     foreach ($t in @(@{ n = 'Extend'; id = 4 }, @{ n = 'Duplicate'; id = 2 })) {

@@ -2667,17 +2667,24 @@ void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix)
     }
 }
 
-/* HdmiDuplicate: the second display's window (HDMI's R88ExtWin on VP0, or
- * DP's Esmart1 on VP1) on Fb, Pitch bytes a line: scaled as S says
+/* HdmiDuplicate: the second display's window (HDMI's on VP0, R88ExtWin or
+ * on the RK3576 Esmart0, or DP's Esmart1 on VP1) on Fb, Pitch bytes a line: scaled as S says
  * (MwR88CloneScale), or with S NULL unscaled at W x H as a mode set leaves
- * it (MwR88EsmartWrites). REGION0_CTRL is not touched (no pre-scale).
+ * it (MwR88EsmartWrites). REGION0_CTRL is not touched (no pre-scale). The
+ * RK3576's Esmart windows have the same registers and scaler (mainline
+ * rk3576_vop_smart_regs, vop2_setup_scale).
  * HwLock held, flips held off. Trace: R88_CloneWin (DSP_INFO, 0 unscaled). */
 void MwR88CloneWin(MW_ADAPTER *A, ULONG Tgt, const MW_R88_SCL *S, UINT W, UINT H2, ULONG Fb, ULONG Pitch)
 {
     MW_HDMI *H = &A->Hdmi;
     ULONG win, vp, b, size = ((ULONG)H2 - 1) << 16 | (((ULONG)W - 1) & 0xFFFF);
 
-    if (Tgt == MW_DUAL_HDMI) {
+    if (!H->R88) {
+        if (Tgt != MW_DUAL_HDMI)
+            return;
+        win = 0;
+        vp = 0;
+    } else if (Tgt == MW_DUAL_HDMI) {
         if (H->R88ExtWin > 3)
             return;
         win = H->R88ExtWin;

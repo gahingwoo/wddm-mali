@@ -670,11 +670,13 @@ typedef struct _MW_HDMI {
     ULONG R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
     BOOLEAN R88MixOn;
     BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
-    /* RK3588 with the panel: the VidPN source the panel is on, swapped
-     * with source 0 inside the driver (MwSrcIn), so that the panel always
-     * has source 0's rotation, copies and presents. 0: no swap. */
+    /* PanelAny (the RK3588, and the RK3576 with HdmiDuplicate), with the
+     * panel: the VidPN source the panel is on, swapped with source 0 inside
+     * the driver (MwSrcIn), so that the panel always has source 0's
+     * rotation, copies and presents. 0: no swap. */
+    BOOLEAN PanelAny;
     ULONG SrcSwap, SrcSwapNext;
-    /* HdmiDuplicate (RK3588 with the panel, default 0): Duplicate, the
+    /* HdmiDuplicate (with the panel, default 0): Duplicate, the
      * panel and HDMI or DP on one source. Clone while it runs: CloneTgt
      * shows the panel's desktop upright (CloneW x CloneH, copied by
      * MwHpdCloneCopy into CloneVa, CloneFbPitch bytes a line) scaled by
