@@ -124,7 +124,8 @@ static void R88Select(MW_ADAPTER *a) { }
 /* Displays4's part of the thread: never on here. */
 static void FourTell(MW_ADAPTER *a, ULONG Port, BOOLEAN C) { NEED(0); }
 void MwHdmiPortsPoll(MW_ADAPTER *a, MW_PORT_TELL *t) { NEED(0); }
-static void ScrambleCheck(MW_ADAPTER *a) { CHECK(mon[0].signal, "the scrambler is looked at with no signal"); }
+static int scr_looks;
+static void ScrambleCheck(MW_ADAPTER *a) { scr_looks++; CHECK(mon[0].signal, "the scrambler is looked at with no signal"); }
 static void Pattern(PUCHAR Va, UINT W, UINT h) { }
 void MwSinkPoll(MW_ADAPTER *a) { if (!H->Connected) audio_gone = 1; }
 void MwVxRetry(MW_ADAPTER *a) { }
@@ -264,13 +265,18 @@ static void Wr(PUCHAR B, ULONG Off, ULONG V)
     wr[nwr].off = Off;
     wr[nwr++].val = V;
 }
-static ULONG phy_status;
+static ULONG phy_status, scramb;
+static int ctl_reads;
 static ULONG Rd(PUCHAR B, ULONG Off)
 {
     const char *n = where(B, &Off);
 
     if (!strcmp(n, "phygrf") && Off == 0x80)
         return phy_status;
+    if (!strcmp(n, "ctl")) {
+        ctl_reads++;
+        return Off == 0x960 ? scramb : 0;
+    }
     return !strcmp(n, "vop") ? 1u << 6 : 0;             /* DSP_HOLD_VALID at once */
 }
 static void Hw(PUCHAR B, ULONG Off, ULONG Mask, ULONG Val) { Wr(B, Off, Mask << 16 | Val); }
@@ -310,6 +316,16 @@ static void order(int r88, ULONG vp)
     }
     H->R88 = r88;
     H->R88HdmiVp = vp;
+    /* What an earlier start left on the wire. */
+    for (int k = 0; k < 4; k++) {
+        phy_status = k & 1 ? 0xE : 0;
+        scramb = k >> 1;
+        nwr = ctl_reads = 0;
+        H->Scrambling = FALSE;
+        MwHdmiScrambleAdopt(&A);
+        CHECK(H->Scrambling == (k == 3), "PLL %d, scrambler %d: taken for %s", k & 1, k >> 1, H->Scrambling ? "on" : "off");
+        CHECK(nwr == 0 && (ctl_reads == 0 || (k & 1)), "the controller is touched with the PLL off");
+    }
     H->Scrambling = TRUE;
     nwr = 0;
     phy_status = 0;
@@ -503,6 +519,17 @@ static void setting_off(void)
     CHECK(!backlight, "and the child's power is the backlight's, as before");
     power(1);
     CHECK(mon[0].sets == 1, "no mode set");
+    /* A scrambled mode of an earlier start, taken over: no mode set, and the
+     * sink is looked after. */
+    start(0, 0, 0, 0);
+    H->WireKind = MW_WIRE_HDMI;
+    H->Wire = t;
+    H->Bpc = H->BpcWant = 8;
+    H->Scrambling = TRUE;
+    scr_looks = 0;
+    commit(&t, NULL);
+    run(3000);
+    CHECK(mon[0].sets == 0 && scr_looks > 0, "a scrambled mode left on is looked after");
 }
 
 /* The RK3576 with a panel, the setting off: the panel's backlight follows

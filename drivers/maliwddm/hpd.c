@@ -1162,6 +1162,8 @@ children:
         ReadEdid(A);
     else
         UpdateEdid(A, NULL, 0);
+    if (H->Switch && !H->Dsi)
+        MwHdmiScrambleAdopt(A);
     MwLog(A, L"Hpd_Dsi", H->Dsi);
     MwLog(A, L"Hpd_Expose", H->Expose);
     MwLog(A, L"Hpd_Switch", H->Switch);

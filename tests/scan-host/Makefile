@@ -41,7 +41,7 @@ sig.inc: $(CUT) $(KMD)/hpd.c
 
 sigoff.inc: $(CUT) $(KMD)/hdmi.c
 	python3 $(CUT) $(KMD)/hdmi.c '#defines' PhyW PhyRst PhyApbRst VopW VpStandby DclkToCru R88CfgDoneVp R88VpStandbyOn \
-	    R88DclkOn PhyDisable MwHdmiSignalOff > $@.new
+	    R88DclkOn PhyDisable MwHdmiSignalOff MwHdmiScrambleAdopt > $@.new
 	mv $@.new $@
 
 # The display switched off and on, DisplayOffSignal.
