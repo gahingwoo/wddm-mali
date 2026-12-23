@@ -21,7 +21,7 @@ with NDEBUG.
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
-index 91e9482..21b5f3d 100644
+index b37a373..c818d27 100644
 --- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
 +++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
 @@ -707,7 +707,11 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
@@ -81,22 +81,21 @@ index 819a2b2..021d0c5 100644
        bo->ptr.gpu = vm_op.va.start;
        bo->flags = PAN_BO_SHARED;
 diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
-index dd7d4be..920cfba 100644
+index a4ddfaa..4e168fe 100644
 --- a/src/gallium/frontends/d3d10umd/Draw.cpp
 +++ b/src/gallium/frontends/d3d10umd/Draw.cpp
-@@ -154,6 +154,15 @@ SkipDrawForGs(Device *pDevice, const char *what)
- {
-    static volatile LONG skipped = 0;
- 
-+   /* No topology set, or one this frontend does not have (patches): the
-+    * driver has no draw mode for it. */
+@@ -162,6 +162,14 @@ SkipDrawForGs(Device *pDevice, const char *what)
+          DebugPrintf("%s: skipped, patches on a screen without hull and domain shaders\n", what);
+       return true;
+    }
++   /* No topology set, or one this frontend does not have: the driver has no
++    * draw mode for it. */
 +   if (pDevice->primitive >= MESA_PRIM_COUNT) {
 +      static volatile LONG no_topology = 0;
 +      if (InterlockedIncrement(&no_topology) <= 4)
 +         DebugPrintf("%s: skipped, no primitive topology\n", what);
 +      return true;
 +   }
-+
     if (!pDevice->gs_ignored)
        return false;
     if (InterlockedIncrement(&skipped) <= 4)
@@ -127,10 +126,10 @@ index c9a57cb..588e8a1 100644
     if (pResource->transfers[SubResource]) {
        if (pResource->buffer) {
 diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
-index bdb9863..d9c8864 100644
+index b5b80c7..55f16df 100644
 --- a/src/gallium/frontends/d3d10umd/Shader.cpp
 +++ b/src/gallium/frontends/d3d10umd/Shader.cpp
-@@ -294,7 +294,10 @@ SetSamplers(mesa_shader_stage shader_type,     // IN
+@@ -304,7 +304,10 @@ SetSamplers(mesa_shader_stage shader_type,     // IN
  
     void **samplers = pDevice->samplers[shader_type];
     for (UINT i = 0; i < NumSamplers; i++) {
@@ -142,7 +141,7 @@ index bdb9863..d9c8864 100644
        samplers[Offset + i] = CastPipeSamplerState(phSamplers[i]);
     }
  
-@@ -1008,6 +1011,11 @@ CreateGeometryShaderWithStreamOutput(
+@@ -1102,6 +1105,11 @@ CreateGeometryShaderWithStreamOutput(
     if (pData->pShaderCode) {
        pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pData->pShaderCode,
                                                      pShader->output_mapping);
