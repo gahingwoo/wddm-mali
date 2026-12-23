@@ -162,7 +162,7 @@ jobs:
       - name: Run
         run: |
           cd piglit
-          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
+          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -x '${{ matrix.without || 'nothing' }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
           run ../native
           GEOM_TEST=${{ matrix.version }} run ../geom
       - name: Compare
@@ -205,6 +205,8 @@ jobs:
             timeout: 120
             profile: quick_shader
             filter: .
+            # In software each takes a while, and "doubles" above has them
+            without: fp64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -238,7 +240,7 @@ jobs:
       - name: Run
         run: |
           cd piglit
-          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
+          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -x '${{ matrix.without || 'nothing' }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
           run ../native
           GEOM_TEST=${{ matrix.version }} run ../geom
       - name: Compare

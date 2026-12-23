@@ -1,1 +1,9 @@
 # Tests that pass on llvmpipe's own stages and not with u_geom, and why
+# Need shader storage blocks in geometry shaders. OpenGL 4.0 has none of them,
+# 4.3 lets the number be 0, and the tests do not ask for it.
+spec@arb_gpu_shader_fp64@shader_storage@layout-std140-fp64-mixed-shader
+spec@arb_gpu_shader_fp64@shader_storage@layout-std140-fp64-shader
+spec@arb_gpu_shader_fp64@shader_storage@layout-std430-fp64-mixed-shader
+spec@arb_gpu_shader_fp64@shader_storage@layout-std430-fp64-shader
+spec@arb_program_interface_query@arb_program_interface_query-getprogramresourceiv
+spec@arb_program_interface_query@arb_program_interface_query-resource-query

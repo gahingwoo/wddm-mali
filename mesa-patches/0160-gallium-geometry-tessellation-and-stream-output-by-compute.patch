@@ -202,10 +202,10 @@ index 0000000..5368eed
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
 new file mode 100644
-index 0000000..0842a3d
+index 0000000..ec70524
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,1175 @@
+@@ -0,0 +1,1217 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -508,6 +508,29 @@ index 0000000..0842a3d
 +   return true;
 +}
 +
++static bool
++rename_edge_output(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output ||
++       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_EDGE)
++      return false;
++
++   nir_io_semantics semantics = nir_intrinsic_io_semantics(intr);
++   semantics.location = GEOM_EDGE_SLOT;
++   nir_intrinsic_set_io_semantics(intr, semantics);
++   return true;
++}
++
++/* nir_create_passthrough_gs() keeps these to itself */
++void
++geom_rename_edge_flags(nir_shader *vs)
++{
++   nir_foreach_shader_out_variable(var, vs) {
++      if (var->data.location == VARYING_SLOT_EDGE)
++         var->data.location = GEOM_EDGE_SLOT;
++   }
++}
++
 +/* What libpoly addresses the vertex outputs with */
 +static bool
 +lower_grid_ids(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
@@ -538,6 +561,8 @@ index 0000000..0842a3d
 +   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fetch,
 +            nir_metadata_none, &fetch);
 +   NIR_PASS(_, nir, nir_opt_cse);
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, rename_edge_output,
++            nir_metadata_control_flow, NULL);
 +
 +   /* libpoly lays the buffer out by this mask */
 +   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -842,7 +867,7 @@ index 0000000..0842a3d
 +      0);
 +
 +   for (unsigned slot = 0; slot < UNFILL_SLOTS; ++slot) {
-+      if (!u->components[slot])
++      if (!u->components[slot] || slot == GEOM_EDGE_SLOT)
 +         continue;
 +
 +      /* Flat is the colour of the triangle, not of the edge */
@@ -923,9 +948,23 @@ index 0000000..0842a3d
 +         nir_def *offset = (u->mode & GEOM_DEPTH_OFFSET)
 +                              ? unfill_depth_offset(b, u)
 +                              : NULL;
-+         for (unsigned i = 0; i < n; ++i)
-+            unfill_emit(b, u, i % u->corners, offset);
-+         nir_end_primitive(b, 0);
++         if (u->components[GEOM_EDGE_SLOT]) {
++            /* Each corner, or the edge from it to the next, by itself */
++            for (unsigned i = 0; i < u->corners; ++i) {
++               nir_def *edge =
++                  nir_load_var(b, u->vertex[i][GEOM_EDGE_SLOT]);
++               nir_push_if(b, nir_ine_imm(b, nir_channel(b, edge, 0), 0));
++               unfill_emit(b, u, i, offset);
++               if (!(u->mode & GEOM_UNFILL_POINTS))
++                  unfill_emit(b, u, (i + 1) % u->corners, offset);
++               nir_end_primitive(b, 0);
++               nir_pop_if(b, NULL);
++            }
++         } else {
++            for (unsigned i = 0; i < n; ++i)
++               unfill_emit(b, u, i % u->corners, offset);
++            nir_end_primitive(b, 0);
++         }
 +      }
 +      nir_pop_if(b, NULL);
 +      break;
@@ -1000,7 +1039,10 @@ index 0000000..0842a3d
 +   const bool points = mode & GEOM_UNFILL_POINTS;
 +   gs->info.gs.output_primitive = points ? MESA_PRIM_POINTS
 +                                         : MESA_PRIM_LINE_STRIP;
-+   gs->info.gs.vertices_out = pieces * (u.corners + !points);
++   gs->info.gs.vertices_out =
++      pieces * (points                          ? u.corners
++                : u.components[GEOM_EDGE_SLOT] ? u.corners * 2
++                                                : u.corners + 1);
 +   gs->info.gs.active_stream_mask = 1;
 +   nir_validate_shader(gs, "after unfill_triangles");
 +}
@@ -1383,10 +1425,10 @@ index 0000000..0842a3d
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.h b/src/gallium/auxiliary/geom/geom_nir.h
 new file mode 100644
-index 0000000..f5c37a5
+index 0000000..8ea68ae
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,141 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1437,6 +1479,9 @@ index 0000000..f5c37a5
 +/* gl_Layer and gl_ViewportIndex, for the same reason */
 +#define GEOM_LAYER_SLOT        VARYING_SLOT_TEX6
 +#define GEOM_VIEWPORT_SLOT     VARYING_SLOT_TEX5
++
++/* Edge flags on their way through a passthrough shader */
++#define GEOM_EDGE_SLOT         VARYING_SLOT_TEX4
 +
 +/* geom_gs_shaders::writes */
 +#define GEOM_WRITES_LAYER    0x1
@@ -1498,6 +1543,9 @@ index 0000000..f5c37a5
 +/* With unfill nothing is captured, and other streams are dropped */
 +bool geom_build_gs(const nir_shader *gs, unsigned ubo, bool after_tess,
 +                   unsigned unfill, struct geom_gs_shaders *out);
++
++/* Before a passthrough shader is made of this vertex shader */
++void geom_rename_edge_flags(nir_shader *vs);
 +
 +/* The inputs that are not interpolated, and with flat shading *shaded too */
 +uint64_t geom_fs_flat(const nir_shader *fs, uint64_t *shaded);
@@ -1564,10 +1612,10 @@ index 0000000..c75969a
 +)
 diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
 new file mode 100644
-index 0000000..66d1779
+index 0000000..a5355ac
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2628 @@
+@@ -0,0 +1,2701 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1625,7 +1673,9 @@ index 0000000..66d1779
 +
 +struct geom_rasterizer {
 +   void *cso;
-+   void *filled; /* the same, for lines and points we make of triangles */
++   /* The same, for lines and points we make of triangles. Then for triangles
++    * of the front only, and of the back only. */
++   void *filled[3];
 +   struct pipe_rasterizer_state state;
 +};
 +
@@ -1777,6 +1827,9 @@ index 0000000..66d1779
 +
 +   /* Quads taken apart to capture them: drawn afterwards, as they are */
 +   bool capture_only;
++
++   /* The one in geom_rasterizer::filled for the draw at the end */
++   unsigned side;
 +
 +   /* Quads as LINES_ADJACENCY, for their outline */
 +   bool quad_outline;
@@ -2160,6 +2213,7 @@ index 0000000..66d1779
 +      nir_shader *source = nir_shader_clone(NULL, last->nir);
 +      if (source->info.io_lowered)
 +         NIR_PASS(_, source, nir_unlower_io_to_vars, false);
++      geom_rename_edge_flags(source);
 +
 +      nir_shader *nir = nir_create_passthrough_gs(
 +         g->pipe->screen->nir_options[MESA_SHADER_GEOMETRY], source, prim,
@@ -2278,8 +2332,8 @@ index 0000000..66d1779
 +      g->base.bind_fs_state(g->pipe, fs->fs_variants[passed]);
 +   }
 +
-+   if (g->rasterizer->filled)
-+      g->base.bind_rasterizer_state(g->pipe, g->rasterizer->filled);
++   if (g->rasterizer->filled[g->side])
++      g->base.bind_rasterizer_state(g->pipe, g->rasterizer->filled[g->side]);
 +
 +   bind_stage(g, from, MESA_SHADER_VERTEX);
 +   g->base.bind_vs_state(g->pipe, vs);
@@ -2315,7 +2369,7 @@ index 0000000..66d1779
 +   if (viewports > 1)
 +      use_viewport(g, 0);
 +
-+   if (g->rasterizer->filled)
++   if (g->rasterizer->filled[g->side])
 +      g->base.bind_rasterizer_state(g->pipe, g->rasterizer->cso);
 +   if (passed)
 +      g->base.bind_fs_state(g->pipe, fs_cso);
@@ -2488,20 +2542,46 @@ index 0000000..66d1779
 +             NULL, &range);
 +}
 +
-+/* GEOM_UNFILL_*, if triangles are to be drawn as lines or points. Both sides
-+ * alike, as OpenGL's core profile and Direct3D have it: with a mode for each,
-+ * that of the front, or of the back if the front is culled. */
++static bool
++unfilled(unsigned mode)
++{
++   return mode == PIPE_POLYGON_MODE_LINE || mode == PIPE_POLYGON_MODE_POINT;
++}
++
++/* A mode for each side, and both show */
++static bool
++two_modes(const struct pipe_rasterizer_state *rs)
++{
++   return rs->cull_face == PIPE_FACE_NONE && rs->fill_front != rs->fill_back;
++}
++
++/* Whether some triangles are to be drawn as lines or points */
++static bool
++unfills(const struct u_geom *g)
++{
++   if (!g->rasterizer || g->capture_only)
++      return false;
++
++   const struct pipe_rasterizer_state *rs = &g->rasterizer->state;
++   return !rs->rasterizer_discard &&
++          ((unfilled(rs->fill_front) && !(rs->cull_face & PIPE_FACE_FRONT)) ||
++           (unfilled(rs->fill_back) && !(rs->cull_face & PIPE_FACE_BACK)));
++}
++
++/* GEOM_UNFILL_* for them, for the side in g->side if each has its own */
 +static unsigned
 +unfill_mode(const struct u_geom *g)
 +{
-+   if (!g->rasterizer || g->capture_only)
++   if (!unfills(g))
 +      return 0;
 +
 +   const struct pipe_rasterizer_state *rs = &g->rasterizer->state;
++   const unsigned cull = g->side == 1   ? PIPE_FACE_BACK
++                         : g->side == 2 ? PIPE_FACE_FRONT
++                                        : rs->cull_face;
 +   const unsigned mode =
-+      rs->cull_face == PIPE_FACE_FRONT ? rs->fill_back : rs->fill_front;
-+   if (rs->rasterizer_discard || rs->cull_face == PIPE_FACE_FRONT_AND_BACK ||
-+       (mode != PIPE_POLYGON_MODE_LINE && mode != PIPE_POLYGON_MODE_POINT))
++      cull == PIPE_FACE_FRONT ? rs->fill_back : rs->fill_front;
++   if (!unfilled(mode))
 +      return 0;
 +
 +   const float *scale = g->viewports[0].scale;
@@ -2510,9 +2590,10 @@ index 0000000..66d1779
 +   return (offset && scale[2] != 0.0f ? GEOM_DEPTH_OFFSET : 0) |
 +          (mode == PIPE_POLYGON_MODE_LINE ? GEOM_UNFILL_LINES
 +                                          : GEOM_UNFILL_POINTS) |
-+          (rs->cull_face == PIPE_FACE_FRONT ? GEOM_CULL_FRONT : 0) |
-+          (rs->cull_face == PIPE_FACE_BACK ? GEOM_CULL_BACK : 0) |
-+          (rs->front_ccw != (scale[0] * scale[1] < 0.0f) ? GEOM_FRONT_CCW : 0);
++          (cull == PIPE_FACE_FRONT ? GEOM_CULL_FRONT : 0) |
++          (cull == PIPE_FACE_BACK ? GEOM_CULL_BACK : 0) |
++          /* front_ccw is of a picture with its first row at the top */
++          (rs->front_ccw == (scale[0] * scale[1] < 0.0f) ? GEOM_FRONT_CCW : 0);
 +}
 +
 +static void
@@ -2523,8 +2604,28 @@ index 0000000..66d1779
 +   struct u_geom *g = d->g;
 +   const bool triangles =
 +      shader->nir->info.gs.output_primitive == MESA_PRIM_TRIANGLE_STRIP;
-+   unsigned unfill = draws && (triangles || g->quad_outline) ? unfill_mode(g) : 0;
-+   if (g->quad_outline)
++   const bool ours = draws && (triangles || g->quad_outline) && unfills(g);
++
++   if (ours && two_modes(&g->rasterizer->state) && !g->side) {
++      if ((shader->xfb && g->nr_so) || counting(g)) {
++         run_gs(d, shader, vp, prim, count, instances, false, after_tess, 0);
++      }
++
++      const unsigned nr_so = g->nr_so;
++      const bool queries_enabled = g->queries_enabled;
++      g->nr_so = 0;
++      g->queries_enabled = false;
++      for (g->side = 1; g->side <= 2; ++g->side) {
++         draw_gs(d, shader, vp, prim, count, instances, true, after_tess);
++      }
++      g->side = 0;
++      g->nr_so = nr_so;
++      g->queries_enabled = queries_enabled;
++      return;
++   }
++
++   unsigned unfill = ours ? unfill_mode(g) : 0;
++   if (unfill && g->quad_outline)
 +      unfill |= GEOM_UNFILL_QUADS;
 +
 +   if (unfill & GEOM_DEPTH_OFFSET) {
@@ -2646,7 +2747,7 @@ index 0000000..66d1779
 +   tp.coord_allocs = alloc(d, patches * 4, 4, false).gpu;
 +   struct geom_shader *gs = g->shaders[MESA_SHADER_GEOMETRY];
 +   const bool capture = !gs && tes->xfb && g->nr_so;
-+   const bool unfill = !gs && triangles && unfill_mode(g);
++   const bool unfill = !gs && triangles && unfills(g);
 +   const bool pass_on = !gs && !capture && !unfill && counting(g);
 +   const uint64_t worst = patches * max_tess_indices(domain, points);
 +   const bool read_back =
@@ -2944,7 +3045,7 @@ index 0000000..66d1779
 +    * passthrough one drops them. */
 +   const bool draws = gs || mesa_prim_has_adjacency(info.mode) ||
 +                      (u_reduced_prim(info.mode) == MESA_PRIM_TRIANGLES &&
-+                       unfill_mode(g));
++                       unfills(g));
 +   const bool capture = !draws && info.mode != MESA_PRIM_PATCHES;
 +
 +   if (info.index_size && info.primitive_restart) {
@@ -3106,11 +3207,10 @@ index 0000000..66d1779
 +      g->queries_enabled = false;
 +   }
 +
-+   const unsigned unfill = unfill_mode(g);
 +   struct pipe_draw_info pieces = *info;
-+   if (!unfill) {
++   if (!unfills(g)) {
 +      forward(g, info, drawid, NULL, draw, 1);
-+   } else if (info->mode != MESA_PRIM_QUADS) {
++   } else if (info->mode != MESA_PRIM_QUADS || two_modes(&g->rasterizer->state)) {
 +      convert_quads(g, info, drawid, draw);
 +   } else {
 +      pieces.mode = MESA_PRIM_LINES_ADJACENCY;
@@ -3162,7 +3262,7 @@ index 0000000..66d1779
 +      info->mode == MESA_PRIM_PATCHES || g->shaders[MESA_SHADER_GEOMETRY] ||
 +      mesa_prim_has_adjacency(info->mode) || (g->nr_so && vs && vs->xfb) ||
 +      ((quads || u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) &&
-+       unfill_mode(g));
++       unfills(g));
 +
 +   if (!ours && !(counting(g) && indirect && indirect->buffer)) {
 +      if (our_query(g, g->cond) && condition_fails(g))
@@ -3452,6 +3552,9 @@ index 0000000..66d1779
 +                       const struct pipe_rasterizer_state *state)
 +{
 +   struct u_geom *g = find_geom(pipe);
++   if (g->inside)
++      return g->base.create_rasterizer_state(pipe, state); /* the driver's own */
++
 +   struct geom_rasterizer *r = CALLOC_STRUCT(geom_rasterizer);
 +   if (!r)
 +      return NULL;
@@ -3462,7 +3565,13 @@ index 0000000..66d1779
 +       state->fill_back != PIPE_POLYGON_MODE_FILL) {
 +      struct pipe_rasterizer_state filled = *state;
 +      filled.fill_front = filled.fill_back = PIPE_POLYGON_MODE_FILL;
-+      r->filled = g->base.create_rasterizer_state(pipe, &filled);
++      r->filled[0] = g->base.create_rasterizer_state(pipe, &filled);
++      if (two_modes(state)) {
++         filled.cull_face = PIPE_FACE_BACK;
++         r->filled[1] = g->base.create_rasterizer_state(pipe, &filled);
++         filled.cull_face = PIPE_FACE_FRONT;
++         r->filled[2] = g->base.create_rasterizer_state(pipe, &filled);
++      }
 +   }
 +   return r;
 +}
@@ -3471,6 +3580,11 @@ index 0000000..66d1779
 +geom_bind_rasterizer(struct pipe_context *pipe, void *cso)
 +{
 +   struct u_geom *g = find_geom(pipe);
++   if (g->inside) {
++      g->base.bind_rasterizer_state(pipe, cso);
++      return;
++   }
++
 +   g->rasterizer = cso;
 +   g->base.bind_rasterizer_state(pipe, cso ? g->rasterizer->cso : NULL);
 +}
@@ -3482,8 +3596,10 @@ index 0000000..66d1779
 +   if (r) {
 +      struct u_geom *g = find_geom(pipe);
 +      g->base.delete_rasterizer_state(pipe, r->cso);
-+      if (r->filled)
-+         g->base.delete_rasterizer_state(pipe, r->filled);
++      for (unsigned i = 0; i < ARRAY_SIZE(r->filled); ++i) {
++         if (r->filled[i])
++            g->base.delete_rasterizer_state(pipe, r->filled[i]);
++      }
 +   }
 +   FREE(r);
 +}
@@ -4110,6 +4226,11 @@ index 0000000..66d1779
 +      u_upload_destroy(g->upload);
 +   if (g->counters)
 +      u_upload_destroy(g->counters);
++
++   /* The driver may have things of its own to delete yet */
++   pipe->create_rasterizer_state = g->base.create_rasterizer_state;
++   pipe->bind_rasterizer_state = g->base.bind_rasterizer_state;
++   pipe->delete_rasterizer_state = g->base.delete_rasterizer_state;
 +
 +   simple_mtx_lock(&table_lock);
 +   _mesa_hash_table_remove_key(table, pipe);
