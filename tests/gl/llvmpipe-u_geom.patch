@@ -239,3 +239,17 @@ index e71eea2..f05600c 100644
    dependencies : [dep_llvm, idep_mesautil],
  )
  
+diff --git a/src/panfrost/drm-shim/panfrost_noop.c b/src/panfrost/drm-shim/panfrost_noop.c
+index 5ff14e0..b1bae53 100644
+--- a/src/panfrost/drm-shim/panfrost_noop.c
++++ b/src/panfrost/drm-shim/panfrost_noop.c
+@@ -71,6 +71,9 @@ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
+    case DRM_PANFROST_PARAM_TILER_FEATURES:
+       gp->value = 0x809;
+       return 0;
++   case DRM_PANFROST_PARAM_L2_FEATURES:
++      gp->value = 0x7120306;
++      return 0;
+    case DRM_PANFROST_PARAM_TEXTURE_FEATURES0:
+    case DRM_PANFROST_PARAM_TEXTURE_FEATURES1:
+    case DRM_PANFROST_PARAM_TEXTURE_FEATURES2:

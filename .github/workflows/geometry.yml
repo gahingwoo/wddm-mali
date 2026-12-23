@@ -140,7 +140,7 @@ jobs:
       - name: Set up
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 libxkbcommon0 libwayland-client0 libwayland-egl1 \
+          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 waffle-utils libxkbcommon0 libwayland-client0 libwayland-egl1 \
             libgl1 libegl1 libopengl0 libgles2 libdrm2 python3-mako python3-numpy zstd
           tar -xf piglit.tar.zst; tar -xf install.tar.zst
           { echo "LD_LIBRARY_PATH=$PWD/install/lib"
@@ -148,7 +148,7 @@ jobs:
             echo "GBM_BACKENDS_PATH=$PWD/install/lib/gbm"
             echo "__EGL_VENDOR_LIBRARY_FILENAMES=$(ls $PWD/install/share/glvnd/egl_vendor.d/*.json)"
             echo "LIBGL_ALWAYS_SOFTWARE=1"; echo "GALLIUM_DRIVER=llvmpipe"
-            echo "PIGLIT_PLATFORM=surfaceless_egl"; echo "MESA_SHADER_CACHE_DISABLE=true"
+            echo "PIGLIT_PLATFORM=surfaceless_egl"; echo "PIGLIT_NO_FAST_SKIP=true"; echo "MESA_SHADER_CACHE_DISABLE=true"
             echo "LP_NUM_THREADS=1"; } >> "$GITHUB_ENV"
       - name: The version each reports
         run: |
@@ -250,14 +250,14 @@ jobs:
       - name: Set up
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 libxkbcommon0 libwayland-client0 libwayland-egl1 \
+          sudo apt-get install -y --no-install-recommends libllvm18 libwaffle-1-0 waffle-utils libxkbcommon0 libwayland-client0 libwayland-egl1 \
             libgl1 libegl1 libopengl0 libgles2 libdrm2 python3-mako python3-numpy zstd
           tar -xf piglit.tar.zst; tar -xf install.tar.zst
           { echo "LD_LIBRARY_PATH=$PWD/install/lib"
             echo "LIBGL_DRIVERS_PATH=$PWD/install/lib/dri"
             echo "GBM_BACKENDS_PATH=$PWD/install/lib/gbm"
             echo "__EGL_VENDOR_LIBRARY_FILENAMES=$(ls $PWD/install/share/glvnd/egl_vendor.d/*.json)"
-            echo "PIGLIT_PLATFORM=surfaceless_egl"; echo "MESA_SHADER_CACHE_DISABLE=true"
+            echo "PIGLIT_PLATFORM=surfaceless_egl"; echo "PIGLIT_NO_FAST_SKIP=true"; echo "MESA_SHADER_CACHE_DISABLE=true"
             echo "SHIM=$(ls $PWD/install/lib/libpanfrost_noop_drm_shim.so)"
             echo "PAN_GPU_ID=${{ matrix.id }}"; } >> "$GITHUB_ENV"
       - name: The version it reports
