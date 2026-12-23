@@ -66,6 +66,7 @@
 #include <tlhelp32.h>
 #include "maliwddm_abi.h"
 #include "maliwddm_hitch.h"
+#include "../../drivers/maliwddm/perfdata_calc.h"
 
 #pragma comment(lib, "user32.lib")
 
@@ -705,6 +706,17 @@ static int wddm(void)
     return 0;
 }
 
+/* The Windows build, 0 not known. */
+static ULONG windows_build(void)
+{
+    typedef LONG (WINAPI *GETVERSION)(OSVERSIONINFOW *);
+    OSVERSIONINFOW v = {0};
+    GETVERSION f = (GETVERSION)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+
+    v.dwOSVersionInfoSize = sizeof(v);
+    return f != NULL && f(&v) >= 0 ? v.dwBuildNumber : 0;
+}
+
 /* m5test temp [seconds]: the queries Task Manager's GPU page makes. */
 static int temp(D3DKMT_HANDLE adapter, unsigned seconds)
 {
@@ -712,6 +724,7 @@ static int temp(D3DKMT_HANDLE adapter, unsigned seconds)
     D3DKMT_QUERYADAPTERINFO q = {0};
     D3DKMT_ADAPTER_PERFDATACAPS caps = {0};
     D3DKMT_GPUVERSION ver = {0};
+    const ULONG build = windows_build();
     NTSTATUS st;
     int shown = 0;
 
@@ -739,11 +752,15 @@ static int temp(D3DKMT_HANDLE adapter, unsigned seconds)
         q.pPrivateDriverData = &a;
         q.PrivateDriverDataSize = sizeof(a);
         st = pQai(&q);
-        printf("t=%us ADAPTERPERFDATA 0x%08lx: Temperature %lu (%.1f C), Task Manager shows %s",
-               s, (unsigned long)st, (unsigned long)a.Temperature, a.Temperature / 10.0,
-               st >= 0 && a.Temperature / 10 != 0 ? "it" : "NOTHING");
-        if (st >= 0 && a.Temperature / 10 != 0)
-            printf(" (%lu C)", (unsigned long)(a.Temperature / 10));
+        const long tm = st >= 0 ? MwTaskmgrShowsOn(build, a.Temperature, caps.TemperatureMax) : -1;
+        printf("t=%us ADAPTERPERFDATA 0x%08lx: Temperature %lu (%.1f C), Task Manager shows ",
+               s, (unsigned long)st, (unsigned long)a.Temperature, a.Temperature / 10.0);
+        if (tm >= 0)
+            printf("it (%ld C)", tm);
+        else if (st >= 0 && MwTaskmgrShows(a.Temperature) >= 0)
+            printf("N/A (Windows %lu wants the caps above, WDDM 2.4)", (unsigned long)build);
+        else
+            printf("NOTHING");
         printf(", PowerStateOverride %u\n", (unsigned)a.PowerStateOverride);
         if (st >= 0 && a.Temperature / 10 != 0)
             shown = 1;
