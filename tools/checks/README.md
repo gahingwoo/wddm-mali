@@ -14,6 +14,8 @@ It needs bash, python3, make and gcc, takes about a minute at most and prints a 
 | `escape-host` | a driver call that writes more than the caller sent |
 | `*-host` | the display, clock, video and memory logic, on made-up hardware |
 
+`g610-host`, `panthor-shim-host`, `umd-lost-host` and `sm5-host` need Arm's firmware file or Mesa's sources and run in the CI and Mesa workflows only.
+
 **A line "known: ..."** does not fail the run; `known.txt` gives the reason.
 
 **A new test** is a folder `tests/<name>-host` with a `Makefile` that has a `run` target. `tests/gpuclk-host` is a small one to copy.

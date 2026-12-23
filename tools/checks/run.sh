@@ -47,11 +47,14 @@ run scripts     both tools/checks/scripts.py $K tools drivers
 run interrupts  both tools/checks/isr.py $K --root MwInterruptRoutine drivers
 }
 # Every host test there is. A new one is found by itself: tests/<name>-host
-# with a Makefile that has a "run" target. g610-host needs Arm's firmware
-# file (ci.yml fetches it).
+# with a Makefile that has a "run" target. Four need files from elsewhere,
+# Arm's firmware or Mesa's sources: ci.yml and mesa.yml fetch those and run
+# them.
 for mk in tests/*-host/Makefile; do
     dir="$(dirname "$mk")"
-    [ "$dir" = tests/g610-host ] && continue
+    case "$dir" in
+        tests/g610-host | tests/panthor-shim-host | tests/umd-lost-host | tests/sm5-host) continue ;;
+    esac
     run "$(basename "$dir")" make -s -C "$dir" run
 done
 
