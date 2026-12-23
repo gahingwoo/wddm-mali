@@ -297,7 +297,7 @@ jobs:
           # cannot make its device and restarts until the screen stays black
           # (ROCK 4D, 2026-11-26).
           meson setup build mesa --backend=ninja `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=true `
@@ -372,7 +372,7 @@ jobs:
           # executes them, so the pixels are arbitrary (exit code 2).
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
-          Copy-Item (Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1).FullName out\ -ErrorAction SilentlyContinue
+          Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1 | Copy-Item -Destination out\
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           $cdb = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue |
                     Where-Object { $_.FullName -match 'arm64' } | Select-Object -First 1).FullName
@@ -1433,7 +1433,7 @@ jobs:
           }
           & $cc --version
           meson setup build mesa --backend=ninja @mfile `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=true `
@@ -1478,7 +1478,7 @@ jobs:
           if (-not (Select-String -Path pan.txt -Pattern 'Panfrost found no Mali device' -Quiet)) { throw 'Panfrost was not tried' }
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item $dll, triangle.exe, emucheck.exe out\
-          Copy-Item (Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1).FullName out\ -ErrorAction SilentlyContinue
+          Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1 | Copy-Item -Destination out\
 
       - uses: actions/upload-artifact@v4
         with:
@@ -1698,7 +1698,7 @@ jobs:
           }
           & $cc --version
           meson setup build mesa --backend=ninja @mfile `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt -Dzlib:default_library=static `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=false `
@@ -1951,7 +1951,7 @@ jobs:
           }
           & $cc --version
           meson setup build mesa --backend=ninja @mfile `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt -Dzlib:default_library=static `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=false `

@@ -1,0 +1,433 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd, panfrost: checks that do not depend on assert()
+
+In a release build an assert() is nothing, and UNREACHABLE() lets the
+compiler drop the branch. Where such a line stood between a program's input
+and a table of the driver, a job or a jump, make it a check:
+
+- the register numbers of a shader, its temporaries, calls and labels, its
+  instruction lengths and opcodes: a shader that does not fit is refused, as
+  one with an instruction this frontend does not have;
+- a program type with no stage here: refused, not UNREACHABLE();
+- a draw with no topology, or one of patches: nothing is drawn;
+- a subresource or a sampler slot out of range: refused or left out;
+- a stream output geometry shader that cannot be translated: an error;
+- an unknown system value or a read of an output in tgsi_to_nir: zeros;
+- an imported buffer that got no GPU address: the import fails.
+
+tgsi_to_nir also called _wassert() itself, which <assert.h> does not declare
+with NDEBUG.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index 91e9482..21b5f3d 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -707,7 +707,11 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+          b->shader->info.fs.uses_sample_shading = true;
+          break;
+       default:
+-         UNREACHABLE("bad system value");
++         /* Zeros, as for an unknown register file below. */
++         mesa_loge("tgsi_to_nir: unsupported system value %u",
++                   (unsigned)c->scan->system_value_semantic_name[index]);
++         load = nir_imm_ivec4(b, 0, 0, 0, 0);
++         break;
+       }
+ 
+       if (load->num_components == 2)
+@@ -753,7 +757,8 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+                                                       c->outputs[index]);
+          return nir_src_for_ssa(nir_load_deref(&c->build, deref));
+       }
+-      UNREACHABLE("unsupported output read");
++      mesa_loge("tgsi_to_nir: output %u read", index);
++      src = nir_src_for_ssa(nir_imm_vec4(b, 0.0f, 0.0f, 0.0f, 0.0f));
+       break;
+ 
+    case TGSI_FILE_CONSTANT: {
+@@ -833,7 +838,7 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+       /* Say which, and hand back zeros, so that one unsupported register
+        * kind costs a wrong pixel and not the process. */
+       mesa_loge("tgsi_to_nir: unsupported source register file %u index %u", file, index);
+-#if defined(_WIN32) && defined(_wassert)
++#if defined(_WIN32) && defined(_wassert) && !defined(NDEBUG)
+       {
+          /* The wddm-mali-g52 assertion log (src/util/mali_wassert.c), with
+           * the numbers an assert() cannot carry. */
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 819a2b2..021d0c5 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -550,9 +550,17 @@ panfrost_bo_import(struct panfrost_device *dev, int fd)
+             },
+       };
+ 
+-      ASSERTED int ret = pan_kmod_vm_bind(
++      int ret = pan_kmod_vm_bind(
+          dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &vm_op, 1);
+-      assert(!ret);
++      if (ret) {
++         /* No address for it (no room left, or a lost device): not a BO a
++          * job may use. */
++         mesa_loge("mapping an imported BO failed: %d", ret);
++         memset(bo, 0, sizeof(*bo));
++         pan_kmod_bo_put(kmod_bo);
++         pthread_mutex_unlock(&dev->bo_map_lock);
++         return NULL;
++      }
+ 
+       bo->ptr.gpu = vm_op.va.start;
+       bo->flags = PAN_BO_SHARED;
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index dd7d4be..920cfba 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -154,6 +154,15 @@ SkipDrawForGs(Device *pDevice, const char *what)
+ {
+    static volatile LONG skipped = 0;
+ 
++   /* No topology set, or one this frontend does not have (patches): the
++    * driver has no draw mode for it. */
++   if (pDevice->primitive >= MESA_PRIM_COUNT) {
++      static volatile LONG no_topology = 0;
++      if (InterlockedIncrement(&no_topology) <= 4)
++         DebugPrintf("%s: skipped, no primitive topology\n", what);
++      return true;
++   }
++
+    if (!pDevice->gs_ignored)
+       return false;
+    if (InterlockedIncrement(&skipped) <= 4)
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index c9a57cb..588e8a1 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -1213,7 +1213,10 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
+       return;
+    }
+ 
+-   assert(SubResource < pResource->NumSubResources);
++   if (SubResource >= pResource->NumSubResources || !pResource->transfers) {
++      SetError(hDevice, E_INVALIDARG);
++      return;
++   }
+ 
+    unsigned level;
+    struct pipe_box box;
+@@ -1275,7 +1278,8 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Resource *pResource = CastResource(hResource);
+ 
+-   assert(SubResource < pResource->NumSubResources);
++   if (SubResource >= pResource->NumSubResources || !pResource->transfers)
++      return;
+ 
+    if (pResource->transfers[SubResource]) {
+       if (pResource->buffer) {
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index bdb9863..d9c8864 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -294,7 +294,10 @@ SetSamplers(mesa_shader_stage shader_type,     // IN
+ 
+    void **samplers = pDevice->samplers[shader_type];
+    for (UINT i = 0; i < NumSamplers; i++) {
+-      assert(Offset + i < PIPE_MAX_SAMPLERS);
++      if (Offset + i >= PIPE_MAX_SAMPLERS) {
++         LOG_UNSUPPORTED(true);
++         break;
++      }
+       samplers[Offset + i] = CastPipeSamplerState(phSamplers[i]);
+    }
+ 
+@@ -1008,6 +1011,11 @@ CreateGeometryShaderWithStreamOutput(
+    if (pData->pShaderCode) {
+       pShader->state.tokens = TimedTranslate(CastDevice(hDevice), pData->pShaderCode,
+                                                     pShader->output_mapping);
++      if (!pShader->state.tokens) {
++         pShader->handle = NULL;
++         SetError(hDevice, E_OUTOFMEMORY);
++         return;
++      }
+    }
+    pShader->output_resolved = (pShader->state.tokens != NULL);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.c b/src/gallium/frontends/d3d10umd/ShaderParse.c
+index 3d182b7..a956c19 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.c
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.c
+@@ -41,6 +41,7 @@ Shader_parse_init(struct Shader_parser *parser,
+                        const unsigned *code)
+ {
+    parser->curr = parser->code = code;
++   parser->broken = false;
+ 
+    parser->header.type = DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(*parser->curr);
+    parser->header.major_version = DECODE_D3D10_SB_TOKENIZED_PROGRAM_MAJOR_VERSION(*parser->curr);
+@@ -415,6 +416,21 @@ Shader_parse_opcode(struct Shader_parser *parser,
+ 
+    memset(opcode, 0, sizeof *opcode);
+ 
++   /* An instruction that ends past the shader ends the shader. */
++   {
++      const size_t left = parser->code + parser->header.size - curr;
++      size_t size = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(*curr);
++
++      if (DECODE_D3D10_SB_OPCODE_TYPE(*curr) == D3D10_SB_OPCODE_CUSTOMDATA)
++         size = left >= 2 && curr[1] >= 2 ? curr[1] : 0;
++      if (size == 0 || size > left) {
++         DebugPrintf("shader: an instruction of %u dwords with %u left\n", (unsigned)size,
++                     (unsigned)left);
++         parser->broken = true;
++         return false;
++      }
++   }
++
+    /* Opcode type. */
+    opcode->type = DECODE_D3D10_SB_OPCODE_TYPE(*curr);
+ 
+@@ -428,7 +444,10 @@ Shader_parse_opcode(struct Shader_parser *parser,
+       curr++;
+ 
+       opcode->customdata.u.constbuf.data = MALLOC(opcode->customdata.u.constbuf.count * sizeof(unsigned));
+-      assert(opcode->customdata.u.constbuf.data);
++      if (!opcode->customdata.u.constbuf.data && opcode->customdata.u.constbuf.count) {
++         parser->broken = true;
++         return false;
++      }
+ 
+       memcpy(opcode->customdata.u.constbuf.data,
+              curr,
+@@ -442,7 +461,11 @@ Shader_parse_opcode(struct Shader_parser *parser,
+    opcode->dcl_siv_name = D3D10_SB_NAME_UNDEFINED;
+ 
+    /* Lookup extra information based on opcode type. */
+-   assert(opcode->type < D3D10_SB_NUM_OPCODES);
++   if (opcode->type >= D3D10_SB_NUM_OPCODES) {
++      DebugPrintf("shader: no opcode %u\n", (unsigned)opcode->type);
++      parser->broken = true;
++      return false;
++   }
+    info = &opcode_info[opcode->type];
+    if (!info->name) {
+       /* A shader model 5 instruction this frontend does not carry out
+diff --git a/src/gallium/frontends/d3d10umd/ShaderParse.h b/src/gallium/frontends/d3d10umd/ShaderParse.h
+index 09bddbd..8c3a992 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -170,6 +170,7 @@ struct Shader_parser {
+    const unsigned *curr;
+ 
+    struct Shader_header header;
++   bool broken;         /* the tokens do not add up: Shader_parse_opcode() gave up */
+ };
+ 
+ void
+diff --git a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+index fc5ca0f..8b18128 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -331,6 +331,13 @@ struct Shader_xlate {
+    uint num_ifs;
+ };
+ 
++static void
++refuse(struct Shader_xlate *sx, const char *why)
++{
++   if (!sx->refused)
++      sx->refused = why;
++}
++
+ static uint
+ translate_interpolation(D3D10_SB_INTERPOLATION_MODE interpolation)
+ {
+@@ -1301,7 +1308,10 @@ Shader_add_call(struct Shader_xlate *sx,
+                 unsigned d3d_label,
+                 unsigned tgsi_label_token)
+ {
+-   ASSERT(sx->num_calls < sx->max_calls);
++   if (!sx->calls || sx->num_calls >= sx->max_calls) {
++      refuse(sx, "too many calls");
++      return;
++   }
+ 
+    sx->calls[sx->num_calls].d3d_label = d3d_label;
+    sx->calls[sx->num_calls].tgsi_label_token = tgsi_label_token;
+@@ -1313,7 +1323,10 @@ Shader_add_label(struct Shader_xlate *sx,
+                  unsigned d3d_label,
+                  unsigned tgsi_insn_no)
+ {
+-   ASSERT(sx->num_labels < sx->max_labels);
++   if (!sx->labels || sx->num_labels >= sx->max_labels) {
++      refuse(sx, "too many labels");
++      return;
++   }
+ 
+    sx->labels[sx->num_labels].d3d_label = d3d_label;
+    sx->labels[sx->num_labels].tgsi_insn_no = tgsi_insn_no;
+@@ -1548,13 +1561,6 @@ expand_swapc(struct ureg_program *ureg, struct Shader_xlate *sx, struct Shader_o
+ 
+ /* ------------------------------------------------------ compute shaders */
+ 
+-static void
+-refuse(struct Shader_xlate *sx, const char *why)
+-{
+-   if (!sx->refused)
+-      sx->refused = why;
+-}
+-
+ /* The TGSI buffer of a u#, t# or counter, numbered at its first use. */
+ static struct ureg_src
+ cs_buffer(struct Shader_xlate *sx, enum Shader_cs_buffer_kind kind, unsigned index)
+@@ -2440,6 +2446,76 @@ check_cs_opcode(struct Shader_xlate *sx, const struct Shader_opcode *opcode)
+    }
+ }
+ 
++/*
++ * The register numbers of a shader index the tables of struct Shader_xlate.
++ * The runtime checks a shader before the driver sees it, but a number the
++ * parser gets wrong has written past them before (skip_extended_operand()
++ * in ShaderParse.c), and an assert() is not there in a release build. So
++ * every operand is looked at once, here, before it is translated.
++ */
++static bool
++temp_in_range(unsigned first, unsigned index)
++{
++   return first < SHADER_MAX_TEMPS && index < SHADER_MAX_TEMPS - first;
++}
++
++static bool
++operand_in_range(const struct Shader_xlate *sx, const struct Shader_operand *operand)
++{
++   unsigned i;
++
++   for (i = 0; i < operand->index_dim; i++) {
++      const struct Shader_relative_operand *rel = &operand->index[i].rel;
++
++      if (operand->index[i].index_rep != D3D10_SB_OPERAND_INDEX_RELATIVE &&
++          operand->index[i].index_rep != D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE)
++         continue;
++      if (rel->type == D3D10_SB_OPERAND_TYPE_TEMP &&
++          !temp_in_range(sx->temp_offset, rel->index[0].imm))
++         return false;
++      if (rel->type == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP &&
++          (rel->index[0].imm >= SHADER_MAX_INDEXABLE_TEMPS ||
++           !temp_in_range(sx->indexable_temp_offsets[rel->index[0].imm], rel->index[1].imm)))
++         return false;
++   }
++
++   switch (operand->type) {
++   case D3D10_SB_OPERAND_TYPE_TEMP:
++      return temp_in_range(sx->temp_offset, operand->index[0].imm);
++   case D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP:
++      return operand->index[0].imm < SHADER_MAX_INDEXABLE_TEMPS &&
++             temp_in_range(sx->indexable_temp_offsets[operand->index[0].imm],
++                           operand->index[1].imm);
++   case D3D10_SB_OPERAND_TYPE_INPUT:
++      return operand->index[0].imm < SHADER_MAX_INPUTS &&
++             operand->index[1].imm < SHADER_MAX_INPUTS;
++   case D3D10_SB_OPERAND_TYPE_OUTPUT:
++      return operand->index[0].imm < SHADER_MAX_OUTPUTS;
++   case D3D10_SB_OPERAND_TYPE_SAMPLER:
++      return operand->index[0].imm < SHADER_MAX_SAMPLERS;
++   case D3D10_SB_OPERAND_TYPE_RESOURCE:
++      return operand->index[0].imm < SHADER_MAX_RESOURCES;
++   case D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER:
++      return operand->index[0].imm < PIPE_MAX_CONSTANT_BUFFERS;
++   default:
++      return true;
++   }
++}
++
++static bool
++operands_in_range(const struct Shader_xlate *sx, const struct Shader_opcode *opcode)
++{
++   unsigned i;
++
++   for (i = 0; i < opcode->num_dst; i++)
++      if (!operand_in_range(sx, &opcode->dst[i].base))
++         return false;
++   for (i = 0; i < opcode->num_src; i++)
++      if (!operand_in_range(sx, &opcode->src[i].base))
++         return false;
++   return true;
++}
++
+ static const struct tgsi_token *
+ translate(const unsigned *code,
+           unsigned *output_mapping,
+@@ -2501,7 +2577,15 @@ translate(const unsigned *code,
+          ureg = ureg_create(MESA_SHADER_COMPUTE);
+       break;
+    default:
+-      UNREACHABLE("unsupported D3D10_SB_SHADER\n");
++      break;
++   }
++
++   if (!ureg && !cs) {
++      DebugPrintf("shader: program type %u not carried out\n", (unsigned)parser.header.type);
++      FREE(sx.labels);
++      FREE(sx.calls);
++      FREE(sxp);
++      return NULL;
+    }
+ 
+    if (cs) {
+@@ -2532,9 +2616,16 @@ translate(const unsigned *code,
+    while (Shader_parse_opcode(&parser, &opcode)) {
+       const struct dx10_opcode_xlate *ox;
+ 
++      /* The parser gives no other. */
+       assert(opcode.type < D3D10_SB_NUM_OPCODES);
+       ox = &opcode_xlate[opcode.type];
+ 
++      if (!operands_in_range(&sx, &opcode)) {
++         refuse(&sx, "a register out of range");
++         Shader_opcode_free(&opcode);
++         break;
++      }
++
+       if (sx.sm5) {
+          /* oDepthGE and oDepthLE: the promise is not passed on. */
+          for (i = 0; i < opcode.num_dst; i++)
+@@ -3401,8 +3492,10 @@ translate(const unsigned *code,
+          {
+             uint i;
+ 
+-            assert(opcode.specific.dcl_num_temps + sx.declared_temps <=
+-                   SHADER_MAX_TEMPS);
++            if (opcode.specific.dcl_num_temps > SHADER_MAX_TEMPS - sx.declared_temps) {
++               refuse(&sx, "too many temporaries");
++               break;
++            }
+ 
+             sx.temp_offset = sx.declared_temps;
+ 
+@@ -3420,10 +3513,11 @@ translate(const unsigned *code,
+             /* XXX: Add true indexable temps to gallium.
+              */
+ 
+-            assert(opcode.specific.dcl_indexable_temp.index <
+-                   SHADER_MAX_INDEXABLE_TEMPS);
+-            assert(opcode.specific.dcl_indexable_temp.count + sx.declared_temps <=
+-                   SHADER_MAX_TEMPS);
++            if (opcode.specific.dcl_indexable_temp.index >= SHADER_MAX_INDEXABLE_TEMPS ||
++                opcode.specific.dcl_indexable_temp.count > SHADER_MAX_TEMPS - sx.declared_temps) {
++               refuse(&sx, "too many indexable temporaries");
++               break;
++            }
+ 
+             sx.indexable_temp_offsets[opcode.specific.dcl_indexable_temp.index] =
+                sx.declared_temps;
+@@ -3650,6 +3744,9 @@ translate(const unsigned *code,
+ 
+    ureg_END(ureg);
+ 
++   if (parser.broken)
++      refuse(&sx, "tokens that do not add up");
++
+    if (sx.refused)
+       sx.num_calls = 0;
+ 
