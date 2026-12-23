@@ -2364,8 +2364,13 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         goto fail;
     }
-    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen))
+    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen)) {
+        if (g_ip == 381)
+            v381_vp9_failed(d->vp9_381);
+        else
+            v383_vp9_failed(&d->vp9);
         goto fail;
+    }
     d->have_tgt = 0;
     return 0;
 
@@ -2448,7 +2453,11 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         return -1;
     }
-    return finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen);
+    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen)) {
+        v981_av1_failed(d->av1_981);
+        return -1;
+    }
+    return 0;
 }
 
 int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_Tile_AV1 *tiles,
@@ -2546,8 +2555,10 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         goto fail;
     }
-    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen))
+    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen)) {
+        v383_av1_failed(&d->av1);
         goto fail;
+    }
     d->have_tgt = 0;
     return 0;
 
