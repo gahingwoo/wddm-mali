@@ -969,6 +969,12 @@ struct _MW_ADAPTER {
     MK_GPU Gpu;
     FAST_MUTEX MmuLock;
     BOOLEAN GpuUp;
+    /* A job-manager Mali that did not come up after a reset (command.c
+     * GpuGone); its tables and addresses are as good as with GpuUp alone.
+     * Interrupt level. */
+    BOOLEAN GpuLost;
+    ULONG GpuLostTries, GpuLosses, GpuRevived;
+    ULONG64 GpuLostTryAt;       /* interrupt time of the last try */
     /* The Mali-G610 (CSF, MK_SOC_CAP_CSF; docs/G610-M4.md): the malicsf core
      * behind csfgpu.h runs the GPU, not Gpu above (whose VA allocator alone
      * is used). NULL on a job-manager Mali, and while the GPU is off. */

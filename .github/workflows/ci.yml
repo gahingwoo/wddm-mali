@@ -184,6 +184,8 @@ jobs:
         run: make -C tests/umdfix-host run
       - name: maliwddm's emulated vsync at the mode's own rate (vsync_calc.h)
         run: make -C tests/vsync-host run
+      - name: maliwddm's job queue with a GPU that does not come up after a reset
+        run: make -C tests/jobqueue-host run
       - name: maliwddm's hitch recorder (maliwddm_hitch.h)
         run: make -C tests/hitch-host run
       - name: maliwddm's GPU clock switch, one field at a time (gpuclk_calc.h)
