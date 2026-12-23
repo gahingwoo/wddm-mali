@@ -136,7 +136,7 @@ function Get-VictimFaults($Texts, [int]$Count, [double]$Still) {
         $who = "victim $($v.seed) ($($v.kind))"
         if ($v.lost) { "$who lost its device ($($v.reason))" }
         if ($v.bad) { "${who}: $($v.bad) of $($v.frames) pictures wrong" }
-        if ($v.frames -lt 10 -and -not $v.lost) { "${who}: only $($v.frames) pictures" }
+        if ($v.frames -lt 10 -and -not $v.lost) { "${who}: only $($v.frames) pictures$(if ("$x" -match 'the window is (covered by [^\r\n]*)') { ", $($Matches[1]): close it" })" }
         if ($v.max -gt $Still) { "$who stood still for $($v.max) ms" }
     }
 }

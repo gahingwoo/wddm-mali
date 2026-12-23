@@ -475,6 +475,18 @@ if ($windows -and $Tools) {
     $siegetest = Join-Path $Tools 'siegetest.exe'; $isotest = Join-Path $Tools 'isotest.exe'
     function Invoke-Tool([string]$Exe, [string]$Arg, [int]$Sec) { $r = Invoke-Exe $Exe $Arg $Sec; Write-Host "          $Arg -> $($r.code)"; foreach ($l in "$($r.out)$($r.err)" -split "`r?`n") { if ($l.Trim()) { Write-Host "            $l" } }; $r }
 
+    # A fresh runner shows Windows' account set-up over every other window.
+    if ($env:GITHUB_ACTIONS) {
+        Add-Type -Namespace Ci -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);'
+        for ($i = 0; $i -lt 10; $i++) {
+            $h = [Ci.Win]::FindWindowW('Windows.UI.Core.CoreWindow', 'Microsoft account'); $id = [uint32]0
+            if ($h -eq [IntPtr]::Zero) { break }
+            [void][Ci.Win]::GetWindowThreadProcessId($h, [ref]$id)
+            Write-Host "closing $((Get-Process -Id $id -ErrorAction SilentlyContinue).Name), which covers the screen"
+            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+        }
+    }
+
     Test-Case 'windows: siegetest on WARP' {
         New-Board
         . $source
@@ -484,6 +496,10 @@ if ($windows -and $Tools) {
         Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 60000) -match '1 of \d+ pictures wrong') 'one wrong picture is found'
         $r = Invoke-Tool $siegetest 'victim 4 2 warp lose=3' 60
         Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 60000) -match 'lost its device') 'a lost device is found'
+        $r = Invoke-Tool $siegetest 'victim 5 4 warp window' 60
+        Check ($r.code -eq 0 -and -not @(Get-VictimFaults @($r.out) 1 6000).Count) 'a window, and what the screen shows of it'
+        $r = Invoke-Tool $siegetest 'victim 3 4 warp window break=2' 60
+        Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 6000) -match 'pictures wrong') 'a wrong one is found'
         $r = Invoke-Tool $siegetest 'oom 6 warp cap=256' 60
         Check ($r.code -eq 0 -and $r.out -match 'OOM rounds=[1-9]\d* most_mb=(256|240) stop=(cap|time|ram)') 'memory taken and given back'
         $r = Invoke-Tool $siegetest 'ten warp' 90
@@ -508,7 +524,7 @@ if ($windows -and $Tools) {
             $mem = @($r.victims)[0..2]
             Check (-not @(Get-VictimFaults $mem 3 60000 | Where-Object { $_ -notmatch 'only' }).Count) 'three victims next to an attacker'
             Check (-not @(Get-AttackFaults 'oom' $r.attack 1).Count) 'the attack'
-            Check ("$(@($r.victims)[3])" -match 'kind=screen|cannot be read') 'the window'
+            Check (-not @(Get-VictimFaults @(@($r.victims)[3]) 1 6000).Count) 'the window'
             Check (-not @(Get-VictimFaults $r.after 1 60000 | Where-Object { $_ -notmatch 'only' }).Count) 'one started afterwards'
         } else { Write-Host '          no composed desktop in this session' ; Check $false 'the siege ran' }
         Check (-not @(Get-Process siegetest -ErrorAction SilentlyContinue).Count) 'nothing is left running'
