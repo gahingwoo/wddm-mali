@@ -1655,6 +1655,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     st = MapGpu(a);
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
+    /* GpuTimestamps (the G52; the G610's come from its own interface). */
+    a->Gpu.Timestamps = !MwSocHas(a, MK_SOC_CAP_CSF) && MwSetting(a, L"GpuTimestamps", 0) == 1;
     if (NT_SUCCESS(st))
         st = MwSocHas(a, MK_SOC_CAP_CSF) ? StartCsf(a) : MkGpuInit(&a->Gpu);
     a->GpuUp = NT_SUCCESS(st);
@@ -2128,6 +2130,13 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D, HANDLE hDevice)
     D->Count = MW_GPU_PARAMS;
     D->Valid = (1ULL << 41) - 1;                 /* 0..40 */
     D->Valid |= 1ULL << 44;
+    /* GpuTimestamps: SYSTEM_TIMESTAMP, as it is now, and its frequency, the
+     * 24 MHz of the SoC's system counter (mainline: the arch timer's). */
+    if (A->Gpu.Timestamps && A->GpuUp) {
+        D->Value[41] = MkGpuTimestamp(&A->Gpu);
+        D->Value[42] = 24000000;
+        D->Valid |= 3ULL << 41;
+    }
     if (!A->GpuUp)
         D->Valid = 0;
 }

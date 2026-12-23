@@ -237,6 +237,7 @@ MW2_PLAN MwPlan;
 ULONG MwWddmVersion = 0x2000;
 
 void MwLog(MW_ADAPTER *a, PCWSTR Name, ULONG Value) { (void)a; (void)Name; (void)Value; }
+ULONG64 MkGpuTimestamp(MK_GPU *g) { static ULONG64 t; (void)g; return ++t; }
 LONG MwLogBegin(void) { return 0; }
 void MwLogEnd(MW_ADAPTER *a, LONG Token, BOOLEAN Flush) { (void)a; (void)Token; (void)Flush; }
 void MwBc(PCSTR Fmt, ...) { (void)Fmt; }

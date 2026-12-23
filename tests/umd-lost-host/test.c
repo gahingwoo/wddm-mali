@@ -293,6 +293,10 @@ k_lock(uint32_t h, void **p)
    return 0;
 }
 
+/* GpuTimestamps: the G52's clock at each question, or no such parameters. */
+static uint64_t k_stamp;
+static int k_no_stamps;
+
 static int32_t
 k_escape(void *data, UINT size)
 {
@@ -315,7 +319,10 @@ k_escape(void *data, UINT size)
          for (int i = 0; i < MW_GPU_PARAMS; i++)
             g->Value[i] = 1;
          g->Value[0] = g52[0];
+         g->Value[41] = 1000 + ++k_stamp;       /* SYSTEM_TIMESTAMP */
          g->Valid = (1ull << MW_GPU_PARAMS) - 1;
+         if (k_no_stamps)
+            g->Valid &= ~(3ull << 41);
       }
       return 0;
    }
@@ -1471,6 +1478,35 @@ t_gl_no_adapter(void)
    screen_down(&d);
 }
 
+/* GpuTimestamps: the uAPI version that has them, and the time as it is at
+ * each question; without the setting the version and the answers of before. */
+static void
+gl_stamps(int on)
+{
+   struct dev d = {.fd = -1};
+   uint64_t t[3] = {0};
+   drmVersionPtr v;
+
+   if (k.g610)
+      return;
+   k_no_stamps = !on;
+   CHECK(screen_up(&d) == 0);
+   v = drmGetVersion(d.fd);
+   CHECK(v && v->version_major == 1 && v->version_minor == (on ? 3 : 1));
+   drmFreeVersion(v);
+   for (int i = 0; i < 3; i++) {
+      struct drm_panfrost_get_param g = {.param = DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP};
+      int r = io(&d, DRM_IOCTL_PANFROST_GET_PARAM, &g);
+      CHECK(on ? r == 0 : r == EINVAL);
+      t[i] = g.value;
+   }
+   CHECK(!on || (t[0] > 1000 && t[1] > t[0] && t[2] > t[1]));
+   screen_down(&d);
+}
+
+static void t_gl_stamps(void) { gl_stamps(1); }
+static void t_gl_no_stamps(void) { gl_stamps(0); }
+
 /* More adapters than the first list had room for: every start of the
  * display driver may leave one more. */
 static void
@@ -1548,7 +1584,7 @@ main(int argc, char **argv)
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
-      {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},
+      {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},
    };
    const char *only = argc > 1 ? argv[1] : NULL;
    unsigned bad = 0, runs = 0;

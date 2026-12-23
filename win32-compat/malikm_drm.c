@@ -4146,6 +4146,13 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       if (a->param >= MW_GPU_PARAMS || !(wgpu.Valid & (1ull << a->param)))
          return -MK_EINVAL;
       a->value = wgpu.Value[a->param];
+      if (a->param == DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP) {
+         /* The time now, not when the process opened the GPU. */
+         MW_ESCAPE_GPU_INFO_DATA g = {0};
+         g.Code = MW_ESCAPE_GPU_INFO;
+         if (w_escape(&g, sizeof(g)) >= 0 && (g.Valid & (1ull << a->param)))
+            a->value = g.Value[a->param];
+      }
       return 0;
    }
    case MALIKM_NR_PANFROST_CREATE_BO: {
@@ -4635,6 +4642,9 @@ wddm_run(DWORD code, void *buf, DWORD len)
       }
       v->Major = MALIKM_DRM_MAJOR;
       v->Minor = MALIKM_DRM_MINOR;
+      /* 1.3 has the timestamp queries, and nothing else Mesa asks for. */
+      if (wgpu.Valid & (1ull << DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY))
+         v->Minor = 3;
       strcpy(v->Name, "panfrost");
       break;
    }

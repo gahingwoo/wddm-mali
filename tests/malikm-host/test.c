@@ -577,9 +577,43 @@ static void map_fails(void)
     MkMmuFree(&dev.Gpu);
 }
 
+/* GpuTimestamps: the counter is started at power-up and after a reset, only
+ * when asked for, and the 64 bits are read as one number. */
+static void timestamps(void)
+{
+    ULONG64 t0, t1;
+
+    printf("== the GPU's timestamp\n");
+    for (int on = 0; on < 2; on++) {
+        memset(&dev, 0, sizeof(dev));
+        sim_reset_soc(MK_SOC_RK3576);
+        mock_log_reset();
+        sim_timestamp_on = 0;
+        sim_timestamp = 0xFFFFFFFEull;
+        dev.Gpu.Soc = MkSocById(MK_SOC_RK3576);
+        dev.Gpu.Regs = sim_regs;
+        dev.Gpu.RegsLength = sizeof(sim_regs);
+        dev.Gpu.Timestamps = (BOOLEAN)on;
+        CHECK(MkMmuInit(&dev.Gpu) == STATUS_SUCCESS, "mmu");
+        CHECK(MkGpuTimestamp(&dev.Gpu) == 0, "read before the GPU is up");
+        CHECK(MkGpuInit(&dev.Gpu) == STATUS_SUCCESS, "init");
+        CHECK(sim_timestamp_on == on, "counter %d, asked for %d", sim_timestamp_on, on);
+        if (on) {
+            t0 = MkGpuTimestamp(&dev.Gpu);
+            t1 = MkGpuTimestamp(&dev.Gpu);      /* the low half has wrapped by now */
+            CHECK(t0 == 0xFFFFFFFFull && t1 > 0x100000000ull && t1 < 0x100000008ull,
+                  "0x%llx, then 0x%llx", (unsigned long long)t0, (unsigned long long)t1);
+        }
+        sim_timestamp_on = 0;
+        CHECK(MkGpuBringup(&dev.Gpu) && sim_timestamp_on == on, "after a reset");
+        MkMmuFree(&dev.Gpu);
+    }
+}
+
 int main(void)
 {
     socs();
+    timestamps();
     map_fails();
     /* More than once: a restart leaves nothing and starts from nothing. */
     for (int i = 0; i < 3; i++)

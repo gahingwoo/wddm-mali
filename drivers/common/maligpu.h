@@ -31,6 +31,8 @@
 #define GPU_FAULT_STATUS        0x03C
 #define GPU_FAULT_ADDRESS_LO    0x040
 #define GPU_AFBC_FEATURES       0x04C
+#define GPU_TIMESTAMP_LO        0x098
+#define GPU_TIMESTAMP_HI        0x09C
 #define GPU_THREAD_MAX_THREADS  0x0A0
 #define GPU_THREAD_MAX_WORKGROUP_SIZE 0x0A4
 #define GPU_THREAD_MAX_BARRIER_SIZE 0x0A8
@@ -58,6 +60,7 @@
 
 #define GPU_CMD_SOFT_RESET      0x01
 #define GPU_CMD_HARD_RESET      0x02
+#define GPU_CMD_CYCLE_COUNT_START 0x05  /* the cycle counter and the timestamp */
 #define GPU_IRQ_FAULT           (1u << 0)
 #define GPU_IRQ_MULTIPLE_FAULT  (1u << 7)
 #define GPU_IRQ_RESET_COMPLETED (1u << 8)
@@ -162,6 +165,7 @@ typedef struct _MK_GPU {
     volatile ULONG *Regs;
     SIZE_T RegsLength;
     BOOLEAN Ready;              /* powered and AS0 live: registers may be touched */
+    BOOLEAN Timestamps;         /* set before MkGpuInit: the timestamp runs from every power-up on */
     GPU_FEATURES F;
 
     /* AS0's page tables: L0, one L1, up to four L2 (one per GB), L3 on demand.
@@ -194,6 +198,8 @@ typedef struct _MK_GPU {
 NTSTATUS MkGpuInit(MK_GPU *Gpu);
 BOOLEAN MkGpuBringup(MK_GPU *Gpu);
 void MkGpuStop(MK_GPU *Gpu);
+/* The GPU's timestamp, what a WRITE_VALUE job stores; needs Timestamps. */
+ULONG64 MkGpuTimestamp(MK_GPU *Gpu);
 
 /* Page tables and addresses. MkVaAlloc keeps executable ranges inside one
  * 16 MB window (the shader program counter is 24 bits). */

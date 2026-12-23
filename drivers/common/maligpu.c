@@ -98,7 +98,30 @@ static BOOLEAN GpuPowerOn(MK_GPU *Gpu)
     if (!Poll(Gpu, SHADER_READY_LO, 0xffffffff, (ULONG)f->ShaderPresent, 20000))
         return FALSE;
     MK_WR(Gpu, TILER_PWRON_LO, (ULONG)f->TilerPresent);
-    return Poll(Gpu, TILER_READY_LO, 0xffffffff, (ULONG)f->TilerPresent, 1000);
+    if (!Poll(Gpu, TILER_READY_LO, 0xffffffff, (ULONG)f->TilerPresent, 1000))
+        return FALSE;
+    /* A reset stops it. Linux starts it for each job that wants it
+     * (panfrost_cycle_counter_get), to save power; here it stays on. */
+    if (Gpu->Timestamps)
+        MK_WR(Gpu, GPU_CMD, GPU_CMD_CYCLE_COUNT_START);
+    return TRUE;
+}
+
+/* panfrost_timestamp_read */
+ULONG64 MkGpuTimestamp(MK_GPU *Gpu)
+{
+    ULONG hi, lo, again;
+
+    if (!Gpu->Ready || !Gpu->Timestamps)
+        return 0;
+    hi = MK_RD(Gpu, GPU_TIMESTAMP_HI);
+    for (ULONG i = 0;; i++) {
+        lo = MK_RD(Gpu, GPU_TIMESTAMP_LO);
+        again = MK_RD(Gpu, GPU_TIMESTAMP_HI);
+        if (again == hi || i == 3)
+            return ((ULONG64)hi << 32) | lo;
+        hi = again;
+    }
 }
 
 static BOOLEAN AsWaitReady(MK_GPU *Gpu)

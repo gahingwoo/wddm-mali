@@ -14,6 +14,8 @@
 
 ULONG sim_regs[0x20000 / 4];
 unsigned sim_delay_us;
+ULONG64 sim_timestamp;
+int sim_timestamp_on;
 struct sim_stats sim;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static ULONG job_raw, mmu_raw, gpu_raw;
@@ -258,6 +260,9 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *p)
     case MMU_INT_RAWSTAT: v = mmu_raw; break;
     case MMU_INT_STAT:    v = mmu_raw & R(MMU_INT_MASK); break;
     case AS0 + AS_STATUS: v = 0; break;
+    /* Every read of the low half is one tick; it stands still until started. */
+    case GPU_TIMESTAMP_LO: v = (ULONG)(sim_timestamp += sim_timestamp_on); break;
+    case GPU_TIMESTAMP_HI: v = (ULONG)(sim_timestamp >> 32); break;
     case JOB_INT_JS_STATE:
         v = 0;
         for (unsigned i = 0; i < 3; i++)
@@ -285,6 +290,9 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
             memset(slot_state, 0, sizeof(slot_state));
             R(L2_READY_LO) = R(SHADER_READY_LO) = R(TILER_READY_LO) = 0;
             sim.resets++;
+            sim_timestamp_on = 0;
+        } else if (v == GPU_CMD_CYCLE_COUNT_START) {
+            sim_timestamp_on = 1;
         }
         break;
     case GPU_INT_CLEAR: gpu_raw &= ~v; break;
