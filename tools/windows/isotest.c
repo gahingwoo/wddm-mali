@@ -18,6 +18,15 @@
  * by one. BAD of them also send jobs to an address nobody has, over and
  * over: the others must not notice.
  *
+ * isotest --attack KIND SECONDS (Mali-G610): this program alone, with work
+ * that fails over and over: "fault" reads and writes where nobody has
+ * memory; "badjob" sends instructions the GPU does not know and commands the
+ * driver has to refuse. Nothing it sends can reach another program's memory.
+ * board-test-more.ps1 runs it next to programs that must not notice.
+ *
+ * isotest --state: how often every program's GPU work was thrown away since
+ * the driver started (reset_gen), and whether the GPU is up.
+ *
  * Exit: 0 as it should be, 1 not, 2 a step failed (nothing is known), 3 no
  * maliwddm adapter. Only the D3DKMT thunks, as m5test.
  */
@@ -451,6 +460,106 @@ static int many(UINT32 n, UINT32 seconds, UINT32 bad)
     return 0;
 }
 
+/* ---- one program that does everything wrong ---- */
+
+/* N instructions from the start of its buffer, `size` bytes of them named,
+ * as a command of kind `type`. 0 when the driver or Windows refused. */
+static int gpu_send(struct side *s, const UINT64 *code, int n, UINT32 size, UINT32 type)
+{
+    volatile UINT32 *b = cpu_lock(s);
+    MW_CSF_COMMAND *cmd = (MW_CSF_COMMAND *)s->command;
+    D3DKMT_RENDER r = {0};
+
+    if (b == NULL)
+        return 0;
+    for (int i = 0; i < n; i++)
+        ((volatile UINT64 *)b)[i] = code[i];
+    cpu_unlock(s);
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->Type = type;
+    cmd->StreamAddr = s->va;
+    cmd->StreamSize = size;
+    r.CommandLength = sizeof(*cmd);
+    memset(&s->list[0], 0, sizeof(s->list[0]));
+    s->list[0].hAllocation = s->allocation;
+    s->list[0].WriteOperation = 1;
+    r.hContext = s->context;
+    r.AllocationCount = 1;
+    if (pRender(&r) < 0)
+        return 0;
+    s->command = r.pNewCommandBuffer != NULL ? r.pNewCommandBuffer : s->command;
+    s->list = r.pNewAllocationList != NULL ? r.pNewAllocationList : s->list;
+    return 1;
+}
+
+#define CS_UNKNOWN      (0xffull << 56)         /* no such instruction */
+
+static int attack(D3DKMT_HANDLE adapter, const char *kind, UINT32 seconds)
+{
+    struct side s;
+    int fault = strcmp(kind, "fault") == 0;
+    UINT32 n = 0, sent = 0, refused = 0, opened = 1;
+    ULONGLONG end = GetTickCount64() + seconds * 1000ull;
+
+    if ((!fault && strcmp(kind, "badjob") != 0) || seconds < 1 || seconds > 600) {
+        printf("isotest --attack fault|badjob SECONDS (1 to 600)\n");
+        return 2;
+    }
+    if (!side_open(&s, adapter))
+        return 2;
+    for (; GetTickCount64() < end; n++) {
+        const UINT64 bad[] = { CS_UNKNOWN, CS_WAIT_ALL };
+        const UINT64 late[] = { CS_MOVE48(18, s.va + AT_OWN), CS_MOVE32(20, n), CS_STORE1(20, 18), CS_WAIT_ALL,
+                                CS_UNKNOWN };
+        int ok;
+
+        if (fault)
+            ok = n % 2 ? gpu_copy(&s, 1, NOWHERE + n * 4096ull, 0, s.va + AT_READ)
+                       : gpu_copy(&s, 1, 0, n, NOWHERE + n * 4096ull);
+        else if (n % 4 == 0)
+            ok = gpu_send(&s, bad, 2, 16, MW_CMD_CSF);
+        else if (n % 4 == 1)
+            ok = gpu_send(&s, late, 5, 40, MW_CMD_CSF);
+        else if (n % 4 == 2)
+            ok = gpu_send(&s, late, 4, 13, MW_CMD_CSF);         /* not whole instructions */
+        else
+            ok = gpu_send(&s, late, 4, 32, 0x7777u);            /* no such command */
+        /* the job's end, and whether this device is still any good */
+        if (ok && cpu_lock(&s) != NULL) {
+            cpu_unlock(&s);
+            sent++;
+        } else {
+            refused++;
+            side_close(&s);
+            if (!side_open(&s, adapter)) {
+                printf("ATTACK %s sent=%u refused=%u devices=%u stopped=1\n", kind, sent, refused, opened);
+                return sent ? 0 : 2;
+            }
+            opened++;
+        }
+        Sleep(20);
+    }
+    side_close(&s);
+    printf("ATTACK %s sent=%u refused=%u devices=%u stopped=0\n", kind, sent, refused, opened);
+    return sent ? 0 : 2;
+}
+
+static int state(D3DKMT_HANDLE adapter)
+{
+    MW_ESCAPE_CSF_DATA d = {0};
+    NTSTATUS st;
+
+    d.Code = MW_ESCAPE_CSF;
+    d.Op = MW_CSF_OP_INFO;
+    if ((st = escape(adapter, 0, &d, sizeof(d))) < 0) {
+        (void)failed("the CSF escape", st);
+        return 2;
+    }
+    printf("STATE reset_gen=%u up=%u hung=%u\n", d.ResetGen, (d.State & MW_CSF_STATE_UP) != 0,
+           (d.State & MW_CSF_STATE_HUNG) != 0);
+    return 0;
+}
+
 /* ---- the first ---- */
 
 static DWORD reg(const char *path, const char *name)
@@ -496,6 +605,16 @@ int main(int argc, char **argv)
     if (argc >= 4 && strcmp(argv[1], "--many") == 0)
         return many(strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10),
                     argc > 4 ? strtoul(argv[4], NULL, 10) : 0);
+
+    if (argc >= 2 && (strcmp(argv[1], "--attack") == 0 || strcmp(argv[1], "--state") == 0)) {
+        if (!csf) {
+            printf("isotest %s: for the Mali-G610 only\n", argv[1]);
+            return 2;
+        }
+        if (argc == 4 && argv[1][2] == 'a')
+            return attack(adapter, argv[2], strtoul(argv[3], NULL, 10));
+        return argc == 2 && argv[1][2] == 's' ? state(adapter) : 2;
+    }
 
     apart = csf && process_as();
     printf("isotest: Mali-%s, %s: another program's memory should be %s\n", csf ? "G610" : "G52",

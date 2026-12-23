@@ -58,7 +58,7 @@ function Start-EngineProcess {
     Start-Process (Get-Process -Id $PID).Path -ArgumentList (Get-SelfArguments $script:RunDir '-Engine') -PassThru -RedirectStandardError (Join-Path $PSScriptRoot 'engine-err.txt')
 }
 if (-not (Get-World).realtasks) {
-    function New-RunDirectory([string]$Dir) { [void](New-Item -ItemType Directory -Force "$Dir/desk"); Copy-Item -LiteralPath $script:Self "$Dir/board-test.ps1" }
+    function New-RunDirectory([string]$Dir) { [void](New-Item -ItemType Directory -Force "$Dir/desk"); Copy-Item -LiteralPath $script:Self "$Dir/board-test.ps1"; Copy-Item -LiteralPath $script:More "$Dir/board-test-more.ps1" }
     function Register-Engine([string]$Dir) {
         $p = Start-Process (Get-Process -Id $PID).Path -ArgumentList (Get-SelfArguments $Dir '-Supervise') -PassThru -RedirectStandardError (Join-Path $PSScriptRoot 'supervisor-err.txt') -RedirectStandardOutput (Join-Path $PSScriptRoot 'supervisor-out.txt')
         $w = Get-World; $w.supervisor = $p.Id; Set-World $w
@@ -88,7 +88,16 @@ function Read-Settings { foreach ($p in (Get-World).reg.PSObject.Properties) { $
 function Set-AdapterState([string]$DevId, [bool]$On) {
     if (-not $On) { $w = Get-World; $w.status = 'Error'; $w.problem = 22; Set-World $w }
     $f = Invoke-Fault "adapter-$(if ($On) { 'on' } else { 'off' })"
-    if ($On -and -not $f) { $w = Get-World; $w.status = 'OK'; $w.problem = 0; $w.trace.TdrCount = 0; Set-World $w }
+    if ($On -and -not $f) {
+        # The driver starts: its counters are 0 and it reads its settings.
+        $w = Get-World; $w.status = 'OK'; $w.problem = 0
+        foreach ($c in 'TdrCount', 'CsfMmuFaults', 'CsfCsFatals', 'CsfResetsEngine') { $w.trace | Add-Member -NotePropertyName $c -NotePropertyValue 0 -Force }
+        $ten = [int]($w.reg.'DEVKEY|Hdmi10Bit'); $bpc = $(if ($ten) { $w.bpc } else { 8 })
+        foreach ($c in @(@('G610ProcessAs', [int]($w.reg.'DEVKEY|G610ProcessAs')), @('Deep_Setting', $ten), @('Mset_Bpc', $bpc), @('Mset_Tmds', [int](241500 * $bpc / 8)))) {
+            if ($w.deaf -notcontains $c[0]) { $w.trace | Add-Member -NotePropertyName $c[0] -NotePropertyValue $c[1] -Force }
+        }
+        Set-World $w
+    }
     $f
 }
 function Set-EnableTask { $w = Get-World; $w.enabletask = $true; Set-World $w }
@@ -126,9 +135,33 @@ function Invoke-Desk([string]$Kind, $Params = @{}, [int]$Sec = 60) {
         'load' { $w.load = $true; Set-World $w; @{ pid = 1 } }
         'webgl' { @{ title = $w.webgl } }
         'settopology' { @{ code = 0; active = 2 } }
-        'exec' { @{ code = 0; timedout = $false; out = $w.hwmd5; err = $w.hwerr; ms = 200 } }
+        'siege' { Get-MockSiege $w $Params $pace }
+        'execas' { @{ code = $w.tencode; timedout = $false; out = $(if ($w.tencode) { 'P010 is not offered (support 0x00000000)' } else { (@('TEN PASS x: 0 of 65536 pixels off') * 5) -join "`n" }); err = ''; ms = 200 } }
+        'exec' { if ("$($Params.arg)" -like '--many*') { return [pscustomobject]@{ code = 0; timedout = $false; out = "  90210 right jobs of the good programs`nPASS: every job of every good program came out right"; err = ''; ms = 200 } }
+            @{ code = 0; timedout = $false; out = $w.hwmd5; err = $w.hwerr; ms = 200 } }
     }
     ConvertFrom-Json (ConvertTo-Json ([pscustomobject]$r) -Depth 6)
+}
+
+# The victims and the attacker of a siege; world.siege says what goes wrong.
+function Get-MockSiege($w, $Params, $pace) {
+    $s = $w.siege; $k = $Params.kind; $n = [int]$Params.rounds
+    $hit = $s -and ($s.kind -eq $k)
+    $line = { param($i, $kind, $bad, $lost) "VICTIM seed=$i kind=$kind frames=900 bad=$bad lost=$lost p50=16.0 p99=40.0 max=90.0 reason=0x$(if ($lost) { '887a0006' } else { '00000000' })" }
+    $v = @(1, 2, 3 | ForEach-Object { & $line $_ 'memory' $(if ($hit -and $s.bad -and $_ -eq 2) { 3 } else { 0 }) $(if ($hit -and $s.lost -and $_ -eq 1) { 1 } else { 0 }) }) + @(& $line 4 'screen' 0 0)
+    $pace.victims = $(if ($hit -and $s.silent) { $v[0..2] + 'Segmentation fault' } else { $v })
+    if ($n) {
+        $c = @{ fault = 'CsfMmuFaults'; badjob = 'CsfCsFatals'; endless = 'TdrCount' }[$k]
+        if ($c -and -not ($hit -and $s.toothless)) { $w.trace | Add-Member -NotePropertyName $c -NotePropertyValue ([int]$w.trace.$c + $n) -Force }
+        if ($k -eq 'endless') { Add-Event $w 'System' 'Display' 4101 3 @('siegetest'); $w.dumps = @($w.dumps) + "C:\Windows\LiveKernelReports\WATCHDOG\s$($w.trace.TdrCount).dmp 1"; $pace.max = 2300 }
+        if ($hit -and $s.everybody) { $w.resetgen++ }
+        if ($hit -and $s.still) { $pace.max = $s.still }
+        $own = @{ endless = 'ENDLESS ended=1 ms=2100 reason=0x887a0006'; oom = 'OOM rounds=2 most_mb=3968 stop=refused refused=0x8007000e reason=0x00000000' }[$k]
+        $pace.attack = (@($own) * $n + "ATTACKS rounds=$n failed=0 killed=0") -join "`n"
+        $pace.after = @(& $line 9 'memory' 0 0)
+        Set-World $w
+    }
+    $pace
 }
 
 function Invoke-Exe([string]$Exe, [string]$Arg, [int]$Sec, [string]$Dir = '') {
@@ -138,6 +171,13 @@ function Invoke-Exe([string]$Exe, [string]$Arg, [int]$Sec, [string]$Dir = '') {
         $k = @('main10', 'av1', 'hevc', 'p0', '264' | Where-Object { (Split-Path $Arg -Leaf) -match $_ })[0]
         $e = "  Stream #0:0: Video: $($c[$k]), 176x144"
     } elseif ($Exe -eq 'ffmpeg') { $o = 'MD5=0123456789abcdef0123456789abcdef' }
+    elseif ($Exe -eq 'isotest' -and $Arg -eq '--state') { $o = "STATE reset_gen=$($w.resetgen) up=1 hung=0" }
+    elseif ($Exe -eq 'isotest') {
+        if ($w.trace.G610ProcessAs) { $w.trace.CsfMmuFaults++; Set-World $w }     # out of reach is a fault; shared memory is not
+        $o = $(if ($w.trace.G610ProcessAs -and -not $w.leaky) { "isotest: Mali-G610: another program's memory should be OUT OF REACH`nPASS: the programs are kept apart" }
+               elseif ($w.trace.G610ProcessAs) { "should be OUT OF REACH`n  the second program READ the secret`nFAIL: not what this chip and setting should give" }
+               else { 'PASS (as expected, not as desired): the programs share one GPU address space' })
+    }
     elseif ($Exe -eq 'm5test') {
         # The reset it asks for: the driver counts it, Windows logs it.
         $w.trace.TdrCount++; Add-Event $w 'System' 'Display' 4101 3 @('dwm'); $w.dumps = @($w.dumps) + "C:\Windows\LiveKernelReports\WATCHDOG\$($w.trace.TdrCount).dmp 1"; Set-World $w

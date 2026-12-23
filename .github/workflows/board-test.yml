@@ -6,6 +6,9 @@ on:
   push:
     paths:
       - 'tools/windows/board-test.ps1'
+      - 'tools/windows/board-test-more.ps1'
+      - 'tools/windows/siegetest.cpp'
+      - 'tools/windows/isotest.c'
       - 'tools/windows/restart-leak.ps1'
       - 'tools/windows/hitch-hunt.ps1'
       - 'tests/board-test/**'
@@ -21,13 +24,24 @@ jobs:
   board-test:
     name: Pretend board (ARM64)
     runs-on: windows-11-arm
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+      - name: Build the programs that attack and are attacked
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          cl /nologo /W4 /WX /O2 /EHsc /MT tools\windows\siegetest.cpp /Fe:out\siegetest.exe
+          if ($LASTEXITCODE) { throw 'siegetest build failed' }
+          cl /nologo /W4 /WX /O2 /MT /I include tools\windows\isotest.c gdi32.lib advapi32.lib /Fe:out\isotest.exe
+          if ($LASTEXITCODE) { throw 'isotest build failed' }
       # Windows PowerShell 5.1, which is what the boards have.
       - name: Test
         shell: cmd
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\board-test\run.ps1 -Work %RUNNER_TEMP%\bt
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\board-test\run.ps1 -Work %RUNNER_TEMP%\bt -Tools %GITHUB_WORKSPACE%\out
       - name: The restart leak test
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\restart-leak\run.ps1
@@ -38,8 +52,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out\clips | Out-Null
-          Copy-Item tools\windows\board-test.ps1, tools\windows\restart-leak.ps1, tools\windows\hitch-hunt.ps1 out
-          Copy-Item tests\data\* out\clips
+          Copy-Item tools\windows\board-test.ps1, tools\windows\board-test-more.ps1, tools\windows\restart-leak.ps1, tools\windows\hitch-hunt.ps1 out
+          Copy-Item tests\data\*, tests\board-test\clips\* out\clips
       - uses: actions/upload-artifact@v4
         with:
           name: board-test
