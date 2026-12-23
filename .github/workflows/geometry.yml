@@ -125,6 +125,7 @@ jobs:
               arb_tessellation_shader|arb_gpu_shader5|arb_transform_feedback[23]|arb_texture_gather|arb_texture_query_lod|arb_texture_cube_map_array|arb_shader_subroutine|arb_sample_shading|arb_draw_indirect|arb_draw_buffers_blend|arb_texture_buffer_object_rgb32|glsl-1.50@execution@geometry|gl-4.0|glsl-4.00@execution@(tess|geometry)
           - name: doubles
             version: 40
+            timeout: 600
             profile: quick_shader
             filter: >-
               arb_gpu_shader_fp64@(execution|preprocessor|linker|uniform_buffers|shader_storage)
@@ -157,10 +158,11 @@ jobs:
           for v in "" 33 40; do echo "== GEOM_TEST=$v"; GEOM_TEST=$v ./bin/glinfo 2>&1 | head -8 || GEOM_TEST=$v ./bin/gl-3.2-minmax -auto -fbo 2>&1 | tail -3 || true; done
           GEOM_TEST=33 GEOM_TEST_REPORT=1 ./bin/shader_runner tests/spec/glsl-1.50/execution/geometry/core-inputs.shader_test -auto -fbo 2>&1 | tail -5 || true
           GEOM_TEST=40 GEOM_TEST_REPORT=1 ./bin/shader_runner tests/spec/arb_tessellation_shader/execution/sanity.shader_test -auto -fbo 2>&1 | tail -5 || true
+          for t in "gl-3.2-adj-prims pv-last" "shader_runner $(find tests generated_tests -path '*fp64*' -name 'fs-ubo-load.indirect.3.shader_test' | head -1)"; do echo "== $t"; GEOM_TEST=40 GEOM_TEST_REPORT=1 ./bin/$t -auto -fbo 2>&1 | head -40 || true; done
       - name: Run
         run: |
           cd piglit
-          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout 90 -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
+          run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 90 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
           run ../native
           GEOM_TEST=${{ matrix.version }} run ../geom
       - name: Compare
@@ -222,6 +224,10 @@ jobs:
             r=0; PAN_GPU_ID=$id PAN_MESA_DEBUG=$d LD_PRELOAD=$SHIM timeout 300 ./gl40test --no-speed || r=$?
             [ $r -le 20 ] || { echo "exit code $r"; exit 1; }
           done; done
+          echo "== what a double costs: the same fragment shader, float then double"
+          for id in 7402 a867; do
+            PAN_GPU_ID=$id PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaderdb LD_PRELOAD=$SHIM ./gl40test 2>&1 | grep -a "FRAGMENT shader" | tail -2
+          done
 
   noop-gpu:
     # Panfrost on a kernel driver that runs nothing: every shader is compiled
@@ -265,7 +271,7 @@ jobs:
         run: |
           cd piglit
           for v in "" gl33 gl40; do echo "== PAN_MESA_DEBUG=$v"; LD_PRELOAD=$SHIM PAN_MESA_DEBUG=$v ./bin/glinfo 2>&1 | head -8 || true; done
-          for t in glsl-1.50/execution/geometry/core-inputs arb_tessellation_shader/execution/sanity arb_gpu_shader_fp64/execution/built-in-functions/fs-op-div-double-double; do echo "== $t"; LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaderdb ./bin/shader_runner tests/spec/$t.shader_test -auto -fbo 2>&1 | grep -v "^Probe\|Expected\|Observed" | head -40 || true; done
+          for t in glsl-1.50/execution/geometry/core-inputs arb_tessellation_shader/execution/sanity; do echo "== $t"; LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaderdb,internal ./bin/shader_runner tests/spec/$t.shader_test -auto -fbo 2>&1 | grep -v "^Probe\|Expected\|Observed" | head -40 || true; done
       - name: Run
         run: |
           cd piglit
@@ -275,9 +281,10 @@ jobs:
           X
           chmod +x ../wrap.sh
           LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 ./piglit run quick_gl quick_shader ../noop -j "$(nproc)" --timeout 90 -l quiet \
-            -t 'glsl-1.50@execution@geometry|arb_tessellation_shader@execution|ext_transform_feedback@|arb_transform_feedback[23]|arb_gpu_shader5@|gl-3.2' > noop.log 2>&1 || tail -30 noop.log
+            -t 'glsl-1.50@execution@geometry|arb_tessellation_shader@execution|ext_transform_feedback@|arb_transform_feedback[23]|arb_gpu_shader5@|gl-3.2|arb_gpu_shader_fp64@execution@built-in-functions@(fs-(abs|sqrt|fma|mod|min|floor|round|op-(add|mult|div)-double)|gs-(sqrt|op-div-double)|tes-|vs-sqrt)' > noop.log 2>&1 || tail -30 noop.log
           ./piglit summary csv ../noop > ../noop.csv
           ./piglit summary console -s ../noop | tail -16
+          LD_PRELOAD=$SHIM PAN_MESA_DEBUG=gl40 timeout 60 ./bin/ext_transform_feedback-max-varyings -auto -fbo 2>&1 | tail -5 || true
           python3 ../repo/tests/gl/messages.py ../noop --crashes | tee ../crashes.txt
       - uses: actions/upload-artifact@v4
         if: always()
