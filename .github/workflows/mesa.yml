@@ -1763,14 +1763,19 @@ jobs:
           $env:D3D10UMD_UMDCOMPUTE = '1'
           $env:D3D10UMD_UMDFIXES = '111'
           $dlls = @{ x64 = (Resolve-Path t\maliumd.dll).Path }
+          # The forwarder's targets are looked for next to the program (on a
+          # board: in System32).
+          New-Item -ItemType Directory -Force run\x64, run\x86 | Out-Null
+          Copy-Item t\maliumd_arm64.dll, t\maliumd_x64.dll run\x64\
+          foreach ($a in 'x64', 'x86') { Copy-Item "d3d11\$a\*.exe" "run\$a\" -ErrorAction SilentlyContinue }
           if (Test-Path x86\libgallium_d3d10.dll) { $dlls.x86 = (Resolve-Path x86\libgallium_d3d10.dll).Path }
           New-Item -ItemType Directory -Force emu | Out-Null
           $dead = @()
           foreach ($a in @($dlls.Keys | Sort-Object)) {
             foreach ($t in @(@('cstest', 'all'), @('d3d11gaps', 'list "known=typed buffers of three floats" "known=typed buffers, reads past the end"'))) {
-              if (-not (Test-Path "d3d11\$a\$($t[0]).exe")) { continue }
+              if (-not (Test-Path "run\$a\$($t[0]).exe")) { continue }
               $n = "$($t[0])-$a"; $w = [Diagnostics.Stopwatch]::StartNew()
-              $p = Start-Process -FilePath (Resolve-Path "d3d11\$a\$($t[0]).exe").Path -ArgumentList "`"$($dlls[$a])`" $($t[1])" -NoNewWindow -PassThru `
+              $p = Start-Process -FilePath (Resolve-Path "run\$a\$($t[0]).exe").Path -ArgumentList "`"$($dlls[$a])`" $($t[1])" -NoNewWindow -PassThru `
                      -RedirectStandardOutput "emu\$n.txt" -RedirectStandardError "emu\$n.err"
               if (-not $p.WaitForExit(1200000)) { Stop-Process -Id $p.Id -Force; $c = 'hang' } else { $c = $p.ExitCode }
               $o = @(Get-Content "emu\$n.txt" -ErrorAction SilentlyContinue)
