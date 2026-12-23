@@ -3208,7 +3208,7 @@ ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const MW_ALLOCATION *P)
 
 /* An extra source's primary into its framebuffer. FALSE: no view of its
  * pages. CopyLock held and Mdl not NULL: the pages are still mapped. */
-static BOOLEAN DualPixels(MW_ADAPTER *A, MW_SRC2 *s, MW_ALLOCATION *p)
+static BOOLEAN DualPixels(MW_SRC2 *s, MW_ALLOCATION *p)
 {
     PUCHAR src = MwAllocKva(p, p->Mdl);
     ULONG w = min(p->Width ? p->Width : s->FbW, s->FbW);
@@ -3222,7 +3222,7 @@ static BOOLEAN DualPixels(MW_ADAPTER *A, MW_SRC2 *s, MW_ALLOCATION *p)
     if (MwPixelsFit(w, h, pitch, MwAllocKvaBytes(p))) {
         /* What an earlier copy left in the CPU's caches is not what the
          * GPU has drawn since (command.c ShowPrimary). */
-        if (A->Csf != NULL && !(p->Flags & MW_ALLOC_CPU))
+        if (MwCpuViewStale(p->Flags))
             MwDcCleanInvalidate(src, MwAllocKvaBytes(p));
         for (ULONG y = 0; y < h; y++)
             MwCopyRow8(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, w, p);
@@ -3239,7 +3239,7 @@ void MwDualSave(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
 {
     if (P->Mdl != NULL && !(P->Flags & MW_ALLOC_AFBC) && S->Visible && S->FbVa != NULL && !A->Hdmi.Hold &&
         !A->Stopping)
-        (void)DualPixels(A, S, P);
+        (void)DualPixels(S, P);
 }
 
 /* The current primary of source Src on the screen again, now: a mode set
@@ -3290,7 +3290,7 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
         MwAfbcDeny(A, MW_AFBC_DENY_SOURCE);     /* source 0's only, and not rows of pixels (afbc.c) */
         s->CopySkips++;
     } else if (p != NULL && p->Mdl != NULL && s->Visible && s->FbVa != NULL && !A->Hdmi.Hold && !A->Stopping) {
-        if (DualPixels(A, s, p))
+        if (DualPixels(s, p))
             MwScanXToFb(A, s);
     } else if (p != NULL) {
         s->CopySkips++;

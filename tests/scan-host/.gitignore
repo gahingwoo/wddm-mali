@@ -1,0 +1,6 @@
+scan-host
+scan-old
+copy-host
+*.inc
+*.inc.new
+scan-old.txt

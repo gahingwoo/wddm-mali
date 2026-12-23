@@ -9,7 +9,7 @@ CFLAGS = $(OPT) -std=gnu11 -w -D_KERNEL_MODE -DMW_NO_MEMCOUNT -I../../include -I
 KMD = ../../drivers/maliwddm
 CUT = ../kmd-fuzz/cut.py
 
-all: scan-host scan-old
+all: scan-host scan-old copy-host
 
 scan.inc: $(CUT) $(KMD)/scanout.c $(KMD)/hpd.c
 	python3 $(CUT) $(KMD)/scanout.c '#defines' W CfgDone Entry Table TableFor Enter Zap SlotLeft WinMoves WinShows \
@@ -23,13 +23,24 @@ scan-host: test.c scan.inc
 scan-old: test.c scan.inc
 	$(CC) $(CFLAGS) -DOLD_UNMAP -o $@ test.c
 
-run: scan-host scan-old
+copy.inc: $(CUT) $(KMD)/command.c $(KMD)/hpd.c
+	python3 $(CUT) $(KMD)/command.c '#defines' AllocationVa PtMs PtPa PtNonZero PtBefore PtAfter FlushGpuCaches \
+	    DoPresentPinned ShowPrimary > $@.new
+	python3 $(CUT) $(KMD)/hpd.c DualPixels >> $@.new
+	mv $@.new $@
+
+# What the CPU copies of a primary show, for a job-manager Mali and a CSF one.
+copy-host: copy.c copy.inc
+	$(CC) $(CFLAGS) -o $@ copy.c
+
+run: scan-host scan-old copy-host
+	./copy-host
 	./scan-host
 	@if ./scan-old > scan-old.txt 2>&1; then cat scan-old.txt; echo "scan-old passed: the test does not see the bug"; exit 1; fi
 	@grep -m 3 FAIL scan-old.txt
 	@echo "scan-old fails, as it has to"
 
 clean:
-	rm -f scan-host scan-old scan.inc scan.inc.new scan-old.txt
+	rm -f scan-host scan-old copy-host scan.inc scan.inc.new copy.inc copy.inc.new scan-old.txt
 
 .PHONY: all run clean

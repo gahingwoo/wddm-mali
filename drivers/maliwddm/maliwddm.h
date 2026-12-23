@@ -1220,6 +1220,16 @@ static __inline BOOLEAN MwSocHas(const MW_ADAPTER *A, ULONG Cap)
     return MkSocHas(A->Gpu.Soc, Cap);
 }
 
+/* Before the CPU copies from an allocation: may its caches hold older pixels
+ * than memory does. The kernel's view (MwAllocKva) is a cached mapping, and
+ * no Mali here is coherent with the CPU: not the G610 of the RK3588, nor the
+ * G52 of the RK3576 and RK3566 (Linux gives none of the three gpu nodes
+ * dma-coherent). Only what the CPU alone writes needs nothing. */
+static __inline BOOLEAN MwCpuViewStale(ULONG AllocFlags)
+{
+    return (AllocFlags & MW_ALLOC_CPU) == 0;
+}
+
 /* The CSF backend, for a call below DISPATCH_LEVEL or at it: it is not
  * freed before MwCsfPut. NULL: none, or it is going (nothing to put). At
  * the device's interrupt level A->Csf itself, which CsfDetach clears before
