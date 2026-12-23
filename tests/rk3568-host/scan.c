@@ -50,6 +50,8 @@ static mwh_u32 MRd(void *Ctx, mwh_u32 Off)
 
     if (Instance(Off) >= 0 && (Off & 0xFF) == R68_MMU_INT_STATUS)
         return *At(v, Off) & *At(v, (Off & ~0xFFu) + R68_MMU_INT_MASK);
+    if (Instance(Off) >= 0 && (Off & 0xFF) == R68_MMU_INT_RAWSTAT)
+        return *At(v, (Off & ~0xFFu) + R68_MMU_INT_STATUS);
     return *At(v, Off);
 }
 
@@ -176,6 +178,7 @@ static void Win(VOP *V, unsigned N, mwh_u32 Addr, unsigned W, unsigned H)
 #define PANEL_FB 0x7E780000u    /* ScanFbPa, 480x800 */
 #define HDMI_FB  0x6FA00000u
 #define DTE      0x12345001u
+#define SLOT(n)  (0x10000000u + (n) * 0x1000000u)
 
 static void Faults(void)
 {
@@ -231,6 +234,100 @@ static void Faults(void)
           "mirror windows");
     CHECK(MwR68WinBytes(480, 0x031F01DF) == 1536000 && MwR68WinBytes(0, 0x031F01DF) == 0 &&
               MwR68WinBytes(0xFFFF, 0xFFFFFFFF) == 0, "window bytes");
+}
+
+/* Two displays scanned out from slots, as the driver leaves them. */
+static void Scanning(VOP *V, MW_R68_IO *Io)
+{
+    Init(V, Io);
+    EnterRange(V, PANEL_FB, PANEL_FB + 480 * 800 * 4);
+    EnterRange(V, HDMI_FB, HDMI_FB + 1920 * 1080 * 4);
+    EnterRange(V, SLOT(0), SLOT(0) + 480 * 800 * 4);
+    EnterRange(V, SLOT(1), SLOT(1) + 1920 * 1080 * 4);
+    CHECK(MwR68MmuOn(Io, DTE, 0), "on");
+    Win(V, 0, SLOT(0), 480, 800);
+    Win(V, 2, SLOT(1), 1920, 1080);
+}
+
+/* scanout.c R68FaultOff's order: both windows to the framebuffers, then
+ * the reset. Afterwards nothing is translated and nothing is wrong. */
+static int Back(VOP *V, const MW_R68_IO *Io)
+{
+    *At(V, R68_ESMART(0) + R68_WIN_YRGB_MST) = PANEL_FB;
+    *At(V, R68_ESMART(2) + R68_WIN_YRGB_MST) = HDMI_FB;
+    return MwR68MmuReset(Io) && !(*At(V, R68_VOP_MMU0 + R68_MMU_STATUS) & 3) &&
+           !(*At(V, R68_VOP_MMU1 + R68_MMU_STATUS) & 3) && Fetch(V, 0, 800) == 0 && Fetch(V, 2, 1080) == 0;
+}
+
+static void Fallback(void)
+{
+    VOP v;
+    MW_R68_IO io;
+    unsigned dry = 0;
+    unsigned long long since = 0;
+    int any;
+
+    Scanning(&v, &io);
+    CHECK(Fetch(&v, 0, 800) == 0 && Fetch(&v, 2, 1080) == 0, "both from their slots");
+    CHECK(MwR68ScanBad(&io, DTE) == 0, "healthy");
+
+    /* A page that is not entered. */
+    *At(&v, R68_ESMART(2) + R68_WIN_YRGB_MST) = SLOT(3);
+    CHECK(Fetch(&v, 2, 1080) == SLOT(3), "faults");
+    CHECK(MwR68ScanBad(&io, DTE) == MW_R68_BAD_FAULT, "seen");
+    CHECK(Back(&v, &io), "a fault falls back");
+
+    /* A bus error, also after the interrupt has taken it. */
+    Scanning(&v, &io);
+    *At(&v, R68_VOP_MMU0 + R68_MMU_INT_STATUS) = R68_MMU_IRQ_BUS;
+    CHECK(MwR68ScanBad(&io, DTE) == MW_R68_BAD_BUS, "bus error without an ISR");
+    *At(&v, R68_VOP_MMU0 + R68_MMU_INT_MASK) = R68_MMU_IRQS;
+    CHECK(MwR68IrqTake(&io, &any) == MW_R68_IRQ_FAULT && any, "taken");
+    CHECK(MwR68IrqTake(&io, &any) == 0 && !any, "once");
+    CHECK(MwR68ScanBad(&io, DTE) == MW_R68_BAD_BUS, "still there for the DPC");
+    CHECK(Back(&v, &io), "a bus error falls back");
+    *At(&v, R68_VOP_MMU0 + R68_MMU_INT_STATUS) = R68_MMU_IRQS;
+    CHECK(MwR68MmuOn(&io, DTE, 0) && MwR68ScanBad(&io, DTE) == 0, "an old one does not count at the next start");
+
+    /* An instance that lost its translation, or its directory. */
+    Scanning(&v, &io);
+    *At(&v, R68_VOP_MMU1 + R68_MMU_STATUS) = 0x18;
+    CHECK(MwR68ScanBad(&io, DTE) == MW_R68_BAD_OFF, "one instance off");
+    CHECK(Back(&v, &io), "falls back");
+    Scanning(&v, &io);
+    *At(&v, R68_VOP_MMU0 + R68_MMU_DTE_ADDR) = 0;
+    CHECK(MwR68ScanBad(&io, DTE) == MW_R68_BAD_DTE, "another directory");
+
+    /* A port that runs dry: for good, now and then, and one not asked about. */
+    Scanning(&v, &io);
+    for (unsigned i = 1; i < MW_R68_DRY_MAX; i++) {
+        *At(&v, R68_VP_INT_RAW(0)) |= R68_INT_POST_BUF_EMPTY | 1;
+        CHECK(MwR68Dry(&io, 3, &dry) == 0, "not yet (%u)", i);
+    }
+    *At(&v, R68_VP_INT_RAW(0)) |= R68_INT_POST_BUF_EMPTY;
+    CHECK(MwR68Dry(&io, 3, &dry) == MW_R68_BAD_EMPTY, "half a second of it");
+    CHECK(*At(&v, R68_VP_INT_RAW(0)) == 1, "only its own bit is cleared");
+    dry = 0;
+    any = 0;
+    for (unsigned i = 0; i < 1000; i++) {
+        if (i % 3 == 0)
+            *At(&v, R68_VP_INT_RAW(1)) |= R68_INT_POST_BUF_EMPTY;
+        any |= MwR68Dry(&io, 3, &dry) != 0;
+    }
+    CHECK(!any, "every third frame is not the end of it");
+    dry = 0;
+    *At(&v, R68_VP_INT_RAW(2)) |= R68_INT_POST_BUF_EMPTY;
+    CHECK(MwR68Dry(&io, 3, &dry) == 0 && dry == 0, "a port that shows no primary");
+
+    /* The guard. */
+    CHECK(!MwR68IommuUse(0, 0) && !MwR68IommuUse(0, 1) && MwR68IommuUse(1, MW_R68_GUARD_CLEAR), "off, on");
+    CHECK(!MwR68IommuUse(1, MW_R68_GUARD_TRYING) && !MwR68IommuUse(1, MW_R68_GUARD_FAILED), "not after a bad start");
+    CHECK(MwR68IommuUse(2, MW_R68_GUARD_TRYING), "2: no guard");
+    CHECK(!MwR68Proven(0, 1, &since) && !MwR68Proven(MW_R68_PROVE_MS - 1, 1, &since), "not proven yet");
+    CHECK(MwR68Proven(MW_R68_PROVE_MS + 1, 1, &since), "proven");
+    CHECK(!MwR68Proven(MW_R68_PROVE_MS + 2, 0, &since) && since == 0, "trouble starts it again");
+    CHECK(!MwR68Proven(500000, 1, &since) && !MwR68Proven(500000 + MW_R68_PROVE_MS - 1, 1, &since) &&
+              MwR68Proven(500000 + MW_R68_PROVE_MS, 1, &since), "from when it was good");
 }
 
 static void OnOff(void)
@@ -310,6 +407,7 @@ static void Vsync(void)
 void ScanTests(void)
 {
     Faults();
+    Fallback();
     OnOff();
     CfgDone();
     Vsync();

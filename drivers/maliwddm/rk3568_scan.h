@@ -67,6 +67,7 @@ MW_HC_INLINE mwh_u32 MwR68CfgDoneVal(mwh_u32 Now, mwh_u32 Add)
 #define R68_MMU_STATUS          0x04u
 #define R68_MMU_COMMAND         0x08u
 #define R68_MMU_FAULT_ADDR      0x0Cu
+#define R68_MMU_INT_RAWSTAT     0x14u
 #define R68_MMU_INT_CLEAR       0x18u
 #define R68_MMU_INT_MASK        0x1Cu
 #define R68_MMU_INT_STATUS      0x20u
@@ -81,6 +82,7 @@ MW_HC_INLINE mwh_u32 MwR68CfgDoneVal(mwh_u32 Now, mwh_u32 Add)
 #define R68_MMU_CMD_ZAP         4u
 #define R68_MMU_CMD_RESET       6u
 #define R68_MMU_IRQS            3u          /* page fault, bus error */
+#define R68_MMU_IRQ_BUS         2u
 #define R68_MMU_DTE_DUMMY       0xCAFEB000u /* DTE_ADDR_DUMMY, the bits that read back */
 
 MW_HC_INLINE mwh_u32 MwR68Mmu(unsigned I)
@@ -144,6 +146,7 @@ MW_HC_INLINE int MwR68MmuOn(const MW_R68_IO *Io, mwh_u32 Dte, int Irq)
         mwh_u32 b = MwR68Mmu(i);
         Io->Wr(Io->Ctx, b + R68_MMU_DTE_ADDR, Dte);
         Io->Wr(Io->Ctx, b + R68_MMU_COMMAND, R68_MMU_CMD_ZAP);
+        Io->Wr(Io->Ctx, b + R68_MMU_INT_CLEAR, R68_MMU_IRQS);   /* none left from before (MwR68ScanBad) */
         Io->Wr(Io->Ctx, b + R68_MMU_INT_MASK, Irq ? R68_MMU_IRQS : 0);
         Io->Wr(Io->Ctx, b + R68_MMU_AUTO_GATING, Io->Rd(Io->Ctx, b + R68_MMU_AUTO_GATING) | 0x80000000u);
     }
@@ -178,6 +181,95 @@ MW_HC_INLINE int MwR68MmuOff(const MW_R68_IO *Io)
     return MwR68MmuReset(Io);
 }
 
+/* ---- is the picture still coming? ----
+ *
+ * Asked at every vsync tick and from the hot-plug thread (Windows turns
+ * the vsync off on an idle desktop) while the IOMMU is to be translating.
+ * Any answer but 0 ends scan-out until the next start: the windows go back
+ * to the framebuffers, which are read with translation off, and the CPU
+ * copies. It costs speed at most, so in doubt it says bad. */
+#define MW_R68_BAD_FAULT        0x01u       /* a page fault: both ports' fetch stops */
+#define MW_R68_BAD_BUS          0x02u       /* a bus error on a table walk (RK_MMU_IRQ_BUS_ERROR) */
+#define MW_R68_BAD_OFF          0x04u       /* an instance that does not translate */
+#define MW_R68_BAD_DTE          0x08u       /* or not with our directory */
+#define MW_R68_BAD_EMPTY        0x10u       /* a port that keeps running dry */
+
+MW_HC_INLINE mwh_u32 MwR68ScanBad(const MW_R68_IO *Io, mwh_u32 Dte)
+{
+    mwh_u32 bad = 0;
+
+    for (unsigned i = 0; i < 2; i++) {
+        mwh_u32 b = MwR68Mmu(i), st = Io->Rd(Io->Ctx, b + R68_MMU_STATUS);
+        if (!(st & R68_MMU_ST_PAGING))
+            bad |= MW_R68_BAD_OFF;
+        else if (st & R68_MMU_ST_FAULT)
+            bad |= MW_R68_BAD_FAULT;
+        if (Io->Rd(Io->Ctx, b + R68_MMU_INT_RAWSTAT) & R68_MMU_IRQ_BUS)
+            bad |= MW_R68_BAD_BUS;
+        if ((Io->Rd(Io->Ctx, b + R68_MMU_DTE_ADDR) ^ Dte) & 0xFFFFF000u)
+            bad |= MW_R68_BAD_DTE;
+    }
+    return bad;
+}
+
+/* VP_INT_POST_BUF_EMPTY, which mainline reports as an error: the port had
+ * no pixels in time. Once is a glitch. Every check that finds it in one of
+ * the ports of Vps counts one up, every other one down; MW_R68_DRY_MAX
+ * (half a second of vsyncs) is a dead or starved picture. On the board
+ * with CPU copies (2026-12-13, Chk1_VpRaw 0x2AF and 0x3AD) it was not set
+ * on HDMI's port 3 s after the mode set. */
+#define R68_INT_POST_BUF_EMPTY  (1u << 4)
+#define MW_R68_DRY_MAX          30u
+
+MW_HC_INLINE mwh_u32 MwR68Dry(const MW_R68_IO *Io, mwh_u32 Vps, unsigned *Count)
+{
+    int dry = 0;
+
+    for (unsigned vp = 0; vp < 3; vp++) {
+        if (!((Vps >> vp) & 1u) || !(Io->Rd(Io->Ctx, R68_VP_INT_RAW(vp)) & R68_INT_POST_BUF_EMPTY))
+            continue;
+        Io->Wr(Io->Ctx, R68_VP_INT_CLR(vp), R68_INT_POST_BUF_EMPTY << 16 | R68_INT_POST_BUF_EMPTY);
+        dry = 1;
+    }
+    if (dry)
+        ++*Count;
+    else if (*Count != 0)
+        --*Count;
+    return *Count >= MW_R68_DRY_MAX ? MW_R68_BAD_EMPTY : 0;
+}
+
+/* ---- the guard (Rk356xIommuGuard) ----
+ *
+ * What the driver cannot see (a hang, a screen that is black all the same)
+ * must not come back at every start. The guard is written to disk before
+ * translation goes on, and cleared once scan-out has run MW_R68_PROVE_MS
+ * with flips and without trouble. A start that finds it set copies. So the
+ * way out of a black screen is to cut the power within two minutes. */
+#define MW_R68_GUARD_CLEAR      0u
+#define MW_R68_GUARD_TRYING     1u          /* started, not proven */
+#define MW_R68_GUARD_FAILED     2u          /* MwR68ScanBad or MwR68Dry ended it */
+#define MW_R68_PROVE_MS         120000u
+
+/* Rk356xIommu: 0 off, 1 on unless the guard is set, 2 on without a guard
+ * and with MwR68Dry only traced (for tests). */
+MW_HC_INLINE int MwR68IommuUse(mwh_u32 Setting, mwh_u32 Guard)
+{
+    return Setting >= 2 || (Setting == 1 && Guard == MW_R68_GUARD_CLEAR);
+}
+
+/* 1: proven. *Since: when it was first seen good, 0 not yet. Now and Since
+ * in ms. */
+MW_HC_INLINE int MwR68Proven(unsigned long long Now, int Good, unsigned long long *Since)
+{
+    if (!Good) {
+        *Since = 0;
+        return 0;
+    }
+    if (*Since == 0)
+        *Since = Now ? Now : 1;
+    return Now - *Since >= MW_R68_PROVE_MS && Now > *Since;
+}
+
 /* ---- the VOP2's interrupt (GIC SPI 148 = GSIV 180, shared with its IOMMU) ---- */
 
 #define R68_VOP_GSIV            180u
@@ -190,8 +282,9 @@ MW_HC_INLINE int MwR68MmuOff(const MW_R68_IO *Io)
 
 /* The interrupt's causes, taken and cleared as vop2_isr and rk_iommu_irq
  * do: bit n, a frame started on port n; MW_R68_IRQ_FAULT, an IOMMU
- * instance faulted. A faulted instance is masked, not completed: the DPC
- * resets it (MwR68MmuReset). *Any: the interrupt was the VOP2's. */
+ * instance faulted. A faulted instance is masked, not completed, and its
+ * cause is left for the DPC to see (MwR68ScanBad), which resets it
+ * (MwR68MmuReset). *Any: the interrupt was the VOP2's. */
 MW_HC_INLINE mwh_u32 MwR68IrqTake(const MW_R68_IO *Io, int *Any)
 {
     mwh_u32 out = 0;
@@ -211,7 +304,6 @@ MW_HC_INLINE mwh_u32 MwR68IrqTake(const MW_R68_IO *Io, int *Any)
         if (st == 0)
             continue;
         Io->Wr(Io->Ctx, MwR68Mmu(i) + R68_MMU_INT_MASK, 0);
-        Io->Wr(Io->Ctx, MwR68Mmu(i) + R68_MMU_INT_CLEAR, st);
         *Any = 1;
         out |= MW_R68_IRQ_FAULT;
     }

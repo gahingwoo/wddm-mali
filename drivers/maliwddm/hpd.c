@@ -182,7 +182,24 @@ void MwHpdSettings(MW_ADAPTER *A)
      * lowers to 2560x1600 when that much contiguous memory is not there. */
     /* RK3566: without the IOMMU (Rk356xIommu 0, the default) every HDMI frame is a CPU
      * copy into the reserved framebuffer: 1920x1080 at most unless set. */
-    H->R68Iommu = H->R68 && MwSetting(A, L"Rk356xIommu", 0) != 0;
+    H->R68Iommu = FALSE;
+    H->R68Guarded = FALSE;
+    H->R68Guard = MW_R68_GUARD_CLEAR;
+    H->R68Dry = H->R68ResetFails = 0;
+    H->R68GoodSince = 0;
+    H->R68MmuBusy = H->R68Bad = H->R68Recopy = 0;
+    if (H->R68) {
+        ULONG use = MwSetting(A, L"Rk356xIommu", 0);
+        if (use < 2)
+            H->R68Guard = MwSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_CLEAR);
+        H->R68Iommu = MwR68IommuUse(use, H->R68Guard) != 0;
+        H->R68Guarded = use == 1;
+        /* Off: the next time it is turned on is a new try. */
+        if (use == 0 && H->R68Guard != MW_R68_GUARD_CLEAR)
+            MwSetSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_CLEAR);
+        MwLog(A, L"R68_Guard", H->R68Guard);
+        MwLog(A, L"R68_ScanBad", 0);
+    }
     MwLog(A, L"R68_Iommu", H->R68Iommu);
     /* Rk356xVopIrq: the VOP2's own interrupt for vsync (rk356x.c). */
     H->R68IrqSetting = H->R68 && MwSetting(A, L"Rk356xVopIrq", 0) != 0;
@@ -856,6 +873,7 @@ static VOID HpdThread(PVOID Context)
             LONG batch = MwLogBegin();
             MwAt(MW_ST_HPD, MW_AT_RUN);
             Periodic(a);
+            MwScanPoll(a);          /* RK3566: scan-out looked after without a vsync */
             MwLogEnd(a, batch, TRUE);
         }
         if (H->Scrambling && H->Connected)
