@@ -273,8 +273,10 @@ static bool t_limits()
     char w[sizeof why] = "";
     for (const auto &l : limits) {
         GLint v = -1;
+        if (version < l.version)
+            continue;
         glGetIntegerv(l.what, &v);
-        if (version >= l.version && v < l.least)
+        if (v < l.least)
             snprintf(w + strlen(w), sizeof w - strlen(w), "%s is %d, at least %d is asked for. ", l.name, v, l.least);
     }
     if (version >= 40) {

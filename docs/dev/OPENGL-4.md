@@ -64,8 +64,8 @@ Not as the specification has it:
 
 - Primitives of different layers or viewports that overlap are not drawn in
   their own order, but layer by layer.
-- `glPolygonMode` with different modes for front and back takes that of the
-  front. Quad strips and polygons show the lines between their triangles.
+- `glPolygonMode` with lines: quad strips and polygons show the lines between
+  their triangles.
 - Mesa's own list of tests that fail on a G610 and a G52
   (`src/panfrost/ci`) goes for the driver under this as well.
 
