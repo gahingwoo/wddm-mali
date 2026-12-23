@@ -137,9 +137,9 @@ static int v_abs(int v)
     return v < 0 ? -v : v;
 }
 
-static int v_clamp(int v, int lo, int hi)
+static int v_clamp(long long v, int lo, int hi)
 {
-    return v < lo ? lo : v > hi ? hi : v;
+    return v < lo ? lo : v > hi ? hi : (int)v;
 }
 
 static void put_s32(unsigned char *p, int v)
@@ -456,7 +456,8 @@ static void get_shear_params(const int *mat, long long *alpha, long long *beta, 
     *gamma = v_clamp((int)round_pow2_signed(gv, shift), -32768, 32767);
 
     dv = ((long long)mat[3] * mat[4]) * y;
-    *delta = v_clamp(mat[5] - (int)round_pow2_signed(dv, shift) - (1 << WARPEDMODEL_PREC_BITS), -32768, 32767);
+    *delta = v_clamp((long long)mat[5] - (int)round_pow2_signed(dv, shift) - (1 << WARPEDMODEL_PREC_BITS), -32768,
+                     32767);
 
     *alpha = round_pow2_signed(*alpha, WARP_PARAM_REDUCE_BITS) * (1 << WARP_PARAM_REDUCE_BITS);
     *beta = round_pow2_signed(*beta, WARP_PARAM_REDUCE_BITS) * (1 << WARP_PARAM_REDUCE_BITS);
@@ -950,6 +951,11 @@ void v981_av1_finish(V981_Av1State *s, const unsigned char *aux_cpu)
         v_copy(cdf + V981_AV1_CDFS_MV_OFF, stored_mv, V981_AV1_MVCDFS_BYTES);
         v_copy(s->ndvc[sf], aux_cpu + V981_AUX_PROB_TBL_OUT + V981_AV1_CDFS_MV_OFF, V981_AV1_MVCDFS_BYTES);
     }
+}
+
+void v981_av1_failed(V981_Av1State *s)
+{
+    s->pending_update = 0;
 }
 
 /* rockchip_vpu981_av1_dec_set_prob(), with rockchip_av1_store_cdfs()
@@ -2078,8 +2084,9 @@ int v981_av1_build(const V981_Av1Input *in, V383_RegFile *out)
         return V383_E_UNSUPPORTED;
     if (c->cur >= in->num_surfaces || c->cur >= V383_AV1_MAX_SURFACES)
         return V383_E_INVALID;
-    if (!c->cols || !c->rows || c->cols > 64 || c->rows > 64 || c->cols * c->rows > V981_AV1_MAX_TILES ||
-        in->num_tiles < c->cols * c->rows)
+    if (v383_av1_check_params(pp))
+        return V383_E_INVALID;
+    if (c->cols * c->rows > V981_AV1_MAX_TILES || in->num_tiles < c->cols * c->rows)
         return V383_E_UNSUPPORTED;
 
     v383_av1_derive(pp, 0, &s->v383, &c->h);
@@ -2104,9 +2111,18 @@ int v981_av1_build(const V981_Av1Input *in, V383_RegFile *out)
         if (in->tiles[i].row < c->rows && in->tiles[i].column < c->cols && c->tile_of[id] < 0)
             c->tile_of[id] = (int)i;
     }
-    for (i = 0; i < c->cols * c->rows; i++)
+    /* every tile there, with bytes, after the first one's (the decoder is
+     * given offsets from it) and inside the stream */
+    for (i = 0; i < c->cols * c->rows; i++) {
+        const V383_DXVA_Tile_AV1 *t;
+
         if (c->tile_of[i] < 0)
             return V383_E_INVALID;
+        t = &in->tiles[c->tile_of[i]];
+        if (!t->DataSize || t->DataOffset < in->tiles[c->tile_of[0]].DataOffset ||
+            t->DataOffset > in->stream_len || t->DataSize > in->stream_len - t->DataOffset)
+            return V383_E_STREAM;
+    }
     c->tile_size_bytes = in->tile_size_bytes ? in->tile_size_bytes : v981_av1_tile_size_bytes(in->tiles, in->num_tiles);
     if (!c->tile_size_bytes)
         c->tile_size_bytes = 4;

@@ -543,6 +543,13 @@ void v381_vp9_reset(V381_Vp9State *s)
     s->segid_flag = 1;              /* MPP hw_ctx->last_segid_flag = 1 */
 }
 
+void v381_vp9_failed(V381_Vp9State *s)
+{
+    if (s->ctx_new)
+        s->ctx_valid[s->ctx_new - 1] = 0;
+    s->ctx_new = 0;
+}
+
 /* ref_frame_map[] slot holding frame_refs[i]'s surface, or -1. */
 static int ref_slot(const V383_DXVA_PicParams_VP9 *pp, unsigned int i)
 {
@@ -586,16 +593,15 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
     if ((pp->width < V381_VP9_MIN_SIZE || pp->height < V381_VP9_MIN_SIZE) &&
         !(in->options & V381_VP9_OPT_ALLOW_TINY))
         return V383_E_UNSUPPORTED;
-    if (pp->log2_tile_cols > 6 || pp->log2_tile_rows > 2)
-        return V383_E_INVALID;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (cur >= in->num_surfaces || cur >= 128)
         return V383_E_INVALID;
     if ((in->hor_stride & 15) || (in->ver_stride & 7))
         return V383_E_INVALID;
+    rc = v383_vp9_check_params(pp, in->stream_len, in->hor_stride * 8 / (8 + pp->BitDepthMinus8Luma), in->ver_stride);
+    if (rc)
+        return rc;
     uh = pp->uncompressed_header_size_byte_aligned;
-    if (!uh || uh >= in->stream_len)
-        return V383_E_STREAM;
 
     h = &s->hdr;
     rc = v381_vp9_read_compressed_header(pp, in->stream_cpu, in->stream_len, h);
@@ -822,9 +828,12 @@ int v381_vp9_build(const V381_Vp9Input *in, V383_RegFile *rf)
     mask_range(rf, 160, 197);
 
     /* ---- what the next frame needs to know of this one (MPP ls_info) */
+    s->ctx_new = 0;
     if (!valid_ctx) {
-        if (refresh)
+        if (refresh) {
             s->ctx_valid[ctx] = 1;
+            s->ctx_new = (unsigned char)(ctx + 1);
+        }
         s->prob_ref_poc[ctx] = poc;
     }
     if (!V383_VP9_PARALLEL_MODE(pp))

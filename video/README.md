@@ -40,40 +40,42 @@ board test are in [docs/dev/VIDEO-DECODE.md](../docs/dev/VIDEO-DECODE.md).
   MPP: `v981_av1_ref_row_bytes()`), `vdpu383_ioctl.h` (interface 7, ip 981,
   `\\.\VPU981`) and `vdpu383_check.h` (its register and address check)
   are from woa-rockchip 2744c52 (every file of `vdpu383/` equals that
-  tree); vdec.c sends AV1 there on the RK3588. Keep the files
-  identical to that tree; sha256 at the copy:
+  tree); vdec.c sends AV1 there on the RK3588. The checks of
+  the application's parameters (`v383_*_check_params()`) and what the
+  builders do after a failed frame (`*_failed()`) are from woa-rockchip
+  cfe27bb. Keep the files identical to that tree; sha256 at the copy:
 
 ```
 27bd92dc0dc14c883c9ed948dab5f1ce671722f4a9c6bf244a53e9a1aa75e76a  lib/v383_dxva.h
 7ff68fd43d3effd1c69029eef754a1baeef7a5cb99513dfeb6267b058b923c3c  lib/v383_dxva_hevc.h
 64b298485553a076048155f49d963c850e12feec9b923c7cbc00324dfd2544d6  lib/v383_dxva_vp9.h
 ff8de91ad7402abd08b56c62e2af945d73e45a7791b933a781d02df880a8fa7d  lib/v383_dxva_av1.h
-4e47c806077d5a3a24a0e0faada649c34434818190b50140b2ae1cb9b74cac26  lib/vdpu383_h264.c
-baf596eba17a517edbef76f750922ddaa4fb26218be46999a407d0bb25412f8a  lib/vdpu383_h264.h
-1d21ea87602d54e3e4f231ab90b5f068b751bb2353dd0a0f73116f70d8961549  lib/vdpu381_h264.c
+0f14bb0be63b6d376d8bef4a4bf698d934a2d82627583c152e45a9f5d40588ce  lib/vdpu383_h264.c
+5d71cfd7ff8ee05d6d134dd2d0891b94b59b5b27ff033de9c20bbc77f4ab26a4  lib/vdpu383_h264.h
+df5457c8fe362c75b9209b380e7f7e4152e2829364c8e4202f3765f3f5725b5a  lib/vdpu381_h264.c
 9dda3a6ad6780822d95e53ebcdbefd1623a945ddfb5a231ee94a3864489c1512  lib/vdpu381_h264.h
-69f4b252099e77da6336c0fbd9319637d5d94508116408f4954dfb8e4ffaf113  lib/vdpu381_vp9.h
-cf24326cee6393f6622351da2277e9afe120cefbab530ec9d4213463d5bb4055  lib/vdpu381_vp9.c
+a5036b87bdf8b765e65d8ecded5eb3ea77383f0516f0d4866cb42ddd9b5127a2  lib/vdpu381_vp9.h
+ebab1db0a9e70d4abd87df95b553285b8f09e81416d71e402847bbb94f9c8e7a  lib/vdpu381_vp9.c
 7a7e614c8f3f1327e09988136cb3b4dcd4b2e1b981611c652e277dd822392ebf  lib/vdpu381_hevc.h
-b0f11e30ce3be64ce3eccb2197d2262302206d28791e58766abc350528fc1bdc  lib/vdpu381_hevc.c
+bec5e70b5b33cf5a111c2a766a838af8de9bf6da9cf31a38eba0c2ec43df631d  lib/vdpu381_hevc.c
 d9b3260b794d11ac0c0458a5f58195da81fe1e8300a34ecc5d22eafff0172029  lib/v38x_nv15.h
 2b008ae34c932bdd3c92eb66da7931ea4c69a9962f3e8c8cbedc57fc6a2861ed  lib/vdpu383_cabac.c
-467549c6070ab54b075e8bae97280db958c542de2ff0eb7a23c46eb1300e803a  lib/vdpu383_hevc.c
-8655afacb2ebaa4b103f5deb93ff2e458ebb3afa066478ba43b00f9c81c1d6ba  lib/vdpu383_hevc.h
+35416c2e8c63a02d711217cb445c3a185bd3e5083a07a2251a3e5f1dfb40a9e6  lib/vdpu383_hevc.c
+b4f25e24101df4ab23a71d99bc3fd75b7426d9dc41983bb1192ffd84a5677626  lib/vdpu383_hevc.h
 e55453b5b7769294f5180fc1893a7442c92fc8685fc0853166daf6aa50f4a89c  lib/vdpu383_hevc_cabac.c
-c383fb96f8e9f1a0b6fcd026e344789a017e21e3872323d2683c95952a2d1613  lib/vdpu383_vp9.c
-58469fc5a6037c6dd0300256ef4731db841078798ac93f5913205812b59e0dc4  lib/vdpu383_vp9.h
+9d9036e44fc23a65bb8d66bc29df9baea22834858d62835bba7654059f0b80a8  lib/vdpu383_vp9.c
+ff30dbf9d409dd3faadb00ca34cb119c689faad7eab08aecf2bdd341bdc6a7d4  lib/vdpu383_vp9.h
 e0e62f53651b80e9009b41df1e83958067f84cd3b0ded9ef6afaf00d3d698568  lib/vdpu383_vp9_probs.c
-10eca42edffed73a2869bbbf57f1732d353742ba9a341829d8313d0f1eebc007  lib/vdpu383_av1.c
-81d91d1a583f3a8f336f9d81051fc49c27141b4e8e26f3f590a7e99e5d633681  lib/vdpu383_av1.h
+0c9c86a36952b2c196daf5618aee013aeb729bf130b55431ab0eed07fa1a1826  lib/vdpu383_av1.c
+1a63a4a2afe91f9abfb010570a8716d4c2dbf9abd5c71fe8097e09b06b71a40e  lib/vdpu383_av1.h
 a4294a22a13b5fa5eadbd1ab5ec8452a7a89e6937bf318a72d7f1abb0a9976d2  lib/vdpu383_av1_cdf.c
-aaba6915fd2a82b607cdffce7f3dae9f73c206239e325e6a07558f8bed1e44f0  lib/vpu981_av1.c
-75d1d62a05112b19a667bd55c0fbe533da1e5dbf58cf37415f79aeeadfcdca4d  lib/vpu981_av1.h
+1279a5fa73cd6fc1b21b931b9e8d673a1ba6e818e7460ecea0d7471247949f41  lib/vpu981_av1.c
+76167070c2b6d447ce6e8600536bf939650775328fbf8bedf75ce3ee9b8c554b  lib/vpu981_av1.h
 eb608a3d7a834bded9899e55bd69cf18a35eb9392a2fa0d5e7dde82d0e01fecb  lib/vpu981_av1_cdf.c
 b9e25833c2fd27dca7b3b8eeeab9bac5bb0f0c9c13e8262e6b3055f3e91a2c41  lib/vpu981_av1_cdf.h
 f5046dd88aa77f67d742c84ffcb1656650c8aae9ad789df129afcae338be8d6f  lib/vpu981_av1_regs.h
 27ba85c115ecf370f5ce19b2ce93d75e631792f46d918cdf7e0501f8bfe9c25d  vdpu383_ioctl.h
-143a115bfd8b2faae297711512e9572948964ef483ce5cb6ec72781dfc93957a  vdpu383_check.h
+bb2828d4981301cbf6f8497e373932fc2690d9bcc0315af6edc94db69427f919  vdpu383_check.h
 fa934aab5719c7271eab227328871a62f1f8f735fb50560fc46d5cdb4c362760  vdpu383_import.h
 ```
 

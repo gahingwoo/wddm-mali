@@ -80,6 +80,12 @@ V383_INLINE int v981_is_addr_reg(unsigned r)
     return (r >= 60 && r <= 183) || (r >= 325 && r <= 328);
 }
 
+/* The high words among them: the even numbers up to 182, 325 and 327. */
+V383_INLINE int v981_is_addr_high(unsigned r)
+{
+    return (r >= 60 && r <= 182 && !(r & 1)) || r == 325 || r == 327;
+}
+
 typedef unsigned (*V383_ADDR_LOOKUP)(void *ctx, unsigned addr);
 
 /* Every address register the run writes, through lookup (V383_ADDR_*; 0 is
@@ -125,6 +131,10 @@ V383_INLINE unsigned v38x_check_addrs(unsigned ip, const unsigned *regs, const u
             }
             if (!v981_is_addr_reg(r) || regs[r] == 0)
                 continue;
+            if (v981_is_addr_high(r)) {         /* over 4 GiB: no IO address of anyone */
+                *bad_reg = r;
+                return VDPU383_RUN_BAD_ADDRESS;
+            }
             chk = lookup(ctx, regs[r]);
             if (chk != V383_ADDR_OK) {
                 *bad_reg = r;

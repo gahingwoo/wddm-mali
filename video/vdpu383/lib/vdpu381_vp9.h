@@ -79,6 +79,7 @@ typedef struct V381_Vp9State {
     unsigned char  ctx_valid[4];
     unsigned char  segid_flag;          /* MPP last_segid_flag */
     unsigned char  colmv_last;
+    unsigned char  ctx_new;             /* 1 + the context only the last frame's decode fills, or 0 */
     unsigned char  tables_written;
     unsigned char  frames;              /* saturating */
     unsigned char  last_show_frame;
@@ -148,6 +149,9 @@ typedef struct V381_Vp9Input {
 } V381_Vp9Input;
 
 void v381_vp9_reset(V381_Vp9State *s);
+
+/* As v383_vp9_failed(). */
+void v381_vp9_failed(V381_Vp9State *s);
 
 /* Bytes the decoder reads for a frame of stream_len bytes (MPP: to 16, + 128). */
 unsigned int v381_vp9_stream_read_len(unsigned int stream_len);
