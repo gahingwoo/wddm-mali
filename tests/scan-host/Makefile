@@ -35,7 +35,7 @@ copy-host: copy.c copy.inc
 
 sig.inc: $(CUT) $(KMD)/hpd.c
 	python3 $(CUT) $(KMD)/hpd.c '#defines' Indicate DpHold DpBusy DpPoll HpdThread UseFb MwDualSrc BindX BindFb \
-	    MwHpdBaseline WireAgain Restore ApplyHdmi ApplyDp DualDp SigSrc SigRes SigOff SigOn SigWake MwHpdOutputPower \
+	    MwHpdBaseline WireAgain SinkSound Restore ApplyHdmi ApplyDp DualDp SigSrc SigRes SigOff SigOn SigWake MwHpdOutputPower \
 	    MwHpdSourceVisible SigPoll SigKeep > $@.new
 	mv $@.new $@
 

@@ -2025,6 +2025,12 @@ static BOOLEAN WireAgain(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN Res, MW_T
     return Res ? H->ResVa != NULL && (SIZE_T)Back->HDisplay * 4 * Back->VDisplay <= H->ResBytes : H->FwFbVa != NULL;
 }
 
+/* Does the monitor on HDMI take sound: its mode set then sets it up. */
+static BOOLEAN SinkSound(const MW_HDMI *H)
+{
+    return H->Audio && H->Sink.IsHdmi && H->Sink.BasicAudio;
+}
+
 /* After a failed mode set: the timing that was on the wire before, again,
  * with the window on the framebuffer it had (ours at that size, or the
  * firmware's). Prev may be the firmware's timing (Fw, syncs unknown): then
@@ -2059,6 +2065,7 @@ static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG
          * commit of it again finds it already on the wire. */
         H->Wire = *Prev;
         H->Sig[MW_SIG_HDMI].Off = 0;
+        H->Silent = !SinkSound(H);
         H->RestoreOks++;
         MwLog(A, L"Hpd_RestoreOk", H->RestoreOks);
     }
@@ -2110,8 +2117,10 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     RtlZeroMemory(&prev, sizeof(prev));
     /* Hdmi10Bit: the same timing to a sink that takes another depth (a
      * monitor swapped for another) is a mode set. Off, both are 8. */
+    /* So is one that takes sound after one that did not: at the same timing
+     * it stayed silent. */
     if (H->WireKind == MW_WIRE_HDMI && MwTimingEqual(&H->Wire, T) &&
-        (T->Fw || H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant)) {
+        (T->Fw || ((H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant) && !(H->Silent && SinkSound(H))))) {
         /* DisplayOffSignal: this timing, but not on the wire now. It comes
          * back with the monitor's power, or here if that failed. */
         if (S->Off && !S->D3)
@@ -2161,6 +2170,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
         H->WireKind = MW_WIRE_HDMI;
         H->Wire = *T;
         S->Off = 0;
+        H->Silent = !SinkSound(H);
     } else {
         H->ModeSetFails++;
         if (st != STATUS_DEVICE_NOT_READY) {
@@ -3972,6 +3982,8 @@ static NTSTATUS SigOn(MW_ADAPTER *A, ULONG K)
     if (NT_SUCCESS(st)) {
         S->Off = 0;
         S->Tries = 0;
+        if (K == MW_SIG_HDMI)
+            H->Silent = !SinkSound(H);
         S->Look = K == MW_SIG_DP ? 1 : 0;
     } else {
         wait = MwSigRetryMs(++S->Tries);

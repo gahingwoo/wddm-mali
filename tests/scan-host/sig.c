@@ -43,6 +43,8 @@ static MW_HDMI *H = &A.Hdmi;
 static ULONG64 now, stop_at;
 static ULONG resfb[1920 * 1200], dpfb[1920 * 1200], fwfb[1920 * 1200];
 
+#define QUIET 5                         /* the monitor without speakers */
+
 /* One monitor an output. */
 static struct mon {
     int plugged, signal, drops;         /* drops: hot plug goes away without a signal */
@@ -153,6 +155,8 @@ static void UpdateEdid(MW_ADAPTER *a, const UCHAR *E, ULONG Len)
 {
     memcpy(H->Edid, E, Len);
     H->EdidSize = Len;
+    H->Sink.IsHdmi = 1;
+    H->Sink.BasicAudio = mon[0].edid != QUIET;
     audio_edid++;
 }
 static void ReadEdid(MW_ADAPTER *a) { ULONG n = 0; UCHAR b[256]; if (NT_SUCCESS(MwHdmiReadEdid(a, b, 256, &n))) UpdateEdid(a, b, n); }
@@ -566,6 +570,34 @@ static void panel_backlight(int sig)
     CHECK(backlight, "sig %d: the panel went dark with HDMI's monitor", sig);
 }
 
+/* One monitor pulled and another plugged in, at the same mode: a mode set
+ * only where the one before left the sound out and the new one takes it. */
+static void sound(int first, int second, int want)
+{
+    MW_TIMING t = mode(1920, 1080, 148500);
+
+    start(0, 0, 0, 0);
+    H->Audio = TRUE;
+    mon[0].edid = first;
+    ReadEdid(&A);
+    commit(&t, NULL);
+    for (int round = 0; round < 2; round++) {
+        int sets = mon[0].sets;
+
+        mon[0].plugged = 0;
+        run(5000);
+        mon[0].plugged = 1;
+        mon[0].edid = round ? first : second;
+        run(5000);
+        CHECK(mon[0].last && H->Edid[8] == 0x11 * mon[0].edid, "the other monitor is seen");
+        commit(&t, NULL);
+        CHECK(mon[0].sets == sets + (round == 0 && want), "monitor %d after %d: %d mode sets", mon[0].edid,
+              round ? second : first, mon[0].sets - sets);
+        commit(&t, NULL);
+        CHECK(mon[0].sets == sets + (round == 0 && want), "and not again");
+    }
+}
+
 /* Unplugged, swapped or plugged in while off. */
 static void plugs(void)
 {
@@ -730,6 +762,9 @@ int main(void)
     setting_off();
     panel_backlight(0);
     panel_backlight(1);
+    sound(QUIET, 1, 1);
+    sound(1, QUIET, 0);
+    sound(1, 2, 0);
     for (int i = 0; i < 8; i++)
         sleep_wake(i & 1, i >> 1 & 1, i >> 2);
     plugs();

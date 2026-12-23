@@ -410,6 +410,7 @@ typedef struct _MW_HDMI {
     ULONG Source;               /* HdmiHpdSource: 0 IOC LEVEL_INT, 1 IOC PORT_LEVEL, 2 GPIO4_PC1 pad */
     ULONG PollMs, DebounceMs;
     BOOLEAN Audio;              /* HdmiAudio, on by default at level 3 */
+    BOOLEAN Silent;             /* the last mode set left the sound out: the monitor of then took none */
     BOOLEAN Dsi;                /* the firmware's screen is the DSI panel */
     BOOLEAN Expose;             /* the HDMI child is reported hot-plug aware */
     BOOLEAN Switch;             /* level 3: the driver sets modes */
