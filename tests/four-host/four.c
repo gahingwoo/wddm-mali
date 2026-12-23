@@ -87,6 +87,7 @@ LONG KeReleaseMutex(KMUTEX *k, BOOLEAN x)
 static int hw_mine(void) { return H->HwLock.Held && owner_of[0] == cur; }
 
 /* ---- the rest of the driver ---- */
+BOOLEAN MwFourFind(MW_ADAPTER *a) { return FALSE; }
 ULONG MwSetting(MW_ADAPTER *a, PCWSTR n, ULONG d) { return d; }
 void MwVxVpOn(MW_ADAPTER *a, ULONG Vp, ULONG D) { CHECK(hw_mine(), "MwVxVpOn without HwLock"); }
 void MwAfbcOff(MW_ADAPTER *a) { }
@@ -715,42 +716,16 @@ static void failures(void)
     lit(1, 2, T720, 0);
 }
 
-/* What the firmware may leave: the panel on VP2 or VP3, on either DSI
- * host, HDMI on VP2, several at once. */
+/* The muxes of DSP_IF_EN, and an HDMI output the firmware lit. */
 static void adopt(void)
 {
-    static const struct { ULONG En, Sel; int Win, Kind, Vp; } fw[] = {
-        { 1u << 7, 0xA5A47738, 2, MW_R88_FW_DSI, 2 },
-        { 1u << 7 | 1u << 21, 0xB4B47531, 2, MW_R88_FW_DSI, 3 },
-        { 1u << 6 | 1u << 20, 0xB4B47531, 2, MW_R88_FW_DSI, 3 },
-        { 1u << 6 | 1u << 20 | 1u << 3 | 2u << 16, 0xB4B47531, 2, MW_R88_FW_DSI, 3 },
-        { 1u << 3 | 2u << 16, 0xA5A47738, 2, MW_R88_FW_HDMI0, 2 },
-        { 1u << 5 | 2u << 18, 0xA5A47738, 3, MW_R88_FW_HDMI1, 2 },
-        { 1u << 0 | 1u << 12, 0xA5A47738, 1, MW_R88_FW_NONE, 0 },
-    };
+    unsigned vp;
 
-    for (unsigned i = 0; i < sizeof(fw) / sizeof(fw[0]); i++) {
-        ULONG vp = VOPB + 0xC00 + fw[i].Vp * 0x100;
-
-        start(aoc, aoc, 3);
-        on_write = NULL;
-        *reg(VOPB + 0x28) = fw[i].En;
-        *reg(VOPB + 0x608) = fw[i].Sel;
-        *reg(VOPB + 0x1810 + fw[i].Win * 0x200) = 1;
-        *reg(VOPB + 0x1814 + fw[i].Win * 0x200) = 0x50000000;
-        if (fw[i].Vp)
-            *reg(vp + 0x48) = 880u << 16 | 20;
-        memset(&A, 0, sizeof(A));
-        A.Gpu.Soc = &Soc88;
-        A.Fb.PhysicAddress.LowPart = 0x50000000;
-        H->Four = TRUE;
-        CHECK(MwR88Settings(&A, 3) == (fw[i].Kind != MW_R88_FW_NONE), "firmware %u is known", i);
-        if (!fw[i].Kind)
-            continue;
-        CHECK(H->R88FwKind == (ULONG)fw[i].Kind && H->R88FwVp == (ULONG)fw[i].Vp && H->R88Win == (ULONG)fw[i].Win &&
-              H->R88Snap.HTotalHsEnd == (880u << 16 | 20), "firmware %u: kind %u VP%u window %u", i, H->R88FwKind,
-              H->R88FwVp, H->R88Win);
-    }
+    CHECK(MwR88OutVp(1u << 7, MW_R88_FW_DSI, 1, &vp) && vp == 2, "DSI1 on VP2");
+    CHECK(MwR88OutVp(1u << 7 | 1u << 21, MW_R88_FW_DSI, 1, &vp) && vp == 3, "DSI1 on VP3");
+    CHECK(MwR88OutVp(1u << 6 | 1u << 20, MW_R88_FW_DSI, 0, &vp) && vp == 3, "DSI0 on VP3");
+    CHECK(!MwR88OutVp(1u << 6, MW_R88_FW_DSI, 1, &vp), "DSI1 off");
+    CHECK(MwR88OutVp(1u << 5 | 2u << 18, MW_R88_FW_HDMI1, 0, &vp) && vp == 2, "HDMI1 on VP2");
     /* HDMI0 lit on VP2, wanted on VP0: parked, or moved by the mode set. */
     for (int parked = 0; parked < 2; parked++) {
         start(aoc, aoc, 3);

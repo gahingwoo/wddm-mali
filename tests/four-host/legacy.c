@@ -40,6 +40,7 @@ NTSTATUS MwR68DsiRestore(MW_ADAPTER *a, ULONG f, ULONG p) { return 0; }
 NTSTATUS MwR68PanelToVp2(MW_ADAPTER *a, ULONG f, ULONG p, BOOLEAN v) { return 0; }
 ULONG MwR68VpRawStatus(MW_ADAPTER *a) { return 0; }
 #ifdef FOUR
+BOOLEAN MwFourFind(MW_ADAPTER *a) { NEED(!"Displays4 is off"); }
 void MwOutWindow(MW_ADAPTER *a, ULONG o, ULONG w, ULONG h, ULONG p, ULONG f, BOOLEAN on) { NEED(!"Displays4 is off"); }
 #endif
 

@@ -590,7 +590,6 @@ typedef struct _MW_HDMI {
      * what the firmware left on VP2, written back for the panel. */
     BOOLEAN R88, R88Dsi, R88Fixed;
     ULONG R88FwKind, R88FwPort, R88Win, R88Switches;
-    ULONG R88FwVp;              /* where R88Snap is from: VP2, with Displays4 also VP3 */
     /* Hdmi10Bit (deep_calc.h, docs/HDR10.md). Deep the setting (MW_DEEP_*),
      * TenPrimaries 10-bit primaries are taken (RK3576), DeepMaxKhz this
      * sink's TMDS limit at 10 bits (0: 8 bits only), Bpc the depth of the
@@ -1691,7 +1690,8 @@ void MwHdmiHpdArm(MW_ADAPTER *A, ULONG Port, BOOLEAN Arm);
 BOOLEAN MwHdmiHpdLatched(MW_ADAPTER *A, ULONG Port);
 void MwHdmiPortDdcReset(MW_ADAPTER *A, ULONG Port);
 /* Displays4, scanout.c (branch four-core): output Out's window on its
- * video port, HwLock held, no wait. */
+ * video port, HwLock held, no wait. MwFourFind: MwR88Settings' part. */
+BOOLEAN MwFourFind(MW_ADAPTER *A);
 void MwOutWindow(MW_ADAPTER *A, ULONG Out, ULONG W, ULONG H, ULONG Pitch, ULONG FbAddr, BOOLEAN On);
 NTSTATUS MwR68Map(MW_ADAPTER *A);
 void MwR68Unmap(MW_ADAPTER *A);

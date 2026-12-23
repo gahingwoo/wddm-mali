@@ -2349,32 +2349,6 @@ static NTSTATUS R88DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     return STATUS_SUCCESS;
 }
 
-/* Displays4: what the firmware shows its framebuffer on, the panel first,
- * then HDMI0 and HDMI1, whatever else it lit. An output counts with a
- * window on its video port that reads Fb. MW_R88_FW_NONE: none does. */
-static ULONG R88Lit(MW_HDMI *H, ULONG Fb, unsigned *Port, ULONG *Win, ULONG *Vp)
-{
-    static const UCHAR kind[4] = { MW_R88_FW_DSI, MW_R88_FW_DSI, MW_R88_FW_HDMI0, MW_R88_FW_HDMI1 };
-    ULONG sel = Rd(H->Vop, R88H_OVL_PORT_SEL);
-
-    for (ULONG i = 0; i < 4; i++) {
-        unsigned vp = 0;
-
-        if (!MwR88OutVp(H->R88IfEn, kind[i], i & 1, &vp))
-            continue;
-        for (ULONG n = 0; n < 4; n++)
-            if (((sel >> R88H_PORT_SEL_ESMART_SHIFT(n)) & 3) == vp &&
-                (Rd(H->Vop, R88H_ESMART(n) + R88H_WIN_REGION0_CTRL) & 1) &&
-                Rd(H->Vop, R88H_ESMART(n) + R88H_WIN_YRGB_MST) == Fb) {
-                *Port = i & 1;
-                *Win = n;
-                *Vp = vp;
-                return kind[i];
-            }
-    }
-    return MW_R88_FW_NONE;
-}
-
 /* From MwHpdSettings, with HdmiHpd 1 or more on an RK3588: is this path to
  * run, and what did the firmware leave. Reads only (DSP_IF_EN, the
  * windows, OVL_PORT_SEL, VP2's registers, CLKSEL_CON(112), HPD), the
@@ -2388,7 +2362,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
 {
     MW_HDMI *H = &A->Hdmi;
     ULONG port = 0, kind = 0, win = 4, sel = 0, why = 0, fb = A->Fb.PhysicAddress.LowPart;
-    ULONG b, set, vp = R88H_FW_VP;
+    ULONG b = R88H_VP(R88H_FW_VP), set;
     unsigned fwPort = 0;
 
     H->R88 = FALSE;
@@ -2400,12 +2374,14 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
         why = 1;
     else if (!R88Powered(A))
         why = 2;
+    if (why == 0 && H->Four)
+        return MwFourFind(A);   /* Displays4: more than one output may be lit, on other ports */
     if (why == 0) {
         H->R88IfEn = Rd(H->Vop, R88H_DSP_IF_EN);
         H->R88IfCtrl = Rd(H->Vop, R88H_DSP_IF_CTRL);
         MwLog(A, L"R88_IfEn", H->R88IfEn);
         MwLog(A, L"R88_IfCtrl", H->R88IfCtrl);
-        kind = H->Four ? R88Lit(H, fb, &fwPort, &win, &vp) : MwR88FwOutput(H->R88IfEn, &fwPort);
+        kind = MwR88FwOutput(H->R88IfEn, &fwPort);
         port = fwPort;
         MwLog(A, L"R88_FwKind", kind);
         MwLog(A, L"R88_FwPort", port);
@@ -2419,12 +2395,10 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
             sel = Rd(H->Vop, R88H_OVL_PORT_SEL);
             MwLog(A, L"R88_Win", win);
             MwLog(A, L"R88_PortSel", sel);
-            if (win == 4 || ((sel >> (24 + 2 * win)) & 3) != vp)
+            if (win == 4 || ((sel >> (24 + 2 * win)) & 3) != R88H_FW_VP)
                 why = 4;
         }
         if (why == 0) {
-            b = R88H_VP(vp);
-            H->R88FwVp = vp;
             H->R88FwKind = kind;
             H->R88FwPort = port;
             H->R88Dsi = kind == MW_R88_FW_DSI;
@@ -2444,7 +2418,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
             H->R88Snap.HActStEnd = Rd(H->Vop, b + R88H_VP_HACT_ST_END);
             H->R88Snap.VTotalVsEnd = Rd(H->Vop, b + R88H_VP_VTOTAL_VS_END);
             H->R88Snap.VActStEnd = Rd(H->Vop, b + R88H_VP_VACT_ST_END);
-            H->R88Snap.LineFlag = Rd(H->Vop, R88H_LINE_FLAG(vp));
+            H->R88Snap.LineFlag = Rd(H->Vop, R88H_LINE_FLAG(R88H_FW_VP));
             H->R88Snap.Clksel112 = Rd(H->Cru, R88H_CRU_CLKSEL(R88H_DCLK_VOP2_SEL));
             H->R88Snap.WinCtrl = Rd(H->Vop, R88H_ESMART(win) + R88H_WIN_REGION0_CTRL);
             H->R88Snap.WinVir = Rd(H->Vop, R88H_ESMART(win) + R88H_WIN_VIR);
@@ -2488,7 +2462,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
     H->R88MixOn = FALSE;
     H->R88PanelD3 = FALSE;
     H->R88DualWhy = 0xFF;
-    if (H->R88Dsi && !H->Four) {        /* Displays4: the overlay is MwOutWindow's */
+    if (H->R88Dsi) {
         ULONG ls = Rd(H->Vop, R88H_OVL_LAYER_SEL);
         unsigned ew = 4;
         mwh_u32 nps = 0, nls = 0;
