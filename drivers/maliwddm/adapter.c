@@ -2195,7 +2195,8 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                     * the RK3576's VDPU383 writes another layout the UMD
                     * does not unpack */
                    (MwSocHas(A, MK_SOC_CAP_VDPU381) && MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
-                    MW_UMD_VIDEO_10BIT : 0);
+                    MW_UMD_VIDEO_10BIT : 0) |
+                   (MwSetting(A, L"UmdVideoProcessor", 0) == 1 ? MW_UMD_VIDEO_PROCESSOR : 0);
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */
     u.VirtualMode = 0;                  /* WDDM 1.3, physical (WDDM2.md P2 sets it) */
     u.KmdBuild = MW_BUILD;

@@ -1,0 +1,1439 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: a video processor with NV12 and P010 out, blending,
+ rotation and bob
+
+The video processor of 0079 turns NV12 into RGB. mpv's d3d11vpp and FFmpeg's
+scale_d3d11 want NV12 or P010 out as well, and so does Chromium where it copies
+the decoder's textures. That is not there, nor are a second stream, rotation,
+or one field of an interlaced frame, which 0079 claims as bob and shows woven.
+It also puts the chroma of every stream half a luma texel to the right of where
+H.264, HEVC, VP9 and AV1 have it, reads P010 with the levels of 8 bits (white
+is a code too dark, grey has a tint), and scales in what lies outside the
+source rectangle.
+
+VideoBlit.cpp draws all of it: each plane of the output one quad for each
+stream, an affine map from output to source texels in the constants, one
+colour matrix from video/vpcolor.h of wddm-mali. An NV12 or P010 output is
+drawn into the one R8 or R16 texture it is here, chroma rows below luma rows,
+so it has to be made with PIPE_BIND_RENDER_TARGET; an application's render
+target view of one plane is still refused.
+
+Behind UmdVideoProcessor (bit 23 of the adapter's video word), off by
+default. With it off nothing changes: the format answers, the caps and the
+drawing are 0079's.
+
+Tests in wddm-mali: tests/vp-host (the matrices; this code and its shaders in
+the TGSI interpreter) and vdectest --vpnew (through the D3D11 runtime), all
+against a reference calculation in double precision.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index be9a895..3b06ed6 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -36,6 +36,7 @@
+ 
+ #include "Debug.h"
+ #include "Format.h"
++#include "Video.h"
+ 
+ #include "util/u_framebuffer.h"
+ #include "util/format/u_format.h"
+@@ -92,6 +93,16 @@ CreateRenderTargetView(
+    struct pipe_surface desc;
+ 
+    memset(&desc, 0, sizeof desc);
++
++   /* NV12 and P010 are one texture here (Resource.cpp): the video processor
++    * draws into it, an application's view of one plane is not offered. */
++   Resource *pPlanar = CastResource(pCreateRenderTargetView->hDrvResource);
++   if (pPlanar && pPlanar->nv12 && VideoProcessorNew()) {
++      DebugPrintf("%s: a render target view of an NV12 or P010 plane is not offered\n", __func__);
++      pRTView->surface = desc;
++      SetError(hDevice, E_INVALIDARG);
++      return;
++   }
+    pipe_resource_reference(&desc.texture, resource);
+    desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index c9a57cb..8383103 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -615,6 +615,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+        * (a decoder output usually has BIND_DECODER only); shader resource
+        * views see the plane textures instead (VideoNv12CreatePlanes). */
+       templat.bind = PIPE_BIND_SAMPLER_VIEW;
++      /* An output of the video processor (VideoBlit.cpp), drawn as its one
++       * texture; linear for the reason below. */
++      if (VideoProcessorNew() && (pCreateResource->BindFlags & D3D10_DDI_BIND_RENDER_TARGET))
++         templat.bind |= PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
+       pResource->nv12 = true;
+       pResource->p010 = p010;
+       pResource->nv12_luma_height = pCreateResource->pMipInfoList[0].TexelHeight;
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index 634d9e1..dbf4475 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -103,15 +103,19 @@ ProcessIs(const char *const *names, unsigned count)
+  *               output, when the decoder is the RK3588's VDPU381
+  *               (vdec_ten_bit_possible), and AV1 Main with P010 output
+  *               where its AV1 decoder is; the KMD sets it on the RK3588 only.
++ *   bit 23      UmdVideoProcessor: the video processor of VideoBlit.cpp,
++ *               with NV12 and P010 as its output.
+  * A UMD from before these bits sees a value above 3 and offers nothing.
+  */
+ #define VIDEO_CODECS_ALL 0xFu
+ #define VIDEO_NO_ZERO_COPY (1u << 20)   /* maliwddm_abi.h MW_UMD_VIDEO_NO_ZERO_COPY */
+ #define VIDEO_ASYNC (1u << 21)          /* maliwddm_abi.h MW_UMD_VIDEO_ASYNC: queued decodes (vdec.c) */
+ #define VIDEO_TEN_BIT (1u << 22)        /* maliwddm_abi.h MW_UMD_VIDEO_10BIT: HEVC Main 10, VP9 profile 2 */
++#define VIDEO_PROCESSOR (1u << 23)      /* maliwddm_abi.h MW_UMD_VIDEO_PROCESSOR: VideoBlit.cpp */
+ static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp;
+ static bool g_video_zero_copy = true;
+ static bool g_video_ten_bit;
++static bool g_video_processor;
+ 
+ /* The NV12 decoder outputs (BIND_DECODER) of this process, by what became
+  * of them, for the decoder's last log line: made for the decoder to write
+@@ -122,6 +126,18 @@ static bool g_video_ten_bit;
+ #define VIDEO_DDI_BIND_DECODER 0x200u   /* D3D11_DDI_BIND_DECODER */
+ static unsigned g_zc_made, g_zc_made_srv, g_zc_failed, g_zc_failed_shared, g_zc_cpu, g_zc_shared, g_zc_off;
+ 
++bool
++VideoProcessorNew(void)
++{
++   return g_video_processor;
++}
++
++bool
++VideoTenBit(void)
++{
++   return g_video_ten_bit;
++}
++
+ unsigned
+ VideoEffective(unsigned setting)
+ {
+@@ -141,6 +157,7 @@ VideoEffective(unsigned setting)
+    g_video_vp9_mpp = (setting >> 18) & 3;
+    g_video_zero_copy = !(setting & VIDEO_NO_ZERO_COPY);
+    g_video_ten_bit = (setting & VIDEO_TEN_BIT) != 0;
++   g_video_processor = (setting & VIDEO_PROCESSOR) != 0;
+    if (setting & VIDEO_ASYNC)
+       vdec_set_async(1);
+    if (ProcessIs(never, ARRAYSIZE(never)))
+@@ -331,11 +348,14 @@ VideoNv12FormatSupport(Device *pDevice)
+    /* NV12 exists on a D3D11.1 device only: a decoder output, a video
+     * processor input, and sampled as two planes (R8 and R8G8 views,
+     * VideoProcessor.cpp). Not a render target, not mappable but as
+-    * staging. */
++    * staging. The output of VideoBlit.cpp's video processor, which D3D11
++    * wants made with BIND_RENDER_TARGET: the runtime makes such a texture
++    * without the render target answer. */
+    if (!pDevice->ddi11_1 || !pDevice->video)
+       return 0;
+    return D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT | D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+-          D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
++          D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
++          (g_video_processor ? D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT : 0);
+ }
+ 
+ UINT
+diff --git a/src/gallium/frontends/d3d10umd/Video.h b/src/gallium/frontends/d3d10umd/Video.h
+index 7de1a8a..2533a50 100644
+--- a/src/gallium/frontends/d3d10umd/Video.h
++++ b/src/gallium/frontends/d3d10umd/Video.h
+@@ -19,6 +19,11 @@ HRESULT APIENTRY VideoRetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDevi
+                                         SIZE_T ParamSize, void *pParams,
+                                         SIZE_T OutputParamSize, void *pOutputParamsBuffer);
+ 
++/* UmdVideoProcessor 1 (VideoBlit.cpp draws, VideoProcessor.cpp), and
++ * UmdVideo10Bit 1, in this process. */
++bool VideoProcessorNew(void);
++bool VideoTenBit(void);
++
+ /* CheckFormatSupport's answer for DXGI_FORMAT_NV12 on this device. */
+ UINT VideoNv12FormatSupport(struct Device *pDevice);
+ /* The same for DXGI_FORMAT_P010: 0 unless 10-bit decode is on (UmdVideo10Bit). */
+diff --git a/src/gallium/frontends/d3d10umd/VideoBlit.cpp b/src/gallium/frontends/d3d10umd/VideoBlit.cpp
+new file mode 100644
+index 0000000..4c93057
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/VideoBlit.cpp
+@@ -0,0 +1,430 @@
++/*
++ * VideoBlit.cpp --
++ *    The drawing of a VideoProcessorBlt with UmdVideoProcessor 1: any of
++ *    NV12, P010 and 8-bit RGB in, any of them out, on the 3D engine.
++ *
++ * An RGB output is one plane, an NV12 or P010 output two: the luma rows
++ * and, below them in the same R8 or R16 texture, the chroma rows. Each
++ * plane gets the background and then every stream, in order, each one quad
++ * inside a scissor. What a quad shows is in its constants alone
++ * (VideoBlitShaders.h): the map from output to source texels, where the
++ * source ends, and the colour matrix (video/vpcolor.h).
++ *
++ * No sample is taken from outside the source rectangle: a 1080-row picture
++ * in a 1088-row texture has no green edge when it is scaled.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#include "VideoBlit.h"
++#include "VideoBlitShaders.h"
++#include "Debug.h"
++
++#include "cso_cache/cso_context.h"
++#include "util/os_time.h"
++#include "util/u_draw_quad.h"
++#include "util/u_inlines.h"
++#include "util/u_sampler.h"
++#include "util/u_simple_shaders.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++/* The background and every stream, on two planes. */
++#define MAX_DRAWS ((1 + VB_MAX_STREAMS) * 2)
++#define CBUF_STRIDE 256   /* VBC_COUNT * 16, and an offset any driver takes */
++#define VBUF_STRIDE (4 * 8 * sizeof(float))
++
++struct VideoBlitContext {
++   struct pipe_screen *screen;
++   struct pipe_context *pipe;
++   struct cso_context *cso;
++   void *vs;
++   void *fill[VB_PLANES];
++   void *stream[VB_PLANES][2][2][2][2];   /* plane, yuv, array, field, same */
++   struct pipe_resource *vbuf, *cbuf;
++};
++
++/* One quad, its stream or -1 for the background. */
++struct Quad {
++   enum vb_plane plane;
++   int stream;
++   RECT rect;         /* in the texture drawn into */
++   void *fs;
++};
++
++VideoBlitContext *
++VideoBlitCreate(struct pipe_screen *screen)
++{
++   VideoBlitContext *c = (VideoBlitContext *)calloc(1, sizeof *c);
++
++   if (!c)
++      return NULL;
++   c->screen = screen;
++   c->pipe = screen->context_create(screen, NULL, 0);
++   if (c->pipe) {
++      static const enum tgsi_semantic names[] = { TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_GENERIC };
++      static const unsigned indexes[] = { 0, 0 };
++
++      c->cso = cso_create_context(c->pipe, 0);
++      c->vs = util_make_vertex_passthrough_shader(c->pipe, 2, names, indexes, false);
++      c->vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT,
++                                   MAX_DRAWS * VBUF_STRIDE);
++      c->cbuf = pipe_buffer_create(screen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT,
++                                   MAX_DRAWS * CBUF_STRIDE);
++   }
++   if (!c->pipe || !c->cso || !c->vs || !c->vbuf || !c->cbuf) {
++      VideoBlitDestroy(c);
++      return NULL;
++   }
++   return c;
++}
++
++void
++VideoBlitDestroy(VideoBlitContext *c)
++{
++   if (!c)
++      return;
++   if (c->pipe) {
++      if (c->cso) {
++         cso_unbind_context(c->cso);
++         cso_destroy_context(c->cso);
++      }
++      if (c->vs)
++         c->pipe->delete_vs_state(c->pipe, c->vs);
++      for (unsigned p = 0; p < VB_PLANES; p++) {
++         if (c->fill[p])
++            c->pipe->delete_fs_state(c->pipe, c->fill[p]);
++         for (unsigned i = 0; i < 16; i++) {
++            void *fs = c->stream[p][i >> 3][(i >> 2) & 1][(i >> 1) & 1][i & 1];
++            if (fs)
++               c->pipe->delete_fs_state(c->pipe, fs);
++         }
++      }
++      pipe_resource_reference(&c->vbuf, NULL);
++      pipe_resource_reference(&c->cbuf, NULL);
++      c->pipe->destroy(c->pipe);
++   }
++   free(c);
++}
++
++static bool
++Intersect(RECT *d, const RECT *a, const RECT *b)
++{
++   d->left = MAX2(a->left, b->left);
++   d->top = MAX2(a->top, b->top);
++   d->right = MIN2(a->right, b->right);
++   d->bottom = MIN2(a->bottom, b->bottom);
++   return d->right > d->left && d->bottom > d->top;
++}
++
++static bool
++SameMatrix(const float m[3][4])
++{
++   for (unsigned r = 0; r < 3; r++)
++      for (unsigned c = 0; c < 4; c++)
++         if (m[r][c] != (r == c ? 1.0f : 0.0f))
++            return false;
++   return true;
++}
++
++/* A rectangle of the output as the rectangle of a plane: the chroma
++ * samples of an odd edge are written whole. */
++static RECT
++PlaneRect(const VbSurface *out, enum vb_plane plane, RECT r)
++{
++   if (plane == VB_CHROMA) {
++      r.left &= ~1L;
++      r.right = MIN2((r.right + 1) & ~1L, (LONG)out->width);
++      r.top = (LONG)out->height + r.top / 2;
++      r.bottom = (LONG)out->height + MIN2((r.bottom + 1) / 2, (LONG)out->height / 2);
++   }
++   return r;
++}
++
++/* The lines of a field (parity 0 or 1) among the rows first to last, or
++ * the rows themselves (parity -1). */
++static void
++Lines(int parity, int first, int last, float *lo, float *hi)
++{
++   if (parity >= 0) {
++      first = (first - parity + 1) / 2;
++      last = last >= parity ? (last - parity) / 2 : 0;
++   }
++   *lo = (float)first;
++   *hi = (float)MAX2(first, last);
++}
++
++static void
++StreamConstants(const VbJob *job, const VbStream *s, enum vb_plane plane, float k[VBC_COUNT][4])
++{
++   const double dw = s->dst.right - s->dst.left, dh = s->dst.bottom - s->dst.top;
++   const double sw = s->src.right - s->src.left, sh = s->src.bottom - s->src.top;
++   const double l = s->dst.left, t = s->dst.top;
++   /* u and v, 0 to 1 across the destination, as maps of the output's x, y
++    * and 1; turned back to the source's own directions. */
++   const double u[3] = { 1.0 / dw, 0.0, -l / dw }, v[3] = { 0.0, 1.0 / dh, -t / dh };
++   const double nu[3] = { -u[0], 0.0, 1.0 - u[2] }, nv[3] = { 0.0, -v[1], 1.0 - v[2] };
++   const double *sx = u, *sy = v;
++
++   switch (s->rotation & 3) {
++   case 1: sx = v; sy = nu; break;
++   case 2: sx = nu; sy = nv; break;
++   case 3: sx = nv; sy = u; break;
++   }
++   for (unsigned i = 0; i < 3; i++) {
++      k[VBC_X][i] = (float)(sw * sx[i] + (i == 2 ? s->src.left : 0));
++      k[VBC_Y][i] = (float)(sh * sy[i] + (i == 2 ? s->src.top : 0));
++   }
++
++   k[VBC_CLAMP][0] = s->src.left + 0.5f;
++   k[VBC_CLAMP][1] = s->src.right - 0.5f;
++   k[VBC_CLAMP][2] = s->src.top + 0.5f;
++   k[VBC_CLAMP][3] = s->src.bottom - 0.5f;
++   k[VBC_SIZE][0] = 1.0f / s->in.tex->width0;
++   k[VBC_SIZE][1] = 1.0f / s->in.tex->height0;
++   k[VBC_SIZE][2] = (float)s->in.height;
++
++   /* Chroma column c is at luma x = 2c + 0.5, row c at luma y = 2c + 1; a
++    * field's line n is the frame's row 2n + parity, of chroma as of luma. */
++   const float p = s->field > 0 ? 1.0f : 0.0f;
++   k[VBC_CHROMA_MAX][0] = (float)(s->src.left / 2);
++   k[VBC_CHROMA_MAX][1] = (float)((s->src.right + 1) / 2 - 1);
++   Lines(s->field, s->src.top / 2, (s->src.bottom + 1) / 2 - 1, &k[VBC_CHROMA_MAX][2],
++         &k[VBC_CHROMA_MAX][3]);
++   k[VBC_LUMA_MAX][2] = 0.5f;
++   k[VBC_LUMA_MAX][3] = -0.25f;
++   if (s->field >= 0) {
++      k[VBC_CHROMA_LINE][0] = 0.25f;
++      k[VBC_CHROMA_LINE][1] = -0.25f - 0.5f * p;
++      k[VBC_CHROMA_LINE][2] = 2.0f;
++      k[VBC_CHROMA_LINE][3] = p;
++      k[VBC_LUMA_LINE][0] = 0.5f;
++      k[VBC_LUMA_LINE][1] = -0.25f - 0.5f * p;
++      k[VBC_LUMA_LINE][2] = 2.0f;
++      k[VBC_LUMA_LINE][3] = p;
++      Lines(s->field, s->src.top, s->src.bottom - 1, &k[VBC_LUMA_MAX][0], &k[VBC_LUMA_MAX][1]);
++   } else {
++      k[VBC_CHROMA_LINE][0] = 0.5f;
++      k[VBC_CHROMA_LINE][1] = -0.5f;
++      k[VBC_CHROMA_LINE][2] = 1.0f;
++   }
++
++   vc_convert(&s->space, &job->space, &k[VBC_M0]);
++
++   /* The colour's weight where it is blended, else the output's alpha. */
++   if (s->blend || job->alpha_mode == VB_ALPHA_SOURCE)
++      k[VBC_ALPHA][1] = s->alpha;
++   else
++      k[VBC_ALPHA][0] = job->alpha;
++   if (plane == VB_CHROMA) {
++      k[VBC_TAP][0] = 0.5f * k[VBC_X][0];
++      k[VBC_TAP][1] = 0.5f * k[VBC_Y][0];
++   }
++}
++
++static void
++PlaneConstants(const VbJob *job, float k[VBC_COUNT][4])
++{
++   const double codes = vc_codes(&job->space);
++
++   k[VBC_ALPHA][2] = (float)((job->space.ten_bit ? 1023.0 : 255.0) / codes);
++   k[VBC_TAP][2] = (float)codes;
++   k[VBC_TAP][3] = (float)(1.0 / codes);
++}
++
++const char *
++VideoBlitRun(VideoBlitContext *c, const VbJob *job)
++{
++   struct pipe_context *pipe = c->pipe;
++   const VbSurface *out = &job->out;
++   const enum vb_plane first_plane = out->planar ? VB_LUMA : VB_RGB;
++   const enum vb_plane last_plane = out->planar ? VB_CHROMA : VB_RGB;
++   Quad draws[MAX_DRAWS];
++   unsigned n = 0;
++   static_assert(VBC_COUNT * 16 <= CBUF_STRIDE, "constants of a draw");
++   uint8_t cdata[MAX_DRAWS * CBUF_STRIDE];
++   float vdata[MAX_DRAWS][4][8];
++   struct pipe_sampler_view *views[VB_MAX_STREAMS] = {};
++   const char *why = NULL;
++
++   if (job->target.right <= job->target.left || job->target.bottom <= job->target.top)
++      return NULL;   /* nothing is to be written */
++   memset(cdata, 0, sizeof cdata);
++
++   /* The background shows unless the first stream covers all of it. */
++   bool fill = true;
++   if (job->num_streams && !job->streams[0].blend) {
++      const RECT *d = &job->streams[0].dst;
++      fill = d->left > job->target.left || d->top > job->target.top || d->right < job->target.right ||
++             d->bottom < job->target.bottom;
++   }
++
++   for (unsigned p = first_plane; p <= (unsigned)last_plane; p++) {
++      const enum vb_plane plane = (enum vb_plane)p;
++      for (int i = fill ? -1 : 0; i < (int)job->num_streams; i++) {
++         float (*k)[4] = (float (*)[4])(void *)(cdata + n * CBUF_STRIDE);
++         const VbStream *s = i < 0 ? NULL : &job->streams[i];
++         Quad *d = &draws[n];
++         RECT r = job->target;
++
++         if (s && !Intersect(&r, &job->target, &s->dst))
++            continue;
++         d->plane = plane;
++         d->stream = i;
++         d->rect = PlaneRect(out, plane, r);
++         PlaneConstants(job, k);
++         void **fs;
++         if (!s) {
++            memcpy(k[VBC_X], job->background, sizeof job->background);
++            k[VBC_X][3] = job->alpha;
++            fs = &c->fill[plane];
++            if (!*fs)
++               *fs = vb_create_fill_fs(pipe, plane);
++         } else {
++            StreamConstants(job, s, plane, k);
++            const bool yuv = s->in.planar, field = yuv && s->field >= 0;
++            const bool array = s->in.tex->target == PIPE_TEXTURE_2D_ARRAY;
++            const bool same = plane == VB_LUMA && SameMatrix(&k[VBC_M0]);
++            fs = &c->stream[plane][yuv][array][field][same];
++            if (!*fs)
++               *fs = vb_create_stream_fs(pipe, plane, yuv, array, field, same);
++         }
++         if (!*fs)
++            return "no shader";
++         d->fs = *fs;
++
++         const unsigned tex_w = u_minify(out->tex->width0, out->level);
++         const unsigned tex_h = u_minify(out->tex->height0, out->level);
++         const float base = plane == VB_CHROMA ? (float)out->height : 0.0f;
++         for (unsigned j = 0; j < 4; j++) {
++            const LONG x = j & 1 ? d->rect.right : d->rect.left;
++            const LONG y = j & 2 ? d->rect.bottom : d->rect.top;
++            const float vert[8] = { 2.0f * x / tex_w - 1.0f, 2.0f * y / tex_h - 1.0f, 0.0f, 1.0f,
++                                    (float)x, y - base, 0.0f, 0.0f };
++            memcpy(vdata[n][j], vert, sizeof vert);
++         }
++         n++;
++      }
++   }
++   if (!n)
++      return NULL;
++   pipe_buffer_write(pipe, c->cbuf, 0, n * CBUF_STRIDE, cdata);
++   pipe_buffer_write(pipe, c->vbuf, 0, n * VBUF_STRIDE, vdata);
++
++   for (unsigned i = 0; i < job->num_streams; i++) {
++      const VbSurface *in = &job->streams[i].in;
++      struct pipe_sampler_view templ;
++      u_sampler_view_default_template(&templ, in->tex, in->tex->format);
++      templ.target = in->tex->target;
++      templ.u.tex.first_layer = templ.u.tex.last_layer = in->layer;
++      templ.u.tex.first_level = templ.u.tex.last_level = in->level;
++      views[i] = pipe->create_sampler_view(pipe, in->tex, &templ);
++      if (!views[i])
++         why = "no view of the input";
++   }
++
++   struct pipe_framebuffer_state fb;
++   memset(&fb, 0, sizeof fb);
++   fb.width = u_minify(out->tex->width0, out->level);
++   fb.height = u_minify(out->tex->height0, out->level);
++   fb.nr_cbufs = 1;
++   fb.cbufs[0].format = out->tex->format;
++   fb.cbufs[0].texture = out->tex;
++   fb.cbufs[0].level = out->level;
++   fb.cbufs[0].first_layer = fb.cbufs[0].last_layer = out->layer;
++   cso_set_framebuffer(c->cso, &fb);
++   cso_set_viewport_dims(c->cso, (float)fb.width, (float)fb.height, false);
++
++   struct pipe_depth_stencil_alpha_state dsa;
++   memset(&dsa, 0, sizeof dsa);
++   cso_set_depth_stencil_alpha(c->cso, &dsa);
++
++   struct pipe_rasterizer_state rs;
++   memset(&rs, 0, sizeof rs);
++   rs.half_pixel_center = 1;
++   rs.bottom_edge_rule = 1;
++   rs.depth_clip_near = 1;
++   rs.depth_clip_far = 1;
++   rs.scissor = 1;
++   cso_set_rasterizer(c->cso, &rs);
++
++   struct pipe_sampler_state ss;
++   memset(&ss, 0, sizeof ss);
++   ss.wrap_s = ss.wrap_t = ss.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
++   ss.min_img_filter = ss.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
++   ss.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
++   const struct pipe_sampler_state *pss = &ss;
++   cso_set_samplers(c->cso, MESA_SHADER_FRAGMENT, 1, &pss);
++
++   cso_set_vertex_shader_handle(c->cso, c->vs);
++   struct cso_velems_state ve;
++   memset(&ve, 0, sizeof ve);
++   ve.count = 2;
++   for (unsigned i = 0; i < 2; i++) {
++      ve.velems[i].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
++      ve.velems[i].src_offset = i * 4 * sizeof(float);
++      ve.velems[i].src_stride = 8 * sizeof(float);
++   }
++   cso_set_vertex_elements(c->cso, &ve);
++
++   for (unsigned i = 0; !why && i < n; i++) {
++      const Quad *d = &draws[i];
++      const VbStream *s = d->stream < 0 ? NULL : &job->streams[d->stream];
++
++      struct pipe_blend_state blend;
++      memset(&blend, 0, sizeof blend);
++      blend.rt[0].colormask = job->alpha_mode == VB_ALPHA_KEEP ? PIPE_MASK_RGB : PIPE_MASK_RGBA;
++      if (s && s->blend) {
++         /* The output's alpha is what the background's draw gave it, or
++          * the stream's. */
++         if (job->alpha_mode == VB_ALPHA_VALUE)
++            blend.rt[0].colormask = PIPE_MASK_RGB;
++         blend.rt[0].blend_enable = 1;
++         blend.rt[0].rgb_func = blend.rt[0].alpha_func = PIPE_BLEND_ADD;
++         blend.rt[0].rgb_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA;
++         blend.rt[0].rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA;
++         blend.rt[0].alpha_src_factor = PIPE_BLENDFACTOR_ONE;
++         blend.rt[0].alpha_dst_factor = PIPE_BLENDFACTOR_ZERO;
++      }
++      cso_set_blend(c->cso, &blend);
++      cso_set_fragment_shader_handle(c->cso, d->fs);
++
++      if (s)
++         pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &views[d->stream]);
++
++      struct pipe_constant_buffer cb;
++      memset(&cb, 0, sizeof cb);
++      cb.buffer = c->cbuf;
++      cb.buffer_offset = i * CBUF_STRIDE;
++      cb.buffer_size = VBC_COUNT * 16;
++      pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT, 0, &cb);
++
++      struct pipe_scissor_state sc;
++      sc.minx = d->rect.left;
++      sc.miny = d->rect.top;
++      sc.maxx = d->rect.right;
++      sc.maxy = d->rect.bottom;
++      pipe->set_scissor_states(pipe, 0, 1, &sc);
++      util_draw_vertex_buffer(pipe, c->cso, c->vbuf, i * VBUF_STRIDE, MESA_PRIM_TRIANGLE_STRIP, 4, 2);
++   }
++
++   struct pipe_fence_handle *fence = NULL;
++   pipe->flush(pipe, &fence, 0);
++   if (fence) {
++      if (!c->screen->fence_finish(c->screen, NULL, fence, OS_TIMEOUT_INFINITE) && !why)
++         why = "the GPU did not finish";
++      c->screen->fence_reference(c->screen, &fence, NULL);
++   }
++
++   /* Nothing stays bound to the application's surfaces. */
++   struct pipe_sampler_view *none = NULL;
++   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 1, &none);
++   for (unsigned i = 0; i < job->num_streams; i++)
++      if (views[i])
++         pipe->sampler_view_release(pipe, views[i]);
++   memset(&fb, 0, sizeof fb);
++   cso_set_framebuffer(c->cso, &fb);
++   return why;
++}
+diff --git a/src/gallium/frontends/d3d10umd/VideoBlit.h b/src/gallium/frontends/d3d10umd/VideoBlit.h
+new file mode 100644
+index 0000000..7454900
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/VideoBlit.h
+@@ -0,0 +1,58 @@
++/*
++ * VideoBlit.h --
++ *    The drawing of a VideoProcessorBlt with UmdVideoProcessor 1
++ *    (VideoBlit.cpp). VideoProcessor.cpp keeps the D3D11 objects and says
++ *    here, in plain terms, what to draw.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifndef VIDEO_BLIT_H
++#define VIDEO_BLIT_H
++
++#include "DriverIncludes.h"
++#include "video/vpcolor.h"
++
++struct pipe_resource;
++struct pipe_screen;
++struct VideoBlitContext;
++
++#define VB_MAX_STREAMS 4
++
++struct VbSurface {
++   struct pipe_resource *tex;
++   unsigned level, layer;
++   bool planar;               /* NV12 or P010, Resource.cpp's one texture */
++   unsigned width, height;    /* of the picture: planar luma rows only */
++};
++
++struct VbStream {
++   VbSurface in;
++   struct vc_space space;
++   RECT src, dst;             /* src within the picture; dst may reach outside the output */
++   unsigned rotation;         /* quarter turns clockwise */
++   bool blend;                /* over what is there, by alpha times the source's own */
++   float alpha;
++   int field;                 /* -1: the whole frame; 0 top, 1 bottom field alone */
++};
++
++enum VbAlpha { VB_ALPHA_VALUE, VB_ALPHA_KEEP, VB_ALPHA_SOURCE };
++
++struct VbJob {
++   VbSurface out;
++   struct vc_space space;
++   RECT target;               /* within the output; nothing outside is written */
++   float background[3];       /* as samples of the output */
++   enum VbAlpha alpha_mode;   /* the output's alpha: alpha, untouched, or the stream's */
++   float alpha;
++   unsigned num_streams;
++   VbStream streams[VB_MAX_STREAMS];
++};
++
++VideoBlitContext *VideoBlitCreate(struct pipe_screen *screen);
++void VideoBlitDestroy(VideoBlitContext *c);
++/* Draws and waits for the GPU. NULL, or what went wrong. */
++const char *VideoBlitRun(VideoBlitContext *c, const VbJob *job);
++
++#endif /* VIDEO_BLIT_H */
+diff --git a/src/gallium/frontends/d3d10umd/VideoBlitShaders.c b/src/gallium/frontends/d3d10umd/VideoBlitShaders.c
+new file mode 100644
+index 0000000..3171ba2
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/VideoBlitShaders.c
+@@ -0,0 +1,317 @@
++/*
++ * VideoBlitShaders.c --
++ *    The fragment shaders of VideoBlit.cpp.
++ *
++ * IN[0].xy is the position in the plane drawn, in its texels, centres at
++ * .5. The chroma plane of an NV12 or P010 output is drawn as the texture
++ * holds it: one R8 or R16 texel for each Cb and each Cr, in turn, so two
++ * texels side by side are one chroma sample and take the same source
++ * position, that of the sample: on the even luma column, between the two
++ * luma rows (H.273 chroma sample location type 0, which is what H.264,
++ * HEVC, VP9 and AV1 streams use unless they say otherwise, and what the
++ * _LEFT_ of the DXGI colour spaces means).
++ *
++ * The source position is an affine map of the output's, so scaling,
++ * cropping and quarter turns are one thing. Luma and RGB are read through
++ * the sampler's bilinear filter. Chroma is read by texel fetches and
++ * interpolated here: a filtered sample of an R8 texture would mix Cb with
++ * Cr. Of an interlaced frame one field is read alone (bob): rows two
++ * apart, interpolated here, luma too.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#include "VideoBlitShaders.h"
++
++#include "pipe/p_context.h"
++#include "pipe/p_shader_tokens.h"
++#include "tgsi/tgsi_ureg.h"
++
++#define X TGSI_SWIZZLE_X
++#define Y TGSI_SWIZZLE_Y
++#define Z TGSI_SWIZZLE_Z
++#define W TGSI_SWIZZLE_W
++#define MASK(d, m) ureg_writemask(d, TGSI_WRITEMASK_##m)
++
++struct vb_build {
++   struct ureg_program *u;
++   enum tgsi_texture_type target;
++   struct ureg_src sampler;
++   struct ureg_src c[VBC_COUNT];
++   struct ureg_src half, two, one, zero;
++   struct ureg_src in;
++   struct ureg_dst out;
++   struct ureg_dst second;   /* .x: this texel is a Cr */
++};
++
++static bool
++begin(struct vb_build *b)
++{
++   b->u = ureg_create(MESA_SHADER_FRAGMENT);
++   if (!b->u)
++      return false;
++   for (unsigned i = 0; i < VBC_COUNT; i++)
++      b->c[i] = ureg_DECL_constant(b->u, i);
++   b->in = ureg_DECL_fs_input(b->u, TGSI_SEMANTIC_GENERIC, 0, TGSI_INTERPOLATE_LINEAR);
++   b->out = ureg_DECL_output(b->u, TGSI_SEMANTIC_COLOR, 0);
++   b->zero = ureg_imm4f(b->u, 0.0f, 0.0f, 0.0f, 0.0f);
++   b->half = ureg_imm4f(b->u, 0.5f, 0.5f, 0.5f, 0.5f);
++   b->one = ureg_imm4f(b->u, 1.0f, 1.0f, 1.0f, 1.0f);
++   b->two = ureg_imm4f(b->u, 2.0f, 2.0f, 2.0f, 2.0f);
++   b->second = ureg_DECL_temporary(b->u);
++   return true;
++}
++
++/* Whether the texel is a Cb or a Cr, and in half.x the pair's number. */
++static void
++chroma_pair(struct vb_build *b, struct ureg_dst pair)
++{
++   struct ureg_program *u = b->u;
++
++   ureg_MUL(u, MASK(pair, XY), b->in, b->half);
++   ureg_FRC(u, MASK(b->second, X), ureg_scalar(ureg_src(pair), X));
++   ureg_SGE(u, MASK(b->second, X), ureg_scalar(ureg_src(b->second), X), b->half);
++   ureg_FLR(u, MASK(pair, X), ureg_scalar(ureg_src(pair), X));
++}
++
++/* A plane's one value, v.x (and v.y for Cr): to whole codes, so that P010
++ * keeps its low six bits 0. */
++static void
++write_plane(struct vb_build *b, enum vb_plane plane, struct ureg_dst v, struct ureg_src alpha)
++{
++   struct ureg_program *u = b->u;
++   struct ureg_src vs = ureg_src(v);
++
++   if (plane == VB_CHROMA)
++      ureg_LRP(u, MASK(v, X), ureg_scalar(ureg_src(b->second), X), ureg_scalar(vs, Y), ureg_scalar(vs, X));
++   ureg_MAX(u, MASK(v, X), ureg_scalar(vs, X), b->zero);
++   ureg_MIN(u, MASK(v, X), ureg_scalar(vs, X), ureg_scalar(b->c[VBC_ALPHA], Z));
++   ureg_MAD(u, MASK(v, X), ureg_scalar(vs, X), ureg_scalar(b->c[VBC_TAP], Z), b->half);
++   ureg_FLR(u, MASK(v, X), ureg_scalar(vs, X));
++   ureg_MUL(u, MASK(v, X), ureg_scalar(vs, X), ureg_scalar(b->c[VBC_TAP], W));
++   ureg_MOV(u, MASK(b->out, XYZ), ureg_scalar(vs, X));
++   ureg_MOV(u, MASK(b->out, W), alpha);
++}
++
++/* The filtered sample at pos.xy, in texels, into dst. */
++static void
++sample(struct vb_build *b, struct ureg_dst dst, struct ureg_src pos)
++{
++   struct ureg_program *u = b->u;
++   struct ureg_dst t = ureg_DECL_temporary(u);
++
++   ureg_MOV(u, t, b->zero);
++   ureg_MAX(u, MASK(t, XY), pos, ureg_swizzle(b->c[VBC_CLAMP], X, Z, X, Z));
++   ureg_MIN(u, MASK(t, XY), ureg_src(t), ureg_swizzle(b->c[VBC_CLAMP], Y, W, Y, W));
++   ureg_MUL(u, MASK(t, XY), ureg_src(t), b->c[VBC_SIZE]);
++   ureg_TEX(u, dst, b->target, ureg_src(t), b->sampler);
++}
++
++/* line.xy: the two lines around y (scale and offset in map.xy), clamped to
++ * limits; frac.y: how far to the second. */
++static void
++lines(struct vb_build *b, struct ureg_dst line, struct ureg_dst frac, struct ureg_src y,
++      struct ureg_src map, struct ureg_src lo, struct ureg_src hi)
++{
++   struct ureg_program *u = b->u;
++
++   ureg_MAD(u, MASK(line, Z), y, ureg_scalar(map, X), ureg_scalar(map, Y));
++   ureg_FRC(u, MASK(frac, Y), ureg_scalar(ureg_src(line), Z));
++   ureg_FLR(u, MASK(line, X), ureg_scalar(ureg_src(line), Z));
++   ureg_ADD(u, MASK(line, Y), ureg_scalar(ureg_src(line), X), b->one);
++   ureg_MAX(u, MASK(line, XY), ureg_src(line), lo);
++   ureg_MIN(u, MASK(line, XY), ureg_src(line), hi);
++   /* and the rows they are */
++   ureg_MAD(u, MASK(line, XY), ureg_src(line), ureg_scalar(map, Z), ureg_scalar(map, W));
++}
++
++/* The R8 or R16 texel (x + dx, y) into dst's component. */
++static void
++fetch(struct vb_build *b, struct ureg_dst dst, struct ureg_src x, struct ureg_src dx, struct ureg_src y)
++{
++   struct ureg_program *u = b->u;
++   struct ureg_dst t = ureg_DECL_temporary(u);
++   struct ureg_dst texel = ureg_DECL_temporary(u);
++
++   ureg_MOV(u, t, b->zero);
++   ureg_ADD(u, MASK(t, X), x, dx);
++   ureg_MOV(u, MASK(t, Y), y);
++   ureg_F2I(u, t, ureg_src(t));
++   ureg_TXF(u, texel, b->target, ureg_src(t), b->sampler);
++   ureg_MOV(u, dst, ureg_scalar(ureg_src(texel), X));
++}
++
++/* Cb and Cr at pos into dst.yz. */
++static void
++sample_chroma(struct vb_build *b, struct ureg_dst dst, struct ureg_src pos)
++{
++   struct ureg_program *u = b->u;
++   struct ureg_dst col = ureg_DECL_temporary(u);
++   struct ureg_dst line = ureg_DECL_temporary(u);
++   struct ureg_dst frac = ureg_DECL_temporary(u);
++   struct ureg_src limits = b->c[VBC_CHROMA_MAX];
++
++   ureg_MAD(u, MASK(col, Z), ureg_scalar(pos, X), ureg_scalar(b->c[VBC_LUMA_MAX], Z),
++            ureg_scalar(b->c[VBC_LUMA_MAX], W));
++   ureg_FRC(u, MASK(frac, X), ureg_scalar(ureg_src(col), Z));
++   ureg_FLR(u, MASK(col, X), ureg_scalar(ureg_src(col), Z));
++   ureg_ADD(u, MASK(col, Y), ureg_scalar(ureg_src(col), X), b->one);
++   ureg_MAX(u, MASK(col, XY), ureg_src(col), ureg_scalar(limits, X));
++   ureg_MIN(u, MASK(col, XY), ureg_src(col), ureg_scalar(limits, Y));
++   ureg_MUL(u, MASK(col, XY), ureg_src(col), b->two);
++   lines(b, line, frac, ureg_scalar(pos, Y), b->c[VBC_CHROMA_LINE], ureg_scalar(limits, Z),
++         ureg_scalar(limits, W));
++   ureg_ADD(u, MASK(line, XY), ureg_src(line), ureg_scalar(b->c[VBC_SIZE], Z));
++
++   for (unsigned i = 0; i < 2; i++) {
++      struct ureg_src dx = i ? b->one : b->zero;
++      struct ureg_dst t = ureg_DECL_temporary(u);
++      struct ureg_src ts = ureg_src(t);
++      struct ureg_src x0 = ureg_scalar(ureg_src(col), X), x1 = ureg_scalar(ureg_src(col), Y);
++      struct ureg_src y0 = ureg_scalar(ureg_src(line), X), y1 = ureg_scalar(ureg_src(line), Y);
++
++      fetch(b, MASK(t, X), x0, dx, y0);
++      fetch(b, MASK(t, Y), x0, dx, y1);
++      fetch(b, MASK(t, Z), x1, dx, y0);
++      fetch(b, MASK(t, W), x1, dx, y1);
++      /* along x on both rows, then along y */
++      ureg_LRP(u, MASK(t, XY), ureg_scalar(ureg_src(frac), X), ureg_swizzle(ts, Z, W, Z, W), ts);
++      ureg_LRP(u, i ? MASK(dst, Z) : MASK(dst, Y), ureg_scalar(ureg_src(frac), Y), ureg_scalar(ts, Y),
++               ureg_scalar(ts, X));
++   }
++}
++
++/* Luma of one field at pos into dst.x. */
++static void
++sample_field(struct vb_build *b, struct ureg_dst dst, struct ureg_src pos)
++{
++   struct ureg_program *u = b->u;
++   struct ureg_dst line = ureg_DECL_temporary(u);
++   struct ureg_dst frac = ureg_DECL_temporary(u);
++   struct ureg_dst t = ureg_DECL_temporary(u);
++   struct ureg_dst s[2] = { ureg_DECL_temporary(u), ureg_DECL_temporary(u) };
++
++   lines(b, line, frac, ureg_scalar(pos, Y), b->c[VBC_LUMA_LINE], ureg_scalar(b->c[VBC_LUMA_MAX], X),
++         ureg_scalar(b->c[VBC_LUMA_MAX], Y));
++   ureg_ADD(u, MASK(line, XY), ureg_src(line), b->half);
++   ureg_MOV(u, MASK(t, X), ureg_scalar(pos, X));
++   for (unsigned i = 0; i < 2; i++) {
++      ureg_MOV(u, MASK(t, Y), ureg_scalar(ureg_src(line), i ? Y : X));
++      sample(b, s[i], ureg_src(t));
++   }
++   ureg_LRP(u, MASK(dst, X), ureg_scalar(ureg_src(frac), Y), ureg_scalar(ureg_src(s[1]), X),
++            ureg_scalar(ureg_src(s[0]), X));
++}
++
++void *
++vb_create_stream_fs(struct pipe_context *pipe, enum vb_plane plane, bool yuv, bool array, bool field,
++                    bool same)
++{
++   struct vb_build b;
++
++   if (!begin(&b))
++      return NULL;
++   struct ureg_program *u = b.u;
++   b.target = array ? TGSI_TEXTURE_2D_ARRAY : TGSI_TEXTURE_2D;
++   b.sampler = ureg_DECL_sampler(u, 0);
++   ureg_DECL_sampler_view(u, 0, b.target, TGSI_RETURN_TYPE_FLOAT, TGSI_RETURN_TYPE_FLOAT,
++                          TGSI_RETURN_TYPE_FLOAT, TGSI_RETURN_TYPE_FLOAT);
++
++   struct ureg_dst p = ureg_DECL_temporary(u);      /* the output position, luma texels */
++   struct ureg_dst pos = ureg_DECL_temporary(u);    /* the source's */
++   struct ureg_dst v = ureg_DECL_temporary(u);      /* the sample; .w 1 */
++   struct ureg_dst alpha = ureg_DECL_temporary(u);
++
++   ureg_MOV(u, p, b.one);
++   if (plane == VB_CHROMA) {
++      struct ureg_dst pair = ureg_DECL_temporary(u);
++      chroma_pair(&b, pair);
++      ureg_MAD(u, MASK(p, X), ureg_scalar(ureg_src(pair), X), b.two, b.half);
++      ureg_MUL(u, MASK(p, Y), ureg_scalar(b.in, Y), b.two);
++   } else {
++      ureg_MOV(u, MASK(p, XY), b.in);
++   }
++   ureg_DP3(u, MASK(pos, X), b.c[VBC_X], ureg_src(p));
++   ureg_DP3(u, MASK(pos, Y), b.c[VBC_Y], ureg_src(p));
++
++   ureg_MOV(u, v, b.one);
++   ureg_MOV(u, alpha, b.one);
++   if (yuv) {
++      /* Cb and Cr come from Cb and Cr alone, whatever the matrices: grey
++       * stays grey. */
++      if (plane != VB_CHROMA) {
++         if (field) {
++            sample_field(&b, v, ureg_src(pos));
++         } else {
++            struct ureg_dst t = ureg_DECL_temporary(u);
++            sample(&b, t, ureg_src(pos));
++            ureg_MOV(u, MASK(v, X), ureg_scalar(ureg_src(t), X));
++         }
++      }
++      if (!(plane == VB_LUMA && same))
++         sample_chroma(&b, v, ureg_src(pos));
++   } else if (plane == VB_CHROMA) {
++      /* 1 2 1 across: two filtered samples half a texel to each side */
++      struct ureg_dst t = ureg_DECL_temporary(u);
++      struct ureg_dst s0 = ureg_DECL_temporary(u), s1 = ureg_DECL_temporary(u);
++      ureg_ADD(u, MASK(t, XY), ureg_src(pos), ureg_negate(b.c[VBC_TAP]));
++      sample(&b, s0, ureg_src(t));
++      ureg_ADD(u, MASK(t, XY), ureg_src(pos), b.c[VBC_TAP]);
++      sample(&b, s1, ureg_src(t));
++      ureg_LRP(u, s0, b.half, ureg_src(s0), ureg_src(s1));
++      ureg_MOV(u, MASK(v, XYZ), ureg_src(s0));
++      ureg_MOV(u, alpha, ureg_scalar(ureg_src(s0), W));
++   } else {
++      struct ureg_dst t = ureg_DECL_temporary(u);
++      sample(&b, t, ureg_src(pos));
++      ureg_MOV(u, MASK(v, XYZ), ureg_src(t));
++      ureg_MOV(u, alpha, ureg_scalar(ureg_src(t), W));
++   }
++   ureg_MAD(u, alpha, ureg_scalar(b.c[VBC_ALPHA], Y), ureg_src(alpha), ureg_scalar(b.c[VBC_ALPHA], X));
++
++   struct ureg_src vs = ureg_src(v);
++   if (plane == VB_RGB) {
++      struct ureg_dst o = ureg_saturate(b.out);
++      ureg_DP4(u, MASK(o, X), b.c[VBC_M0], vs);
++      ureg_DP4(u, MASK(o, Y), b.c[VBC_M1], vs);
++      ureg_DP4(u, MASK(o, Z), b.c[VBC_M2], vs);
++      ureg_MOV(u, MASK(o, W), ureg_src(alpha));
++   } else {
++      struct ureg_dst r = ureg_DECL_temporary(u);
++      if (plane == VB_LUMA) {
++         ureg_DP4(u, MASK(r, X), b.c[VBC_M0], vs);
++      } else {
++         ureg_DP4(u, MASK(r, X), b.c[VBC_M1], vs);
++         ureg_DP4(u, MASK(r, Y), b.c[VBC_M2], vs);
++      }
++      write_plane(&b, plane, r, ureg_src(alpha));
++   }
++   ureg_END(u);
++   return ureg_create_shader_and_destroy(u, pipe);
++}
++
++void *
++vb_create_fill_fs(struct pipe_context *pipe, enum vb_plane plane)
++{
++   struct vb_build b;
++
++   if (!begin(&b))
++      return NULL;
++   struct ureg_program *u = b.u;
++   if (plane == VB_RGB) {
++      ureg_MOV(u, b.out, b.c[VBC_X]);
++   } else {
++      struct ureg_dst r = ureg_DECL_temporary(u);
++      if (plane == VB_LUMA) {
++         ureg_MOV(u, r, ureg_scalar(b.c[VBC_X], X));
++      } else {
++         struct ureg_dst pair = ureg_DECL_temporary(u);
++         chroma_pair(&b, pair);
++         ureg_MOV(u, r, ureg_swizzle(b.c[VBC_X], Y, Z, Z, Z));
++      }
++      write_plane(&b, plane, r, ureg_scalar(b.c[VBC_X], W));
++   }
++   ureg_END(u);
++   return ureg_create_shader_and_destroy(u, pipe);
++}
+diff --git a/src/gallium/frontends/d3d10umd/VideoBlitShaders.h b/src/gallium/frontends/d3d10umd/VideoBlitShaders.h
+new file mode 100644
+index 0000000..221e25c
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/VideoBlitShaders.h
+@@ -0,0 +1,52 @@
++/*
++ * VideoBlitShaders.h --
++ *    The fragment shaders of VideoBlit.cpp (VideoBlitShaders.c).
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifndef VIDEO_BLIT_SHADERS_H
++#define VIDEO_BLIT_SHADERS_H
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_context;
++
++/* What a draw writes. */
++enum vb_plane { VB_RGB, VB_LUMA, VB_CHROMA, VB_PLANES };
++
++/* The constants of a draw, four floats each. */
++enum {
++   VBC_X,           /* source x = dot(xyz, (output x, output y, 1)) */
++   VBC_Y,           /* source y, the same */
++   VBC_CLAMP,       /* the filtered sample's x min, x max, y min, y max */
++   VBC_SIZE,        /* 1/width, 1/height of the texture, its first chroma row, 0 */
++   VBC_CHROMA_MAX,  /* chroma column min, max; line min, max */
++   VBC_CHROMA_LINE, /* line = source y * x + y; row = line * z + w */
++   VBC_LUMA_LINE,   /* the same for luma, one field alone */
++   VBC_LUMA_MAX,    /* luma line min, max; chroma column = source x * z + w */
++   VBC_M0,          /* the matrix, 3 rows */
++   VBC_M1,
++   VBC_M2,
++   VBC_ALPHA,       /* alpha = x + y * source alpha; the largest plane sample; 0 */
++   VBC_TAP,         /* half an output texel in source texels (xy); codes per unit, 1 / z */
++   VBC_COUNT,
++};
++
++/* The stream: yuv the NV12 layout of Resource.cpp, array a 2D array view;
++ * field: one field alone; same: the matrix is the identity. */
++void *vb_create_stream_fs(struct pipe_context *pipe, enum vb_plane plane, bool yuv, bool array,
++                          bool field, bool same);
++/* The constant VBC_X (samples of the output; alpha) everywhere. */
++void *vb_create_fill_fs(struct pipe_context *pipe, enum vb_plane plane);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+index 8ac7eb6..3aa1cc5 100644
+--- a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
++++ b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+@@ -20,6 +20,12 @@
+  * for before it returns, so whatever the device does next sees its
+  * output. Two waits per blit: simple and correct, not fast.
+  *
++ * That is the processor of UmdVideoProcessor 0, the default. With 1 the
++ * objects here are the same and VideoBlit.cpp draws: NV12 and P010 out as
++ * well, up to VB_MAX_STREAMS streams blended, quarter turns, one field of
++ * an interlaced frame (bob), chroma where the streams have it, 10-bit
++ * levels exact.
++ *
+  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+  * SPDX-License-Identifier: GPL-2.0-only
+  */
+@@ -28,6 +34,7 @@
+ #include "Video.h"
+ #include "VideoProcessor.h"
+ #include "VideoShaders.h"
++#include "VideoBlit.h"
+ #include "State.h"
+ #include "video/vdec.h"
+ #include "Debug.h"
+@@ -58,6 +65,7 @@ struct VideoProcessorStream {
+    BOOL src_enabled, dst_enabled, alpha_enabled;
+    RECT src, dst;
+    float alpha;
++   unsigned rotation;           /* quarter turns clockwise (UmdVideoProcessor 1) */
+ };
+ 
+ struct VideoProcessor {
+@@ -69,6 +77,7 @@ struct VideoProcessor {
+    D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE out_cs;
+    D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE alpha_mode;
+    VideoProcessorStream stream;
++   VideoProcessorStream more[VB_MAX_STREAMS - 1];   /* streams 1 and up (UmdVideoProcessor 1) */
+    unsigned blts, logged;
+ };
+ 
+@@ -84,6 +93,7 @@ struct VideoProcessorOutputView {
+ 
+ /* The device's video processor context (Device::vp). */
+ struct VideoProcessorContext {
++   VideoBlitContext *blit;      /* UmdVideoProcessor 1: this alone */
+    struct pipe_context *pipe;
+    struct cso_context *cso;
+    void *vs;
+@@ -116,6 +126,15 @@ CastVpOutputView(D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW h)
+    return (VideoProcessorOutputView *)h.pDrvPrivate;
+ }
+ 
++/* Stream i of the processor, NULL where there is none. */
++static VideoProcessorStream *
++StreamOf(VideoProcessor *vp, UINT i)
++{
++   if (i == 0)
++      return &vp->stream;
++   return VideoProcessorNew() && i < VB_MAX_STREAMS ? &vp->more[i - 1] : NULL;
++}
++
+ /* ------------------------------------------------------------ formats */
+ 
+ #define VP_MAX_SIZE 8192
+@@ -123,6 +142,11 @@ CastVpOutputView(D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW h)
+ UINT
+ VideoProcessorFormat(DXGI_FORMAT format)
+ {
++   if (VideoProcessorNew() && (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010))
++      return format == DXGI_FORMAT_P010 && !VideoTenBit()
++                ? 0   /* no such texture */
++                : D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT |
++                     D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT;
+    switch (format) {
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_P010:      /* sampled as NV12 is, the R16 values normalised the same way */
+@@ -209,6 +233,11 @@ VideoGetVideoProcessorCaps(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSORENUM,
+    pCaps->RateConversionCapsCount = 1;
+    pCaps->MaxInputStreams = 1;
+    pCaps->MaxStreamStates = 1;
++   if (VideoProcessorNew()) {
++      pCaps->FeatureCaps |= D3D11_1DDI_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION;
++      pCaps->MaxInputStreams = VB_MAX_STREAMS;
++      pCaps->MaxStreamStates = VB_MAX_STREAMS;
++   }
+ }
+ 
+ VOID APIENTRY
+@@ -217,7 +246,8 @@ VideoGetVideoProcessorRateConversionCaps(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROC
+ {
+    memset(pCaps, 0, sizeof *pCaps);
+    /* Bob is what an interlaced stream needs at the least; the blit shows
+-    * the frame as it is (see the top of the file). */
++    * the frame as it is (see the top of the file), one field alone with
++    * UmdVideoProcessor 1. */
+    pCaps->ConversionCaps = D3D11_1DDI_VIDEO_PROCESSOR_CONVERSION_CAPS_DEINTERLACE_BOB;
+ }
+ 
+@@ -260,6 +290,8 @@ VideoCreateVideoProcessor(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEOPROCE
+    vp->alpha_mode = D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE;
+    vp->bg.RGBA.A = 1.0f;
+    vp->stream.alpha = 1.0f;
++   for (unsigned i = 0; i < ARRAYSIZE(vp->more); i++)
++      vp->more[i].alpha = 1.0f;
+    DebugPrintf("video: video processor created (%ux%u -> %ux%u)\n", e->desc.InputWidth,
+                e->desc.InputHeight, e->desc.OutputWidth, e->desc.OutputHeight);
+    return S_OK;
+@@ -322,16 +354,18 @@ VOID APIENTRY
+ VideoVideoProcessorSetStreamFrameFormat(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hVp, UINT Stream,
+                                         D3D11_1DDI_VIDEO_FRAME_FORMAT Format)
+ {
+-   if (Stream == 0)
+-      CastVp(hVp)->stream.frame_format = Format;
++   VideoProcessorStream *s = StreamOf(CastVp(hVp), Stream);
++   if (s)
++      s->frame_format = Format;
+ }
+ 
+ VOID APIENTRY
+ VideoVideoProcessorSetStreamColorSpace(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hVp, UINT Stream,
+                                        const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *pCs)
+ {
+-   if (Stream == 0)
+-      CastVp(hVp)->stream.cs = *pCs;
++   VideoProcessorStream *s = StreamOf(CastVp(hVp), Stream);
++   if (s)
++      s->cs = *pCs;
+ }
+ 
+ VOID APIENTRY
+@@ -344,35 +378,35 @@ VOID APIENTRY
+ VideoVideoProcessorSetStreamSourceRect(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hVp, UINT Stream,
+                                        BOOL Enable, const RECT *pRect)
+ {
+-   VideoProcessor *vp = CastVp(hVp);
+-   if (Stream != 0)
++   VideoProcessorStream *s = StreamOf(CastVp(hVp), Stream);
++   if (!s)
+       return;
+-   vp->stream.src_enabled = Enable && pRect;
+-   if (vp->stream.src_enabled)
+-      vp->stream.src = *pRect;
++   s->src_enabled = Enable && pRect;
++   if (s->src_enabled)
++      s->src = *pRect;
+ }
+ 
+ VOID APIENTRY
+ VideoVideoProcessorSetStreamDestRect(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hVp, UINT Stream,
+                                      BOOL Enable, const RECT *pRect)
+ {
+-   VideoProcessor *vp = CastVp(hVp);
+-   if (Stream != 0)
++   VideoProcessorStream *s = StreamOf(CastVp(hVp), Stream);
++   if (!s)
+       return;
+-   vp->stream.dst_enabled = Enable && pRect;
+-   if (vp->stream.dst_enabled)
+-      vp->stream.dst = *pRect;
++   s->dst_enabled = Enable && pRect;
++   if (s->dst_enabled)
++      s->dst = *pRect;
+ }
+ 
+ VOID APIENTRY
+ VideoVideoProcessorSetStreamAlpha(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hVp, UINT Stream,
+                                   BOOL Enable, FLOAT Alpha)
+ {
+-   VideoProcessor *vp = CastVp(hVp);
+-   if (Stream != 0)
++   VideoProcessorStream *s = StreamOf(CastVp(hVp), Stream);
++   if (!s)
+       return;
+-   vp->stream.alpha_enabled = Enable;
+-   vp->stream.alpha = Alpha;
++   s->alpha_enabled = Enable;
++   s->alpha = Alpha;
+ }
+ 
+ VOID APIENTRY
+@@ -387,10 +421,13 @@ VideoVideoProcessorSetStreamFilter(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR,
+ }
+ 
+ VOID APIENTRY
+-VideoVideoProcessorSetStreamRotation(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR, UINT, BOOL,
+-                                     D3D11_1DDI_VIDEO_PROCESSOR_ROTATION)
++VideoVideoProcessorSetStreamRotation(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hVp, UINT Stream,
++                                     BOOL Enable, D3D11_1DDI_VIDEO_PROCESSOR_ROTATION Rotation)
+ {
+-   /* Not offered (no FEATURE_CAPS_ROTATION). */
++   /* Offered (FEATURE_CAPS_ROTATION) with UmdVideoProcessor 1 only. */
++   VideoProcessorStream *s = StreamOf(CastVp(hVp), Stream);
++   if (s)
++      s->rotation = Enable ? (unsigned)Rotation & 3 : 0;
+ }
+ 
+ /* -------------------------------------------------------------- views */
+@@ -445,7 +482,7 @@ VideoCreateVideoProcessorOutputView(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATE
+    Resource *r = CastResource(p->hDrvResource);
+ 
+    memset(v, 0, sizeof *v);
+-   if (!r || !r->resource || r->buffer || r->nv12 || p->ArraySize > 1 ||
++   if (!r || !r->resource || r->buffer || (r->nv12 && !VideoProcessorNew()) || p->ArraySize > 1 ||
+        p->MipSlice > r->resource->last_level || p->FirstArraySlice >= r->resource->array_size ||
+        !(r->resource->bind & PIPE_BIND_RENDER_TARGET)) {
+       DebugPrintf("video: video processor output view refused (slice %u, level %u, nv12 %d)\n",
+@@ -598,6 +635,7 @@ VideoDeviceDestroy(Device *pDevice)
+ 
+    if (!c)
+       return;
++   VideoBlitDestroy(c->blit);
+    if (c->pipe) {
+       if (c->cso) {
+          cso_unbind_context(c->cso);
+@@ -786,6 +824,162 @@ DrawStream(Device *pDevice, VideoProcessorContext *c, VideoProcessor *vp, Resour
+    return true;
+ }
+ 
++/*
++ * What the samples of a texture mean under a colour space.
++ *
++ * This interface (D3D11.1) knows BT.601 and BT.709. The runtime translates
++ * the DXGI colour spaces of ID3D11VideoContext1 that are one of those, in
++ * studio or full range, and hands every other one over as all zero, the
++ * nominal range "undefined" (seen on Windows 11 26200). Of 10-bit video those
++ * are the BT.2020 ones, nearly always in studio range, so that is what it is
++ * taken for: the matrix is then right, and a copy into the same space exact.
++ * The BT.2020 primaries and the PQ or HLG curve cannot be told from here and
++ * are not converted.
++ */
++static struct vc_space
++SpaceOf(const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *cs, const Resource *r)
++{
++   struct vc_space s;
++
++   s.ycbcr = r->nv12;
++   s.matrix = cs->YCbCr_Matrix ? VC_BT709 : VC_BT601;
++   s.full = r->nv12 ? cs->Nominal_Range == D3D11_1DDI_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
++                    : cs->RGB_Range == 0;
++   s.ten_bit = r->p010;
++   if (r->p010 && !cs->YCbCr_Matrix &&
++       cs->Nominal_Range == D3D11_1DDI_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED)
++      s.matrix = VC_BT2020;
++   return s;
++}
++
++static VbSurface
++SurfaceOf(const Resource *r, unsigned level, unsigned layer)
++{
++   VbSurface s;
++
++   s.tex = r->resource;
++   s.level = level;
++   s.layer = layer;
++   s.planar = r->nv12;
++   s.width = u_minify(r->resource->width0, level);
++   s.height = r->nv12 ? r->nv12_luma_height : u_minify(r->resource->height0, level);
++   return s;
++}
++
++/* VideoProcessorBlt with UmdVideoProcessor 1: the objects' state as a
++ * VbJob. */
++static HRESULT
++BlitNew(Device *pDevice, VideoProcessor *vp, const VideoProcessorOutputView *ov, UINT StreamCount,
++        const D3D11_1DDI_VIDEO_PROCESSOR_STREAM *pStreams)
++{
++   Resource *out = ov->resource;
++   VbJob job;
++
++   if (!pDevice->vp) {
++      pDevice->vp = (VideoProcessorContext *)calloc(1, sizeof *pDevice->vp);
++      if (pDevice->vp)
++         pDevice->vp->blit = VideoBlitCreate(pDevice->screen);
++      DebugPrintf("video: video processor context %s (UmdVideoProcessor 1)\n",
++                  pDevice->vp && pDevice->vp->blit ? "created" : "not made");
++   }
++   if (!pDevice->vp || !pDevice->vp->blit)
++      return E_OUTOFMEMORY;
++
++   memset(&job, 0, sizeof job);
++   job.out = SurfaceOf(out, ov->level, ov->slice);
++   job.space = SpaceOf(&vp->out_cs, out);
++   const RECT whole = { 0, 0, (LONG)job.out.width, (LONG)job.out.height };
++   job.target = vp->target_enabled ? vp->target : whole;
++   if (!Clip(&job.target, whole.right, whole.bottom))
++      return S_OK;   /* nothing is to be written */
++
++   /* The background colour: R'G'B' 0 to 1, or 8-bit Y'CbCr codes / 255 in
++    * the output's matrix and range. */
++   struct vc_space bg = { 0, VC_BT709, 1, 0 };
++   float in[4] = { vp->bg.RGBA.R, vp->bg.RGBA.G, vp->bg.RGBA.B, 1.0f }, m[3][4];
++   if (vp->bg_ycbcr) {
++      bg.ycbcr = 1;
++      bg.matrix = job.space.ycbcr ? job.space.matrix : vp->out_cs.YCbCr_Matrix ? VC_BT709 : VC_BT601;
++      bg.full = vp->out_cs.Nominal_Range == D3D11_1DDI_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
++      in[0] = vp->bg.YCbCr.Y;
++      in[1] = vp->bg.YCbCr.Cb;
++      in[2] = vp->bg.YCbCr.Cr;
++   }
++   vc_convert(&bg, &job.space, m);
++   for (unsigned r = 0; r < 3; r++) {
++      float v = 0.0f;
++      for (unsigned k = 0; k < 4; k++)
++         v += m[r][k] * in[k];
++      job.background[r] = CLAMP(v, 0.0f, 1.0f);
++   }
++
++   job.alpha = 1.0f;
++   job.alpha_mode = VB_ALPHA_VALUE;
++   switch (vp->alpha_mode) {
++   case D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_BACKGROUND:
++      job.alpha = vp->bg_ycbcr ? vp->bg.YCbCr.A : vp->bg.RGBA.A;
++      break;
++   case D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_DESTINATION:
++      job.alpha_mode = VB_ALPHA_KEEP;
++      break;
++   case D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_SOURCE_STREAM:
++      job.alpha_mode = VB_ALPHA_SOURCE;
++      break;
++   default:
++      break;
++   }
++
++   for (UINT i = 0; i < StreamCount && i < VB_MAX_STREAMS; i++) {
++      const VideoProcessorStream *s = StreamOf(vp, i);
++      const VideoProcessorInputView *iv = pStreams[i].Enable ? CastInputView(pStreams[i].hInputSurface) : NULL;
++      if (!iv || !iv->resource || !iv->resource->resource)
++         continue;
++      VbStream *d = &job.streams[job.num_streams];
++      d->in = SurfaceOf(iv->resource, 0, iv->slice);
++      d->space = SpaceOf(&s->cs, iv->resource);
++      d->src = { 0, 0, (LONG)d->in.width, (LONG)d->in.height };
++      if (s->src_enabled) {
++         d->src = s->src;
++         if (!Clip(&d->src, d->in.width, d->in.height))
++            continue;
++      }
++      d->dst = s->dst_enabled ? s->dst : whole;
++      if (d->dst.right <= d->dst.left || d->dst.bottom <= d->dst.top)
++         continue;
++      d->rotation = s->rotation;
++      d->blend = s->alpha_enabled;
++      d->alpha = s->alpha_enabled ? CLAMP(s->alpha, 0.0f, 1.0f) : 1.0f;
++      d->field = -1;
++      if (d->in.planar && s->frame_format != D3D11_1DDI_VIDEO_FRAME_FORMAT_PROGRESSIVE)
++         d->field = (pStreams[i].OutputIndex & 1) ^
++                    (s->frame_format == D3D11_1DDI_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST);
++      job.num_streams++;
++   }
++
++   /* The device's reads of the output's planes, and what it wrote to the
++    * inputs, are done first; plane textures that are copies are read
++    * again. */
++   if (out->nv12)
++      VideoNv12BeforeWrite(pDevice->pipe, out, ov->slice);
++   Wait(pDevice->screen, pDevice->pipe);
++   const char *why = VideoBlitRun(pDevice->vp->blit, &job);
++   if (out->nv12)
++      VideoNv12MarkStale(out, ov->slice);
++
++   vp->blts++;
++   if (vp->blts <= 3 || (vp->blts % 300) == 0 || (why && vp->logged++ < 10))
++      DebugPrintf("video: blit %u, %u of %u streams (first %s %s %s) -> %s %ux%u%s%s\n", vp->blts,
++                  job.num_streams, StreamCount,
++                  !job.num_streams ? "none" : !job.streams[0].in.planar ? "RGB" : job.streams[0].space.ten_bit
++                     ? "P010" : "NV12",
++                  job.streams[0].space.matrix == VC_BT709 ? "BT.709"
++                     : job.streams[0].space.matrix == VC_BT2020 ? "BT.2020" : "BT.601",
++                  job.streams[0].space.full ? "full" : "studio",
++                  !job.out.planar ? "RGB" : job.space.ten_bit ? "P010" : "NV12", job.out.width,
++                  job.out.height, why ? ": " : "", why ? why : "");
++   return why ? E_FAIL : S_OK;
++}
++
+ HRESULT APIENTRY
+ VideoVideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hVp,
+                        D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW hOutput, UINT OutputFrame, UINT StreamCount,
+@@ -801,6 +995,8 @@ VideoVideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hVp,
+    (void)OutputFrame;
+    if (!ov || !ov->resource || !ov->resource->resource)
+       return E_INVALIDARG;
++   if (VideoProcessorNew())
++      return BlitNew(pDevice, vp, ov, StreamCount, pStreams);
+ 
+    VideoProcessorContext *c = GetContext(pDevice);
+    if (!c)
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index 3245014..1d38c36 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -32,6 +32,8 @@ libd3d10umd = static_library(
+     'Video.cpp',
+     'VideoProcessor.cpp',
+     'VideoShaders.c',
++    'VideoBlit.cpp',
++    'VideoBlitShaders.c',
+     # wddm-mali-g52's video/ (mesa.yml copies it here): the VDPU383
+     # backend and its register builder.
+     'video/vdec.c',

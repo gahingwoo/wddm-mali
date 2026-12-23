@@ -447,6 +447,10 @@ typedef char mw_umd_info_size[sizeof(MW_UMD_ADAPTER_INFO) == 16 * sizeof(mw_u32)
  * AV1 Main with P010 output on the AV1 decoder, which writes P010 itself
  * (Mesa patch 0109). */
 #define MW_UMD_VIDEO_10BIT          (1u << 22)
+/* UmdVideoProcessor 1 (default 0): the D3D11 video processor of
+ * VideoBlit.cpp (Mesa patch 0174): NV12 and P010 out, streams blended,
+ * quarter turns, bob, 10-bit levels and chroma positions exact. */
+#define MW_UMD_VIDEO_PROCESSOR      (1u << 23)
 
 /* MW_UMD_ADAPTER_INFO.Redirect. The files C:\mali\redirect and
  * C:\mali\noredirect still win over it in the UMD. */
