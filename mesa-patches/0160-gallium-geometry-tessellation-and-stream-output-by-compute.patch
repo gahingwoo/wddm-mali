@@ -202,10 +202,10 @@ index 0000000..5368eed
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
 new file mode 100644
-index 0000000..c42c3e2
+index 0000000..b8f3f32
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,772 @@
+@@ -0,0 +1,779 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -879,6 +879,13 @@ index 0000000..c42c3e2
 +
 +   NIR_PASS(_, gs, nir_shader_intrinsics_pass, prepare_gs_output,
 +            nir_metadata_control_flow, NULL);
++   if (gs->xfb_info) {
++      for (unsigned i = 0; i < gs->xfb_info->output_count; ++i) {
++         nir_xfb_output_info *output = &gs->xfb_info->outputs[i];
++         if (output->location == VARYING_SLOT_PRIMITIVE_ID)
++            output->location = GEOM_PRIMITIVE_ID_SLOT;
++      }
++   }
 +   if (after_tess) {
 +      NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_patch_id,
 +               nir_metadata_control_flow, NULL);
@@ -1129,10 +1136,10 @@ index 0000000..c75969a
 +)
 diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
 new file mode 100644
-index 0000000..bb077e4
+index 0000000..ed71caa
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2379 @@
+@@ -0,0 +1,2389 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1330,6 +1337,9 @@ index 0000000..bb077e4
 +   void *tess_sum, *gs_sum;
 +
 +   struct primconvert_context *primconvert;
++
++   /* Quads taken apart to capture them: drawn afterwards, as they are */
++   bool capture_only;
 +
 +   /* In the driver's draw, which may come back to pipe_context::draw_vbo
 +    * (util_draw_indirect, the blitter) */
@@ -2471,7 +2481,8 @@ index 0000000..bb077e4
 +   pipe_resource_reference(&unrolled, NULL);
 +
 +   /* A vertex shader whose output is captured still draws as it is */
-+   if (capture && !g->rasterizer->state.rasterizer_discard) {
++   if (capture && !g->capture_only &&
++       !g->rasterizer->state.rasterizer_discard) {
 +      forward(g, info_in, drawid, NULL, draw_in, 1);
 +   }
 +}
@@ -2566,9 +2577,15 @@ index 0000000..bb077e4
 +         drawid_offset + (info->increment_draw_id ? i : 0);
 +
 +      if (info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP ||
-+          info->mode == MESA_PRIM_POLYGON)
++          info->mode == MESA_PRIM_POLYGON) {
++         g->capture_only = !g->shaders[MESA_SHADER_GEOMETRY];
 +         convert_quads(g, info, drawid, &draws[i]);
-+      else
++
++         /* In one piece: flat colours and wireframes show the difference */
++         if (g->capture_only && !g->rasterizer->state.rasterizer_discard)
++            forward(g, info, drawid, NULL, &draws[i], 1);
++         g->capture_only = false;
++      } else
 +         draw_one(g, info, drawid, &draws[i]);
 +   }
 +}
