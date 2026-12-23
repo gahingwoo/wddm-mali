@@ -48,7 +48,7 @@ ULONG MkJobTakeStatus(MK_GPU *g, ULONG slot)
     return b;
 }
 ULONG MkJobSlotStatus(MK_GPU *g, ULONG s) { return 0x58; }
-void MkJobHardStop(MK_GPU *g, ULONG s) { }
+void MkJobHardStop(MK_GPU *g, ULONG s) { CHECK(g->Regs != NULL, "a chain stopped without registers"); }
 void MkJobSoftStop(MK_GPU *g, ULONG s, BOOLEAN f) { }
 ULONG64 MkJobHead(MK_GPU *g, ULONG s) { return 0; }
 ULONG64 MkJobTail(MK_GPU *g, ULONG s) { return 0; }
@@ -219,6 +219,16 @@ int main(void)
     submit(3, 0x30);
     SyncReset(&A);
     CHECK(bringups == 0 && chains == 1 && !A.GpuUp, "after StopGpu: %d resets, %d chains", bringups, chains);
+
+    /* StopGpu with a chain on the GPU, its registers unmapped, then a TDR. */
+    fresh();
+    submit(1, 0x10);
+    submit(2, 0x20);
+    CHECK(A.Running && A.QCount == 2, "a chain runs, one waits");
+    SyncGpuStop(&A);
+    A.Gpu.Regs = NULL;
+    SyncReset(&A);
+    CHECK(!A.Running && A.QCount == 0 && chains == 1 && bringups == 0, "a TDR after StopGpu");
 
     printf(fails ? "jobqueue-host: %d FAILED\n" : "jobqueue-host: all passed\n", fails);
     return fails != 0;

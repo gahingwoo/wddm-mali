@@ -1722,6 +1722,10 @@ static BOOLEAN SyncGpuStop(_In_opt_ PVOID Context)
     a->GpuUp = FALSE;
     a->GpuLost = FALSE;                 /* and nobody tries it again (command.c GpuThere) */
     MkGpuStop(&a->Gpu);
+    /* A chain that ran is over: a TDR that still comes (command.c SyncReset)
+     * must not stop it, the registers are gone by then. */
+    a->Running = FALSE;
+    a->QHead = a->QCount = 0;
     return TRUE;
 }
 
