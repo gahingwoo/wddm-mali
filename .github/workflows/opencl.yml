@@ -400,7 +400,7 @@ jobs:
           "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           Get-Content native.ini
           meson setup build mesa --backend=ninja --native-file native.ini `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt '-Drust_args=-Ctarget-feature=+crt-static' `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt '-Drust_args=-Ctarget-feature=+crt-static' `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-rusticl=true `

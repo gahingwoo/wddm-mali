@@ -297,7 +297,7 @@ jobs:
           # cannot make its device and restarts until the screen stays black
           # (ROCK 4D, 2026-11-26).
           meson setup build mesa --backend=ninja `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=true `
@@ -1433,7 +1433,7 @@ jobs:
           }
           & $cc --version
           meson setup build mesa --backend=ninja @mfile `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=true `
@@ -1698,7 +1698,7 @@ jobs:
           }
           & $cc --version
           meson setup build mesa --backend=ninja @mfile `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt -Dzlib:default_library=static `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=false `
@@ -1930,7 +1930,7 @@ jobs:
           }
           & $cc --version
           meson setup build mesa --backend=ninja @mfile `
-            -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
+            -Dbuildtype=release -Db_ndebug=true -Db_vscrt=mt -Dzlib:default_library=static `
             -Dplatforms=windows `
             '-Dgallium-drivers=softpipe,panfrost' `
             -Dgallium-d3d10umd=false `
