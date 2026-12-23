@@ -506,8 +506,23 @@ static int victim_window(double seconds, u32 seed, unsigned brk, unsigned lose)
         frames++;
         if (frames == brk)
             off++;
-        if (off && !bad++)
+        if (off && !bad++) {
+            // Whose are they? Something on top, or nothing of ours at all.
             printf("picture %u: %u pixels on the screen are not the program's\n", frames, off);
+            for (int i = 0; i < 3; i++) {
+                int at = WIN / 4 * (i + 1);
+                POINT p = {X + at, Y + at};
+                HWND top = GetAncestor(WindowFromPoint(p), GA_ROOT);
+                char name[64] = "", title[64] = "";
+                u32 v = mix((u32)at / 16 + (u32)at / 16 * 64u + (frames - 1) * 4096u + seed * 16777216u);
+                if (top) {
+                    GetClassNameA(top, name, sizeof(name));
+                    GetWindowTextA(top, title, sizeof(title));
+                }
+                printf("  at %ld,%ld: %06x, not %06x; the window there is %s '%s'\n", p.x, p.y, px[(size_t)at * WIN + at] & 0xffffff,
+                       (v & 255) << 16 | (v & 0xff00) | (v >> 16 & 255), top == h ? "ours" : name, title);
+            }
+        }
         t.v.push_back(now_ms() - t0);
         Sleep(50);
     }

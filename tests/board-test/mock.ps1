@@ -173,7 +173,7 @@ function Invoke-Exe([string]$Exe, [string]$Arg, [int]$Sec, [string]$Dir = '') {
     } elseif ($Exe -eq 'ffmpeg') { $o = 'MD5=0123456789abcdef0123456789abcdef' }
     elseif ($Exe -eq 'isotest' -and $Arg -eq '--state') { $o = "STATE reset_gen=$($w.resetgen) up=1 hung=0" }
     elseif ($Exe -eq 'isotest') {
-        $w.trace.CsfMmuFaults++; Set-World $w
+        if ($w.trace.G610ProcessAs) { $w.trace.CsfMmuFaults++; Set-World $w }     # out of reach is a fault; shared memory is not
         $o = $(if ($w.trace.G610ProcessAs -and -not $w.leaky) { "isotest: Mali-G610: another program's memory should be OUT OF REACH`nPASS: the programs are kept apart" }
                elseif ($w.trace.G610ProcessAs) { "should be OUT OF REACH`n  the second program READ the secret`nFAIL: not what this chip and setting should give" }
                else { 'PASS (as expected, not as desired): the programs share one GPU address space' })

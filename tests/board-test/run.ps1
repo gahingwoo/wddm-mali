@@ -484,6 +484,10 @@ if ($windows -and $Tools) {
         Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 60000) -match '1 of \d+ pictures wrong') 'one wrong picture is found'
         $r = Invoke-Tool $siegetest 'victim 4 2 warp lose=3' 60
         Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 60000) -match 'lost its device') 'a lost device is found'
+        $r = Invoke-Tool $siegetest 'victim 5 4 warp window' 60
+        Check ($r.code -eq 0 -and -not @(Get-VictimFaults @($r.out) 1 6000).Count) 'a window, and what the screen shows of it'
+        $r = Invoke-Tool $siegetest 'victim 3 4 warp window break=2' 60
+        Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 6000) -match 'pictures wrong') 'a wrong one is found'
         $r = Invoke-Tool $siegetest 'oom 6 warp cap=256' 60
         Check ($r.code -eq 0 -and $r.out -match 'OOM rounds=[1-9]\d* most_mb=(256|240) stop=(cap|time|ram)') 'memory taken and given back'
         $r = Invoke-Tool $siegetest 'ten warp' 90
@@ -508,7 +512,7 @@ if ($windows -and $Tools) {
             $mem = @($r.victims)[0..2]
             Check (-not @(Get-VictimFaults $mem 3 60000 | Where-Object { $_ -notmatch 'only' }).Count) 'three victims next to an attacker'
             Check (-not @(Get-AttackFaults 'oom' $r.attack 1).Count) 'the attack'
-            Check ("$(@($r.victims)[3])" -match 'kind=screen|cannot be read') 'the window'
+            Check (-not @(Get-VictimFaults @(@($r.victims)[3]) 1 6000).Count) 'the window'
             Check (-not @(Get-VictimFaults $r.after 1 60000 | Where-Object { $_ -notmatch 'only' }).Count) 'one started afterwards'
         } else { Write-Host '          no composed desktop in this session' ; Check $false 'the siege ran' }
         Check (-not @(Get-Process siegetest -ErrorAction SilentlyContinue).Count) 'nothing is left running'
