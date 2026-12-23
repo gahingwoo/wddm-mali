@@ -131,18 +131,6 @@ static int fail(const char *what, NTSTATUS st)
     return 2;
 }
 
-/* The driver's GPU resets so far, and whether the GPU is up. */
-static unsigned resets_now(D3DKMT_HANDLE adapter, unsigned *up)
-{
-    MW_ESCAPE_STATS_DATA d = {0};
-
-    d.Code = MW_ESCAPE_STATS;
-    if (escape(adapter, 0, &d, sizeof(d)) < 0)
-        return 0;
-    *up = d.GpuUp;
-    return d.Resets;
-}
-
 /* M1's job: a WRITE_VALUE header at +0, its payload at +32. */
 static void write_job(volatile UINT32 *job, UINT64 target, UINT32 value)
 {
@@ -163,6 +151,18 @@ static NTSTATUS escape(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device, void *data, 
     e.pPrivateDriverData = data;
     e.PrivateDriverDataSize = size;
     return pEscape(&e);
+}
+
+/* The driver's GPU resets so far, and whether the GPU is up. */
+static unsigned resets_now(D3DKMT_HANDLE adapter, unsigned *up)
+{
+    MW_ESCAPE_STATS_DATA d = {0};
+
+    d.Code = MW_ESCAPE_STATS;
+    if (escape(adapter, 0, &d, sizeof(d)) < 0)
+        return 0;
+    *up = d.GpuUp;
+    return d.Resets;
 }
 
 /* WDDM 2.0: an allocation must be made resident before a DMA buffer may
