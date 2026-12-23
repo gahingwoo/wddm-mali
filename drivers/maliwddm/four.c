@@ -266,7 +266,7 @@ void MwFourStart(MW_ADAPTER *A)
     /* The overlay for this board state: all four ports, or VP0 and VP1
      * next to a panel on VP2 as HdmiExtend and UsbcDp have them. */
     if (H->FourPanelVp == 2) {
-        mwh_u32 ps = VR(H, R88H_OVL_PORT_SEL), ls = VR(H, R88H_OVL_LAYER_SEL), p1 = ps, l1 = ls, p2, l2;
+        mwh_u32 ps = VR(H, R88H_OVL_PORT_SEL), ls = VR(H, R88H_OVL_LAYER_SEL), p1 = ps, l1 = ls, p2 = ps, l2 = ls;
         unsigned e = 4, why = MwR88DualMix(ps, ls, H->FourPanelWin, &e, &p1, &l1);
         if (why == MW_R88_DUAL_OK && e == 0)
             why = MwR88DpMix(p1, l1, R88D_ESMART, &p2, &l2) ? 0x10u : 0;
