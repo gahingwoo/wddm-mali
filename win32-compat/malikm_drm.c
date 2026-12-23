@@ -1320,15 +1320,15 @@ wload(const struct wstate *s)
  * device: the next one in its place counts on from there (wdev_forget). */
 static uint64_t sdone[WDEV_MAX];
 
-/* Under wddm_lock. */
+/* Under wddm_lock. A chain kept for merging (wmerge) stays with its device. */
 static void wmerge_flush(void);
+static void wmerge_drop(void);
 
 static void
 wselect(struct wdev *d)
 {
    if (d == wactive)
       return;
-   wmerge_flush();              /* a kept chain is the current device's */
    wsave(&wactive->st);
    wload(&d->st);
    wactive = d;
@@ -2278,21 +2278,35 @@ wdead_flush(void)
  * be one render with two commands, which halves all of that.
  *
  * The vertex/tiler SUBMIT is kept here until the fragment one comes. Any
- * other call into the shim first sends it on its own, as before: a wait,
- * a map, a close, another device's call, a present, a fragment chain of
- * another device, a vertex/tiler chain with an out_sync. So nothing ever
+ * other call of this device into the shim first sends it on its own, as
+ * before: a wait, a map, a close, a present, a vertex/tiler chain with an
+ * out_sync. So nothing ever
  * waits on a chain that has not been submitted, and nothing is reordered
  * against the calls of this device. Under wddm_lock.
+ *
+ * One for each device, the current one's by name. Until 2026-12-24 there was
+ * one for the process, sent on its own when another device's call came in
+ * between: through the first device's pfnRenderCb, on a thread that was
+ * inside the second device's DDI. The runtime expects a device's callbacks
+ * from that device's own DDI calls only, and the first device's thread may
+ * be on its way in here, waiting for wddm_lock.
  */
 #define WMERGE_BOS_MAX 4096
 static struct {
    int pending;
-   struct wdev *dev;            /* the device it belongs to: always wactive while pending */
    uint64_t jc;
    uint32_t n, cap;
    uint32_t *bos;
    uint32_t merged, alone;      /* for the log: merged pairs, kept chains sent alone */
-} wmerge;
+} wmerges[WDEV_MAX];
+#define wmerge wmerges[wactive - wdevs]
+
+/* The current device goes, or its place is taken: so does the chain. */
+static void
+wmerge_drop(void)
+{
+   wmerge.pending = 0;
+}
 
 static int
 merge_on(void)
@@ -3039,6 +3053,7 @@ wdev_forget(struct wdev *dev)
     * GPU, until it had submitted as much as this one. */
    if (sdone[dev - wdevs] < wseq)
       sdone[dev - wdevs] = wseq;
+   wmerge_drop();               /* a chain kept for merging dies with its device */
    for (uint32_t i = 0; i < wbo_cap; i++)
       if (wbo[i].h && wbo[i].dummy && wbo[i].cpu)
          VirtualFree(wbo[i].cpu, 0, MEM_RELEASE);
@@ -3063,8 +3078,6 @@ wdev0_drop(void)
    D3DKMT_DESTROYDEVICE dd = {0};
 
    dd.hDevice = wdevice;
-   if (wmerge.pending && wmerge.dev == &wdevs[0])
-      wmerge.pending = 0;
    wdev_forget(&wdevs[0]);
    wload(&none);
    wseq = sdone[0];
@@ -3237,9 +3250,6 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
    if (dev->used) {
       /* Left over: its allocations went with the runtime's device. */
       wselect(dev);
-      /* A chain kept for merging dies with its device. */
-      if (wmerge.pending && wmerge.dev == dev)
-         wmerge.pending = 0;
       wdev_forget(dev);
    }
    memset(dev, 0, sizeof(*dev));
@@ -3351,9 +3361,6 @@ malikm_unbind_d3dddi(void *hRTDevice)
          live += wbo[k].h != 0;
       DebugPrintf("unbind: runtime device %p, %u buffer(s) still open, %u waiting to be"
                   " destroyed\n", hRTDevice, live, (unsigned)wdead_n);
-      /* A chain kept for merging dies with its device. */
-      if (wmerge.pending && wmerge.dev == dev)
-         wmerge.pending = 0;
       wdev_forget(dev);
       memset(dev, 0, sizeof(*dev));
    }
@@ -4370,7 +4377,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       c[1].bos = bos;
       c[1].n = a->bo_handle_count;
       if (wmerge.pending) {
-         if (c[1].slot == 0 && wmerge.dev == wactive) {
+         if (c[1].slot == 0) {
             /* The fragment chain of the kept vertex/tiler chain's batch. */
             int r;
             c[0].jc = wmerge.jc;
@@ -4412,7 +4419,6 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             memcpy(wmerge.bos, bos, a->bo_handle_count * sizeof(*bos));
          wmerge.n = a->bo_handle_count;
          wmerge.jc = a->jc;
-         wmerge.dev = wactive;
          wmerge.pending = 1;
          return 0;
       }
@@ -5183,6 +5189,29 @@ s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite)
       wdead_flush();
    wselect(was);
    return r;
+}
+
+/* Submission seq of device dev is not done after WLOST_LOOK_MS: will it ever
+ * be? 1: nothing to wait for any more. The questions of w_wait_event and
+ * s_wait_seq: is the device gone, did a reset throw its queue away, or is
+ * there no event for it at all (the signal behind the newest render could not
+ * be queued: the KMD's fences are asked instead). Under wddm_lock. */
+static int
+s_over(unsigned dev, uint64_t seq)
+{
+   struct wdev *was = wactive;
+   int over = 1;
+
+   wselect(&wdevs[dev]);
+   wlast_status = 0;
+   if (w_probe_lost("a wait for a shared buffer"))
+      ;
+   else if (w_device_state() > 1 || ptw_reset_since())
+      sdone[dev] = wseq;
+   else if (!s_done(1, seq))
+      over = !wring_event_for(seq) && s_idle(1, dev) == 0;
+   wselect(was);
+   return over;
 }
 
 /* Let another thread in for a millisecond. */

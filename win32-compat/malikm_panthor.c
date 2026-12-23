@@ -2591,11 +2591,19 @@ prime_fd_new(unsigned dev)
 
 /* poll() on sync files from EXPORT_SYNC_FILE (win32-compat/poll.h): ready
  * when their device's submissions up to the seq are done. Other fds are
- * not supported, as before. */
+ * not supported, as before.
+ *
+ * Panfrost waits here for every buffer it shares, which is every surface that
+ * is presented or composed, and with no limit to speak of (sync_wait makes
+ * INT64_MAX ns 24 days). Until 2026-12-24 nothing but the event ended it: an
+ * event that never came (a reset, a signal that could not be queued, an
+ * adapter that stopped) left the program standing here for good, with the GPU
+ * idle and nothing for dxgkrnl to time out. */
 static int
 malikm_poll(struct pollfd *fds, unsigned long nfds, int timeout)
 {
    const ULONGLONG end = GetTickCount64() + (timeout > 0 ? (ULONGLONG)timeout : 0);
+   ULONGLONG look = GetTickCount64() + WLOST_LOOK_MS;
 
    for (unsigned long i = 0; i < nfds; i++) {
       int fd = fds[i].fd;
@@ -2605,6 +2613,7 @@ malikm_poll(struct pollfd *fds, unsigned long nfds, int timeout)
       }
    }
    for (;;) {
+      const int looks = timeout != 0 && GetTickCount64() >= look;
       int ready = 0;
       wlock(__func__);
       for (unsigned long i = 0; i < nfds; i++) {
@@ -2615,7 +2624,8 @@ malikm_poll(struct pollfd *fds, unsigned long nfds, int timeout)
          ReleaseSRWLockShared(&sync_lock);
          /* Unknown (not WDDM, or a seq of 0): nothing to wait for. */
          fds[i].revents = 0;
-         if (seq1 <= 1 || !wddm_on() || ptw_seq_done(sync_dev[fd], seq1 - 1)) {
+         if (seq1 <= 1 || !wddm_on() || ptw_seq_done(sync_dev[fd], seq1 - 1) ||
+             (looks && s_over(sync_dev[fd], seq1 - 1))) {
             fds[i].revents = (short)(fds[i].events & (POLLIN | POLLOUT));
             if (!fds[i].revents)
                fds[i].revents = POLLIN;
@@ -2627,6 +2637,8 @@ malikm_poll(struct pollfd *fds, unsigned long nfds, int timeout)
          return ready;
       }
       wunlock();
+      if (looks)
+         look = GetTickCount64() + WLOST_LOOK_MS;
       Sleep(1);
    }
 }
