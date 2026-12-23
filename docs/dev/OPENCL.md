@@ -11,8 +11,8 @@ and OpenGL.
 **Verdict: yes, and it is built.** rusticl compiles for Windows ARM64 with
 two small patches, and the LLVM it needs is the LLVM project's own Windows
 ARM64 release, so CI never builds LLVM. Panfrost is a rusticl driver Mesa
-enables by default for Bifrost. The kernel driver needs no change. What is
-missing is a board run. The costs are a large DLL (clang and LLVM are
+enables by default for Bifrost. The kernel driver needs no change. It has
+run on both GPUs (above and below). The costs are a large DLL (clang and LLVM are
 linked in), no x64 or x86 ICD yet, and Windows' 2 s GPU timeout for long
 kernels. CI results are in [CI](#ci), below.
 

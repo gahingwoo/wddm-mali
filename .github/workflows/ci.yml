@@ -2,6 +2,13 @@ name: CI
 
 on:
   push:
+  # A pull request from a fork has no push here: build the package for it when
+  # a driver changed.  The UMD comes from the newest Mesa run with the same
+  # inputs.  mesa.yml stays off pull requests: whoever changes mesa-patches/
+  # runs it in the fork (CONTRIBUTING.md), and a maintainer here.
+  pull_request:
+    paths:
+      - 'drivers/**'
   workflow_dispatch:
 
 permissions:
@@ -579,6 +586,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$rel\driver", "$rel\symbols" | Out-Null
           Copy-Item pkg\maliwddm\* "$rel\driver\"
           Copy-Item wddm-mali-g52-test.cer $rel
+          Copy-Item LICENSE, LICENSES.txt, THIRD_PARTY.md $rel
           Copy-Item wddm-mali-g52-test.cer pkg\maliwddm\
           # The WDDM version probe (docs/WDDM2.md, P1).
           Copy-Item tools\windows\wddm-probe.cmd $rel

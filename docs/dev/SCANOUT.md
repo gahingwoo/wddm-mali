@@ -5,7 +5,7 @@ video without the GPU? The state on 2026-12-23:
 
 | | Possible | State |
 |---|---|---|
-| AFBC, RK3588 | yes, the overlap is certain | written, behind `AfbcScanOut` (off by default), **not run on a board** |
+| AFBC, RK3588 | yes, the overlap is certain | written, behind `AfbcScanOut` (off by default), board-tested on the TaishanPi 4M (2026-12-23) |
 | AFBC, RK3576 | yes by its TRM, one layout only | not started; check the GPU first (below) |
 | AFBC, RK3566 | yes by mainline Linux | not started, and pointless until its scan-out works |
 | MPO, all three | the hardware can | not started; needs a real vertical blank first |

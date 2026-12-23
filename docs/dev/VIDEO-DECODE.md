@@ -21,11 +21,11 @@ device only on a D3D11.1 device interface, so the UMD has one:
 - The video DDI (Mesa patch 0078 `Video.cpp`), the video processor and
   NV12 plane views (0079, V4), HEVC, VP9 and AV1 (0081), zero copy
   (0082; with shader resource binding, 0083).
-- The backend is `video/vdec.c` ([video/README.md](../video/README.md)),
+- The backend is `video/vdec.c` ([video/README.md](../../video/README.md)),
   using the VDPU383 register builders from woa-rockchip copied into
   `video/`. The decoder needs firmware device `ACPI\RKCP0383`
-  (edk2-rk3576, setup option *Video Decoder (VDPU383)*, `AcpiVdec`, off
-  by default) and vdpu383.sys from woa-rockchip.
+  (edk2-rk3576, setup option *Video Decoder (VDPU383)*, `AcpiVdec`, on
+  by default since 0.5.0; the RK3588's is off by default) and vdpu383.sys from woa-rockchip.
 - NV12 is one R8 texture of 1.5 times the height: luma rows then chroma
   rows at one pitch, which is also the VDPU383's own layout. With
   `BIND_SHADER_RESOURCE` it also gets R8 and R8G8 plane textures that
@@ -264,7 +264,7 @@ After section 5's install, with vdpu383.sys from woa-rockchip `main`
 1. `vdectest hw --probe`: `decoder profiles: 4`, each `NV12 yes`.
 2. `vdectest hw testsrc-176x144-main.hevc`, `testsrc-176x144-p0.ivf`,
    `testsrc-352x288-2tiles.av1.ivf`: 12 frames, 0 errors, the `output md5`
-   in [video/README.md](../video/README.md), `runs` up by the pictures
+   in [video/README.md](../../video/README.md), `runs` up by the pictures
    decoded (13 for AV1).
 3. `codec-conformance.ps1 -Kit <kit>` per codec: every 8-bit stream
    MATCH. VP9 mismatches: run again with `UmdVp9Mpp` 3. AV1 failures or

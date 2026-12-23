@@ -46,7 +46,7 @@ Fydetab Duo 的屏幕是压缩（DSC）屏，这个驱动从没在这种屏上�
 | 视频解码（可选） | `\_SB.VDEC`（`RKCP0381`）和 `\_SB.AV1D`（`RKCP0981`），设置项 "Video decoder (experimental)" | 视频由 CPU 解码 |
 | NPU（可选） | `\_SB.NPU0`（`RKCP3588`），设置项 "NPU (experimental)" | 没有 NPU。本驱动不用它，用它的是 [woa-rockchip-npu](https://github.com/gahingwoo/woa-rockchip-npu) |
 
-这些 [gahingwoo/edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588) 里都有，TaishanPi 4M 上全部打开，Orange Pi 5 Pro 上只打开了 GPU。上游的 PR [#306](https://github.com/edk2-porting/edk2-rk3588/pull/306)（GPU）和 [#305](https://github.com/edk2-porting/edk2-rk3588/pull/305)（NPU）到 2026-12-22 还没有合并，里面也没有视频解码和 TSADC 的代码。固件没有 TSADC 代码时，驱动会保持固件设的 GPU 频率（300 MHz）；0.8.0 的驱动不会，要把 `GpuClkR88` 设为 0。
+这些 [gahingwoo/edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588) 里都有，TaishanPi 4M 上全部打开，Orange Pi 5 Pro 上只打开了 GPU。上游的 PR [#306](https://github.com/edk2-porting/edk2-rk3588/pull/306)（GPU）和 [#305](https://github.com/edk2-porting/edk2-rk3588/pull/305)（NPU）到 2026-12-22 还没有合并，里面也没有视频解码和 TSADC 的代码。固件没有 TSADC 代码时，驱动会保持固件设的 GPU 频率（300 MHz）；0.8.0 和 0.8.1 的驱动不会，要把 `GpuClkR88` 设为 0。
 
 ## 2. 为你的板子打开
 
@@ -131,10 +131,10 @@ shutdown /r /t 0
 | `Started`、`GpuUp` | 1 | `GpuUp` 是错误码。检查 `PcdGpuPowerOnAtBoot` |
 | `CsfFirmwareOpen`、`CsfStart` | 0 | 检查 `C:\Windows\System32\drivers` 里有没有 `mali_csffw.bin` |
 | `CsfJobs` | 拖动窗口时增加 | 不是 Mali 在绘制 |
-| `R88_Off` | 不存在 | HDMI 热插拔没有启用：3 表示固件的输出不是单个 HDMI 口，其余见 [HDMI-HPD.md](HDMI-HPD.md#rk3588-taishanpi-4m) |
+| `R88_Off` | 不存在 | HDMI 热插拔没有启用：3 表示固件的输出不是单个 HDMI 口，其余见 [HDMI-HPD.md](dev/HDMI-HPD.md#rk3588-taishanpi-4m) |
 | `TsadcMapped` | 1 | 没有 GPU 温度：驱动会自己保持固件设的 GPU 频率 |
 
-然后试试：拔插 HDMI、改分辨率、播放视频、运行游戏或 FurMark 几分钟。所有开关见 [SETTINGS.md](SETTINGS.md) 和 [G610-M4.md](G610-M4.md#settings-and-trace)。
+然后试试：拔插 HDMI、改分辨率、播放视频、运行游戏或 FurMark 几分钟。所有开关见 [SETTINGS.md](dev/SETTINGS.md) 和 [G610-M4.md](dev/G610-M4.md#settings-and-trace)。
 
 ## 5. 反馈
 

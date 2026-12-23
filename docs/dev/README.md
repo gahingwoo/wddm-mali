@@ -1,7 +1,15 @@
-# Documents
+# Developer documentation
+
+How the driver works, for people who change it. User pages are in
+[woa-rockchip](https://github.com/gahingwoo/woa-rockchip#use-it).
+
+These files were in `docs/` until 2026-12-24. Comments in the source and in
+the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 
 | File | What it covers |
 |---|---|
+| [overview.md](overview.md) | Start here: the parts and how they talk to each other |
+| [status.md](status.md) | What works on each chip, tested or not, with its setting; the hardware in short |
 | [SETTINGS.md](SETTINGS.md) | Every registry switch, with its default and meaning |
 | [M3.md](M3.md) | Mesa and Panfrost on Windows, `malikm`, the shim, GPU bring-up, tests without a board |
 | [M5.2-PLAN.md](M5.2-PLAN.md) | `maliwddm`'s memory and submission model |
@@ -23,7 +31,7 @@
 | [G610-M4.md](G610-M4.md) | The RK3588's Mali-G610 under `maliwddm` (M4): design, settings, board test |
 | [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md) | One GPU address space per process (`G610ProcessAs`): design, limits |
 | [G610-M6.md](G610-M6.md) | The RK3588's display (M6): scan-out through the VOP2's IOMMU, then mode set and hot-plug |
-| [RK3588-OTHER-BOARDS.md](RK3588-OTHER-BOARDS.md) | Running the driver on an RK3588 board other than the TaishanPi 4M: firmware, install, checks, reporting; also in [Chinese](RK3588-OTHER-BOARDS.zh-CN.md) |
+| [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md) | Running the driver on an RK3588 board other than the TaishanPi 4M: firmware, install, checks, reporting; also in [Chinese](../RK3588-OTHER-BOARDS.zh-CN.md) |
 | [RK3566.md](RK3566.md) | The RK3566 (TaishanPi 1M): what runs there and what the firmware does (board-tested) |
 | [USBC-DP.md](USBC-DP.md) | DisplayPort over USB-C as a second display (`UsbcDp`, default off) |
 | [CURSOR-GAMMA.md](CURSOR-GAMMA.md) | The VOP2 hardware cursor and gamma LUT (`HwCursor`, `VopGamma`, default off) |
@@ -34,3 +42,12 @@
 | [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md) | What Chrome and Edge need for hardware decode |
 | [VULKAN.md](VULKAN.md) | Vulkan through panvk: ICD registration, setting it up, board results on the G52, the Mali-G610 |
 | [OPENCL.md](OPENCL.md) | OpenCL through rusticl on Panfrost: the ICD, board results |
+
+## Static analysis
+
+`static-analysis.yml` checks the drivers on pull requests and every Monday
+with MSVC `/analyze`, InfVerif, ApiValidator and CodeQL. It fails on a finding
+that [baseline.tsv](../../.github/analysis/baseline.tsv) does not have. Fix a real
+defect. For anything else, copy its line from the run's `static-analysis-*`
+artifact into `baseline.tsv` with a class (`annotation`, `noise` or
+`accepted`) and a reason.

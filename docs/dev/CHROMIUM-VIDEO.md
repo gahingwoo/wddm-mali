@@ -2,8 +2,9 @@
 
 What Chromium needs from a D3D11 decoder, what is missing, and how to
 test it. The decoder itself is in [VIDEO-DECODE.md](VIDEO-DECODE.md).
-Settings: see [SETTINGS.md](SETTINGS.md). Nothing here has run on the
-board.
+Settings: see [SETTINGS.md](SETTINGS.md). Written before the first board
+run; since 2026-11-26 decoding in Edge and Chrome is board-tested and on by
+default ([status](status.md)).
 
 ## What the RK3576 decodes
 
