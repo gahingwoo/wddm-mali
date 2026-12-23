@@ -1,0 +1,7 @@
+# Not counted on a GPU that executes nothing (Panfrost builds the work).
+# Does not link, before any draw: "insufficient contiguous locations". Panfrost
+# copies captured varyings instead of packing them, with or without u_geom.
+spec@ext_transform_feedback@max-varyings
+# Draws with an index buffer that the GPU should have written. The G52 driver
+# reads it for the index range and finds what was there before.
+spec@ext_transform_feedback@immediate-reuse-index-buffer

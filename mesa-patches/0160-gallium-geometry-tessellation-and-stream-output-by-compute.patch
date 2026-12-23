@@ -202,10 +202,10 @@ index 0000000..5368eed
 +}
 diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
 new file mode 100644
-index 0000000..e9227a9
+index 0000000..c42c3e2
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,772 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -232,6 +232,9 @@ index 0000000..e9227a9
 +optimize(nir_shader *nir)
 +{
 +   bool progress;
++
++   /* libpoly keeps the outputs of a vertex in these */
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 +
 +   do {
 +      progress = false;
@@ -905,7 +908,6 @@ index 0000000..e9227a9
 +               nir_metadata_control_flow, &store_global);
 +   }
 +
-+   NIR_PASS(_, rast, nir_lower_global_vars_to_local);
 +   NIR_PASS(out->writes_layer, rast, lower_layer, ubo);
 +   out->rast = finish_vertex(rast, ubo);
 +   return true;
