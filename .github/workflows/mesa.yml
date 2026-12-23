@@ -1791,7 +1791,25 @@ jobs:
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '1'
           $k = Run-Gl 'fake' '--expect Panfrost'
+
+          # 4. The same with the present that does not wait (0171), on both
+          # GPUs' paths, and its line of times.
+          $env:MALI_WGL_PRESENT = 'async'
+          New-Item -ItemType Directory -Force C:\mali\glstats | Out-Null
+          $async = @{}
+          foreach ($g in 'g52', 'g610') {
+            $env:MALIKM_FAKE_GPU = $g
+            $async[$g] = Run-Gl "async-$g" '--expect Panfrost --frames 3000'
+          }
+          Remove-Item Env:MALI_WGL_PRESENT, Env:MALIKM_FAKE_GPU
+          $stats = @(Get-ChildItem C:\mali\glstats -File | ForEach-Object { Get-Content $_.FullName })
+          $stats | Select-Object -First 20 | Out-Host
+          Remove-Item -Recurse -Force C:\mali\glstats
           Remove-Item Env:MALIKM_FAKE, Env:GALLIUM_DRIVER
+          foreach ($g in 'g52', 'g610') {
+            if ($async[$g] -ne 0 -and $async[$g] -ne 1) { throw "gltri with the present that does not wait failed on $g ($($async[$g]))" }
+            if (((Get-Content "async-$g.out") -join "`n") -notmatch '(?m)^presents: 3000 ') { throw "gltri on $g did not get through its 3000 presents" }
+          }
           $kout = (Get-Content fake.out -ErrorAction SilentlyContinue) -join "`n"
           $kerr = (Get-Content fake.err -ErrorAction SilentlyContinue) -join "`n"
 
@@ -1816,6 +1834,8 @@ jobs:
             $env:MALIKM_FAKE_GPU = $g
             .\tests\umd-lost\loop.ps1 -Tag "gl-$g" -Exe out\gltri.exe -Argl "`"$o32`" --expect Panfrost" -Runs 50
           }
+          $env:MALI_WGL_PRESENT = 'async'
+          .\tests\umd-lost\loop.ps1 -Tag 'gl-g610-async' -Exe out\gltri.exe -Argl "`"$o32`" --expect Panfrost" -Runs 50
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1825,6 +1845,7 @@ jobs:
             soft.*
             fallback.*
             fake.*
+            async-*
             lost-*
             *-hang.txt
             *-crash.txt

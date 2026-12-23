@@ -78,6 +78,31 @@ into a separate primary), `C:\mali\rotate-copy` (rotate by copying,
 implies `primary-copy`), `C:\mali\present-wait` (wait for the GPU before
 presenting a rendered-into primary). None is needed today.
 
+### OpenGL
+
+An OpenGL program's frame is compressed (AFBC). `SwapBuffers` has the GPU
+copy it into a linear buffer, waits for the GPU, copies that buffer into the
+window with GDI, and returns. The GPU has nothing of the program to do from
+the end of one frame until the program has drawn the next.
+
+`UmdGlPresent` 1 (RK3588, off by default, not run on a board) submits the
+frame and returns; a thread does the waiting and the copy. The program waits
+only when two frames are on their way. A frame can reach the window one frame
+later, and what a program draws with GDI after `SwapBuffers` can be painted
+over. Without `G610Csg` 3 dwm's fences are reported after the program's older
+buffers, now up to two frames of them: measure the desktop too.
+
+To compare, `mkdir C:\mali\glstats` and run the program with 0 and 1. Its
+file there gets a line every 5 s:
+
+    81234567 map 1024x640: 93 frames, 18.40 fps; ms a frame: gap 5.10, wait 49.20, submit 0.00, copy 3.90; 0 submitted behind a running frame
+
+`gap` is how long the GPU had no frame of the program, `wait` how long the
+program waited for the GPU (`map`: with the GPU's copy) or for a free buffer
+(`async`), `copy` the CPU's copy. The numbers above only show the format.
+`m5test perf` counts the copies as "present, read back". On the RK3588 its
+"GPU busy" is the time any DMA buffer of any program was not done.
+
 ## Stage 2: the VOP2 scans out the primary
 
 `drivers/maliwddm/scanout.c`. On from the start unless `ScanOut` is 0.

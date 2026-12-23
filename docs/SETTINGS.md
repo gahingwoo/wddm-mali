@@ -43,8 +43,9 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
 | `UmdCopyBatch` | 1 | A GPU copy becomes a draw in the open batch, with no flush. |
+| `UmdGlPresent` | 0 | RK3588 only. 1: an OpenGL program's `SwapBuffers` does not wait for the GPU; a thread draws the frame into the window when it is done. Up to one frame more delay. Not run on a board. See [PERF.md](PERF.md#opengl). |
 
-The last four reach running processes within about two seconds.
+The last five reach running processes within about two seconds.
 
 ### Video decode
 
@@ -222,6 +223,8 @@ variables are not read.
 | `C:\mali\dealloc-one` | Closed allocations are freed one `pfnDeallocateCb` each instead of all in one call. Slow; to compare. |
 | `C:\mali\present-readback` | A window's blt present reads the frame back on the CPU instead of copying it on the GPU ([EDGE-PRESENT.md](EDGE-PRESENT.md)). Slow; to compare. |
 | `C:\mali\open-write` | Surfaces opened from another process are listed as written. Freezes the session at the first flip model present; to compare. |
+| `MALI_WGL_PRESENT` | Per-process override of `UmdGlPresent`: `async` or `map` (the old way). |
+| `C:\mali\glstats` | A directory: each OpenGL program writes a line of present times into it every 5 s ([PERF.md](PERF.md#opengl)). |
 | `MALI_VK_PRESENT=flip` | A Vulkan program's frames go to the window through Direct3D 11 instead of GDI ([VULKAN.md](VULKAN.md), "Getting a frame to the window"). Off by default, not run on a board yet. |
 | `MALIKM_FAKE=1` | No device: the shim answers every call itself ([M3.md](M3.md)). 2 also logs each call. |
 | `MALIKM_FAKE_LOST=N` | With `MALIKM_FAKE`: the device is lost from the Nth request on; `N-`: it also refuses submissions. For tests. |
