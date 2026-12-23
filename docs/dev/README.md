@@ -16,7 +16,9 @@ the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 | [WDDM2.md](WDDM2.md) | WDDM 2.0: how it works, the fallback to 1.3, debugging a failed start |
 | [D3D11-UMD.md](D3D11-UMD.md) | What the Direct3D UMD offers and how the KMD tells it |
 | [D3D11-FL11.md](D3D11-FL11.md) | What feature level 11_0 still needs, in order, and the compute shaders behind `UmdCompute` |
-| [GEOMETRY-TESSELLATION.md](GEOMETRY-TESSELLATION.md) | Geometry and tessellation shaders by compute: the design, the OpenGL 3.2 to 4.0 gaps, the steps |
+| [GEOMETRY-TESSELLATION.md](GEOMETRY-TESSELLATION.md) | Geometry and tessellation shaders by compute: how, what it costs, what Direct3D needs besides |
+| [OPENGL-4.md](OPENGL-4.md) | OpenGL 3.2 to 4.0: each extension and its state, the setting, test numbers; board test in [Chinese](OPENGL-4-TEST.zh.md) |
+| [U-GEOM.md](U-GEOM.md) | The interface of those stages in Mesa, for a frontend or a driver |
 | [D3D12.md](D3D12.md) | Whether the Mali can have Direct3D 12, what is missing, and shader model 5 through SPIR-V |
 | [PERF.md](PERF.md) | The present path, the GPU clock, the thermal guard, TDRs |
 | [BOARD-TEST.md](BOARD-TEST.md) | The unattended regression test for a board: running it, reading and comparing results |
