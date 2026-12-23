@@ -30,6 +30,9 @@ What this means:
   setting should give (PASS as expected, FAIL otherwise).
 - `isotest.exe --many 12 30 2`: twelve programs at once for 30 s, two of them
   faulting all the time. Every job of the other ten must come out right.
+- `board-test.ps1 -Mode isolation`: both of the above, and programs that check
+  their pictures while another one faults, hangs or takes all memory
+  ([BOARD-TEST.md](BOARD-TEST.md)).
 - In CI: `tests/g610-host`, on a simulated G610, with and without the setting.
 - Also in CI: `tests/malikm-host`, a simulated G52, where the second program's
   job writes into the first one's buffer. It says so when that changes.

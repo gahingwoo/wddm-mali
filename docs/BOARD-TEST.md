@@ -28,6 +28,7 @@ for the result with `-Status`.
 | `-Only restart,webgl` | these steps only, then `settings` and `logs` |
 | `-GpuTest`, `-Ffmpeg`, `-M5Test`, `-Clips` | where the tools and clips are, if not found |
 | `-NoDesktop` | nobody is logged on: skip what needs the desktop |
+| `-Mode isolation`, `-Mode tenbit` | two longer tests of one subject each, below |
 | `-Status` | the newest run |
 | `-Stop` | end the run, put everything back |
 
@@ -52,6 +53,63 @@ Exit code: 0 no FAIL, 1 a FAIL, 2 could not run, 3 not finished.
 After each step the test also reads the System and Application logs, the
 dump files, dwm.exe's process and the driver's reset counters. A program
 that crashes, in any step, makes that step FAIL.
+
+## Isolation (RK3588)
+
+One program makes the GPU fail; the others and the desktop must not notice.
+
+```
+powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode isolation -AllowBlackScreen
+```
+
+About 17 minutes; `-Rounds 10` for more attacks of each kind. The screens go
+dark for a few seconds twice. In every siege three programs draw known
+pictures and compare every pixel, a fourth compares its window with what the
+desktop shows (a coloured square, top left: leave it uncovered), and the
+desktop's frames are timed.
+
+| Step | Passes when |
+|---|---|
+| `iso-calm` | the same without an attacker |
+| `iso-fault` | jobs that read and write where there is no memory: nothing else happens to anybody |
+| `iso-badjob` | the same with unknown instructions and malformed commands |
+| `iso-endless` | a shader that never ends: Windows ends it after 2 s. The desktop may stand still for 4 s at most, a program for 6 s |
+| `iso-oom` | a program takes graphics memory until there is no more (or 1.5 GB of Windows' memory are left) |
+| `as-on` | `G610ProcessAs` 1 is in effect after a restart of the adapter. Also says whether a program can read another's memory without it |
+| `as-memory` | a program can neither read nor write another's GPU memory |
+| `as-many` | ten programs next to two that fail all the time: every job right |
+| `as-fault`, `as-endless` | as above, with `G610ProcessAs` 1 |
+| `back` | the settings are as before, and the driver runs with them |
+
+A siege fails when a picture is wrong, a device is lost, everybody's work was
+thrown away (`CsfResetGen`, a full reset), a wait is too long, or the driver
+counted no error: then the attack did not happen.
+
+## 10 bits (RK3588)
+
+```
+powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode tenbit -AllowBlackScreen
+```
+
+About 5 minutes, with `UmdVideo10Bit` 1 and `Hdmi10Bit` 1 for the time of the
+test. Needs `ffmpeg.exe`; `ten-cable` needs a monitor that offers 10 bits.
+
+| Step | Passes when |
+|---|---|
+| `ten-on` | both settings are in effect after a restart of the adapter |
+| `ten-decode` | HEVC Main 10, VP9 profile 2 and AV1 10-bit clips give the same P010 pictures as software |
+| `ten-colour` | all 1024 levels of a P010 picture arrive; RGB is right at 10 bits, and through the video processor |
+| `ten-cable` | HDMI was set to 10 bits and did not fall back; where the VOP2's register is read back, it does not cut to 8 bits |
+| `ten-plane` | the VOP2's window reads 10-bit pixels. On the RK3588 it does not, and the step is a SKIP that says so ([HDR10.md](HDR10.md)) |
+| `ten-desktop` | the desktop and a window are right meanwhile |
+
+## What only a person can judge
+
+- That the monitor shows a picture, in the right colours, without flicker.
+  The tests read what Windows composes, not what leaves the connector.
+- That the monitor receives 10 bits: its own menu says so. The test has the
+  driver's record of the mode set and one register, not the PHY's.
+- How a pause of two seconds feels.
 
 ## After a crash
 

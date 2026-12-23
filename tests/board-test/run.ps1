@@ -5,12 +5,13 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tests/board-test/run.ps1 [-Only name]
 #
-# PowerShell 7 on Linux runs the first half.
+# PowerShell 7 on Linux runs the first half. -Tools: where siegetest.exe and
+# isotest.exe are; then the siege and the 10-bit test run too, on WARP.
 #
 # Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0-only
 
-param([string]$Only = '', [string]$Work = (Join-Path ([IO.Path]::GetTempPath()) "board-test-ci"))
+param([string]$Only = '', [string]$Tools = '', [string]$Work = (Join-Path ([IO.Path]::GetTempPath()) "board-test-ci"))
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot; $onlyCase = $Only; $work = $Work
@@ -36,10 +37,12 @@ function New-Board([hashtable]$With = @{}) {
         trace = @{ Started = 1; GpuUp = 1; WddmVersion = 0x2000; Build = 9; TdrCount = 0; CsfResetsFull = 0; CsfMmuFaults = 0 }
         reg = @{ 'DEVKEY|G610Csg' = 3; 'DEVKEY|CsfIsolate' = 1; 'DEVKEY|UmdVideo10Bit' = 1 }; screens = @($m); score = 512; load = $false
         webgl = 'OK n=9 bad=0 fps=59.8 err=0 renderer=ANGLE (Mali-G610)'; hwmd5 = 'MD5=0123456789abcdef0123456789abcdef'; hwerr = ''
-        awake = 0; supervisor = 0; engine = 0; enabletask = $false; blind = ''; nomarker = $false; realtasks = $false }
+        awake = 0; supervisor = 0; engine = 0; enabletask = $false; blind = ''; nomarker = $false; realtasks = $false
+        siege = $null; resetgen = 4; leaky = $false; deaf = @(); bpc = 10; tencode = 0 }
     foreach ($k in $With.Keys) { $w[$k] = $With[$k] }
     [IO.File]::WriteAllText("$d/world.json", (ConvertTo-Json ([pscustomobject]$w) -Depth 8))
     Copy-Item "$here/mock.ps1" $d
+    Copy-Item "$here/../../tools/windows/board-test-more.ps1" $d
     $t = [IO.File]::ReadAllText($source); $at = '# Dot-sourced (tests/board-test): only the functions.'
     if (-not $t.Contains($at)) { throw 'board-test.ps1 has no place for the mock' }
     [IO.File]::WriteAllText("$d/board-test.ps1", $t.Replace($at, ". '$d/mock.ps1'`n$at"))
@@ -174,6 +177,88 @@ Test-Case 'every screen on the Mali: no restart unless asked' {
     Invoke-Test; Check ((Get-Step (Get-Result) 'restart').status -eq 'SKIP') 'a virtual screen does not count'
     New-Board @{ faults = @{ 'desk:screens' = 'no answer' } }
     Invoke-Test; Check ((Get-Step (Get-Result) 'restart').status -eq 'SKIP') 'cannot tell: it does not run'
+}
+
+# ---------------------------------------------------------------- isolation and 10 bits
+
+$isoTrace = @{ Started = 1; GpuUp = 1; WddmVersion = 0x2000; Build = 9; TdrCount = 0; CsfResetsFull = 0; CsfMmuFaults = 0; CsfIsolate = 1; G610Csg = 1
+    CsfResetGen = 4; Edid_Deep = 1; Deep_MaxKhz = 600000; Mset_Clock = 241500; Mset_Status = 0; Mset_Bpc = 8; R88Rb_Vp0Ctrl = 15; R88Rb_WRegion0 = 1 }
+$isoReg = @{ 'DEVKEY|G610Csg' = 1 }
+function Test-AsBefore($r) {
+    $b = Get-Board
+    Check ($null -eq $b.reg.'DEVKEY|G610ProcessAs' -and $null -eq $b.reg.'DEVKEY|Hdmi10Bit' -and $null -eq $b.reg.'DEVKEY|UmdVideo10Bit') 'the settings are gone again'
+    Check (-not $b.trace.G610ProcessAs -and -not $b.trace.Deep_Setting) 'and the driver runs without them'
+    Check ($b.status -eq 'OK' -and -not $b.enabletask -and (Get-Step $r 'settings').status -eq 'PASS') 'adapter on, safety task gone, settings step passes'
+}
+
+Test-Case 'isolation, all well' {
+    New-Board @{ trace = $isoTrace; reg = $isoReg }
+    Invoke-Test @('-Mode', 'isolation', '-AllowBlackScreen')
+    $r = Get-Result; Show $r
+    Check ($code -eq 0 -and $r.result -eq 'PASS' -and -not @($r.steps | Where-Object status -ne 'PASS').Count) "every step passed (exit $code)"
+    Check ((@($r.steps).name -join ' ') -eq 'adapter desktop iso-calm iso-fault iso-badjob iso-endless iso-oom as-on as-memory as-many as-fault as-endless back settings logs') 'the steps, in order'
+    Check ((Get-Step $r 'as-on').detail -match 'not as desired') 'what is so without the setting is said'
+    Check ((Get-Step $r 'iso-oom').detail -match '3968 MB, refused') 'how much memory was taken'
+    Check (@((Get-Board).did -eq 'adapter-off').Count -eq 2) 'two restarts of the adapter'
+    Test-AsBefore $r
+}
+
+Test-Case 'isolation, what must be found' {
+    foreach ($c in @(@{ kind = 'fault'; bad = $true }, 'iso-fault', 'victim 2 .*3 of 900 pictures wrong'), @(@{ kind = 'badjob'; lost = $true }, 'iso-badjob', 'lost its device \(0x887a0006\)'),
+        @(@{ kind = 'oom'; silent = $true }, 'iso-oom', 'without a report: Segmentation'), @(@{ kind = 'fault'; everybody = $true }, 'iso-fault', "every program's GPU work"),
+        @(@{ kind = 'fault'; toothless = $true }, 'iso-fault', 'nothing was tested'), @(@{ kind = 'fault'; still = 2300 }, 'iso-fault', 'stood still for 2300 ms'),
+        @(@{ kind = 'endless'; still = 4500 }, 'iso-endless', 'stood still for 4500 ms')) {
+        New-Board @{ trace = $isoTrace; reg = $isoReg; siege = $c[0] }
+        Invoke-Test @('-Mode', 'isolation', '-Only', $c[1]); $r = Get-Result; $s = Get-Step $r $c[1]
+        Check ($code -eq 1 -and $s.status -eq 'FAIL' -and "$($s.detail) $($s.evidence)" -match $c[2]) "$($c[1]): $($s.detail)"
+    }
+    New-Board @{ trace = $isoTrace; reg = $isoReg; leaky = $true }
+    Invoke-Test @('-Mode', 'isolation', '-AllowBlackScreen', '-Only', 'as-on,as-memory'); $r = Get-Result
+    Check ((Get-Step $r 'as-memory').status -eq 'FAIL') "memory read by another program: $((Get-Step $r 'as-memory').detail)"
+    New-Board @{ trace = $isoTrace; reg = $isoReg; deaf = @('G610ProcessAs') }
+    Invoke-Test @('-Mode', 'isolation', '-AllowBlackScreen', '-Only', 'as-on,as-memory'); $r = Get-Result
+    Check ((Get-Step $r 'as-on').status -eq 'FAIL' -and (Get-Step $r 'as-memory').detail -match 'not in effect') 'a setting the driver does not take'
+}
+
+Test-Case 'isolation, a blue screen with the setting on' {
+    New-Board @{ trace = $isoTrace; reg = $isoReg; faults = @{ 'desk:siege#6' = 'crash' } }
+    Invoke-Test @('-Mode', 'isolation', '-AllowBlackScreen')
+    Check ((Get-Board).reg.'DEVKEY|G610ProcessAs' -eq 1) 'it crashed with G610ProcessAs 1'
+    Start-Again
+    $r = Get-Result; Show $r
+    Check ((Get-Step $r 'as-fault').crashed -and (Get-Step $r 'as-fault').detail -match "kind 'fault'") 'the step and the attack are named'
+    Check ((Get-Step $r 'as-endless').status -eq 'FAIL' -and (Get-Step $r 'as-endless').detail -match 'not in effect') 'what needs the setting does not claim to have run'
+    Test-AsBefore $r
+}
+
+Test-Case 'isolation, where it cannot run' {
+    New-Board @{ trace = $isoTrace; reg = $isoReg }
+    Invoke-Test @('-Mode', 'isolation'); $r = Get-Result; Show $r
+    Check ((Get-Step $r 'as-on').status -eq 'SKIP' -and (Get-Step $r 'as-memory').status -eq 'SKIP' -and -not @((Get-Board).did -eq 'adapter-off').Count) 'no -AllowBlackScreen: the adapter is not touched'
+    New-Board @{ trace = $isoTrace; reg = @{ 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers|TdrLimitCount' = 2 } }
+    Invoke-Test @('-Mode', 'isolation', '-Only', 'iso-endless')
+    Check ((Get-Step (Get-Result) 'iso-endless').detail -match 'TdrLimitCount is 2') 'Windows would give up on the driver: no endless jobs'
+    New-Board @{ chip = 'RK3576'; device = 'ACPI\RKCP7402\0' }
+    Invoke-Test @('-Mode', 'isolation', '-AllowBlackScreen'); $r = Get-Result
+    Check (-not @($r.steps | Where-Object { $_.name -match '^(iso|as)-' -and $_.status -ne 'SKIP' }).Count) 'RK3576: skipped'
+    Invoke-Test @('-Only', 'iso-fault'); Check ($code -eq 2 -and $text -match 'needs -Mode isolation') 'a step of another mode is refused'
+}
+
+Test-Case '10 bits' {
+    New-Board @{ trace = $isoTrace; reg = $isoReg }
+    Invoke-Test @('-Mode', 'tenbit', '-AllowBlackScreen'); $r = Get-Result; Show $r
+    Check ($code -eq 0 -and (@($r.steps).name -join ' ') -eq 'adapter desktop ten-on ten-decode ten-colour ten-cable ten-plane ten-desktop back settings logs') "the steps, in order (exit $code)"
+    Check ((Get-Step $r 'ten-cable').status -eq 'PASS' -and (Get-Step $r 'ten-cable').detail -match '301 MHz|302 MHz') 'the cable is at 10 bits'
+    Check ((Get-Step $r 'ten-plane').status -eq 'SKIP' -and (Get-Step $r 'ten-plane').detail -match 'NOT 10 bits') 'the window is not, and that is said'
+    Check (-not @($r.steps | Where-Object { $_.status -ne 'PASS' -and $_.name -ne 'ten-plane' }).Count) 'the rest passed'
+    Test-AsBefore $r
+    New-Board @{ trace = $isoTrace; reg = $isoReg; bpc = 8; tencode = 4; hwmd5 = 'MD5=ffffffffffffffffffffffffffffffff' }
+    Invoke-Test @('-Mode', 'tenbit', '-AllowBlackScreen'); $r = Get-Result; Show $r
+    Check ((Get-Step $r 'ten-cable').status -eq 'FAIL' -and (Get-Step $r 'ten-colour').status -eq 'FAIL' -and (Get-Step $r 'ten-decode').detail -match 'differ') 'wrong ones are found'
+    $t = $isoTrace.Clone(); $t.Edid_Deep = 0
+    New-Board @{ trace = $t; reg = $isoReg }
+    Invoke-Test @('-Mode', 'tenbit', '-AllowBlackScreen', '-Only', 'ten-on,ten-cable')
+    Check ((Get-Step (Get-Result) 'ten-cable').detail -match 'does not offer') 'a monitor without 10 bits: skipped'
 }
 
 Test-Case 'the adapter does not come back' {
@@ -381,6 +466,54 @@ if ($windows) {
             }
             Check $good 'the page draws in Edge with a software renderer'
         } else { Write-Host '          no Edge on this machine' }
+    }
+}
+
+if ($windows -and $Tools) {
+    # The programs themselves, on WARP: what they say of a good run, and
+    # that they see a bad one.
+    $siegetest = Join-Path $Tools 'siegetest.exe'; $isotest = Join-Path $Tools 'isotest.exe'
+    function Invoke-Tool([string]$Exe, [string]$Arg, [int]$Sec) { $r = Invoke-Exe $Exe $Arg $Sec; Write-Host "          $Arg -> $($r.code)"; foreach ($l in "$($r.out)$($r.err)" -split "`r?`n") { if ($l.Trim()) { Write-Host "            $l" } }; $r }
+
+    Test-Case 'windows: siegetest on WARP' {
+        New-Board
+        . $source
+        $r = Invoke-Tool $siegetest 'victim 5 1 warp' 60; $v = Read-Victim $r.out
+        Check ($r.code -eq 0 -and $v.frames -ge 5 -and -not $v.bad -and -not $v.lost) 'a victim draws and finds its picture right'
+        $r = Invoke-Tool $siegetest 'victim 4 2 warp break=3' 60
+        Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 60000) -match '1 of \d+ pictures wrong') 'one wrong picture is found'
+        $r = Invoke-Tool $siegetest 'victim 4 2 warp lose=3' 60
+        Check ($r.code -eq 1 -and @(Get-VictimFaults @($r.out) 1 60000) -match 'lost its device') 'a lost device is found'
+        $r = Invoke-Tool $siegetest 'oom 6 warp cap=256' 60
+        Check ($r.code -eq 0 -and $r.out -match 'OOM rounds=[1-9]\d* most_mb=(256|240) stop=(cap|time|ram)') 'memory taken and given back'
+        $r = Invoke-Tool $siegetest 'ten warp' 90
+        Check ($r.code -eq 4 -or ($r.code -eq 0 -and @([regex]::Matches($r.out, 'TEN PASS')).Count -ge 3)) 'the 10-bit pictures'
+        $r = Invoke-Tool $siegetest "attack 2 3 2 `"$env:SystemRoot\System32\ping.exe`" -n 30 127.0.0.1" 60
+        Check ($r.code -eq 1 -and $r.out -match 'ATTACKS rounds=2 failed=0 killed=2' -and @(Get-AttackFaults 'fault' $r.out 2) -match 'did not end') 'an attacker that does not end is ended'
+        $r = Invoke-Tool $siegetest "attack 2 1 20 `"$siegetest`" endless warp" 60
+        Check ($r.out -match 'ENDLESS ended=1' -and @(Get-AttackFaults 'endless' $r.out 2) -match 'was not one') 'an endless job that ends is not taken for one'
+        foreach ($a in 'victim 2 1', 'endless', 'oom 2', 'ten') { $r = Invoke-Tool $siegetest $a 30; Check ($r.code -eq 3) "no Mali: $a answers 3" }
+        foreach ($a in '--attack fault 2', '--attack badjob 2', '--state') { $r = Invoke-Tool $isotest $a 30; Check ($r.code -eq 3) "no Mali: isotest $a answers 3" }
+    }
+
+    Test-Case 'windows: a whole siege on WARP' {
+        New-Board
+        . $source
+        Add-Type -TypeDefinition $script:Native
+        $Run = $board; $Id = 's'; [void](New-Item -ItemType Directory "$board\desk")
+        $p = @{ kind = 'oom'; exe = $siegetest; iso = $isotest; rounds = 1; gap = 18; limit = 30; seconds = 24; warp = $true; instead = "`"$siegetest`" oom 6 warp cap=128" }
+        try { $r = Desk-siege $p } catch { $r = $null; Write-Host "          $($_.Exception.Message)" }
+        if ($r) {
+            Write-Host "          $(Format-Pace $r)"; @($r.victims) + @($r.attack) + @($r.after) | ForEach-Object { Write-Host "          $_" }
+            $mem = @($r.victims)[0..2]
+            Check (-not @(Get-VictimFaults $mem 3 60000 | Where-Object { $_ -notmatch 'only' }).Count) 'three victims next to an attacker'
+            Check (-not @(Get-AttackFaults 'oom' $r.attack 1).Count) 'the attack'
+            Check ("$(@($r.victims)[3])" -match 'kind=screen|cannot be read') 'the window'
+            Check (-not @(Get-VictimFaults $r.after 1 60000 | Where-Object { $_ -notmatch 'only' }).Count) 'one started afterwards'
+        } else { Write-Host '          no composed desktop in this session' ; Check $false 'the siege ran' }
+        Check (-not @(Get-Process siegetest -ErrorAction SilentlyContinue).Count) 'nothing is left running'
+        $r = Desk-execas @{ exe = $siegetest; name = 'd3dprobe.exe'; arg = 'ten warp'; seconds = 60 }
+        Check ($r.code -in 0, 4 -and (Test-Path "$board\desk\s\d3dprobe.exe")) 'a program under another name'
     }
 }
 

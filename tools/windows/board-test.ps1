@@ -3,6 +3,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1              quick, about 5 minutes
 #   powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode full
+#   ... -Mode isolation -AllowBlackScreen      programs that break the GPU, next to ones that must not notice
+#   ... -Mode tenbit -AllowBlackScreen         10-bit video and output (both need board-test-more.ps1 next to this file)
 #   ... -Status                 the newest run's table, also after a crash
 #   ... -Stop                   end a run now, put every setting back
 #   ... -Compare old.json[,new.json]
@@ -23,7 +25,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 param(
-    [ValidateSet('quick', 'full')][string]$Mode = 'quick',
+    [ValidateSet('quick', 'full', 'isolation', 'tenbit')][string]$Mode = 'quick',
     [string]$Out = 'C:\mali\board-test',
     [string[]]$Only = @(),          # these steps only (the last two always run)
     [switch]$AllowBlackScreen,      # restart the adapter even when every screen is on it
@@ -34,6 +36,7 @@ param(
     [string]$M5Test = '',
     [string]$Clips = '',            # a directory of video clips
     [string]$EdgeFlags = '',        # more switches for Edge
+    [ValidateRange(1, 50)][int]$Rounds = 3,     # isolation: attacks of each kind
     [switch]$Status,
     [switch]$Stop,
     [string[]]$Compare = @(),
@@ -49,6 +52,7 @@ $script:EnableTask = 'board-test-enable'
 $script:DeskPrefix = 'board-test-desk-'
 $script:MaxCrashes = 3
 $script:Self = $PSCommandPath
+$script:More = Join-Path $PSScriptRoot 'board-test-more.ps1'
 $script:Chips = @{ RKCP7402 = 'RK3576'; RKCP6402 = 'RK3566'; RKCP7410 = 'RK3588' }
 
 # ------------------------------------------------------------------ small things
@@ -121,7 +125,7 @@ function Read-Journal([string]$Dir) {
 # What the journal says: the only state a run has.
 function Get-RunState([string]$Dir) {
     $s = @{ start = $null; results = [ordered]@{}; open = $null; marks = @(); settings = @{}; topology = 0
-            adapterOff = $false; crashes = 0; boot = $null; bootSeen = 0; ended = $null; killed = $null; cursor = $null; awake = $false }
+            adapterOff = $false; crashes = 0; boot = $null; bootSeen = 0; ended = $null; killed = $null; cursor = $null; awake = $false; live = $false }
     foreach ($e in @(Read-Journal $Dir)) {
         switch ($e.ev) {
             'start' { $s.start = $e; $s.cursor = $e.cursor; $s.boot = $e.boot }
@@ -133,6 +137,7 @@ function Get-RunState([string]$Dir) {
             'setting' { $k = "$($e.path)|$($e.name)"; if (-not $s.settings.ContainsKey($k)) { $s.settings[$k] = $e } }
             'restored' { $s.settings.Remove("$($e.path)|$($e.name)") }
             'topology' { $s.topology = [int]$e.id }
+            'live' { $s.live = [bool]$e.on }
             'adapter' { $s.adapterOff = -not $e.on }
             'end' { $s.ended = $e }
         }
@@ -339,7 +344,7 @@ function Stop-Desk {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Stop-Load
 }
-function Stop-Load { Get-Process GpuTest -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+function Stop-Load { Get-Process GpuTest, siegetest, isotest -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
 function Test-Load { [bool](Get-Process GpuTest -ErrorAction SilentlyContinue) }
 
 function Register-Engine([string]$Dir) {
@@ -437,16 +442,17 @@ function Get-Health {
 }
 # ------------------------------------------------------------------ putting things back
 
-# Written down first, then set.
-function Set-TestSetting([string]$Path, [string]$Name, $Value) {
+# Written down first, then set. Put back after the step; with -Hold at the
+# end of the run, after a crash or with -Stop.
+function Set-TestSetting([string]$Path, [string]$Name, $Value, [switch]$Hold) {
     $old = Read-RegValue $Path $Name
-    Add-Journal 'setting' @{ path = $Path; name = $Name; had = ($null -ne $old); old = $old; new = $Value }
+    Add-Journal 'setting' @{ path = $Path; name = $Name; had = ($null -ne $old); old = $old; new = $Value; hold = [bool]$Hold }
     Write-RegDword $Path $Name $Value
 }
 
 # Adapter on, settings and display arrangement as they were. Returns what
 # could not be put back.
-function Restore-All {
+function Restore-All([switch]$Held) {
     $s = Get-RunState $script:RunDir; $bad = @()
     if ($s.adapterOff -or $((Get-MaliDevice).problem) -eq 22) {
         $r = Set-AdapterState $script:Dev $true
@@ -454,6 +460,7 @@ function Restore-All {
         else { Add-Journal 'adapter' @{ on = $true }; Remove-EnableTask }
     }
     foreach ($e in @($s.settings.Values)) {
+        if ($e.hold -and -not $Held) { continue }
         try {
             if ($e.had) { Write-RegDword $e.path $e.name $e.old } elseif ($null -ne (Read-RegValue $e.path $e.name)) { Remove-RegValue $e.path $e.name }
             $v = Read-RegValue $e.path $e.name
@@ -475,7 +482,8 @@ function Pass([string]$d, $m = @{}, $e = @()) { New-Result 'PASS' $d $m $e }
 function Fail([string]$d, $m = @{}, $e = @()) { New-Result 'FAIL' $d $m $e }
 function Skip([string]$d) { New-Result 'SKIP' $d }
 
-# name, seconds it may take, full mode only, desktop needed, always runs
+# name, seconds it may take, full mode only, desktop needed, always runs,
+# mode (board-test-more.ps1): in this mode only
 $script:Steps = @(
     @{ name = 'adapter'; limit = 60 }
     @{ name = 'desktop'; limit = 120; desk = $true }
@@ -496,11 +504,15 @@ $script:Steps = @(
 
 function Get-Plan([string]$M, [string[]]$Names) {
     foreach ($n in $Names) { if ($script:Steps.name -notcontains $n) { throw "no step '$n'. Steps: $($script:Steps.name -join ', ')" } }
+    $more = $M -notin 'quick', 'full'
     foreach ($s in $script:Steps) {
+        if ($s.mode -and $s.mode -notcontains $M) { if ($Names -contains $s.name) { throw "step '$($s.name)' needs -Mode $($s.mode -join ' or ')" }; continue }
         if (-not $s.final) {
-            if ($Names.Count) { if ($Names -notcontains $s.name) { continue } } elseif ($s.full -and $M -ne 'full') { continue }
+            if ($Names.Count) { if ($Names -notcontains $s.name) { continue } }
+            elseif ($more) { if (-not $s.mode -and $s.name -notin 'adapter', 'desktop') { continue } }
+            elseif ($s.full -and $M -ne 'full') { continue }
         }
-        [pscustomobject]@{ name = $s.name; limit = $s.limit }
+        [pscustomobject]@{ name = $s.name; limit = $s.limit + [int]$s.each * $Rounds }
     }
 }
 
@@ -535,13 +547,13 @@ function Step-desktop {
 
 # Limits are wide on purpose: they catch a broken desktop. A slower one is
 # what -Compare is for.
-function Test-Pace($r, [double]$MinShare, [double]$MaxP99) {
+function Test-Pace($r, [double]$MinShare, [double]$MaxP99, [double]$MaxStill = 1500) {
     if ($r.error) { return $r.error }
     if ($r.errors) { return "DwmFlush failed $($r.errors) times" }
     if ($r.fps -gt 1.5 * $r.hz) { return "DwmFlush did not wait ($($r.fps) a second): is the screen off?" }
     if ($r.fps -lt $MinShare * $r.hz) { return "$($r.fps) frames a second on a $($r.hz) Hz screen" }
     if ($r.p99 -gt $MaxP99) { return "1 % of the frames took more than $($r.p99) ms" }
-    if ($r.max -gt 1500) { return "the desktop stood still for $($r.max) ms" }
+    if ($r.max -gt $MaxStill) { return "the desktop stood still for $($r.max) ms" }
     ''
 }
 function Get-PaceMetrics($r) { $m = [ordered]@{}; foreach ($k in 'fps', 'p50', 'p95', 'p99', 'max', 'over40', 'over60', 'over100') { if ($null -ne $r.$k) { $m[$k] = $r.$k } }; $m }
@@ -778,7 +790,7 @@ function Step-logs {
     # The driver writes some values every 30 s, and WerFault takes its time.
     Pause-Sec 35
     $late = @(Get-Health)
-    $hung = $script:State.results['hang'] -and $script:State.results['hang'].status -eq 'PASS'
+    $hung = @('hang', 'iso-endless', 'as-endless' | Where-Object { $script:State.results[$_] -and $script:State.results[$_].status -eq 'PASS' }).Count -gt 0
     $all = @(); $exp = 0; $e = @()
     foreach ($r in $script:State.results.Values) { foreach ($f in @($r.findings)) { if (-not $f) { continue }; if ($f.kind -eq 'note') { $e += "other error, $($r.name): $($f.text)" } elseif ($f.expected) { $exp++ } else { $all += [pscustomobject]@{ kind = $f.kind; text = "$($r.name): $($f.text)" } } } }
     foreach ($f in $late) { if ($f.kind -eq 'note') { $e += "other error: $($f.text)" } elseif ($hung -and $f.kind -in 'tdr', 'livedump') { $exp++ } else { $all += [pscustomobject]@{ kind = $f.kind; text = "after the steps: $($f.text)" } } }
@@ -849,7 +861,7 @@ function Complete-Interrupted {
     if ($reboot) { $d = "Windows went down during this step$where" }
     elseif ($script:State.killed) { $d = "$($script:State.killed)$where" }
     else { $d = "the test's process ended during this step$where" }
-    $left = Restore-All
+    $left = Restore-All -Held
     if ($left.Count) { $d += "; not put back: $($left -join '; ')" }
     $h = @(Get-Health)
     Save-StepResult $o.name (Fail $d @{} @($script:State.marks)) $h 0 $true
@@ -898,7 +910,7 @@ function Invoke-Engine([string]$Dir) {
 }
 
 function Complete-Run {
-    $left = Restore-All
+    $left = Restore-All -Held
     if ($left.Count) { Add-Journal 'note' @{ text = "not put back: $($left -join '; ')" } }
     Stop-Desk
     Remove-LogMarkers
@@ -1242,6 +1254,7 @@ function New-RunDirectory([string]$Dir) {
     [void](New-Item -ItemType Directory -Force "$Dir\desk")
     & icacls.exe "$Dir\desk" /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
     Copy-Item -LiteralPath $script:Self "$Dir\board-test.ps1"
+    if (Test-Path -LiteralPath $script:More) { Copy-Item -LiteralPath $script:More "$Dir\board-test-more.ps1" }
 }
 
 function Get-Runs([string]$Root) { @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'journal.jsonl') } | Sort-Object Name) }
@@ -1252,7 +1265,8 @@ function Stop-Runs([string]$Root) {
     foreach ($r in Get-Runs $Root) {
         if ((Get-RunState $r.FullName).ended -or -not (Get-RunState $r.FullName).start) { continue }
         Open-Run $r.FullName
-        $left = Restore-All
+        $left = Restore-All -Held
+        if ((Get-RunState $r.FullName).live) { "$($r.Name): the driver goes on with the test's settings until it starts again: restart Windows" }
         Remove-LogMarkers
         Remove-Item -LiteralPath (Join-Path $r.FullName 'desk') -Recurse -Force -ErrorAction SilentlyContinue
         Add-Journal 'end' @{ result = 'FAIL'; stopped = $true }
@@ -1264,6 +1278,7 @@ function New-Run {
     $d = Get-MaliDevice
     if (-not $d) { throw 'no Mali display adapter (ACPI\RKCP7402, RKCP6402 or RKCP7410)' }
     $script:Dev = $d.id
+    if ($Mode -notin 'quick', 'full' -and -not (Test-Path -LiteralPath $script:More)) { throw "-Mode $Mode needs board-test-more.ps1 next to board-test.ps1" }
     $user = Get-DesktopUser
     if (-not $user -and -not $NoDesktop) { throw 'nobody is logged on at the screen: log on, or give -NoDesktop to skip what needs it' }
     $names = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -1271,7 +1286,8 @@ function New-Run {
     $t = Read-Trace $d.id; $i = Get-DriverInfo $d.id
     $cfg = [ordered]@{ mode = $Mode; only = ($names.Count -gt 0); device = $d.id; chip = $d.chip; name = $d.name; driver = $i.version; driverdate = $i.date; build = $t['Build']
         wddm = (Format-Wddm $t['WddmVersion']); windows = (Get-WindowsInfo); desktop = (-not $NoDesktop); black = [bool]$AllowBlackScreen
-        gputest = (Find-Tool $GpuTest 'GpuTest.exe'); ffmpeg = (Find-Tool $Ffmpeg 'ffmpeg.exe'); m5test = (Find-Tool $M5Test 'm5test.exe'); clips = (Find-Clips $Clips); edge = (Find-Edge); edgeflags = $EdgeFlags }
+        gputest = (Find-Tool $GpuTest 'GpuTest.exe'); ffmpeg = (Find-Tool $Ffmpeg 'ffmpeg.exe'); m5test = (Find-Tool $M5Test 'm5test.exe'); clips = (Find-Clips $Clips); edge = (Find-Edge); edgeflags = $EdgeFlags
+        rounds = $Rounds; siegetest = (Find-Tool '' 'siegetest.exe'); isotest = (Find-Tool '' 'isotest.exe') }
     $dir = Join-Path $Out (Get-Date -Format 'yyyyMMdd-HHmmss')
     New-RunDirectory $dir
     $script:RunDir = $dir
@@ -1332,7 +1348,7 @@ function Invoke-Main {
     Stop-Runs $Out | Out-Host
     $dir = New-Run
     Register-Engine $dir
-    Write-Host "$dir, about $(if ($Mode -eq 'full') { '20' } else { '5' }) minutes. It goes on without this window."
+    Write-Host "$dir, about $(@{ quick = 5; full = 20; isolation = 11 + 2 * $Rounds; tenbit = 5 }[$Mode]) minutes. It goes on without this window."
     if ($NoWait) { return 0 }
     if (-not (Wait-For { Test-EngineRunning } 20)) { Write-Host 'the task did not start'; return 2 }
     [void](Watch-Run $dir)
@@ -1340,6 +1356,7 @@ function Invoke-Main {
     Show-Status $dir
 }
 
+if (Test-Path -LiteralPath $script:More) { . $script:More }
 # Dot-sourced (tests/board-test): only the functions.
 if ($MyInvocation.InvocationName -eq '.') { return }
 if ($Helper) { Invoke-Helper $Helper; exit 0 }

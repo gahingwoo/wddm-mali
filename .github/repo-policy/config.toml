@@ -16,6 +16,11 @@ path = "tests/data/testsrc-*"
 reason = "short clips of ffmpeg's test picture for the decoder tests"
 
 [[allow]]
+rule = "binary"
+path = "tests/board-test/clips/ramp-*"
+reason = "short 10-bit clips of a ramp with all 1024 levels, for board-test.ps1"
+
+[[allow]]
 rule = "large"
 path = "docs/imgs/tspi4m-2026-12-22-edge-webgl.png"
 reason = "screenshot in the docs"
