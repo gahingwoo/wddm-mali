@@ -16,7 +16,7 @@ struct _MW_CSF {
 };
 #define Dev St.dev
 #define OsLock(c) (c)->St.os.lock(&(c)->St)
-#define LockFor(c, op) ((void)(op), OsLock(c))
+#define LockFor(c, op) OsLock(c)
 #define OsUnlock(c) (c)->St.os.unlock(&(c)->St)
 #define Log(c, n, v) ((void)(c), (void)(v))
 
