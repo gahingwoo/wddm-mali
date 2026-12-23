@@ -13,7 +13,7 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include <ntstrsafe.h>
-#include "../common/maligpu.h"
+#include "../common/malispace.h"
 #include "maliwddm_abi.h"
 #include "bounds.h"
 #include "csfgpu.h"
@@ -120,6 +120,9 @@ typedef struct _MW_ALLOCATION {
     /* dxgkrnl's shared primary: the refresh rate it was created with
      * (memory.c, DescribeAllocation reports it); 0/0 for any other. */
     ULONG RefNum, RefDen;
+    /* G52ProcessAs: its pages and the processes that have it open
+     * (malispace.h), under MmuLock. */
+    MK_RANGE Range;
 } MW_ALLOCATION;
 
 /* One process's GPU memory (memory.c). Pid 0 is a free entry. */
@@ -715,6 +718,10 @@ typedef struct _MW_DEVICE {
      * Vdec981: the RK3588 AV1 decoder's (VDEC_KMD_VERSION_VPU981). */
     struct _MW_VDEC_SESSION *Vdec;
     struct _MW_VDEC_SESSION *Vdec981;
+    /* G52ProcessAs: the address space of its process, as long as SpaceGen
+     * is the adapter's (MwDeviceSpace). */
+    MK_SPACE *Space;
+    ULONG SpaceGen;
 } MW_DEVICE;
 
 typedef struct _MW_CONTEXT {
@@ -776,6 +783,7 @@ typedef struct _MW_SUBMISSION {
     ULONG64 SubmitTick;
     BOOLEAN Started, BehindOther;
     ULONG Info;                 /* MW_SUB_*, for the TDR snapshot */
+    MK_SPACE *Space;            /* G52ProcessAs: whose addresses it uses; NULL: do not run it */
 } MW_SUBMISSION;
 
 /* One TDR as the job layer saw it (command.c, TdrSnap). Times in ms
@@ -968,6 +976,11 @@ struct _MW_ADAPTER {
     /* GPU. MmuLock serialises the address allocator and the page tables. */
     MK_GPU Gpu;
     FAST_MUTEX MmuLock;
+    /* G52ProcessAs (docs/dev/GPU-PROCESS-AS.md): under MmuLock, but for what
+     * malispace.h says of the interrupt's level. SpaceGen counts the
+     * starts: a device from before one has no space any more. */
+    MK_SPACES Spaces;
+    ULONG SpaceGen, SpaceNoOwner, SpaceLeaks, SpaceFaults, SpaceFaultPid;
     BOOLEAN GpuUp;
     /* The Mali-G610 (CSF, MK_SOC_CAP_CSF; docs/G610-M4.md): the malicsf core
      * behind csfgpu.h runs the GPU, not Gpu above (whose VA allocator alone
@@ -1641,6 +1654,12 @@ SIZE_T MwAllocKvaBytes(const struct _MW_ALLOCATION *Alloc);
 /* A pointer dxgkrnl gave for a handle, pinned if it is still a live
  * allocation: destroying it waits for MwAllocUnpin. */
 BOOLEAN MwAllocPinLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
+
+/* G52ProcessAs (command.c): after MkGpuInit, before the GPU stops. */
+void MwSpacesStart(MW_ADAPTER *A);
+void MwSpacesStop(MW_ADAPTER *A);
+/* The device's space, NULL without the setting. */
+MK_SPACE *MwDeviceSpace(const MW_DEVICE *Dev);
 void MwAllocUnpin(struct _MW_ALLOCATION *Alloc);
 void MwAllocKvaRelease(struct _MW_ALLOCATION *Alloc);
 void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */

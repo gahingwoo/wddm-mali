@@ -105,6 +105,7 @@
 #define JS_STATUS_TERMINATED    0x04    /* hard-stopped */
 #define JS_STATUS_ACTIVE        0x08
 
+#define JS_CONFIG_AS(n)         ((n) & 0xF)
 #define JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE (3u << 8)
 #define JS_CONFIG_JOB_CHAIN_FLAG (1u << 11)
 #define JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE (3u << 12)
@@ -115,6 +116,7 @@
 #define MMU_INT_MASK            0x2008
 #define MMU_INT_STAT            0x200C
 #define AS0                     0x2400
+#define AS_REGS(n)              (AS0 + (n) * 0x40)
 #define AS_TRANSTAB_LO          0x00
 #define AS_TRANSTAB_HI          0x04
 #define AS_MEMATTR_LO           0x08
@@ -131,6 +133,7 @@
 #define AS_COMMAND_UPDATE       0x01
 #define AS_COMMAND_LOCK         0x02
 #define AS_COMMAND_FLUSH_PT     0x04
+#define AS_COMMAND_FLUSH_MEM    0x05
 #define AS_STATUS_ACTIVE        0x01
 
 /* ---- the GPU virtual address space, as Linux Panfrost lays it out ---- */
@@ -158,6 +161,14 @@ typedef struct _GPU_FEATURES {
 /* Diagnostics go wherever the owning driver keeps them (the registry). */
 typedef void (*MK_LOG_FN)(void *Owner, PCWSTR Name, ULONG Value);
 
+/* The page tables of one address space: L0, one L1, up to four L2 (one per
+ * GB), L3 on demand. Callers serialise map and unmap. */
+typedef struct _MK_TABLES {
+    PULONG64 L0, L1, L2[4];
+    PULONG64 L3[4][512];
+    ULONG64 L0Pa;
+} MK_TABLES;
+
 typedef struct _MK_GPU {
     /* The SoC (malisoc.h), set by the owning driver before MkGpuInit;
      * NULL: MkGpuInit refuses and touches nothing. */
@@ -168,11 +179,7 @@ typedef struct _MK_GPU {
     BOOLEAN Timestamps;         /* set before MkGpuInit: the timestamp runs from every power-up on */
     GPU_FEATURES F;
 
-    /* AS0's page tables: L0, one L1, up to four L2 (one per GB), L3 on demand.
-     * Callers serialise map and unmap. */
-    PULONG64 L0, L1, L2[4];
-    PULONG64 L3[4][512];
-    ULONG64 L0Pa;
+    MK_TABLES T;                /* AS0's */
     RTL_BITMAP VaMap;
     PULONG VaBits;
 
@@ -181,6 +188,12 @@ typedef struct _MK_GPU {
     volatile LONG MmuIrqStatus;
     ULONG Irqs, Resets, LastMmuFault;
     ULONG64 LastFaultAddress;
+    ULONG LastFaultAs;
+
+    /* A reset stopped every address space and Bringup started AS0 again:
+     * the others are to be set again (malispace.c). Interrupt level. */
+    void (*AsLost)(void *Owner);
+    void *AsOwner;
 
     MK_LOG_FN Log;
     void *LogOwner;
@@ -210,9 +223,20 @@ void MkVaFree(MK_GPU *Gpu, ULONG64 Va, ULONG Pages);
 NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec);
 void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages);
 
+/* The same for tables of any address space, without the GPU being told. */
+NTSTATUS MkTablesInit(MK_TABLES *T);
+void MkTablesFree(MK_TABLES *T);
+NTSTATUS MkTablesMap(MK_TABLES *T, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec);
+void MkTablesUnmap(MK_TABLES *T, ULONG64 Va, ULONG Pages);
+/* Address space As: these tables from now on, nothing left of the ones it
+ * had (panfrost_mmu_enable); its walker's caches of a range dropped. */
+void MkAsSet(MK_GPU *Gpu, ULONG As, ULONG64 L0Pa);
+void MkAsFlush(MK_GPU *Gpu, ULONG As, ULONG64 Va, ULONG64 Size);
+
 /* Jobs: start a chain on a slot without waiting; collect its done (bit
  * slot) and error (bit 16 + slot) status, from the ISR or the raw register. */
 void MkJobStart(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag);
+void MkJobStartAs(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag, ULONG As);
 ULONG MkJobTakeStatus(MK_GPU *Gpu, ULONG Slot);
 ULONG MkJobSlotStatus(MK_GPU *Gpu, ULONG Slot);
 ULONG MkJobRawStat(MK_GPU *Gpu);       /* JOB_INT_RAWSTAT, not acknowledged */

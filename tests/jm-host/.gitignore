@@ -1,0 +1,4 @@
+*.o
+drv.inc
+drv.inc.new
+jm-host

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * A Mali-G52 small enough to check malikm against: the registers the driver
- * touches, an MMU that walks the driver's Mali LPAE tables for AS0 exactly
- * as the hardware would (and faults where it would), and a job manager that
+ * touches, an MMU that walks the driver's Mali LPAE tables exactly as the
+ * hardware would (and faults where it would), for each address space with
+ * the tables it had at the last UPDATE and a TLB that only a flush empties,
+ * and a job manager that
  * runs WRITE_VALUE jobs, and fragment jobs of a given number of tiles that
  * can be soft-stopped part way and resumed from JS_TAIL. Physical addresses are host addresses.
  */
@@ -19,7 +21,9 @@ int sim_timestamp_on;
 struct sim_stats sim;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static ULONG job_raw, mmu_raw, gpu_raw;
-static int as_locked;
+static int as_locked[16];
+static ULONG64 as_root[16];                    /* TRANSTAB at the last UPDATE */
+int sim_spaces;
 ULONG sim_tile_budget;
 
 /* A slot's chain while it is on the "GPU". A chain runs synchronously when
@@ -31,9 +35,37 @@ static struct {
     ULONG64 jc;                                /* the job being run */
     ULONG tile;                                /* its next tile */
     int flag;                                  /* JOB_CHAIN_FLAG it was started with */
+    unsigned as;                               /* its address space */
 } slot_state[3];
 
 #define R(o) sim_regs[(o) / 4]
+
+/* What a job has looked up. */
+static struct tlb {
+    int valid;
+    unsigned as;
+    ULONG64 page, leaf;
+} tlb[1024];
+
+static void as_reset(void)
+{
+    memset(tlb, 0, sizeof(tlb));
+    memset(as_root, 0, sizeof(as_root));
+    memset(as_locked, 0, sizeof(as_locked));
+}
+
+/* The locked region: log2 of its size, less one, in the low bits. */
+static void as_flush(unsigned as)
+{
+    ULONG64 l = ((ULONG64)R(AS_REGS(as) + AS_LOCKADDR_HI) << 32) | R(AS_REGS(as) + AS_LOCKADDR_LO);
+    unsigned shift = (l & 63) + 1;
+    ULONG64 start = l & ~63ull;
+
+    for (int i = 0; i < 1024; i++)
+        if (tlb[i].valid && tlb[i].as == as &&
+            (shift >= 64 || (tlb[i].page << 12) >> shift == start >> shift))
+            tlb[i].valid = 0;
+}
 
 void sim_reset(void)
 {
@@ -41,6 +73,7 @@ void sim_reset(void)
     memset(&sim, 0, sizeof(sim));
     job_raw = mmu_raw = gpu_raw = 0;
     memset(slot_state, 0, sizeof(slot_state));
+    as_reset();
     sim_tile_budget = 0;
     R(GPU_ID) = 0x74021000;
     R(GPU_L2_FEATURES) = 0x07120206;
@@ -67,10 +100,10 @@ void sim_reset_soc(ULONG soc)
         R(GPU_SHADER_PRESENT_LO) = 0x1;
 }
 
-/* Walk AS0. Returns the host address, or NULL with the fault recorded. */
-void *sim_translate(ULONG64 va, int write, ULONG64 *leaf)
+/* Walk an address space's tables. Returns the host address, or NULL. */
+void *sim_walk(unsigned as, ULONG64 va, int write, ULONG64 *leaf)
 {
-    ULONG64 t = ((ULONG64)R(AS0 + AS_TRANSTAB_HI) << 32) | R(AS0 + AS_TRANSTAB_LO);
+    ULONG64 t = as_root[as];
     if ((t & 3) != 3)
         return NULL;                           /* not in table mode */
     ULONG64 *table = (ULONG64 *)(uintptr_t)(t & 0xFFFFFFFFF000ull);
@@ -92,12 +125,37 @@ void *sim_translate(ULONG64 va, int write, ULONG64 *leaf)
     return NULL;
 }
 
-static void mmu_fault(ULONG64 va)
+void *sim_translate(ULONG64 va, int write, ULONG64 *leaf)
 {
-    mmu_raw |= 1;
-    R(AS0 + AS_FAULTSTATUS) = 0xC1;            /* translation fault */
-    R(AS0 + AS_FAULTADDRESS_LO) = (ULONG)va;
-    R(AS0 + AS_FAULTADDRESS_HI) = (ULONG)(va >> 32);
+    return sim_walk(0, va, write, leaf);
+}
+
+/* The same for a job: through the TLB. */
+static void *look_up(unsigned slot, ULONG64 va)
+{
+    unsigned as = slot_state[slot].as;
+    ULONG64 page = va >> 12, leaf = 0;
+    struct tlb *e = &tlb[(page * 7 + as) & 1023];
+
+    if (!e->valid || e->as != as || e->page != page) {
+        if (!sim_walk(as, va, 1, &leaf))
+            return NULL;
+        e->valid = 1;
+        e->as = as;
+        e->page = page;
+        e->leaf = leaf;
+    }
+    return (char *)(uintptr_t)(e->leaf & 0xFFFFFFFFF000ull) + (va & 0xFFF);
+}
+
+static void mmu_fault(unsigned slot, ULONG64 va)
+{
+    unsigned as = slot_state[slot].as;
+
+    mmu_raw |= 1u << as;
+    R(AS_REGS(as) + AS_FAULTSTATUS) = 0xC1;    /* translation fault */
+    R(AS_REGS(as) + AS_FAULTADDRESS_LO) = (ULONG)va;
+    R(AS_REGS(as) + AS_FAULTADDRESS_HI) = (ULONG)(va >> 32);
     sim.faults++;
 }
 
@@ -120,9 +178,9 @@ static int run_chain(unsigned slot, ULONG budget)
     ULONG used = 0;
 
     for (int n = 0; jc && n < 64; n++) {
-        volatile ULONG *h = sim_translate(jc, 1, NULL);
-        if (!h || !sim_translate(jc + 63, 1, NULL)) {
-            mmu_fault(jc);
+        volatile ULONG *h = look_up(slot, jc);
+        if (!h || !look_up(slot, jc + 63)) {
+            mmu_fault(slot, jc);
             return -1;
         }
         R(JS_SLOT(slot) + JS_HEAD_LO) = (ULONG)jc;
@@ -130,9 +188,9 @@ static int run_chain(unsigned slot, ULONG budget)
         ULONG type = (h[4] >> 1) & 0x7f;
         if (type == 2) {                       /* WRITE_VALUE */
             ULONG64 target = ((ULONG64)h[9] << 32) | h[8];
-            ULONG *dst = sim_translate(target, 1, NULL);
+            ULONG *dst = look_up(slot, target);
             if (!dst) {
-                mmu_fault(target);
+                mmu_fault(slot, target);
                 return -1;
             }
             if (h[10] != 6)                    /* only immediate 32 */
@@ -156,9 +214,9 @@ static int run_chain(unsigned slot, ULONG budget)
                     slot_state[slot].tile = t;
                     return 1;
                 }
-                ULONG *dst = sim_translate(target + 4ull * t, 1, NULL);
+                ULONG *dst = look_up(slot, target + 4ull * t);
                 if (!dst) {
-                    mmu_fault(target + 4ull * t);
+                    mmu_fault(slot, target + 4ull * t);
                     return -1;
                 }
                 (*dst)++;
@@ -190,17 +248,18 @@ static void start_slot(unsigned slot)
     ULONG cfg = R(base + JS_CONFIG_NEXT);
 
     sim.jobs[slot]++;
-    if ((cfg & 0xf) != 0 || !(cfg & (3u << 8)) || !(cfg & (3u << 12)))
+    if ((!sim_spaces && (cfg & 0xf) != 0) || !(cfg & (3u << 8)) || !(cfg & (3u << 12)))
         sim.bad_config++;                      /* AS0 and both cache flushes */
     if (R(base + JS_AFFINITY_NEXT_LO) != R(GPU_SHADER_PRESENT_LO))
         sim.bad_config++;
-    if (as_locked)
+    if (as_locked[cfg & 0xf])
         sim.started_while_locked++;
     if (slot_state[slot].active)
         sim.started_while_active++;            /* this driver never queues a second chain */
     slot_state[slot].active = 1;
     slot_state[slot].jc = jc;
     slot_state[slot].tile = 0;
+    slot_state[slot].as = cfg & 0xf;
     slot_state[slot].flag = (cfg & JS_CONFIG_JOB_CHAIN_FLAG) != 0;
     R(base + JS_STATUS) = JS_STATUS_ACTIVE;
     run(slot, sim_tile_budget);
@@ -222,7 +281,7 @@ static void slot_command(unsigned slot, ULONG v)
     }
     if (soft) {
         ULONG64 jc = slot_state[slot].jc;
-        volatile ULONG *h = sim_translate(jc, 1, NULL);
+        volatile ULONG *h = look_up(slot, jc);
         h[0] = JS_STATUS_STOPPED;
         h[1] = slot_state[slot].tile;          /* first incomplete task */
         R(base + JS_HEAD_LO) = R(base + JS_TAIL_LO) = (ULONG)jc;
@@ -259,7 +318,6 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *p)
     case JOB_INT_STAT:    v = job_raw & R(JOB_INT_MASK); break;
     case MMU_INT_RAWSTAT: v = mmu_raw; break;
     case MMU_INT_STAT:    v = mmu_raw & R(MMU_INT_MASK); break;
-    case AS0 + AS_STATUS: v = 0; break;
     /* Every read of the low half is one tick; it stands still until started. */
     case GPU_TIMESTAMP_LO: v = (ULONG)(sim_timestamp += sim_timestamp_on); break;
     case GPU_TIMESTAMP_HI: v = (ULONG)(sim_timestamp >> 32); break;
@@ -272,6 +330,23 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *p)
     }
     pthread_mutex_unlock(&lock);
     return v;
+}
+
+static void as_command(unsigned as, ULONG v)
+{
+    if (v == AS_COMMAND_UPDATE) {
+        as_root[as] = ((ULONG64)R(AS_REGS(as) + AS_TRANSTAB_HI) << 32) | R(AS_REGS(as) + AS_TRANSTAB_LO);
+        sim.as_updates++;
+    } else if (v == AS_COMMAND_LOCK) {
+        as_locked[as] = 1;
+    } else if (v == AS_COMMAND_FLUSH_PT || v == AS_COMMAND_FLUSH_MEM) {
+        if (!as_locked[as])
+            sim.flush_without_lock++;
+        else
+            as_flush(as);
+        as_locked[as] = 0;                     /* a flush unlocks */
+        sim.flushes++;
+    }
 }
 
 void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
@@ -288,6 +363,9 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
             gpu_raw |= GPU_IRQ_RESET_COMPLETED;
             job_raw = mmu_raw = 0;
             memset(slot_state, 0, sizeof(slot_state));
+            as_reset();
+            for (unsigned a = 0; a < 16; a++)
+                memset(&R(AS_REGS(a)), 0, 0x40);
             R(L2_READY_LO) = R(SHADER_READY_LO) = R(TILER_READY_LO) = 0;
             sim.resets++;
             sim_timestamp_on = 0;
@@ -301,19 +379,11 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     case L2_PWRON_LO:     R(L2_READY_LO) |= v; break;
     case SHADER_PWRON_LO: R(SHADER_READY_LO) |= v; break;
     case TILER_PWRON_LO:  R(TILER_READY_LO) |= v; break;
-    case AS0 + AS_COMMAND:
-        if (v == AS_COMMAND_UPDATE)
-            sim.as_updates++;
-        else if (v == AS_COMMAND_LOCK)
-            as_locked = 1;
-        else if (v == AS_COMMAND_FLUSH_PT) {
-            if (!as_locked)
-                sim.flush_without_lock++;
-            as_locked = 0;                     /* a flush unlocks */
-            sim.flushes++;
-        }
-        break;
     default:
+        if (off >= AS0 && off < AS_REGS(16) && (off & 0x3F) == AS_COMMAND) {
+            as_command((off - AS0) / 0x40, v);
+            break;
+        }
         sim_regs[off / 4] = v;
         for (unsigned s = 0; s < 3; s++) {
             if (off == JS_SLOT(s) + JS_COMMAND_NEXT && v == JS_COMMAND_START) {

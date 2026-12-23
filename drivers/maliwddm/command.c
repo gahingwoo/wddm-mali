@@ -151,6 +151,134 @@ static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
         A->ReapIsr++;
 }
 
+/* ---- G52ProcessAs: an address space for each process (malispace.c) ---- */
+
+static BOOLEAN Synchronize(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);
+
+typedef struct {
+    MK_SYNC_FN Fn;
+    void *Ctx;
+} MW_SPACE_SYNC;
+
+static BOOLEAN SyncSpaceCall(PVOID Context)
+{
+    MW_SPACE_SYNC *s = (MW_SPACE_SYNC *)Context;
+
+    s->Fn(s->Ctx);
+    return TRUE;
+}
+
+static void SpaceSync(void *Owner, MK_SYNC_FN Fn, void *Ctx)
+{
+    MW_SPACE_SYNC s;
+
+    s.Fn = Fn;
+    s.Ctx = Ctx;
+    /* Refused: no interrupt is connected any more, and nothing to keep out. */
+    if (!Synchronize((MW_ADAPTER *)Owner, SyncSpaceCall, &s))
+        Fn(Ctx);
+}
+
+void MwSpacesStart(MW_ADAPTER *A)
+{
+    BOOLEAN on = FALSE;
+
+    RtlZeroMemory(&A->Spaces, sizeof(A->Spaces));
+    A->SpaceGen++;
+    if (A->GpuUp && !MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"G52ProcessAs", 0) == 1)
+        on = MkSpacesStart(&A->Spaces, &A->Gpu, SpaceSync, A);
+    MwLog(A, L"G52ProcessAs", on);              /* in effect */
+}
+
+void MwSpacesStop(MW_ADAPTER *A)
+{
+    ExAcquireFastMutex(&A->MmuLock);
+    A->SpaceGen++;
+    MkSpacesStop(&A->Spaces);
+    ExReleaseFastMutex(&A->MmuLock);
+}
+
+MK_SPACE *MwDeviceSpace(const MW_DEVICE *Dev)
+{
+    return Dev->Adapter->Spaces.On && Dev->SpaceGen == Dev->Adapter->SpaceGen ? Dev->Space : NULL;
+}
+
+/* A device of the calling process. FALSE: no memory. */
+static BOOLEAN SpaceJoin(MW_DEVICE *Dev)
+{
+    MW_ADAPTER *a = Dev->Adapter;
+    BOOLEAN ok = TRUE;
+
+    ExAcquireFastMutex(&a->MmuLock);
+    Dev->SpaceGen = a->SpaceGen;
+    if (a->Spaces.On) {
+        Dev->Space = MkSpaceJoin(&a->Spaces, Dev->Pid);
+        ok = Dev->Space != NULL;
+    }
+    ExReleaseFastMutex(&a->MmuLock);
+    return ok;
+}
+
+typedef struct {
+    MW_ADAPTER *A;
+    MK_SPACE *Space;
+    BOOLEAN Busy;
+} MW_SPACE_DROP;
+
+/* Nothing of the space starts any more; what waits is completed without
+ * running. Busy: a chain of it is on the GPU. */
+static BOOLEAN SyncSpaceDrop(PVOID Context)
+{
+    MW_SPACE_DROP *d = (MW_SPACE_DROP *)Context;
+    MW_ADAPTER *a = d->A;
+
+    d->Busy = FALSE;
+    for (ULONG i = 0; i < a->QCount; i++) {
+        MW_SUBMISSION *s = &a->Queue[(a->QHead + i) % MW_QUEUE_DEPTH];
+
+        if (s->Space != d->Space)
+            continue;
+        if (i == 0 && a->Running)
+            d->Busy = TRUE;
+        else
+            s->Space = NULL;
+    }
+    return TRUE;
+}
+
+static void SpaceLeave(MW_DEVICE *Dev)
+{
+    MW_ADAPTER *a = Dev->Adapter;
+    MW_SPACE_DROP d;
+    BOOLEAN last;
+
+    ExAcquireFastMutex(&a->MmuLock);
+    d.A = a;
+    d.Space = MwDeviceSpace(Dev);
+    last = d.Space != NULL && d.Space->Users == 1;
+    ExReleaseFastMutex(&a->MmuLock);
+    if (d.Space == NULL)
+        return;
+    /* dxgkrnl destroys a device when its work is done; its tables are not
+     * freed on that word alone. A chain that hangs is ended by its timeout. */
+    d.Busy = FALSE;
+    for (ULONG ms = 0; last && ms < 2 * MW_JOB_TIMEOUT_MS; ms++) {
+        LARGE_INTEGER t;
+
+        (void)Synchronize(a, SyncSpaceDrop, &d);
+        if (!d.Busy)
+            break;
+        t.QuadPart = -10000;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+    ExAcquireFastMutex(&a->MmuLock);
+    if (d.Busy)
+        a->SpaceLeaks++;                        /* it stays until the adapter stops */
+    else if (MwDeviceSpace(Dev) != NULL)
+        MkSpaceLeave(&a->Spaces, d.Space);
+    ExReleaseFastMutex(&a->MmuLock);
+}
+
 /* ---- devices and contexts ---- */
 
 /* Exported by ntoskrnl, not declared in the WDK headers (probe.c). */
@@ -190,7 +318,11 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
      * that makes the device is the caller (CreateDevice runs in it). */
     dev->HighPriority = IsDwm();
     dev->Pid = MW_HX_PID();
-    /* G610ProcessAs: the address space of that process. */
+    /* G52ProcessAs, G610ProcessAs: the address space of that process. */
+    if (!SpaceJoin(dev)) {
+        ExFreePoolWithTag(dev, MW_TAG);
+        return STATUS_NO_MEMORY;
+    }
     {
         MW_CSF *c = MwCsfGet(dev->Adapter);
         NTSTATUS st = c != NULL ? MwCsfJoin(c, dev, dev->Pid) : STATUS_SUCCESS;
@@ -214,6 +346,7 @@ NTSTATUS APIENTRY MwDestroyDevice(IN_CONST_HANDLE hDevice)
         MwCsfOwnerGone(c, dev);
         MwCsfPut(dev->Adapter, c);
     }
+    SpaceLeave(dev);
     /* its video decoder session ends: buffers and imports (vdecproxy.c) */
     MwVdecKmdDeviceGone((MW_DEVICE *)hDevice);
     ExFreePoolWithTag(hDevice, MW_TAG);
@@ -1236,6 +1369,17 @@ static void Kick(MW_ADAPTER *A)
             FinishPreempt(A);
             continue;
         }
+        /* G52ProcessAs: in its process's address space, or not at all. */
+        ULONG as = 0;
+        if (A->Spaces.On) {
+            if (s->Space == NULL) {
+                A->SpaceNoOwner++;
+                s->Next = s->Count;
+                s->ResumeTail = 0;
+                continue;
+            }
+            as = MkSpaceBind(&A->Spaces, s->Space);
+        }
         /* No chain runs: a clock change asked for is written here, before
          * the next one starts (gpuclk_calc.h). */
         MwGpuClkBetweenChains(A);
@@ -1269,7 +1413,7 @@ static void Kick(MW_ADAPTER *A)
         A->LastJobEndTick = 0;
         (void)MkJobTakeStatus(&A->Gpu, c->Slot);
         InterlockedExchange(&A->Gpu.MmuIrqStatus, 0);
-        MkJobStart(&A->Gpu, c->Slot, jc, A->RunningFlag);
+        MkJobStartAs(&A->Gpu, c->Slot, jc, A->RunningFlag, as);
     }
     /* TimeSlice 0 answers here only: the queue has drained, every DMA
      * buffer ran to its end and was notified complete, so the answer hands
@@ -1376,6 +1520,11 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     MwGpuClkFallback(A);
     A->LastFaultStatus = gpu->LastMmuFault;
     A->LastFaultAddress = gpu->LastFaultAddress;
+    if (A->Spaces.On && gpu->MmuIrqStatus != 0) {
+        const MW_CONTEXT *ctx = A->Queue[A->QHead].Ctx;
+        A->SpaceFaults++;
+        A->SpaceFaultPid = ctx != NULL ? ctx->Device->Pid : 0;
+    }
     A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
     A->Queue[A->QHead].ResumeTail = 0;
     gpu->Resets++;
@@ -1432,6 +1581,7 @@ static BOOLEAN SyncSubmit(PVOID Context)
         a->QueueDepthMax = a->QCount;
 
     *q = *s->New;
+    q->Space = c != NULL ? MwDeviceSpace(c->Device) : NULL;
     q->BehindOther = a->Running && a->RunningCtx != c;
     /* The resubmission of a submission preempted part way: the context's
      * next one, with the same commands. Anything else and the saved point

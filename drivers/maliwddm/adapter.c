@@ -1661,6 +1661,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
         st = MwSocHas(a, MK_SOC_CAP_CSF) ? StartCsf(a) : MkGpuInit(&a->Gpu);
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
+    MwSpacesStart(a);
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */
@@ -1711,6 +1712,21 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     return STATUS_SUCCESS;
 }
 
+/* G52ProcessAs (docs/dev/GPU-PROCESS-AS.md). */
+static void SpaceTrace(MW_ADAPTER *A)
+{
+    if (A->Spaces.On) {
+        MwLog(A, L"JmSpaces", A->Spaces.Count);
+        MwLog(A, L"JmSpacesMade", A->Spaces.Made);
+        MwLog(A, L"JmSpaceBinds", A->Spaces.Binds);
+        MwLog(A, L"JmSpaceEvicts", A->Spaces.Evicts);
+        MwLog(A, L"JmSpaceNoOwner", A->SpaceNoOwner);
+        MwLog(A, L"JmSpaceLeaks", A->SpaceLeaks);
+        MwLog(A, L"JmSpaceFaults", A->SpaceFaults);
+        MwLog(A, L"JmSpaceFaultPid", A->SpaceFaultPid);
+    }
+}
+
 static void StopGpu(MW_ADAPTER *A)
 {
     /* The RK3576's governor first: nothing may ask for a clock after this. */
@@ -1719,6 +1735,7 @@ static void StopGpu(MW_ADAPTER *A)
     CsfDetach(A);
     MwStepNote(MW_STEP_STOP_GPU);
     MwR88DvfsStop(A);
+    MwSpacesStop(A);
     MkGpuStop(&A->Gpu);
     MkMmuFree(&A->Gpu);
     if (A->Gpu.Regs != NULL) {
@@ -1802,6 +1819,7 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwLog(A, L"Submits", A->Submits);
     MwLog(A, L"JobsDone", A->JobsDone);
     MwLog(A, L"JobsFailed", A->JobsFailed);
+    SpaceTrace(A);
     MwLog(A, L"Vsyncs", A->Vsyncs);
     MwLog(A, L"Flips", A->Flips);
     MwLog(A, L"FlipCopies", A->FlipCopies);
@@ -3050,6 +3068,7 @@ static void StatsTrace(MW_ADAPTER *a)
     MwLog(a, L"T_FlipCopyUsMax", TicksToUs(a, a->FlipCopyMaxTicks));
     MwLog(a, L"T_FlipWaitUsAvg", TicksEachUs(a, a->FlipWaitTicks, a->FlipCopies));
     MwLog(a, L"T_FlipWaitUsMax", TicksToUs(a, a->FlipWaitMaxTicks));
+    SpaceTrace(a);
     MwLog(a, L"T_JobUsAvg", TicksEachUs(a, a->JobTicks, a->JobsDone + a->JobsFailed));
     MwLog(a, L"T_JobUsMax", TicksToUs(a, a->JobMaxTicks));
     MwLog(a, L"T_VsyncGapUsAvg", TicksEachUs(a, a->VsyncTicks, a->Vsyncs));

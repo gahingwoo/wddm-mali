@@ -567,7 +567,7 @@ static void map_fails(void)
     CHECK(MkMmuMapPages(&dev.Gpu, va, pfn, 4, FALSE) == STATUS_INSUFFICIENT_RESOURCES, "no table, no map");
     for (ULONG i = 0; i < 4; i++) {
         ULONG64 v = va + ((ULONG64)i << PAGE_SHIFT);
-        PULONG64 l3 = dev.Gpu.L3[(v >> 30) & 3][(v >> 21) & 511];
+        PULONG64 l3 = dev.Gpu.T.L3[(v >> 30) & 3][(v >> 21) & 511];
         if (l3 != NULL && l3[(v >> 12) & 511] != 0)
             left++;
     }

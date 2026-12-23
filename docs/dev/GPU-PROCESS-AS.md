@@ -1,6 +1,8 @@
 # One GPU address space per process
 
-Setting `G610ProcessAs` (default 0), RK3588 only. Not board-tested.
+Settings `G610ProcessAs` (RK3588) and `G52ProcessAs` (RK3576, RK3566), both
+0 by default. Not board-tested. This page is about the G610; the G52 is at
+[the end](#job-manager-rk3566-rk3576-g52processas).
 **(guess)** marks what is assumed, not read in code or measured.
 
 ## Today
@@ -85,11 +87,37 @@ that move and close, two faults at once, an AS or a flush that hangs, engine
 and adapter resets with two lanes and two nodes, exit with work running. On a
 board: `isotest.exe` ([GPU-ISOLATION.md](GPU-ISOLATION.md)).
 
-## Job manager (RK3566, RK3576): not implemented
+## Job manager (RK3566, RK3576): `G52ProcessAs`
 
-The same split works: page tables per space with the same addresses, and
-the space's AS in `JS_CONFIG` at job start. Linux panfrost keeps an LRU of
-AS slots and disables a faulting one. Work needed: page tables out of
-`MK_GPU` into a space, AS choice and LRU, fault registers and flushes per AS
-instead of AS 0, the time-slice resume path, and simulator support for more
-than one AS. The queue is already serial, so ordering needs nothing new.
+The same split: addresses stay unique, and each process has page tables with
+only what it has open. Code: `drivers/common/malispace.c`, and the G52 half of
+`command.c` and `memory.c`.
+
+- **AS.** The queue runs one job chain at a time, and `JS_CONFIG` names its
+  address space. AS 1 to 7 are lent to the processes whose jobs run; the one
+  idle longest loses its own (Linux panfrost: `panfrost_mmu_as_get`). AS 0
+  keeps its tables, now empty.
+- **Who sees what.** As on the G610: a device joins its process's space,
+  `OpenAllocation` adds an allocation, `CloseAllocation` takes it out. The
+  same guess about dxgkrnl applies. A job of a device without a space is not
+  run (`JmSpaceNoOwner`, should stay 0).
+- **Flushes.** Pages taken from a process are flushed out of its AS, if it
+  has one. An AS that changes hands is flushed whole first
+  (`panfrost_mmu_enable`).
+- **Fault.** As before, the GPU is reset and the submission that faulted is
+  dropped. The queue is serial, so nobody else's work is on the GPU then.
+  Every AS is set again at its next job. `JmSpaceFaultPid` names the process.
+- **Exit.** With the last device of a process its waiting jobs are dropped,
+  the running one is waited for (its timeout is 2 s), then the tables go.
+- **Cost.** One look at the space for each job chain, and an AS set up for a
+  process that lost its own. 16 KB and the page tables for each process.
+
+Trace: `G52ProcessAs` (1: in effect), `JmSpaces`, `JmSpacesMade`,
+`JmSpaceBinds`, `JmSpaceEvicts`, `JmSpaceFaults`, `JmSpaceFaultPid`,
+`JmSpaceNoOwner` and `JmSpaceLeaks` (both should stay 0).
+
+Tests: `tests/malikm-host/space.c`, 60,000 steps in any order against a
+simulated MMU whose TLB only a flush empties; `tests/jm-host`, the driver's
+queue and allocations with dxgkrnl's calls, a TDR, a process that ends with
+work on the GPU. On a board: `isotest.exe` and
+`board-test.ps1 -Mode isolation` (its `as-` steps).

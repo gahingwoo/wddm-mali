@@ -1,7 +1,7 @@
 # board-test-more.ps1 - three more modes of board-test.ps1, for what used to
 # need somebody at the screen (docs/dev/BOARD-TEST.md):
 #
-#   board-test.ps1 -Mode isolation -AllowBlackScreen    RK3588
+#   board-test.ps1 -Mode isolation -AllowBlackScreen    RK3588; the as- steps on the others
 #   board-test.ps1 -Mode tenbit -AllowBlackScreen       RK3588, RK3576 on HDMI
 #   board-test.ps1 -Mode d3d11 -AllowBlackScreen        UmdD3D11Fixes
 #
@@ -101,6 +101,9 @@ function Set-HeldSettings([hashtable]$Want, [string]$Why) {
     Restart-Adapter $Why
 }
 
+# The setting that gives each program an address space of its own.
+function Get-AsName { if ($script:Cfg.chip -eq 'RK3588') { 'G610ProcessAs' } else { 'G52ProcessAs' } }
+
 function Step-back {
     $left = Restore-All -Held
     if ($left.Count) { return Fail "not put back: $($left -join '; ')" }
@@ -109,8 +112,9 @@ function Step-back {
     if ($r) { return Fail "the settings are as before, but $r" }
     $t = Read-Trace $script:Dev; $bad = @()
     if ($script:Cfg.mode -eq 'isolation') {
-        $want = [int]((Read-Setting 'G610ProcessAs' 0) -ne 0)
-        if ((Get-Num $t 'G610ProcessAs') -ne $want) { $bad += "G610ProcessAs in effect $(Get-Num $t 'G610ProcessAs'), set $want" }
+        $as = Get-AsName
+        $want = [int]((Read-Setting $as 0) -ne 0)
+        if ((Get-Num $t $as) -ne $want) { $bad += "$as in effect $(Get-Num $t $as), set $want" }
     } else {
         $want = [int](Read-Setting 'Hdmi10Bit' 0); if ($want -notin 0, 1, 2) { $want = 0 }
         if (((Get-Num $t 'Deep_Setting') -band 15) -ne $want) { $bad += "Hdmi10Bit in effect $((Get-Num $t 'Deep_Setting') -band 15), set $want" }
@@ -244,28 +248,29 @@ function Read-Memory {
 }
 
 function Step-as-on {
-    if ($script:Cfg.chip -ne 'RK3588') { return Skip 'G610ProcessAs is for the RK3588 only' }
+    $as = Get-AsName
     if (-not $script:Cfg.isotest) { return Skip 'isotest.exe not found (artifact board-test)' }
     $t = Read-Trace $script:Dev
-    if ((Get-Num $t 'G610ProcessAs') -eq 1) { return Pass 'G610ProcessAs was on already' }
+    if ((Get-Num $t $as) -eq 1) { return Pass "$as was on already" }
     if ((Get-Num $t 'G610Csg') -eq 2) { return Skip 'G610ProcessAs has no effect with G610Csg 2' }
     $w = Get-DarkReason
     if ($w) { return Skip $w }
     $o = Read-Memory      # as it is without the setting, for the record
-    $r = Set-HeldSettings @{ G610ProcessAs = 1 } 'G610ProcessAs 1'
+    $r = Set-HeldSettings @{ $as = 1 } "$as 1"
     if ($r) { return (Fail $r @{} $o.lines) }
     $t = Read-Trace $script:Dev
-    if ((Get-Num $t 'G610ProcessAs') -ne 1 -or (Get-Num $t 'CsfProcessAsResult')) { return Fail "the driver did not take G610ProcessAs (result $($t['CsfProcessAsResult']))" @{} $o.lines }
-    if (Get-Num $t 'CsfSpaceNoOwner') { return Fail "$($t['CsfSpaceNoOwner']) buffers of programs the driver does not know" @{} $o.lines }
-    Pass "G610ProcessAs 1 in effect. Without it: $($o.last)" @{} $o.lines
+    if ((Get-Num $t $as) -ne 1 -or (Get-Num $t 'CsfProcessAsResult')) { return Fail "the driver did not take $as (result $($t['CsfProcessAsResult']))" @{} $o.lines }
+    $lost = (Get-Num $t 'CsfSpaceNoOwner') + (Get-Num $t 'JmSpaceNoOwner')
+    if ($lost) { return Fail "$lost buffers of programs the driver does not know" @{} $o.lines }
+    Pass "$as 1 in effect. Without it: $($o.last)" @{} $o.lines
 }
 
 function Get-SpaceReason {
     if (-not $script:Cfg.isotest) { return Skip 'isotest.exe not found (artifact board-test)' }
-    if ((Get-Num (Read-Trace $script:Dev) 'G610ProcessAs') -eq 1 -and (Read-Setting 'G610ProcessAs' 0) -ne 0) { return }
+    if ((Get-Num (Read-Trace $script:Dev) (Get-AsName)) -eq 1 -and (Read-Setting (Get-AsName) 0) -ne 0) { return }
     $o = $script:State.results['as-on']
-    if ($o -and $o.status -eq 'SKIP') { return Skip 'G610ProcessAs is off (see as-on)' }
-    Fail 'not run: G610ProcessAs is not in effect'
+    if ($o -and $o.status -eq 'SKIP') { return Skip "$(Get-AsName) is off (see as-on)" }
+    Fail "not run: $(Get-AsName) is not in effect"
 }
 
 function Step-as-memory {

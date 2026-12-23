@@ -124,26 +124,35 @@ ULONG64 MkGpuTimestamp(MK_GPU *Gpu)
     }
 }
 
-static BOOLEAN AsWaitReady(MK_GPU *Gpu)
+static BOOLEAN AsWaitReady(MK_GPU *Gpu, ULONG As)
 {
-    return Poll(Gpu, AS0 + AS_STATUS, AS_STATUS_ACTIVE, 0, 10000);
+    return Poll(Gpu, AS_REGS(As) + AS_STATUS, AS_STATUS_ACTIVE, 0, 10000);
+}
+
+static void AsWrite(MK_GPU *Gpu, ULONG As, ULONG64 L0Pa)
+{
+    const ULONG as = AS_REGS(As);
+
+    /* Mali LPAE: table, read-inner. Memory attributes as Linux programs them
+     * for this format; ATTRINDX 1 is write-allocate. */
+    MK_WR(Gpu, as + AS_TRANSTAB_LO, (ULONG)(L0Pa | 0x7));
+    MK_WR(Gpu, as + AS_TRANSTAB_HI, (ULONG)(L0Pa >> 32));
+    MK_WR(Gpu, as + AS_MEMATTR_LO, 0x00888d88);
+    MK_WR(Gpu, as + AS_MEMATTR_HI, 0);
+    MK_WR(Gpu, as + AS_TRANSCFG_LO, 0);
+    MK_WR(Gpu, as + AS_TRANSCFG_HI, 0);
+    (void)AsWaitReady(Gpu, As);
+    MK_WR(Gpu, as + AS_COMMAND, AS_COMMAND_UPDATE);
+    (void)AsWaitReady(Gpu, As);
 }
 
 static void AsEnable(MK_GPU *Gpu)
 {
     MK_WR(Gpu, MMU_INT_CLEAR, 0xffffffff);
     MK_WR(Gpu, MMU_INT_MASK, 0xffffffff);
-    /* Mali LPAE: table, read-inner. Memory attributes as Linux programs them
-     * for this format; ATTRINDX 1 is write-allocate. */
-    MK_WR(Gpu, AS0 + AS_TRANSTAB_LO, (ULONG)(Gpu->L0Pa | 0x7));
-    MK_WR(Gpu, AS0 + AS_TRANSTAB_HI, (ULONG)(Gpu->L0Pa >> 32));
-    MK_WR(Gpu, AS0 + AS_MEMATTR_LO, 0x00888d88);
-    MK_WR(Gpu, AS0 + AS_MEMATTR_HI, 0);
-    MK_WR(Gpu, AS0 + AS_TRANSCFG_LO, 0);
-    MK_WR(Gpu, AS0 + AS_TRANSCFG_HI, 0);
-    (void)AsWaitReady(Gpu);
-    MK_WR(Gpu, AS0 + AS_COMMAND, AS_COMMAND_UPDATE);
-    (void)AsWaitReady(Gpu);
+    AsWrite(Gpu, 0, Gpu->T.L0Pa);
+    if (Gpu->AsLost != NULL)
+        Gpu->AsLost(Gpu->AsOwner);
 }
 
 BOOLEAN MkGpuBringup(MK_GPU *Gpu)
@@ -233,17 +242,41 @@ static void FreeTable(PULONG64 T)
         MmFreeContiguousMemorySpecifyCache(T, PAGE_SIZE, MmNonCached);
 }
 
-NTSTATUS MkMmuInit(MK_GPU *Gpu)
+NTSTATUS MkTablesInit(MK_TABLES *T)
 {
     ULONG64 l1pa;
-    SIZE_T bytes = ((SIZE_T)MK_VA_PAGES + 31) / 32 * 4;
 
-    Gpu->L0 = AllocTable(&Gpu->L0Pa);
-    Gpu->L1 = AllocTable(&l1pa);
-    Gpu->VaBits = (PULONG)ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, 'kmlM');
-    if (Gpu->L0 == NULL || Gpu->L1 == NULL || Gpu->VaBits == NULL)
+    T->L0 = AllocTable(&T->L0Pa);
+    T->L1 = AllocTable(&l1pa);
+    if (T->L0 == NULL || T->L1 == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    Gpu->L0[0] = l1pa | MK_PTE_TABLE;
+    T->L0[0] = l1pa | MK_PTE_TABLE;
+    return STATUS_SUCCESS;
+}
+
+void MkTablesFree(MK_TABLES *T)
+{
+    for (ULONG g = 0; g < 4; g++) {
+        for (ULONG i = 0; i < 512; i++) {
+            FreeTable(T->L3[g][i]);
+            T->L3[g][i] = NULL;
+        }
+        FreeTable(T->L2[g]);
+        T->L2[g] = NULL;
+    }
+    FreeTable(T->L1);
+    FreeTable(T->L0);
+    T->L1 = T->L0 = NULL;
+}
+
+NTSTATUS MkMmuInit(MK_GPU *Gpu)
+{
+    SIZE_T bytes = ((SIZE_T)MK_VA_PAGES + 31) / 32 * 4;
+    NTSTATUS st = MkTablesInit(&Gpu->T);
+
+    Gpu->VaBits = (PULONG)ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, 'kmlM');
+    if (!NT_SUCCESS(st) || Gpu->VaBits == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
     RtlInitializeBitMap(&Gpu->VaMap, Gpu->VaBits, MK_VA_PAGES);
     RtlClearAllBits(&Gpu->VaMap);
     return STATUS_SUCCESS;
@@ -251,41 +284,31 @@ NTSTATUS MkMmuInit(MK_GPU *Gpu)
 
 void MkMmuFree(MK_GPU *Gpu)
 {
-    for (ULONG g = 0; g < 4; g++) {
-        for (ULONG i = 0; i < 512; i++) {
-            FreeTable(Gpu->L3[g][i]);
-            Gpu->L3[g][i] = NULL;
-        }
-        FreeTable(Gpu->L2[g]);
-        Gpu->L2[g] = NULL;
-    }
-    FreeTable(Gpu->L1);
-    FreeTable(Gpu->L0);
-    Gpu->L1 = Gpu->L0 = NULL;
+    MkTablesFree(&Gpu->T);
     if (Gpu->VaBits != NULL)
         ExFreePoolWithTag(Gpu->VaBits, 'kmlM');
     Gpu->VaBits = NULL;
 }
 
 /* The L3 table covering Va, created on first use. */
-static PULONG64 L3For(MK_GPU *Gpu, ULONG64 Va)
+static PULONG64 L3For(MK_TABLES *T, ULONG64 Va)
 {
     ULONG g = (ULONG)(Va >> 30) & 3, m = (ULONG)(Va >> 21) & 511;
     ULONG64 pa;
 
-    if (Gpu->L2[g] == NULL) {
-        Gpu->L2[g] = AllocTable(&pa);
-        if (Gpu->L2[g] == NULL)
+    if (T->L2[g] == NULL) {
+        T->L2[g] = AllocTable(&pa);
+        if (T->L2[g] == NULL)
             return NULL;
-        Gpu->L1[g] = pa | MK_PTE_TABLE;
+        T->L1[g] = pa | MK_PTE_TABLE;
     }
-    if (Gpu->L3[g][m] == NULL) {
-        Gpu->L3[g][m] = AllocTable(&pa);
-        if (Gpu->L3[g][m] == NULL)
+    if (T->L3[g][m] == NULL) {
+        T->L3[g][m] = AllocTable(&pa);
+        if (T->L3[g][m] == NULL)
             return NULL;
-        Gpu->L2[g][m] = pa | MK_PTE_TABLE;
+        T->L2[g][m] = pa | MK_PTE_TABLE;
     }
-    return Gpu->L3[g][m];
+    return T->L3[g][m];
 }
 
 static ULONG Fls64(ULONG64 X)
@@ -294,27 +317,40 @@ static ULONG Fls64(ULONG64 X)
     return _BitScanReverse64(&idx, X) ? idx + 1 : 0;
 }
 
-/* panfrost_mmu.c: lock the region, then flush the page-table caches. */
-static void FlushRange(MK_GPU *Gpu, ULONG64 Va, ULONG64 Size)
+/* panfrost_mmu.c, mmu_hw_do_operation_locked: lock the region, then the
+ * operation, which ends the lock. */
+static void AsOperation(MK_GPU *Gpu, ULONG As, ULONG64 Va, ULONG64 Size, ULONG Op)
 {
+    const ULONG as = AS_REGS(As);
     ULONG width;
     ULONG64 region;
 
-    if (!Gpu->Ready)
-        return;
     width = Fls64(Va ^ (Va + Size - 1));
     if (width < 15)
         width = 15;                         /* AS_LOCK_REGION_MIN_SIZE: 32 KB */
     width -= 1;
     region = (Va & ~((1ULL << width) - 1)) | width;
 
-    (void)AsWaitReady(Gpu);
-    MK_WR(Gpu, AS0 + AS_LOCKADDR_LO, (ULONG)region);
-    MK_WR(Gpu, AS0 + AS_LOCKADDR_HI, (ULONG)(region >> 32));
-    MK_WR(Gpu, AS0 + AS_COMMAND, AS_COMMAND_LOCK);
-    (void)AsWaitReady(Gpu);
-    MK_WR(Gpu, AS0 + AS_COMMAND, AS_COMMAND_FLUSH_PT);
-    (void)AsWaitReady(Gpu);
+    (void)AsWaitReady(Gpu, As);
+    MK_WR(Gpu, as + AS_LOCKADDR_LO, (ULONG)region);
+    MK_WR(Gpu, as + AS_LOCKADDR_HI, (ULONG)(region >> 32));
+    MK_WR(Gpu, as + AS_COMMAND, AS_COMMAND_LOCK);
+    (void)AsWaitReady(Gpu, As);
+    MK_WR(Gpu, as + AS_COMMAND, Op);
+    (void)AsWaitReady(Gpu, As);
+}
+
+void MkAsFlush(MK_GPU *Gpu, ULONG As, ULONG64 Va, ULONG64 Size)
+{
+    if (Gpu->Ready)
+        AsOperation(Gpu, As, Va, Size, AS_COMMAND_FLUSH_PT);
+}
+
+/* panfrost_mmu_enable: what the address space had cached goes first. */
+void MkAsSet(MK_GPU *Gpu, ULONG As, ULONG64 L0Pa)
+{
+    AsOperation(Gpu, As, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+    AsWrite(Gpu, As, L0Pa);
 }
 
 BOOLEAN MkVaAlloc(MK_GPU *Gpu, ULONG Pages, BOOLEAN Exec, ULONG64 *Va)
@@ -344,44 +380,61 @@ void MkVaFree(MK_GPU *Gpu, ULONG64 Va, ULONG Pages)
     RtlClearBits(&Gpu->VaMap, (ULONG)((Va - MK_VA_START) >> PAGE_SHIFT), Pages);
 }
 
-NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec)
+NTSTATUS MkTablesMap(MK_TABLES *T, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec)
 {
     ULONG64 attr = MK_PTE_PAGE | (NoExec ? MK_PTE_XN : 0);
 
     for (ULONG i = 0; i < Pages; i++) {
         ULONG64 va = Va + ((ULONG64)i << PAGE_SHIFT);
-        PULONG64 l3 = L3For(Gpu, va);
+        PULONG64 l3 = L3For(T, va);
         if (l3 == NULL) {
             /* Nothing of the range stays, not the pages an earlier map
-             * left beyond this one either, nor in the GPU's TLB; the
-             * tables themselves stay. */
-            MkMmuUnmapPages(Gpu, Va, Pages);
+             * left beyond this one either; the tables themselves stay.
+             * The caller has the GPU's TLB told. */
+            MkTablesUnmap(T, Va, Pages);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         l3[(va >> 12) & 511] = ((ULONG64)Pfn[i] << PAGE_SHIFT) | attr;
     }
     MkStoreBarrier();
-    FlushRange(Gpu, Va, (ULONG64)Pages << PAGE_SHIFT);
     return STATUS_SUCCESS;
 }
 
-void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages)
+void MkTablesUnmap(MK_TABLES *T, ULONG64 Va, ULONG Pages)
 {
     for (ULONG i = 0; i < Pages; i++) {
         ULONG64 va = Va + ((ULONG64)i << PAGE_SHIFT);
-        PULONG64 l3 = Gpu->L3[(va >> 30) & 3][(va >> 21) & 511];
+        PULONG64 l3 = T->L3[(va >> 30) & 3][(va >> 21) & 511];
         if (l3 != NULL)
             l3[(va >> 12) & 511] = 0;
     }
     MkStoreBarrier();
-    FlushRange(Gpu, Va, (ULONG64)Pages << PAGE_SHIFT);
+}
+
+NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec)
+{
+    NTSTATUS st = MkTablesMap(&Gpu->T, Va, Pfn, Pages, NoExec);
+
+    MkAsFlush(Gpu, 0, Va, (ULONG64)Pages << PAGE_SHIFT);
+    return st;
+}
+
+void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages)
+{
+    MkTablesUnmap(&Gpu->T, Va, Pages);
+    MkAsFlush(Gpu, 0, Va, (ULONG64)Pages << PAGE_SHIFT);
 }
 
 /* ---- jobs ---- */
 
 void MkJobStart(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag)
 {
-    ULONG cfg = 0 /* AS0 */ | JS_CONFIG_THREAD_PRI(8) |
+    MkJobStartAs(Gpu, Slot, Jc, ChainFlag, 0);
+}
+
+void MkJobStartAs(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag, ULONG As)
+{
+    ULONG cfg = JS_CONFIG_AS(As) | JS_CONFIG_THREAD_PRI(8) |
                 JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
                 (ChainFlag ? JS_CONFIG_JOB_CHAIN_FLAG : 0);
 
@@ -457,9 +510,14 @@ BOOLEAN MkIsr(MK_GPU *Gpu)
         InterlockedOr(&Gpu->JobIrqStatus, (LONG)j);
     }
     if (m != 0) {
-        Gpu->LastMmuFault = MK_RD(Gpu, AS0 + AS_FAULTSTATUS);
-        Gpu->LastFaultAddress = MK_RD(Gpu, AS0 + AS_FAULTADDRESS_LO) |
-                                ((ULONG64)MK_RD(Gpu, AS0 + AS_FAULTADDRESS_HI) << 32);
+        /* Bit n: a fault in address space n; 16 + n: a bus error there. */
+        ULONG as = 0;
+        while (as < 15 && !(m & (0x10001u << as)))
+            as++;
+        Gpu->LastFaultAs = as;
+        Gpu->LastMmuFault = MK_RD(Gpu, AS_REGS(as) + AS_FAULTSTATUS);
+        Gpu->LastFaultAddress = MK_RD(Gpu, AS_REGS(as) + AS_FAULTADDRESS_LO) |
+                                ((ULONG64)MK_RD(Gpu, AS_REGS(as) + AS_FAULTADDRESS_HI) << 32);
         MK_WR(Gpu, MMU_INT_CLEAR, m);
         InterlockedOr(&Gpu->MmuIrqStatus, (LONG)m);
     }

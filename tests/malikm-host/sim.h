@@ -21,4 +21,7 @@ void sim_reset(void);
 /* The GPU of a SoC (MK_SOC_RK3576, MK_SOC_RK3566): sim_reset with its
  * feature registers. */
 void sim_reset_soc(ULONG soc);
-void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);
+void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);     /* AS 0 */
+void *sim_walk(unsigned as, ULONG64 va, int write, ULONG64 *leaf);
+/* 1: jobs may run in other address spaces than AS 0. */
+extern int sim_spaces;
