@@ -1221,6 +1221,10 @@ jobs:
           $r['app'] = Run-Gap 'app' 'someapp.exe' "`"$dll`" only=event"
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '1'
+          # 0177: without D3D11_FIX_QUERIES (1), as on the RK3576 and in the
+          # desktop's own processes, an event that is done reads TRUE too.
+          $env:D3D10UMD_UMDFIXES = '2'
+          $r['g52event'] = Run-Gap 'g52event' 'd3d11gaps.exe' "`"$dll`" only=event"
           $env:D3D10UMD_UMDFIXES = '111'
           $r['g52'] = Run-Gap 'g52' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
           $env:MALIKM_FAKE_GPU = 'g610'
@@ -1255,7 +1259,7 @@ jobs:
             if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "d3d11gaps ${k}: expected 10_1, exit 3 ($($r[$k]))" }
           }
           if (-not (Select-String -Path gap-spirv-umd.txt -Pattern 'compute: shader through SPIR-V' -Quiet)) { throw 'd3d11gaps spirv: no shader through SPIR-V' }
-          foreach ($k in 'app', 'spirv', 'all', 'g52', 'g610') {
+          foreach ($k in 'app', 'g52event', 'spirv', 'all', 'g52', 'g610') {
             if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done, 0 failed') { throw "d3d11gaps ${k} failed ($($r[$k]))" }
             if ($t[$k] -notmatch 'feature level 11_0') { throw "d3d11gaps ${k}: not at 11_0" }
           }

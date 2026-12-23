@@ -1,0 +1,33 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: an event query that is done reads TRUE
+
+GetData on an event query gave S_OK and FALSE, always: Panfrost knows no
+PIPE_QUERY_GPU_FINISHED and leaves the result as it was. Direct3D has two
+answers, S_FALSE (no data yet) and S_OK with TRUE. A program that asks until it
+reads TRUE asked for ever, on a processor of its own and with nothing on the
+GPU, so no TDR ended it.
+
+D3D11_FIX_QUERIES (0141) has the full answer, from a fence. It is off on the
+RK3576 and the RK3566, and never on for the desktop's own processes (0174).
+For them only the value changes: the query was done at once before as well, so
+nothing waits that did not.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 6bf06be..e3539e6 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -476,6 +476,12 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+    if (pData) {
+       switch (pQuery->Type) {
+       case D3D10DDI_QUERY_EVENT:
++         /* S_OK with FALSE is an answer Direct3D does not have: the event has
++          * happened, or there is no data yet. Panfrost, which has no
++          * PIPE_QUERY_GPU_FINISHED, left it FALSE for ever, and whoever asks
++          * until it reads TRUE never stopped. */
++         *(BOOL *)pData = TRUE;
++         break;
+       case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
+       case D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE:
+          *(BOOL *)pData = result.b;
