@@ -291,7 +291,7 @@ static bool t_layered()
         read();
         bool ok = l < 4 ? is(20, 20, (l & 1) * 255, (l >> 1) * 255, 128) : is(20, 20, 0, 0, 255);
         if (!ok) {
-            char w[300];
+            char w[sizeof why];
             snprintf(w, sizeof w, "%s", why);
             return bad("layer %d: %.250s", l, w);
         }
@@ -479,7 +479,7 @@ static bool t_tess_cover()
             for (int x = 0; x < S; x++) {
                 bool in = x >= 16 && x < 48 && y >= 16 && y < 48;
                 if (!is(x, y, in ? 48 : 0, in ? 16 : 0, 0, 2)) {
-                    char w[300];
+                    char w[sizeof why];
                     snprintf(w, sizeof w, "%s", why);
                     return bad("%s: %.250s", spacing[s], w);
                 }
@@ -709,7 +709,7 @@ static bool t_gpu_shader5()
     // The footprint of a gather at the corner of texels 2,3 is 2..3 x 3..4.
     if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_FULL},
         {GL_FRAGMENT_SHADER, "uniform sampler2D t; uniform int u; out vec4 o;"
-         "void main() { vec4 g = textureGather(t, vec2(3.0, 4.0) / 8.0, 1); ivec2 off[4] = ivec2[4](ivec2(-1, 0), ivec2(0, 0), ivec2(1, 0), ivec2(0, 1));"
+         "void main() { vec4 g = textureGather(t, vec2(3.0, 4.0) / 8.0, 1); const ivec2 off[4] = ivec2[4](ivec2(-1, 0), ivec2(0, 0), ivec2(1, 0), ivec2(0, 1));"
          " vec4 h = textureGatherOffsets(t, vec2(3.0, 4.0) / 8.0, off, 0); vec4 want = vec4(34, 35, 27, 26) * 4.0 / 255.0, wanh = vec4(25, 26, 27, 34) * 4.0 / 255.0;"
          " bool a = all(lessThan(abs(1.0 - g - want), vec4(0.01))), b = all(lessThan(abs(h - wanh), vec4(0.01)));"
          " bool c = bitfieldExtract(u, 4, 4) == -1 && bitfieldReverse(1) == int(0x80000000) && bitCount(u) == 6 && findMSB(u) == 9 && ldexp(1.5, u - 754) == 6.0;"
