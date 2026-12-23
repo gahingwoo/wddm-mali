@@ -1597,6 +1597,14 @@ static int async_next_slot(vdec *d, char *err, size_t errlen)
             d->slot[i].in = (VDPU383_RUN_IN *)calloc(1, sizeof(VDPU383_RUN_IN));
             d->slot[i].out = (VDPU383_RUN_OUT *)calloc(1, sizeof(VDPU383_RUN_OUT));
             if (!d->slot[i].in || !d->slot[i].out || buf_alloc_zero(d->aux.size, &d->slot[i].aux)) {
+                /* the next picture tries again: nothing of this try stays */
+                for (; i; i--) {
+                    free(d->slot[i].in);
+                    free(d->slot[i].out);
+                    buf_free(&d->slot[i].aux);
+                    d->slot[i].in = NULL;
+                    d->slot[i].out = NULL;
+                }
                 set_err(err, errlen, "asynchronous decode buffers not allocated", 0, 0);
                 return -1;
             }
