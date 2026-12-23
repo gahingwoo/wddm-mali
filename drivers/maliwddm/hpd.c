@@ -2561,6 +2561,12 @@ static NTSTATUS DualStep(MW_ADAPTER *A, ULONG Step, const MW_TIMING *Hdmi, ULONG
         MwR68PanelWindow(A, FALSE);
         MwR88PanelWindow(A, FALSE);
         Unlock(&H->HwLock);
+        /* RK3576: VP0 is HDMI's from here on (from VP2 the next step parks
+         * it). Left at VP0, the panel was taken to be there still, and
+         * nothing was done to bring it back: not when only the panel was
+         * asked for next, and not when the HDMI mode set failed. */
+        if (!H->R88 && !H->R68 && H->PanelVp == MW_PANEL_VP0)
+            H->PanelVp = MW_PANEL_OFF;
         break;
     case MW_DSTEP_BL_ON:
         Lock(&H->HwLock);

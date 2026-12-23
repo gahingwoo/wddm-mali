@@ -131,6 +131,8 @@ static void duplicated(ULONG src, int rot, unsigned W, unsigned H, ULONG tag)
     Unprimary(p);
 }
 
+static int lit(void) { return !Ad->BlOff; }     /* the backlight, whose ramp is a timer the host does not run */
+
 static void extended(unsigned W, unsigned H)
 {
     TOPO t = T(2, 0, 0, 1, 1);
@@ -142,6 +144,29 @@ static void extended(unsigned W, unsigned H)
     Unprimary(draw(0, 800, 1280, 2));
     whole(2, 1, 800, 1280);
     whole(0, 0, W, H);
+}
+
+/* "PC screen only" and "Second screen only", back and forth, and an HDMI
+ * mode set that fails. */
+static void onlys(const UCHAR *e, unsigned W, unsigned H)
+{
+    TOPO panel = T(1, 0, 0, 0, 0), hdmi = T(1, 0, 1, 0, 0);
+
+    begin(e, 0);
+    for (int k = 0; k < 2; k++) {
+        what = "HDMI alone";
+        CHECK(Set(&hdmi) == 0 && !lit(), "%s", what);
+        whole(0, 0, W, H);
+        what = "the panel alone, after HDMI alone";
+        CHECK(Set(&panel) == 0 && lit(), "%s: backlight %d", what, lit());
+        whole(0, 0, 800, 1280);
+    }
+    what = "HDMI does not come up";
+    HwPut(0x26032080u, 0);
+    CHECK(Set(&hdmi) != 0 && lit(), "%s: backlight %d", what, lit());
+    whole(0, 0, 800, 1280);
+    HwPut(0x26032080u, 0xF);
+    AdapterStop(1);
 }
 
 static void ways(const UCHAR *e, unsigned W, unsigned H)
@@ -240,6 +265,7 @@ int main(void)
     rot.p[0].rot = 0;
     CHECK(Set(&rot) == 0, "and back");
     AdapterStop(1);
+    onlys(e1080, 1920, 1080);
     ways(e1080, 1920, 1080);
     ways(e1440, 2560, 1440);
     printf("%d checks, %d failed\n", checks, fails);
