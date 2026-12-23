@@ -212,6 +212,11 @@ int v981_av1_build(const V981_Av1Input *in, V383_RegFile *out);
  * by itself); aux_cpu the auxiliary buffer the decoder wrote. */
 void v981_av1_finish(V981_Av1State *s, const unsigned char *aux_cpu);
 
+/* The last frame built was not decoded (a decoder error, a timeout): its
+ * surface keeps the CDFs the frame started from, as in mainline, whose
+ * hantro_irq_done() calls the codec's done() for a finished frame only. */
+void v981_av1_failed(V981_Av1State *s);
+
 #ifdef __cplusplus
 }
 #endif

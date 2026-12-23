@@ -391,6 +391,8 @@ int v381_hevc_build(const V383_HevcInput *in, V383_RegFile *rf)
         V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) ||
         (V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 0 && V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 2))
         return V383_E_UNSUPPORTED;
+    if (v383_hevc_check_params(pp))
+        return V383_E_INVALID;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (cur >= in->num_surfaces)
         return V383_E_INVALID;

@@ -156,6 +156,14 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         VDPU383_ALLOC_OUT *o = (VDPU383_ALLOC_OUT *)d;
         fk_buf *b;
         uint32_t size = (in.size + 4095) & ~4095u;
+        uint64_t held = size;
+        unsigned i;
+        /* V383Alloc: what the session's buffers may take together */
+        for (i = 0; i < FK_BUFS; i++)
+            if (bufs[i].used && bufs[i].pid == pid && bufs[i].dev == dev && !bufs[i].import)
+                held += bufs[i].size;
+        if (held > V383_MAX_PER_FILE)
+            return ST_NO_MEMORY;
         if (!size || size > (256u << 20) || !(b = slot()))
             return ST_INVALID_PARAMETER;
         b->cpu = calloc(1, size);

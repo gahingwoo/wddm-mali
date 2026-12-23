@@ -226,6 +226,8 @@ int v381_h264_build(const V383_H264Input *in, V383_RegFile *rf)
         return V383_E_UNSUPPORTED;
     if (pp->num_slice_groups_minus1)
         return V383_E_UNSUPPORTED;
+    if (v383_h264_check_params(pp))
+        return V383_E_INVALID;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (cur >= in->num_surfaces)
         return V383_E_INVALID;

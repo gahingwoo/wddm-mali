@@ -84,6 +84,7 @@
 #define VDEC_MAX_SURFACES   128         /* DXVA Index7Bits */
 #define VDEC_MIN_STREAM     (4u << 20)
 #define VDEC_SLOTS          3
+#define VDEC_MAX_SIZE       8192        /* what the register builders take; sizes in bytes stay in 32 bits */
 
 typedef struct vdec_buf {
     unsigned dev;               /* 0: the VDPU383/VDPU381; 981: the RK3588's AV1 decoder */
@@ -1597,6 +1598,14 @@ static int async_next_slot(vdec *d, char *err, size_t errlen)
             d->slot[i].in = (VDPU383_RUN_IN *)calloc(1, sizeof(VDPU383_RUN_IN));
             d->slot[i].out = (VDPU383_RUN_OUT *)calloc(1, sizeof(VDPU383_RUN_OUT));
             if (!d->slot[i].in || !d->slot[i].out || buf_alloc_zero(d->aux.size, &d->slot[i].aux)) {
+                /* the next picture tries again: nothing of this try stays */
+                for (; i; i--) {
+                    free(d->slot[i].in);
+                    free(d->slot[i].out);
+                    buf_free(&d->slot[i].aux);
+                    d->slot[i].in = NULL;
+                    d->slot[i].out = NULL;
+                }
                 set_err(err, errlen, "asynchronous decode buffers not allocated", 0, 0);
                 return -1;
             }
@@ -1667,6 +1676,10 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
     }
     if (!vdec_available()) {
         set_err(err, errlen, "no VDPU383 device (\\\\.\\VDPU383 did not open)", 0, 0);
+        return NULL;
+    }
+    if (width > VDEC_MAX_SIZE || height > VDEC_MAX_SIZE) {
+        set_err(err, errlen, "%ux%u is larger than the decoder takes", width, height);
         return NULL;
     }
     /* The RK3588's VDPU381: H.264, HEVC Main, VP9 profile 0; AV1 is
@@ -2202,6 +2215,10 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
         set_err(err, errlen, "scaling lists enabled and no matrix buffer", 0, 0);
         goto fail;
     }
+    if (v383_hevc_check_params(pp)) {
+        set_err(err, errlen, "sequence or picture parameters HEVC does not have", 0, 0);
+        goto fail;
+    }
     w = v383_hevc_width(pp);
     h = v383_hevc_height(pp);
     /* As vdpu383test: the co-located MV size from the minimum coding block. */
@@ -2356,8 +2373,13 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         goto fail;
     }
-    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen))
+    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen)) {
+        if (g_ip == 381)
+            v381_vp9_failed(d->vp9_381);
+        else
+            v383_vp9_failed(&d->vp9);
         goto fail;
+    }
     d->have_tgt = 0;
     return 0;
 
@@ -2400,12 +2422,13 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
     unsigned idx = pp->CurrPicTextureIndex, i, len = 0;
     int rc;
 
-    for (i = 0; i < num_tiles; i++)
+    for (i = 0; i < num_tiles; i++) {
+        if ((uint64_t)tiles[i].DataOffset + tiles[i].DataSize > data_len || !tiles[i].DataSize) {
+            set_err(err, errlen, "tile %u outside the bitstream (%u bytes)", i, data_len);
+            return -1;
+        }
         if (tiles[i].DataOffset + tiles[i].DataSize > len)
             len = tiles[i].DataOffset + tiles[i].DataSize;
-    if (len > data_len || !len) {
-        set_err(err, errlen, "tiles outside the bitstream (%u bytes)", data_len, 0);
-        return -1;
     }
     if (ensure_surface_981(d, idx, err, errlen))
         return -1;
@@ -2440,7 +2463,11 @@ static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         return -1;
     }
-    return finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen);
+    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen)) {
+        v981_av1_failed(d->av1_981);
+        return -1;
+    }
+    return 0;
 }
 
 int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_Tile_AV1 *tiles,
@@ -2449,7 +2476,8 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
 {
     V383_Av1Input bi;
     V383_RegFile rf;
-    unsigned idx, i, need, len, sum = 0, hdr = d && d->opt.av1_synth ? 16 : 0, rcb;
+    uint64_t sum = 0;
+    unsigned idx, i, need, len, hdr = d && d->opt.av1_synth ? 16 : 0, rcb;
     int rc;
 
     prof_enter(d);
@@ -2482,7 +2510,13 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
             set_err(err, errlen, "tile %u outside the bitstream (%u bytes)", i, data_len);
             goto fail;
         }
-        sum += tiles[i].DataSize + 4;
+        sum += (uint64_t)tiles[i].DataSize + 4;
+    }
+    /* one per tile of the frame, none of the bytes twice: the stream made
+     * of them (v383_av1_synth_stream) is then as long as the data at most */
+    if (num_tiles != (unsigned)pp->tiles.cols * pp->tiles.rows || sum > (uint64_t)data_len + 4ull * num_tiles) {
+        set_err(err, errlen, "%u tiles for a frame of %u", num_tiles, (unsigned)pp->tiles.cols * pp->tiles.rows);
+        goto fail;
     }
     idx = pp->CurrPicTextureIndex;
     if (idx >= V383_AV1_MAX_SURFACES) {
@@ -2500,7 +2534,7 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
     /* frame_refs[i].Index is a slot of RefFrameMapTextureIndex, whose
      * surfaces are all there now. */
 
-    need = v383_av1_stream_read_len(sum + 16 + hdr) + 64;
+    need = v383_av1_stream_read_len((unsigned)sum + 16 + hdr) + 64;
     if (stream_room(d, need, 0, err, errlen))
         goto fail;
     len = v383_av1_synth_stream(pp, tiles, num_tiles, data, d->opt.av1_synth, hdr, d->strm.cpu, d->strm.size);
@@ -2538,8 +2572,10 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         goto fail;
     }
-    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen))
+    if (finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen)) {
+        v383_av1_failed(&d->av1);
         goto fail;
+    }
     d->have_tgt = 0;
     return 0;
 

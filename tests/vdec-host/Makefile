@@ -17,6 +17,17 @@ PARSE = $(P)/h264parse.c $(P)/hevcparse.c $(P)/vp9parse.c $(P)/av1parse.c $(P)/m
 vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
 	$(CC) $(CFLAGS) -o $@ test.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
 
+# broken.c: the pictures of the same streams with their values replaced by
+# edges and noise; `make broken` (RUNS pictures each, about a minute)
+RUNS ?= 4000
+vdec-broken: broken.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
+	$(CC) $(CFLAGS) -fno-sanitize-recover=all -o $@ broken.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
+
+broken: vdec-broken
+	@set -e; grep -v '^#' reglog.md5 | grep -v -- '--av1-synth' | while read s f m o; do \
+	  ./vdec-broken $(D)/$$s $$o --runs $(RUNS); \
+	done
+
 # reglog.md5: one line per run, "stream frames md5 [options]".
 run: vdec-host
 	@echo "== --nv15"; ./vdec-host --nv15
@@ -69,4 +80,4 @@ run: vdec-host
 	done
 
 clean:
-	rm -f vdec-host reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt
+	rm -f vdec-host vdec-broken reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt

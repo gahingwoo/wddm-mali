@@ -40,6 +40,13 @@
  * for it. */
 #define V383_SESSION_TIMEOUT_MS 2000
 
+/* Decoder buffers one open handle may hold. A session is a process's, with
+ * every decoder in it (all tabs of a browser), so this has to hold two
+ * 3840x2160 AV1 decoders, or a 10-bit one, whose surfaces take 40 MiB each:
+ * 8 references, the current picture and those on their way to the screen
+ * (vdpu383test selftest). Imported textures do not count. */
+#define V383_MAX_PER_FILE   (1024u * 1024 * 1024)
+
 /* The address registers (MPP's vdpu383_com.h: Vdpu383RegCommonAddr,
  * the RCB offsets, Vdpu383RegH26xAddr and the VP9/AV1 forms of 170..185). */
 V383_INLINE int v383_is_addr_reg(unsigned r)
@@ -78,6 +85,12 @@ V383_INLINE int v981_reg_writable(unsigned r)
 V383_INLINE int v981_is_addr_reg(unsigned r)
 {
     return (r >= 60 && r <= 183) || (r >= 325 && r <= 328);
+}
+
+/* The high words among them: the even numbers up to 182, 325 and 327. */
+V383_INLINE int v981_is_addr_high(unsigned r)
+{
+    return (r >= 60 && r <= 182 && !(r & 1)) || r == 325 || r == 327;
 }
 
 typedef unsigned (*V383_ADDR_LOOKUP)(void *ctx, unsigned addr);
@@ -125,6 +138,10 @@ V383_INLINE unsigned v38x_check_addrs(unsigned ip, const unsigned *regs, const u
             }
             if (!v981_is_addr_reg(r) || regs[r] == 0)
                 continue;
+            if (v981_is_addr_high(r)) {         /* over 4 GiB: no IO address of anyone */
+                *bad_reg = r;
+                return VDPU383_RUN_BAD_ADDRESS;
+            }
             chk = lookup(ctx, regs[r]);
             if (chk != V383_ADDR_OK) {
                 *bad_reg = r;

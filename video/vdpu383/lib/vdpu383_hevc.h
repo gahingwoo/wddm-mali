@@ -109,6 +109,14 @@ typedef struct V383_HevcInput {
     V383_HevcRpsTable *rebuild_scratch;
 } V383_HevcInput;
 
+/*
+ * V383_OK when the parameters are ones HEVC has, else V383_E_INVALID:
+ * block sizes, tile grid, set counts. The builders check it, and a caller
+ * before v383_hevc_width() and v383_hevc_height(), which shift by the block
+ * size.
+ */
+int v383_hevc_check_params(const V383_DXVA_PicParams_HEVC *pp);
+
 /* Picture size in luma samples, from the DXVA parameters. */
 unsigned int v383_hevc_width(const V383_DXVA_PicParams_HEVC *pp);
 unsigned int v383_hevc_height(const V383_DXVA_PicParams_HEVC *pp);
