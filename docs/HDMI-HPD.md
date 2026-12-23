@@ -179,6 +179,7 @@ Clear the trace between runs with the second line.
 |---|---|
 | `Hpd_Level`, `Hpd_LevelFrom` | The level in use and where it came from (above). |
 | `Hpd_Mapped`, `Hpd_Powered`, `Hpd_Dsi`, `Hpd_Children`, `Hpd_Switch`, `Hpd_Reserve`, `Hpd_ReservePa` | Start state: blocks mapped (0x3FF all), power, DSI boot, children reported, level 3 switching on, the 16 MB framebuffer reserved and its address. |
+| `Fb_Taken`, `Fb_Held`, `Fb_Reused`, `Fb_Kept`, `Fb_KeptPages`, `Fb_Lost`, `Fb_Refused`, `Fb_Windows` | The driver's framebuffers across restarts (`fbkeep.c`): taken over from earlier starts, of them still read by a window, used again; at the stop left for the next start, their 4 KiB pages, left for good (should be 0); a remembered one that was not believed (its address); 1 when the windows' registers could be read. |
 | `Hpd_State`, `Hpd_Changes`, `Hpd_Edges` | Connected now; debounced changes; raw edges. `Hpd_Edges` above `Hpd_Changes` is bounce that was filtered out. |
 | `Hpd_Raw` | IOC status in bits 7:0, the GPIO4_PC1 pad in bit 8, IOC_MISC_CON0 in 23:16. |
 | `Hpd_Indicate`, `Hpd_IndicatePanel` | Status of the last hot-plug indication to Windows, HDMI and panel. |

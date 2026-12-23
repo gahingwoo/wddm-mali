@@ -214,3 +214,32 @@ void IoFreeIrp(PIRP irp);
 #define IoSetCompletionRoutine(i, f, c, s, e, x) ((i)->Done = (f), (i)->DoneContext = (c))
 NTSTATUS IoCallDriver(PDEVICE_OBJECT dev, PIRP irp);
 PDEVICE_OBJECT IoGetRelatedDeviceObject(PFILE_OBJECT fo);
+
+/* ---- contiguous memory and the registry (tests/fbkeep-host) ---- */
+
+typedef enum { MmNonCached, MmCached, MmWriteCombined } MEMORY_CACHING_TYPE;
+#define ROUND_TO_PAGES(n) (((ULONG_PTR)(n) + PAGE_SIZE - 1) & ~((ULONG_PTR)PAGE_SIZE - 1))
+#define MmGetMdlByteCount(m) ((void)(m), (SIZE_T)0)
+#define InterlockedExchangeAdd(p, v) __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
+PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T n, PHYSICAL_ADDRESS lo, PHYSICAL_ADDRESS hi,
+                                             PHYSICAL_ADDRESS boundary, MEMORY_CACHING_TYPE cache);
+void MmFreeContiguousMemorySpecifyCache(PVOID p, SIZE_T n, MEMORY_CACHING_TYPE cache);
+PMDL MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS lo, PHYSICAL_ADDRESS hi, PHYSICAL_ADDRESS skip, SIZE_T n,
+                             MEMORY_CACHING_TYPE cache, ULONG flags);
+void MmFreePagesFromMdl(PMDL m);
+PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID va);
+BOOLEAN MmIsAddressValid(PVOID va);
+
+#define PASSIVE_LEVEL 0
+#define KeGetCurrentIrql() ((KIRQL)PASSIVE_LEVEL)
+#define PLUGPLAY_REGKEY_DEVICE 1
+#define KEY_READ 1
+#define KEY_WRITE 2
+#define REG_BINARY 3
+#define REG_OPTION_VOLATILE 1
+typedef struct { ULONG TitleIndex, Type, DataLength; UCHAR Data[1]; } KEY_VALUE_PARTIAL_INFORMATION;
+enum { KeyValuePartialInformation = 2 };
+NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG type, ULONG access, HANDLE *h);
+NTSTATUS ZwCreateKey(HANDLE *h, ULONG access, OBJECT_ATTRIBUTES *oa, ULONG title, PVOID cls, ULONG options, PULONG disp);
+NTSTATUS ZwQueryValueKey(HANDLE h, PUNICODE_STRING name, int cls, PVOID v, ULONG n, PULONG len);
+NTSTATUS ZwSetValueKey(HANDLE h, PUNICODE_STRING name, ULONG title, ULONG type, PVOID v, ULONG n);

@@ -366,6 +366,22 @@ BOOLEAN MwHdmiPowered(MW_ADAPTER *A)
     return (v & (PD_VOP | PD_VO0)) == (PD_VOP | PD_VO0);
 }
 
+/* The VOP2's window registers can be read: its power domain up and its bus
+ * clocks running, whatever HDMI's are. */
+BOOLEAN MwHdmiVopReadable(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    if (H->R68)
+        return MwR68VopReadable(A);
+    if (H->Vop == NULL || H->Pmu == NULL)
+        return FALSE;
+    if (H->R88)
+        return H->Cru != NULL && (Rd(H->Pmu, R88H_PMU_REPAIR_STATUS) & R88H_PD_VOP) != 0 &&
+               (Rd(H->Cru, R88H_CRU_GATE(52)) & ((1u << 8) | (1u << 9))) == 0;
+    return (Rd(H->Pmu, PMU_REPAIR_STATUS) & PD_VOP) != 0;
+}
+
 /* The controller's and the PHY's bus clocks ungated (what HdmiTxIomux
  * ungates: CRU GATE_CON63 bits 0, 1, 3, 12-14 and GATE_CON64 bits 7-9,
  * PMU1CRU GATE_CON0 bit 1). DDC is only tried then: a register access to a

@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The driver's own framebuffers (hpd.c MwHpdReserve) across a restart of
+ * the adapter.
+ *
+ * At a stop dxgkrnl gets the framebuffer the screen shows
+ * (MwStopDeviceAndReleasePostDisplayOwnership) and Basic Display draws in
+ * it, while the VOP2 goes on reading it. After a mode set of the driver's
+ * own that is memory of ours, so it cannot be freed at the stop. It used to
+ * stay allocated for good. Now it is written down, the next start takes it
+ * over, and once dxgkrnl has handed that start another one and no window
+ * reads it, it becomes the buffer for the next mode set again. Restarting
+ * then goes round between two buffers. Nothing on the screen is moved or
+ * switched off for this.
+ *
+ * The list is a volatile registry value (Device Parameters\maliwddm-kept):
+ * it outlives the driver's image, which Windows may unload in between, and
+ * not a reboot, which the memory does not outlive either. The registry is
+ * not trusted: a buffer is taken over only if its address maps to the
+ * recorded memory and the page after its picture says the same, with a
+ * number made when it was allocated.
+ *
+ * Order, so that the list never names memory that is not ours: written
+ * without a buffer first, the buffer freed after.
+ *
+ * Trace: Fb_Taken (remembered buffers taken over at this start), Fb_Held
+ * (of them, neither on the screen nor free), Fb_Reused, Fb_Kept (left
+ * allocated at the last stop), Fb_KeptPages, Fb_Lost (left allocated and
+ * not written down: only a reboot frees them), Fb_Windows (1: the windows
+ * could be read at the last decision).
+ */
+#include "maliwddm.h"
+
+#define KEEP_KEY    L"maliwddm-kept"
+#ifndef KEEP_KERNEL                     /* tests/fbkeep-host is a program */
+#define KEEP_KERNEL(Va)     ((LONG64)(Va) < 0)
+#endif
+
+static NTSTATUS KeepOpen(MW_ADAPTER *A, HANDLE *Key)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(KEEP_KEY);
+    OBJECT_ATTRIBUTES oa;
+    HANDLE dev;
+    NTSTATUS st;
+
+    if (A == NULL || A->Pdo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_UNSUCCESSFUL;
+    st = IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE, &dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dev, NULL);
+    st = ZwCreateKey(Key, KEY_READ | KEY_WRITE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL);
+    ZwClose(dev);
+    return st;
+}
+
+static NTSTATUS KeepGet(MW_ADAPTER *A, PCWSTR Name, ULONG Type, PVOID Data, ULONG Size)
+{
+    struct { KEY_VALUE_PARTIAL_INFORMATION Info; UCHAR Room[sizeof(MW_KEEP_REC)]; } v;
+    UNICODE_STRING name;
+    HANDLE key;
+    ULONG len;
+    NTSTATUS st = KeepOpen(A, &key);
+
+    if (!NT_SUCCESS(st))
+        return st;
+    RtlInitUnicodeString(&name, Name);
+    st = ZwQueryValueKey(key, &name, KeyValuePartialInformation, &v, sizeof(v), &len);
+    ZwClose(key);
+    if (!NT_SUCCESS(st))
+        return st;
+    if (v.Info.Type != Type || v.Info.DataLength != Size || Size > sizeof(MW_KEEP_REC))
+        return STATUS_UNSUCCESSFUL;
+    RtlCopyMemory(Data, v.Info.Data, Size);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS KeepPut(MW_ADAPTER *A, PCWSTR Name, ULONG Type, PVOID Data, ULONG Size)
+{
+    UNICODE_STRING name;
+    HANDLE key;
+    NTSTATUS st = KeepOpen(A, &key);
+
+    if (!NT_SUCCESS(st))
+        return st;
+    RtlInitUnicodeString(&name, Name);
+    st = ZwSetValueKey(key, &name, 0, Type, Data, Size);
+    ZwClose(key);
+    return st;
+}
+
+static NTSTATUS KeepWrite(MW_ADAPTER *A, const MW_KEEP_BUF *B, ULONG N)
+{
+    MW_KEEP_REC r;
+
+    RtlZeroMemory(&r, sizeof(r));
+    r.Magic = MW_KEEP_MAGIC;
+    r.Version = MW_KEEP_VERSION;
+    r.Count = N;
+    for (ULONG i = 0; i < N; i++)
+        r.B[i] = B[i];
+    r.Sum = MwKeepSum(&r);
+    return KeepPut(A, L"Framebuffers", REG_BINARY, &r, sizeof(r));
+}
+
+static MW_KEEP_MARK *KeepMark(const MW_KEEP_BUF *B)
+{
+    return (MW_KEEP_MARK *)(ULONG_PTR)(B->Va + B->Bytes);
+}
+
+/* The buffer of a mode set, as its mark names it: only the number is read
+ * from there. */
+static MW_KEEP_BUF KeepOwn(PUCHAR Va, PHYSICAL_ADDRESS Pa, SIZE_T Bytes)
+{
+    MW_KEEP_BUF b;
+
+    b.Va = (ULONG64)(ULONG_PTR)Va;
+    b.Pa = (ULONG64)Pa.QuadPart;
+    b.Bytes = Bytes;
+    b.Cookie = KeepMark(&b)->B.Cookie;
+    return b;
+}
+
+/* The mark is wiped first: an old list cannot name this memory again. */
+static void KeepFree(const MW_KEEP_BUF *B)
+{
+    KeepMark(B)->Magic = 0;
+    KeMemoryBarrier();
+    MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)B->Va, (SIZE_T)B->Bytes + PAGE_SIZE, MmWriteCombined);
+}
+
+/* Is this remembered buffer the memory it says. Nothing is read through the
+ * address before it is known to be a mapped kernel address of that memory. */
+static BOOLEAN KeepValid(const MW_KEEP_BUF *B)
+{
+    PUCHAR va = (PUCHAR)(ULONG_PTR)B->Va;
+
+    if (!MwKeepShape(B) || !KEEP_KERNEL(B->Va) || va + B->Bytes + PAGE_SIZE < va)
+        return FALSE;
+    if (!MmIsAddressValid(va) || !MmIsAddressValid(va + B->Bytes))
+        return FALSE;
+    if ((ULONG64)MmGetPhysicalAddress(va).QuadPart != B->Pa ||
+        (ULONG64)MmGetPhysicalAddress(va + B->Bytes).QuadPart != B->Pa + B->Bytes)
+        return FALSE;
+    return MwKeepMarkOk(KeepMark(B), B) != 0;
+}
+
+/* What the VOP2's windows read now. The display blocks are mapped for it if
+ * they are not yet (a start: MwHpdStart maps them later). */
+static void KeepLook(MW_ADAPTER *A, MW_KEEP_SEEN *S)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_KEEP_WIN w[MW_KEEP_WINS];
+    BOOLEAN mapped = FALSE;
+
+    RtlZeroMemory(S, sizeof(*S));
+    S->Chip = H->R68 ? MW_KEEP_RK3566 : H->R88 ? MW_KEEP_RK3588 : MW_KEEP_RK3576;
+    S->N = -1;
+    if (!H->R68 && H->Mapped == 0) {
+        (void)MwHdmiMap(A);
+        mapped = TRUE;
+    }
+    if (MwHdmiVopReadable(A)) {
+        PUCHAR vop = H->R68 ? H->R68Vop : H->Vop;
+        S->N = (int)MwKeepWins(S->Chip, w);
+        for (int i = 0; i < S->N; i++) {
+            S->En[i] = READ_REGISTER_ULONG((PULONG)(vop + w[i].En));
+            S->Mst[i] = READ_REGISTER_ULONG((PULONG)(vop + w[i].Mst));
+        }
+    }
+    if (mapped)
+        MwHdmiUnmap(A);
+    MwLog(A, L"Fb_Windows", S->N >= 0);
+}
+
+/* The spare ones freed. How many. */
+static ULONG KeepFreeSpares(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_KEEP_BUF stay[MW_KEEP_MAX];
+    ULONG n = 0, had = H->Keeps;
+
+    for (ULONG i = 0; i < H->Keeps; i++)
+        if (H->Keep[i].Why != MW_KEEP_SPARE)
+            stay[n++] = H->Keep[i].B;
+    if (n == H->Keeps || !NT_SUCCESS(KeepWrite(A, stay, n)))
+        return 0;
+    H->Keeps = 0;
+    for (ULONG i = 0; i < had; i++) {
+        if (H->Keep[i].Why == MW_KEEP_SPARE)
+            KeepFree(&H->Keep[i].B);
+        else
+            H->Keep[H->Keeps++] = H->Keep[i];
+    }
+    return had - H->Keeps;
+}
+
+/* From MwHpdReserve, with A->Fb as dxgkrnl gave it: the buffers earlier
+ * starts left are this start's now. */
+void MwFbKeepStart(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_KEEP_REC r;
+    MW_KEEP_SEEN seen;
+    ULONG held = 0;
+
+    H->Keeps = 0;
+    if (NT_SUCCESS(KeepGet(A, L"Framebuffers", REG_BINARY, &r, sizeof(r))) && MwKeepRecOk(&r, sizeof(r))) {
+        for (ULONG i = 0; i < r.Count; i++) {
+            BOOLEAN ok = KeepValid(&r.B[i]);
+            for (ULONG k = 0; k < H->Keeps && ok; k++)
+                ok = !MwKeepOverlap(&r.B[i], &H->Keep[k].B);
+            if (ok)
+                H->Keep[H->Keeps++].B = r.B[i];
+            else
+                MwLog(A, L"Fb_Refused", (ULONG)r.B[i].Pa);
+        }
+    }
+    MwLog(A, L"Fb_Taken", H->Keeps);
+    if (H->Keeps != 0) {
+        KeepLook(A, &seen);
+        for (ULONG i = 0; i < H->Keeps; i++) {
+            H->Keep[i].Why = MwKeepAtStart(MwKeepIn(&H->Keep[i].B, (ULONG64)A->Fb.PhysicAddress.QuadPart),
+                                           MwKeepScanned(&seen, &H->Keep[i].B));
+            held += H->Keep[i].Why == MW_KEEP_HOLD;
+        }
+    }
+    MwLog(A, L"Fb_Held", held);
+    H->KeepReused = 0;
+}
+
+/* A framebuffer of the driver's own: a spare one of that size, or a new one. */
+PUCHAR MwFbKeepAlloc(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS Hi, PHYSICAL_ADDRESS *Pa)
+{
+    MW_HDMI *H = &A->Hdmi;
+    PHYSICAL_ADDRESS none;
+    MW_KEEP_BUF b;
+    MW_KEEP_MARK *m;
+    PUCHAR va;
+
+    for (ULONG i = 0; i < H->Keeps; i++) {
+        if (H->Keep[i].Why != MW_KEEP_SPARE || H->Keep[i].B.Bytes != Bytes ||
+            H->Keep[i].B.Pa < (ULONG64)Lo.QuadPart)
+            continue;
+        b = H->Keep[i].B;
+        H->Keeps--;
+        for (ULONG k = i; k < H->Keeps; k++)
+            H->Keep[k] = H->Keep[k + 1];
+        H->KeepReused++;
+        Pa->QuadPart = (LONGLONG)b.Pa;
+        return (PUCHAR)(ULONG_PTR)b.Va;
+    }
+    none.QuadPart = 0;
+    va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Bytes + PAGE_SIZE, Lo, Hi, none, MmWriteCombined);
+    if (va == NULL && KeepFreeSpares(A) != 0)
+        va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Bytes + PAGE_SIZE, Lo, Hi, none, MmWriteCombined);
+    if (va == NULL)
+        return NULL;
+    *Pa = MmGetPhysicalAddress(va);
+    b.Va = (ULONG64)(ULONG_PTR)va;
+    b.Pa = (ULONG64)Pa->QuadPart;
+    b.Bytes = Bytes;
+    b.Cookie = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart * 0x9E3779B97F4A7C15ull ^ b.Va;
+    m = KeepMark(&b);
+    RtlZeroMemory(m, PAGE_SIZE);
+    m->Magic = MW_KEEP_MAGIC;
+    m->B = b;
+    return va;
+}
+
+/* After the last MwFbKeepAlloc: a spare one nobody took (another
+ * HdmiMaxPixels, UsbcDp turned off) is not needed. */
+void MwFbKeepTrim(MW_ADAPTER *A)
+{
+    (void)KeepFreeSpares(A);
+    MwLog(A, L"Fb_Reused", A->Hdmi.KeepReused);
+}
+
+/* From MwHpdDisplayStop: the windows are on the framebuffers, translation
+ * is off (or would not go off). Every buffer of ours is freed, or left
+ * allocated and written down. ResUsed, DpUsed: a source or a clone is still
+ * on Hdmi.ResVa or Dp.ResVa. */
+void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_KEEP_BUF b[MW_KEEP_MAX + 2], stay[MW_KEEP_MAX + 2];
+    MW_KEEP_STOP s[MW_KEEP_MAX + 2];
+    BOOLEAN keep[MW_KEEP_MAX + 2];
+    MW_KEEP_SEEN seen;
+    ULONG n = 0, k = 0, lost = 0, pages = 0;
+    BOOLEAN shown = H->ModeSets != 0 || H->Dp.ModeSets != 0, listed = H->Keeps != 0, written;
+    LARGE_INTEGER frame;
+
+    RtlZeroMemory(s, sizeof(s));
+    for (ULONG i = 0; i < H->Keeps; i++, n++) {
+        b[n] = H->Keep[i].B;
+        s[n].Touched = TRUE;
+    }
+    if (H->ResVa != NULL) {
+        b[n] = KeepOwn(H->ResVa, H->ResPa, H->ResBytes);
+        s[n].Touched = shown;
+        s[n++].InUse = ResUsed;
+    }
+    if (H->Dp.ResVa != NULL) {
+        b[n] = KeepOwn(H->Dp.ResVa, H->Dp.ResPa, H->Dp.ResBytes);
+        s[n].Touched = shown;
+        s[n++].InUse = DpUsed;
+    }
+    H->Keeps = 0;
+    H->ResVa = NULL;
+    H->Dp.ResVa = NULL;
+    if (n == 0)
+        return;
+    /* A window that was just moved still reads its old buffer to the end of
+     * the frame: longer than one at 24 Hz. */
+    frame.QuadPart = -500000;
+    KeDelayExecutionThread(KernelMode, FALSE, &frame);
+    KeepLook(A, &seen);
+    for (ULONG i = 0; i < n; i++) {
+        s[i].Screen = MwKeepIn(&b[i], (ULONG64)A->Fb.PhysicAddress.QuadPart) ||
+                      MwKeepIn(&b[i], (ULONG64)H->FwFb.PhysicAddress.QuadPart);
+        s[i].Paging = A->ScanPaging;
+        s[i].Scanned = MwKeepScanned(&seen, &b[i]);
+        keep[i] = MwKeepAtStop(&s[i]) != 0;
+        listed = listed || KeepMark(&b[i])->Recorded != 0;
+        if (!keep[i])
+            continue;
+        pages += (ULONG)(b[i].Bytes / PAGE_SIZE) + 1;
+        if (k < MW_KEEP_MAX)
+            stay[k++] = b[i];
+        else
+            lost++;
+    }
+    /* No list where none is needed: nothing kept, now or before. */
+    written = k == 0 && !listed ? TRUE : (BOOLEAN)NT_SUCCESS(KeepWrite(A, stay, k));
+    if (!written)
+        lost += k;
+    for (ULONG i = 0; written && i < k; i++)
+        KeepMark(&stay[i])->Recorded = 1;
+    /* When the list could not be written the old one may name this buffer. */
+    for (ULONG i = 0; i < n; i++)
+        if (!keep[i] && (written || !KeepMark(&b[i])->Recorded))
+            KeepFree(&b[i]);
+    MwLog(A, L"Fb_Kept", k);
+    MwLog(A, L"Fb_KeptPages", pages);
+    MwLog(A, L"Fb_Lost", lost);
+}
+
+/* ---- LeftPages and LeftMaps (../common/memcount.h) ----
+ *
+ * The counters are the image's. When Windows unloads it between a stop and
+ * a start they begin at 0 again, and memory left by every start would look
+ * the same each time. So what was left is written down at RemoveDevice and
+ * added when a new image sees its first AddDevice. */
+static BOOLEAN LeftLoaded;
+
+void MwLeftLoad(MW_ADAPTER *A)
+{
+    ULONG v[2];
+
+    if (LeftLoaded)
+        return;
+    LeftLoaded = TRUE;
+    if (!NT_SUCCESS(KeepGet(A, L"Left", REG_BINARY, v, sizeof(v))))
+        return;
+    InterlockedAdd64(&MkPagesLive, (LONG)v[0]);
+    (void)InterlockedExchangeAdd(&MkMapsLive, (LONG)v[1]);
+}
+
+void MwLeftSave(MW_ADAPTER *A)
+{
+    ULONG v[2];
+
+    v[0] = (ULONG)MkPagesLive;
+    v[1] = (ULONG)MkMapsLive;
+    MwLog(A, L"LeftPages", v[0]);
+    MwLog(A, L"LeftMaps", v[1]);
+    (void)KeepPut(A, L"Left", REG_BINARY, v, sizeof(v));
+}

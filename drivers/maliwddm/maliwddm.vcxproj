@@ -97,6 +97,7 @@
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />
     <ClCompile Include="hpd.c" />
+    <ClCompile Include="fbkeep.c" />
     <ClCompile Include="dp.c" />
     <ClCompile Include="vop2x.c" />
     <ClCompile Include="usbcport.c" />

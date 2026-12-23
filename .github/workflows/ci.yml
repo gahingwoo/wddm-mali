@@ -197,6 +197,8 @@ jobs:
         run: make -C tests/rk3568-host run
       - name: maliwddm's RK3588 HDMI hot-plug (rk3588_hdmi_calc.h)
         run: make -C tests/rk3588-host run
+      - name: maliwddm's own framebuffers across restarts, on a pretend VOP2 (fbkeep.c)
+        run: make -C tests/fbkeep-host run
       - name: maliwddm's VOP2 hardware cursor and gamma LUT (vop2x_calc.h)
         run: make -C tests/vop2x-host run
       - name: maliwddm's 10-bit HDMI output, depth and rate by mode (deep_calc.h)
