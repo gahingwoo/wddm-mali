@@ -1709,23 +1709,27 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     return STATUS_SUCCESS;
 }
 
-/* At the interrupt's level: the ISR is not in the middle of the GPU's
- * registers, which go next, and starts no further chain. */
+/* The GPU stopped, for good: nobody starts a chain on it or tries it again. */
+static void GpuStopNow(MW_ADAPTER *A)
+{
+    A->GpuUp = FALSE;
+    A->GpuLost = FALSE;                 /* command.c GpuThere */
+    MkGpuStop(&A->Gpu);
+    /* A chain that ran is over: a TDR that still comes (command.c SyncReset)
+     * must not stop it, the registers are gone by then. */
+    A->Running = FALSE;
+    A->QHead = A->QCount = 0;
+}
+
+/* The same at the interrupt's level: the ISR is not in the middle of the
+ * GPU's registers, which go next, and starts no further chain. */
 static KSYNCHRONIZE_ROUTINE SyncGpuStop;
 
 static BOOLEAN SyncGpuStop(_In_opt_ PVOID Context)
 {
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
-
-    if (a == NULL)
+    if (Context == NULL)
         return FALSE;
-    a->GpuUp = FALSE;
-    a->GpuLost = FALSE;                 /* and nobody tries it again (command.c GpuThere) */
-    MkGpuStop(&a->Gpu);
-    /* A chain that ran is over: a TDR that still comes (command.c SyncReset)
-     * must not stop it, the registers are gone by then. */
-    a->Running = FALSE;
-    a->QHead = a->QCount = 0;
+    GpuStopNow((MW_ADAPTER *)Context);
     return TRUE;
 }
 
@@ -1746,7 +1750,7 @@ static void StopGpu(MW_ADAPTER *A)
         if ((A->Gpu.Ready || A->GpuLost) && A->Dxgk.DxgkCbSynchronizeExecution != NULL)
             (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncGpuStop, A, 0, &done);
         if (!done)
-            (void)SyncGpuStop(A);
+            GpuStopNow(A);              /* it never ran, or there is no interrupt any more */
     }
     MkMmuFree(&A->Gpu);
     if (A->Gpu.Regs != NULL) {
