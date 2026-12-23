@@ -410,6 +410,7 @@ typedef struct _MW_HDMI {
     ULONG Source;               /* HdmiHpdSource: 0 IOC LEVEL_INT, 1 IOC PORT_LEVEL, 2 GPIO4_PC1 pad */
     ULONG PollMs, DebounceMs;
     BOOLEAN Audio;              /* HdmiAudio, on by default at level 3 */
+    BOOLEAN Silent;             /* the last mode set left the sound out: the monitor of then took none */
     BOOLEAN Dsi;                /* the firmware's screen is the DSI panel */
     BOOLEAN Expose;             /* the HDMI child is reported hot-plug aware */
     BOOLEAN Switch;             /* level 3: the driver sets modes */
@@ -528,6 +529,9 @@ typedef struct _MW_HDMI {
      * Why: MW_KEEP_SCREEN, HOLD or SPARE. */
     struct { MW_KEEP_BUF B; ULONG Why; } Keep[MW_KEEP_MAX];
     ULONG Keeps, KeepReused;
+    /* RK3576: what the driver last wrote to each Esmart window's
+     * REGION0_CTRL and YRGB_MST (MwWinNote), as the VOP2 is not read there. */
+    ULONG WinReg[4][2];
 
     ULONG ModeSets, ModeSetFails, Restores, RestoreOks;
 
@@ -1672,6 +1676,7 @@ void MwLeftSave(MW_ADAPTER *A);
 BOOLEAN MwHdmiReadHpd(MW_ADAPTER *A, ULONG *Raw);
 NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
 ULONG MwHdmiScrambleCheck(MW_ADAPTER *A);  /* hdmi.c: 0 fine, 1 lost, 2 lost and written again */
+void MwHdmiScrambleAdopt(MW_ADAPTER *A);     /* hdmi.c: the mode an earlier start left is a scrambled one */
 NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch);
 /* DisplayOffSignal: would a mode set of T be tried and not refused, and
@@ -1841,6 +1846,15 @@ BOOLEAN MwFourFbUsed(MW_ADAPTER *A, ULONG Out);
 void MwFourRotate(MW_ADAPTER *A, ULONG Src, UINT Deg);
 BOOLEAN MwFourBugScreen(MW_ADAPTER *A, ULONG Target);
 void MwFourHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D);
+/* A write to the VOP2 of an Esmart window's enable or address is noted, for
+ * fbkeep.c. Any IRQL. */
+static __inline void MwWinNote(MW_HDMI *H, ULONG Off, ULONG V)
+{
+    ULONG o = Off - 0x1810u;
+
+    if (o < 0x800u && (o & 0x1FBu) == 0)
+        H->WinReg[o >> 9][(o >> 2) & 1] = V;
+}
 /* A mode set holds flips to the window whose config done is Cfg. */
 static __inline BOOLEAN MwFlipHeld(const MW_ADAPTER *A, ULONG Cfg)
 {

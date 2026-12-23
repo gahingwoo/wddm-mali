@@ -45,6 +45,12 @@
  * m5test csf probe: a GPU job stores a word into the shown primary and the
  * KMD reads it back through the CPU (docs/G610-M4.md).
  *
+ * m5test hang, on the job-manager Malis (RK3576, RK3566): the default run
+ * with a job that names itself as the next one, so that the chain does not
+ * end. The driver gives a chain 2 s, or dxgkrnl's TDR comes first; either way
+ * the GPU is reset and the desktop goes on. PASS: a reset was seen and the
+ * GPU is up. Then run m5test alone: a new device's job must work.
+ *
  * m5test stats prints the counters without running a job, and writes the
  * driver's T_* registry trace.
  *
@@ -123,6 +129,18 @@ static int fail(const char *what, NTSTATUS st)
     if (g_adapter != 0)
         print_stats(g_adapter, "at the failure");
     return 2;
+}
+
+/* The driver's GPU resets so far, and whether the GPU is up. */
+static unsigned resets_now(D3DKMT_HANDLE adapter, unsigned *up)
+{
+    MW_ESCAPE_STATS_DATA d = {0};
+
+    d.Code = MW_ESCAPE_STATS;
+    if (escape(adapter, 0, &d, sizeof(d)) < 0)
+        return 0;
+    *up = d.GpuUp;
+    return d.Resets;
 }
 
 /* M1's job: a WRITE_VALUE header at +0, its payload at +32. */
@@ -1686,7 +1704,11 @@ int main(int argc, char **argv)
         int seconds = argc >= 3 ? atoi(argv[2]) : 5;
         return perf(adapter, seconds > 0 && seconds <= 600 ? (unsigned)seconds : 5);
     }
+    const int hang = argc >= 2 && strcmp(argv[1], "hang") == 0;
+    unsigned resets0 = 0, up = 0;
     print_stats(adapter, "at start");
+    if (hang)
+        resets0 = resets_now(adapter, &up);
     dev.hAdapter = adapter;
     if ((st = pCreateDevice(&dev)) < 0)
         return fail("CreateDevice", st);
@@ -1728,6 +1750,10 @@ int main(int argc, char **argv)
     volatile UINT32 *cpu = (volatile UINT32 *)lock.pData;
     memset((void *)cpu, 0, JOB_BYTES);
     write_job(cpu, where.GpuVa + TARGET_OFFSET, MAGIC);
+    if (hang) {
+        cpu[6] = (UINT32)where.GpuVa;           /* the next job: this one */
+        cpu[7] = (UINT32)(where.GpuVa >> 32);
+    }
     unlock.hDevice = dev.hDevice;
     unlock.NumAllocations = 1;
     unlock.phAllocations = &ai.hAllocation;
@@ -1750,8 +1776,21 @@ int main(int argc, char **argv)
         return fail("Render", st);
     printf("rendered\n");
 
-    /* Locking waits for the GPU to finish with the allocation. */
     ULONGLONG t0 = GetTickCount64();
+    if (hang) {
+        unsigned now = resets0;
+
+        while (now == resets0 && GetTickCount64() - t0 < 15000) {
+            Sleep(100);
+            now = resets_now(adapter, &up);
+        }
+        printf("hang: %u GPU resets after %llu ms, the GPU is %s\n", now - resets0, GetTickCount64() - t0,
+               up ? "up" : "down");
+        printf("%s\n", now == resets0 ? "FAIL: no reset in 15 s (or the chain ended by itself: m5test stats, jobs done)"
+                       : up ? "PASS: the GPU came back" : "FAIL: the GPU did not come back");
+        return now != resets0 && up ? 0 : 2;    /* the process ends: Windows takes back what it has */
+    }
+    /* Locking waits for the GPU to finish with the allocation. */
     if ((st = pLock(&lock)) < 0)
         return fail("Lock after render", st);
     cpu = (volatile UINT32 *)lock.pData;

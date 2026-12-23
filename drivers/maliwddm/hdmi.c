@@ -859,6 +859,27 @@ ULONG MwHdmiScrambleCheck(MW_ADAPTER *A)
     return A->Hdmi.R68 ? 0 : MwLinkScrambleCheck(OneLink(A));
 }
 
+/* At start: is the mode an earlier start left on HDMI a scrambled one. The
+ * link does not change over a restart of the adapter (a driver update), and
+ * the first commit finds its timing on the wire and sets nothing, so without
+ * this ScrambleCheck never ran again, and a monitor unplugged and plugged in
+ * stayed black: it had forgotten TMDS_Config. Asked of the controller, not
+ * worked out from the clock; it is read only while the PHY's PLL runs, as
+ * the RK3588 needs. HwLock held or nobody else there yet. Trace: Scr_Adopt. */
+void MwHdmiScrambleAdopt(MW_ADAPTER *A)
+{
+    MW_HDMI_LINK *L = OneLink(A);
+    ULONG raw;
+
+    if (A->Hdmi.R68 || !MwHdmiPowered(A) || !Clocked(L, &raw) ||
+        !(Rd(L->PhyGrf, GRF_HDPTX_STATUS) & HDPTX_O_PLL_LOCK_DONE) || !(Rd(L->Ctl, SCRAMB_CONFIG0) & SCRAMB_EN))
+        return;
+    L->Scrambling = TRUE;
+    L->ScrSeen = 0;
+    L->NextScrCheck = 0;
+    MwLog(A, L"Scr_Adopt", 1);
+}
+
 /* ---- clocks and resets (HdmiTxIomux, without the board's GPIO) ---- */
 
 static void R88Clocks(MW_HDMI_LINK *L);
@@ -1127,6 +1148,7 @@ static NTSTATUS PhyTmdsModeConfig(MW_HDMI_LINK *L, ULONG BitRate, ULONG *Status)
 
 static __inline void VopW(MW_HDMI *H, ULONG Off, ULONG V)
 {
+    MwWinNote(H, Off, V);
     Wr(H->Vop, Off, V);
 }
 

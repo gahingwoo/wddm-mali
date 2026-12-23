@@ -23,6 +23,9 @@
  * Order, so that the list never names memory that is not ours: written
  * without a buffer first, the buffer freed after.
  *
+ * On the RK3576 which windows read what is not asked of the hardware
+ * (KeepLook): 0.8.1 read no window register there, and neither does this.
+ *
  * Trace: Fb_Taken (remembered buffers taken over at this start), Fb_Held
  * (of them, neither on the screen nor free), Fb_Reused, Fb_Kept (left
  * allocated at the last stop), Fb_KeptPages, Fb_Lost (left allocated and
@@ -145,8 +148,11 @@ static BOOLEAN KeepValid(const MW_KEEP_BUF *B)
     return MwKeepMarkOk(KeepMark(B), B) != 0;
 }
 
-/* What the VOP2's windows read now. The display blocks are mapped for it if
- * they are not yet (a start: MwHpdStart maps them later). */
+/* What the VOP2's windows read now. On the RK3576 the VOP2's registers are
+ * only ever written (scanout.c), so there it is what the driver wrote last,
+ * and at a start what the last stop left (KeepWindows); nothing uses its
+ * Cluster windows. Elsewhere they are read, with the display blocks mapped
+ * for it if they are not yet (a start: MwHpdStart maps them later). */
 static void KeepLook(MW_ADAPTER *A, MW_KEEP_SEEN *S)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -156,6 +162,15 @@ static void KeepLook(MW_ADAPTER *A, MW_KEEP_SEEN *S)
     RtlZeroMemory(S, sizeof(*S));
     S->Chip = H->R68 ? MW_KEEP_RK3566 : H->R88 ? MW_KEEP_RK3588 : MW_KEEP_RK3576;
     S->N = -1;
+    if (S->Chip == MW_KEEP_RK3576) {
+        S->N = (int)MwKeepWins(S->Chip, w);
+        for (int i = 0; i < 4; i++) {
+            S->En[S->N - 4 + i] = H->WinReg[i][0];
+            S->Mst[S->N - 4 + i] = H->WinReg[i][1];
+        }
+        MwLog(A, L"Fb_Windows", 1);
+        return;
+    }
     if (!H->R68 && H->Mapped == 0) {
         (void)MwHdmiMap(A);
         mapped = TRUE;
@@ -171,6 +186,21 @@ static void KeepLook(MW_ADAPTER *A, MW_KEEP_SEEN *S)
     if (mapped)
         MwHdmiUnmap(A);
     MwLog(A, L"Fb_Windows", S->N >= 0);
+}
+
+/* The windows at a start, before the driver writes any: Esmart0 on what
+ * dxgkrnl handed over, as after the firmware; with a buffer of an earlier
+ * start, all four as that one's last stop left them (every kept buffer has
+ * the same). */
+static void KeepWindows(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    RtlZeroMemory(H->WinReg, sizeof(H->WinReg));
+    H->WinReg[0][0] = 1;
+    H->WinReg[0][1] = A->Fb.PhysicAddress.LowPart;
+    if (H->Keeps != 0)
+        RtlCopyMemory(H->WinReg, KeepMark(&H->Keep[0].B)->Win, sizeof(H->WinReg));
 }
 
 /* The spare ones freed. How many. */
@@ -217,6 +247,7 @@ void MwFbKeepStart(MW_ADAPTER *A)
         }
     }
     MwLog(A, L"Fb_Taken", H->Keeps);
+    KeepWindows(A);
     if (H->Keeps != 0) {
         KeepLook(A, &seen);
         for (ULONG i = 0; i < H->Keeps; i++) {
@@ -332,6 +363,8 @@ void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
         s[i].Scanned = MwKeepScanned(&seen, &b[i]);
         keep[i] = MwKeepAtStop(&s[i]) != 0;
         listed = listed || KeepMark(&b[i])->Recorded != 0;
+        /* Also in one that is not kept: an old list may still name it below. */
+        RtlCopyMemory(KeepMark(&b[i])->Win, H->WinReg, sizeof(H->WinReg));
         if (!keep[i])
             continue;
         pages += (ULONG)(b[i].Bytes / PAGE_SIZE) + 1;

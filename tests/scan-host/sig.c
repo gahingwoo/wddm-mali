@@ -43,6 +43,8 @@ static MW_HDMI *H = &A.Hdmi;
 static ULONG64 now, stop_at;
 static ULONG resfb[1920 * 1200], dpfb[1920 * 1200], fwfb[1920 * 1200];
 
+#define QUIET 5                         /* the monitor without speakers */
+
 /* One monitor an output. */
 static struct mon {
     int plugged, signal, drops;         /* drops: hot plug goes away without a signal */
@@ -124,7 +126,8 @@ static void R88Select(MW_ADAPTER *a) { }
 /* Displays4's part of the thread: never on here. */
 static void FourTell(MW_ADAPTER *a, ULONG Port, BOOLEAN C) { NEED(0); }
 void MwHdmiPortsPoll(MW_ADAPTER *a, MW_PORT_TELL *t) { NEED(0); }
-static void ScrambleCheck(MW_ADAPTER *a) { CHECK(mon[0].signal, "the scrambler is looked at with no signal"); }
+static int scr_looks;
+static void ScrambleCheck(MW_ADAPTER *a) { scr_looks++; CHECK(mon[0].signal, "the scrambler is looked at with no signal"); }
 static void Pattern(PUCHAR Va, UINT W, UINT h) { }
 void MwSinkPoll(MW_ADAPTER *a) { if (!H->Connected) audio_gone = 1; }
 void MwVxRetry(MW_ADAPTER *a) { }
@@ -152,6 +155,8 @@ static void UpdateEdid(MW_ADAPTER *a, const UCHAR *E, ULONG Len)
 {
     memcpy(H->Edid, E, Len);
     H->EdidSize = Len;
+    H->Sink.IsHdmi = 1;
+    H->Sink.BasicAudio = mon[0].edid != QUIET;
     audio_edid++;
 }
 static void ReadEdid(MW_ADAPTER *a) { ULONG n = 0; UCHAR b[256]; if (NT_SUCCESS(MwHdmiReadEdid(a, b, 256, &n))) UpdateEdid(a, b, n); }
@@ -264,13 +269,18 @@ static void Wr(PUCHAR B, ULONG Off, ULONG V)
     wr[nwr].off = Off;
     wr[nwr++].val = V;
 }
-static ULONG phy_status;
+static ULONG phy_status, scramb;
+static int ctl_reads;
 static ULONG Rd(PUCHAR B, ULONG Off)
 {
     const char *n = where(B, &Off);
 
     if (!strcmp(n, "phygrf") && Off == 0x80)
         return phy_status;
+    if (!strcmp(n, "ctl")) {
+        ctl_reads++;
+        return Off == 0x960 ? scramb : 0;
+    }
     return !strcmp(n, "vop") ? 1u << 6 : 0;             /* DSP_HOLD_VALID at once */
 }
 static void Hw(PUCHAR B, ULONG Off, ULONG Mask, ULONG Val) { Wr(B, Off, Mask << 16 | Val); }
@@ -310,6 +320,16 @@ static void order(int r88, ULONG vp)
     }
     H->R88 = r88;
     H->R88HdmiVp = vp;
+    /* What an earlier start left on the wire. */
+    for (int k = 0; k < 4; k++) {
+        phy_status = k & 1 ? 0xE : 0;
+        scramb = k >> 1;
+        nwr = ctl_reads = 0;
+        H->Scrambling = FALSE;
+        MwHdmiScrambleAdopt(&A);
+        CHECK(H->Scrambling == (k == 3), "PLL %d, scrambler %d: taken for %s", k & 1, k >> 1, H->Scrambling ? "on" : "off");
+        CHECK(nwr == 0 && (ctl_reads == 0 || (k & 1)), "the controller is touched with the PLL off");
+    }
     H->Scrambling = TRUE;
     nwr = 0;
     phy_status = 0;
@@ -503,6 +523,111 @@ static void setting_off(void)
     CHECK(!backlight, "and the child's power is the backlight's, as before");
     power(1);
     CHECK(mon[0].sets == 1, "no mode set");
+    /* A scrambled mode of an earlier start, taken over: no mode set, and the
+     * sink is looked after. */
+    start(0, 0, 0, 0);
+    H->WireKind = MW_WIRE_HDMI;
+    H->Wire = t;
+    H->Bpc = H->BpcWant = 8;
+    H->Scrambling = TRUE;
+    scr_looks = 0;
+    commit(&t, NULL);
+    run(3000);
+    CHECK(mon[0].sets == 0 && scr_looks > 0, "a scrambled mode left on is looked after");
+}
+
+/* The RK3576 with a panel, the setting off: the panel's backlight follows
+ * the panel's own power, and only while the panel has the picture. */
+static void panel_backlight(int sig)
+{
+    MW_TIMING t = mode(1920, 1080, 148500);
+
+    /* HdmiExclusive: HDMI has taken the picture over from the panel. */
+    start(sig, 1, 0, 0);
+    H->R88 = FALSE;
+    H->Sources = 1;
+    H->X[0].Active = FALSE;
+    H->PanelVp = MW_PANEL_VP0;
+    H->WireKind = MW_WIRE_DSI;
+    CHECK(NT_SUCCESS(ApplyHdmi(&A, &t, 0, FALSE)) && !backlight, "HDMI on: the panel is dark");
+    H->ActiveTarget = 1;
+    power(0);
+    run(60000);
+    power(1);
+    CHECK(!backlight, "sig %d: the panel lit up after a display timeout while HDMI has the picture", sig);
+    H->WireKind = MW_WIRE_DSI;
+    power(0);
+    CHECK(!backlight, "the panel's own timeout");
+    power(1);
+    CHECK(backlight, "and back");
+
+    /* HdmiExtend: "Second screen only" and back powers HDMI's child down and
+     * up; the lit panel is not touched. */
+    start(sig, 1, 0, 0);
+    H->R88 = FALSE;
+    if (!MwHpdOutputPower(&A, 1, FALSE))
+        MwBacklightPower(&A, FALSE);
+    CHECK(backlight, "sig %d: the panel went dark with HDMI's monitor", sig);
+}
+
+/* One monitor pulled and another plugged in, at the same mode: a mode set
+ * only where the one before left the sound out and the new one takes it. */
+static void sound(int first, int second, int want)
+{
+    MW_TIMING t = mode(1920, 1080, 148500);
+
+    start(0, 0, 0, 0);
+    H->Audio = TRUE;
+    mon[0].edid = first;
+    ReadEdid(&A);
+    commit(&t, NULL);
+    for (int round = 0; round < 2; round++) {
+        int sets = mon[0].sets;
+
+        mon[0].plugged = 0;
+        run(5000);
+        mon[0].plugged = 1;
+        mon[0].edid = round ? first : second;
+        run(5000);
+        CHECK(mon[0].last && H->Edid[8] == 0x11 * mon[0].edid, "the other monitor is seen");
+        commit(&t, NULL);
+        CHECK(mon[0].sets == sets + (round == 0 && want), "monitor %d after %d: %d mode sets", mon[0].edid,
+              round ? second : first, mon[0].sets - sets);
+        commit(&t, NULL);
+        CHECK(mon[0].sets == sets + (round == 0 && want), "and not again");
+    }
+}
+
+/* The RK3576's DP monitor pulled and plugged in, with the path kept or gone
+ * in a commit that switches everything off: its link has to be trained
+ * again, and no later commit does it, as the timing is still on VP1. */
+static void dp_replug(void)
+{
+    MW_TIMING t = mode(1920, 1080, 148500), u = mode(1280, 720, 74250);
+    int sets;
+
+    start(0, 0, 1, 0);
+    H->R88 = FALSE;
+    commit(&t, &u);
+    run(20000);
+    sets = mon[1].sets;
+    mon[1].plugged = 0;
+    run(5000);
+    CHECK(lost(1) == 1, "the unplug is reported");
+    mon[1].plugged = 1;
+    run(5000);
+    commit(&t, &u);
+    CHECK(mon[1].last && mon[1].sets == sets + 1, "plugged in again: %d mode sets, the monitor stays black", mon[1].sets - sets);
+    CHECK(mon[1].signal && MwTimingEqual(&mon[1].t, &u) && H->Dp.Live && !H->Sig[MW_SIG_DP].Off, "with its mode");
+    run(20000);
+    CHECK(mon[1].sets == sets + 1, "once");
+    /* Without a path there is nothing to bring back. */
+    commit(&t, NULL);
+    mon[1].plugged = 0;
+    run(5000);
+    mon[1].plugged = 1;
+    run(5000);
+    CHECK(!mon[1].signal && mon[1].sets == sets + 1, "a parked output stays off");
 }
 
 /* Unplugged, swapped or plugged in while off. */
@@ -667,6 +792,12 @@ int main(void)
     order(1, 2);
     order(1, 0);
     setting_off();
+    panel_backlight(0);
+    panel_backlight(1);
+    sound(QUIET, 1, 1);
+    sound(1, QUIET, 0);
+    sound(1, 2, 0);
+    dp_replug();
     for (int i = 0; i < 8; i++)
         sleep_wake(i & 1, i >> 1 & 1, i >> 2);
     plugs();

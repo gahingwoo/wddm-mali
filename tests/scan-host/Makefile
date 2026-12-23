@@ -35,13 +35,13 @@ copy-host: copy.c copy.inc
 
 sig.inc: $(CUT) $(KMD)/hpd.c
 	python3 $(CUT) $(KMD)/hpd.c '#defines' Indicate DpHold DpBusy DpPoll HpdThread UseFb MwDualSrc BindX BindFb \
-	    MwHpdBaseline WireAgain Restore ApplyHdmi ApplyDp DualDp SigSrc SigRes SigOff SigOn SigWake MwHpdOutputPower \
+	    MwHpdBaseline WireAgain SinkSound Restore ApplyHdmi ApplyDp DualDp SigSrc SigRes SigOff SigOn SigWake MwHpdOutputPower \
 	    MwHpdSourceVisible SigPoll SigKeep > $@.new
 	mv $@.new $@
 
 sigoff.inc: $(CUT) $(KMD)/hdmi.c
 	python3 $(CUT) $(KMD)/hdmi.c '#defines' PhyW PhyRst PhyApbRst VopW VpStandby DclkToCru R88CfgDoneVp R88VpStandbyOn \
-	    R88DclkOn PhyDisable MwHdmiSignalOff > $@.new
+	    R88DclkOn PhyDisable MwHdmiSignalOff MwHdmiScrambleAdopt > $@.new
 	mv $@.new $@
 
 # The display switched off and on, DisplayOffSignal.

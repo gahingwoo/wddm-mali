@@ -97,6 +97,7 @@
 
 static __inline void W(MW_ADAPTER *A, ULONG Off, ULONG V)
 {
+    MwWinNote(&A->Hdmi, Off, V);
     WRITE_REGISTER_ULONG((PULONG)(A->VopVa + Off), V);
 }
 

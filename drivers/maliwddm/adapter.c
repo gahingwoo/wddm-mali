@@ -1709,6 +1709,22 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     return STATUS_SUCCESS;
 }
 
+/* At the interrupt's level: the ISR is not in the middle of the GPU's
+ * registers, which go next, and starts no further chain. */
+static KSYNCHRONIZE_ROUTINE SyncGpuStop;
+
+static BOOLEAN SyncGpuStop(_In_opt_ PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+
+    if (a == NULL)
+        return FALSE;
+    a->GpuUp = FALSE;
+    a->GpuLost = FALSE;                 /* and nobody tries it again (command.c GpuThere) */
+    MkGpuStop(&a->Gpu);
+    return TRUE;
+}
+
 static void StopGpu(MW_ADAPTER *A)
 {
     /* The RK3576's governor first: nothing may ask for a clock after this. */
@@ -1717,13 +1733,23 @@ static void StopGpu(MW_ADAPTER *A)
     CsfDetach(A);
     MwStepNote(MW_STEP_STOP_GPU);
     MwR88DvfsStop(A);
-    MkGpuStop(&A->Gpu);
+    /* An unmap of VidMm's thread that comes meanwhile is over, or finds
+     * GpuUp FALSE and leaves the tables alone. */
+    ExAcquireFastMutex(&A->MmuLock);
+    {
+        BOOLEAN done = FALSE;
+
+        if ((A->Gpu.Ready || A->GpuLost) && A->Dxgk.DxgkCbSynchronizeExecution != NULL)
+            (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncGpuStop, A, 0, &done);
+        if (!done)
+            (void)SyncGpuStop(A);
+    }
     MkMmuFree(&A->Gpu);
     if (A->Gpu.Regs != NULL) {
         MmUnmapIoSpace((PVOID)A->Gpu.Regs, A->Gpu.RegsLength);
         A->Gpu.Regs = NULL;
     }
-    A->GpuUp = FALSE;
+    ExReleaseFastMutex(&A->MmuLock);
     if (A->ThermOn || A->ThermMonOn) {
         A->ThermOn = FALSE;
         A->ThermMonOn = FALSE;

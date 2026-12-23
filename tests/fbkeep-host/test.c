@@ -203,6 +203,9 @@ LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER hz) { static LONGLONG t =
 #define MmAllocateContiguousMemorySpecifyCache  MkContigAlloc
 #define MmFreeContiguousMemorySpecifyCache      MkContigFree
 #define KEEP_KERNEL(Va) ((Va) >= 0x10000)
+/* The RK3576's VOP2 is never read (scanout.c). */
+static ULONG VopRead(volatile ULONG *p) { NEED(chip != MW_KEEP_RK3576, "a VOP2 register read on the RK3576"); return *p; }
+#define READ_REGISTER_ULONG VopRead
 #include "../../drivers/maliwddm/fbkeep.c"
 /* Displays4 has its own (tests/displays4-host). */
 NTSTATUS MwFourReserve(MW_ADAPTER *A) { return STATUS_SUCCESS; }
@@ -223,6 +226,9 @@ static void Window(int w, int on, ULONG64 pa)
         inflight[ninflight++] = vop[win_mst[chip][w] / 4];
     vop[win_en[chip][w] / 4] = on;
     vop[win_mst[chip][w] / 4] = (ULONG)pa;
+    /* as the driver's own writes do */
+    MwWinNote(&A.Hdmi, win_en[chip][w], on);
+    MwWinNote(&A.Hdmi, win_mst[chip][w], (ULONG)pa);
 }
 #define PANEL (win_n[chip] - 4)         /* Esmart0 */
 #define HDMI  (win_n[chip] - 3)
@@ -527,6 +533,15 @@ static void Mirror(void)
     MW_KEEP_BUF b = { 0x1000, 0x50000000, 0x100000, 1 };
 
     where = "the windows";
+    {
+        MW_HDMI h;
+
+        memset(&h, 0, sizeof(h));
+        for (ULONG off = 0; off < 0x4000; off += 4)
+            MwWinNote(&h, off, off | 1);
+        for (int i = 0; i < 4; i++)
+            NEED(h.WinReg[i][0] == (win_en[1][2 + i] | 1) && h.WinReg[i][1] == (win_mst[1][2 + i] | 1), "Esmart%d is noted", i);
+    }
     s.Mst[2] = 0x50000000;
     NEED(MwKeepScanned(&s, &b) == 0, "off");
     s.En[3] = 1;

@@ -838,6 +838,14 @@ static void DpPoll(MW_ADAPTER *A)
             InterlockedOr(&H->Busy, DpHold(H));
             (void)MwDpRetrain(A);
             InterlockedAnd(&H->Busy, ~DpHold(H));
+        } else if (!D->R88 && D->Live && !DpBusy(H)) {
+            /* RK3576: switched off here, and the whole mode set again by
+             * SigPoll, right after this, as at a wake. */
+            H->Sig[MW_SIG_DP].T = D->Wire;
+            InterlockedOr(&H->Busy, DpHold(H));
+            MwDpPark(A);
+            InterlockedAnd(&H->Busy, ~DpHold(H));
+            H->Sig[MW_SIG_DP].Off = !D->Live;
         }
         Unlock(&H->HwLock);
         MwLog(A, L"Dp_AuxResets", D->AuxResets);
@@ -1162,6 +1170,8 @@ children:
         ReadEdid(A);
     else
         UpdateEdid(A, NULL, 0);
+    if (H->Switch && !H->Dsi)
+        MwHdmiScrambleAdopt(A);
     MwLog(A, L"Hpd_Dsi", H->Dsi);
     MwLog(A, L"Hpd_Expose", H->Expose);
     MwLog(A, L"Hpd_Switch", H->Switch);
@@ -2023,6 +2033,12 @@ static BOOLEAN WireAgain(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN Res, MW_T
     return Res ? H->ResVa != NULL && (SIZE_T)Back->HDisplay * 4 * Back->VDisplay <= H->ResBytes : H->FwFbVa != NULL;
 }
 
+/* Does the monitor on HDMI take sound: its mode set then sets it up. */
+static BOOLEAN SinkSound(const MW_HDMI *H)
+{
+    return H->Audio && H->Sink.IsHdmi && H->Sink.BasicAudio;
+}
+
 /* After a failed mode set: the timing that was on the wire before, again,
  * with the window on the framebuffer it had (ours at that size, or the
  * firmware's). Prev may be the firmware's timing (Fw, syncs unknown): then
@@ -2057,6 +2073,7 @@ static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG
          * commit of it again finds it already on the wire. */
         H->Wire = *Prev;
         H->Sig[MW_SIG_HDMI].Off = 0;
+        H->Silent = !SinkSound(H);
         H->RestoreOks++;
         MwLog(A, L"Hpd_RestoreOk", H->RestoreOks);
     }
@@ -2108,8 +2125,10 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     RtlZeroMemory(&prev, sizeof(prev));
     /* Hdmi10Bit: the same timing to a sink that takes another depth (a
      * monitor swapped for another) is a mode set. Off, both are 8. */
+    /* So is one that takes sound after one that did not: at the same timing
+     * it stayed silent. */
     if (H->WireKind == MW_WIRE_HDMI && MwTimingEqual(&H->Wire, T) &&
-        (T->Fw || H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant)) {
+        (T->Fw || ((H->R68 || MwDeepBpc(T, H->DeepMaxKhz) == H->BpcWant) && !(H->Silent && SinkSound(H))))) {
         /* DisplayOffSignal: this timing, but not on the wire now. It comes
          * back with the monitor's power, or here if that failed. */
         if (S->Off && !S->D3)
@@ -2159,6 +2178,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
         H->WireKind = MW_WIRE_HDMI;
         H->Wire = *T;
         S->Off = 0;
+        H->Silent = !SinkSound(H);
     } else {
         H->ModeSetFails++;
         if (st != STATUS_DEVICE_NOT_READY) {
@@ -3970,6 +3990,8 @@ static NTSTATUS SigOn(MW_ADAPTER *A, ULONG K)
     if (NT_SUCCESS(st)) {
         S->Off = 0;
         S->Tries = 0;
+        if (K == MW_SIG_HDMI)
+            H->Silent = !SinkSound(H);
         S->Look = K == MW_SIG_DP ? 1 : 0;
     } else {
         wait = MwSigRetryMs(++S->Tries);
@@ -4011,8 +4033,12 @@ BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
     MW_HDMI *H = &A->Hdmi;
     ULONG k;
 
-    if (!H->SigSetting || !H->Switch)
+    if (!H->Switch || (!H->SigSetting && (!H->Dsi || (H->R88 && MwDualOn(A)))))
         return FALSE;
+    /* With a panel, whatever the setting: only the panel's child is the
+     * backlight's. HDMI's lit the panel up after every display timeout while
+     * HDMI had the picture (HdmiExclusive), and switched it off with HDMI's
+     * monitor (HdmiExtend). */
     if (H->Dsi && Uid == MW_DUAL_PANEL) {
         /* The panel: its backlight, while it has a port. */
         if (H->R88 && MwDualOn(A))
@@ -4020,6 +4046,8 @@ BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
         MwBacklightPower(A, On && (MwDualOn(A) ? H->PanelVp != MW_PANEL_OFF : H->WireKind == MW_WIRE_DSI));
         return TRUE;
     }
+    if (!H->SigSetting)
+        return TRUE;
     MwLog(A, L"Sig_Child", (Uid & 0xFFFFFF) << 8 | (On ? 1u : 0u));
     if (Uid == H->Out[MW_OUT_HDMI0].Child)
         k = MW_SIG_HDMI;

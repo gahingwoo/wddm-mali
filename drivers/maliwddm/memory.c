@@ -740,7 +740,7 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
             if (c != NULL)
                 st = MwCsfMap(c, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_GPU_UNCACHED) != 0);
             MwCsfPut(a, c);
-        } else
+        } else if (a->GpuUp)            /* the GPU stopped since: its tables are gone */
             st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
         alloc->Mapped = NT_SUCCESS(st);
         MemResident(a, alloc, alloc->Mapped);
