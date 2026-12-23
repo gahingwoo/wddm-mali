@@ -7,7 +7,7 @@
  * (mesa-patches/0141 to 0144, UmdD3D11Fixes, docs/D3D11-FL11.md).
  *
  *   d3d11gaps <umd.dll | hw | warp> [nocheck] [formats] [list]
- *             [only=<text>] [known=<case>]
+ *             [only=<text>] [known=<case>] [all]
  *
  *   umd.dll  D3D_DRIVER_TYPE_SOFTWARE with that DLL (CI)
  *   hw       the adapter whose description names the Mali
@@ -17,6 +17,7 @@
  *            what each lacks of Microsoft's table for 11_0
  *   only=    the cases whose name has this text; more than one may be given
  *   known=   a case that is known to fail on the driver: KNOWN, not FAIL
+ *   all      print every word that differs, not the first twelve
  *   list     a failure is listed as MISS and does not make the exit code:
  *            for a build that is known to lack something
  *
@@ -419,6 +420,41 @@ Occlusion(Dev &v)
           !Wait(v, pr, &any, sizeof any, "GetData (predicate)"))
          return r;
       r.push_back((UINT)count);
+      r.push_back(any);
+   }
+   v.c->ClearState();
+   return r;
+}
+
+/* Three at a time that begin and end across each other. */
+static Words
+OcclusionCrossing(Dev &v)
+{
+   Words r;
+   D3D11_QUERY_DESC pd = { D3D11_QUERY_OCCLUSION_PREDICATE, 0 };
+   ID3D11Query *a = Query(v, D3D11_QUERY_OCCLUSION), *b = Query(v, D3D11_QUERY_OCCLUSION);
+   ID3D11Predicate *c = NULL;
+   ok(v.d->CreatePredicate(&pd, &c), "CreatePredicate");
+   for (int i = 0; i < 2; i++) {        /* twice: a query is used again */
+      if (!g_err.empty())
+         return r;
+      UINT64 na = ~0ull, nb = ~0ull;
+      BOOL any = 0x55;
+      v.c->Begin(a);
+      Work(v, 1);
+      v.c->Begin(b);
+      Work(v, 2 + i);
+      v.c->End(a);
+      v.c->Begin(c);
+      Work(v, i);
+      v.c->End(b);
+      v.c->End(c);
+      Work(v, 1);
+      if (!Wait(v, a, &na, sizeof na, "GetData (first)") || !Wait(v, b, &nb, sizeof nb, "GetData (second)") ||
+          !Wait(v, c, &any, sizeof any, "GetData (predicate)"))
+         return r;
+      r.push_back((UINT)na);
+      r.push_back((UINT)nb);
       r.push_back(any);
    }
    v.c->ClearState();
@@ -949,6 +985,7 @@ static const struct { const char *name; Words (*run)(Dev &); } kCases[] = {
    { "event query", Event },
    { "timestamps", Timestamps },
    { "occlusion", Occlusion },
+   { "occlusion, crossing", OcclusionCrossing },
    { "pipeline statistics", Statistics },
    { "format answers", FormatAnswers },
    { "BC6H and BC7", BcBlocks },
@@ -1017,7 +1054,7 @@ main(int argc, char **argv)
 {
    const char *what = argc > 1 ? argv[1] : "hw";
    std::vector<std::string> only, known;
-   bool formats = false, list = false;
+   bool formats = false, list = false, all = false;
    int fails = 0;
    Dev dut = {}, ref = {};
 
@@ -1026,6 +1063,7 @@ main(int argc, char **argv)
       g_nocheck |= !strcmp(argv[i], "nocheck");
       formats |= !strcmp(argv[i], "formats");
       list |= !strcmp(argv[i], "list");
+      all |= !strcmp(argv[i], "all");
       if (!strncmp(argv[i], "only=", 5))
          only.push_back(argv[i] + 5);
       if (!strncmp(argv[i], "known=", 6))
@@ -1085,7 +1123,7 @@ main(int argc, char **argv)
       else if (bad) {
          printf("%s %s: %u of %u words, first %u: 0x%08x, WARP 0x%08x\n", expected ? "KNOWN" : "FAIL", c.name, bad,
                 (unsigned)want.size(), at, at < got.size() ? got[at] : 0, want[at]);
-         for (UINT i = at, n = 0; i < want.size() && i < got.size() && n < 12; i++)
+         for (UINT i = at, n = 0; i < want.size() && i < got.size() && (all || n < 12); i++)
             if (got[i] != want[i]) {
                printf("     word %u: 0x%08x, WARP 0x%08x\n", i, got[i], want[i]);
                n++;

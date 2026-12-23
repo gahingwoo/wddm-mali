@@ -492,10 +492,11 @@ SampleInputs(Dev &v)
    return r;
 }
 
-/* The same on four samples: each sample shaded, its index and coverage,
- * a mask from the shader, alpha to coverage's extremes, the resolve. */
+/* The same on four samples: each sample shaded and its index, a mask from
+ * the shader, the resolve. Or SV_Coverage where each sample is shaded:
+ * Direct3D's is the pixel's, OpenGL's and Vulkan's only the sample's bit. */
 static Words
-SampleRate(Dev &v)
+SampleRate(Dev &v, bool coverage)
 {
    Words r;
    UINT q = 0;
@@ -510,10 +511,13 @@ SampleRate(Dev &v)
    ID3D11ShaderResourceView *srv = Srv(v, t);
    ID3D11VertexShader *vs = Vs(v, kFull);
    ID3D11PixelShader *ps[2] = {
-      Ps(v, "float4 main(float4 p : SV_Position, uint s : SV_SampleIndex, uint c : SV_Coverage) : SV_Target {\n"
-            "   return float4(s * 20 + 5, c * 10, GetRenderTargetSampleCount(), 255) / 255; }\n"),
+      Ps(v, coverage ?
+            "float4 main(float4 p : SV_Position, uint s : SV_SampleIndex, uint c : SV_Coverage) : SV_Target {\n"
+            "   return float4(s * 20 + 5, c * 10, 0, 255) / 255; }\n" :
+            "float4 main(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target {\n"
+            "   return float4(s * 20 + 5, 0, GetRenderTargetSampleCount(), 255) / 255; }\n"),
       Ps(v, "float4 main(float4 p : SV_Position, out uint c : SV_Coverage) : SV_Target { c = uint(p.x) + 8 * (uint(p.y) & 1); return 1; }\n") };
-   for (int k = 0; k < 2; k++) {
+   for (int k = 0; k < (coverage ? 1 : 2); k++) {
       if (!g_err.empty())
          return r;
       const FLOAT none[4] = {};
@@ -527,13 +531,18 @@ SampleRate(Dev &v)
          "   return r; }\n", { srv });
       r.insert(r.end(), w.begin(), w.end());
    }
+   if (coverage)
+      return r;
    v.c->ResolveSubresource(one, 0, t, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
    Words w;
    ReadTex(v, one, 4, w);
    for (UINT x : w)
-      r.push_back((x & 255) / 8);      /* a quarter of 255 rounds either way */
+      r.push_back(((x & 255) + 4) / 8);  /* 63 and 64, 127 and 128, 191 and 192 are the same */
    return r;
 }
+
+static Words SampleShaded(Dev &v) { return SampleRate(v, false); }
+static Words SampleCoverage(Dev &v) { return SampleRate(v, true); }
 
 /* A discarded pixel writes nothing more. */
 static Words
@@ -1195,7 +1204,8 @@ Requirements(Dev &v)
    { "24 buffers in a pixel shader", Buffers24 }, \
    { "60 buffers in a pixel shader", Buffers60 }, \
    { "coverage and evaluation, one sample", SampleInputs }, \
-   { "sample rate shading and coverage, 4x", SampleRate }, \
+   { "sample rate shading and masks, 4x", SampleShaded }, \
+   { "sample rate, the coverage read, 4x", SampleCoverage }, \
    { "discard", Discard }, \
    { "clip and cull distances", ClipDistances }, \
    { "8 targets, blend state each", Targets }, \

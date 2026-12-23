@@ -1,0 +1,321 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: occlusion queries at the same time, Direct3D's second blend source
+
+Two things Direct3D allows and OpenGL does not, so upstream's driver has
+neither; found by d3d11gaps on the Mali-G610.
+
+- Two occlusion queries at once: the second one's begin took the counter
+  from the first, which read 0. While several are active the draws count
+  into a buffer they share, a new one whenever the set changes, and each
+  query adds up what it took part in. With one query nothing changes.
+- Dual source blending: OpenGL's shader says which output is the second
+  source of target 0, Direct3D's writes output 1 and the blend state decides.
+  Output 1 went to a target that is not there and the source read 0. A
+  variant of the shader for such a blend state.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index fdd046a..e25123d 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3526,7 +3526,13 @@ panfrost_update_active_prim(struct panfrost_context *ctx,
+ 
+    ctx->active_prim = info->mode;
+ 
+-   if ((ctx->dirty & PAN_DIRTY_RASTERIZER) ||
++   /* Whether color output 1 is a second blend source is in the shader's key */
++   const struct panfrost_uncompiled_shader *fs =
++      ctx->uncompiled[MESA_SHADER_FRAGMENT];
++   const bool blend_in_key =
++      (ctx->dirty & PAN_DIRTY_BLEND) && fs && panfrost_fs_writes_output1(fs->nir);
++
++   if ((ctx->dirty & PAN_DIRTY_RASTERIZER) || blend_in_key ||
+        (prev_prim != new_prim)) {
+       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index 5f1132c..d630b3f 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -661,6 +661,7 @@ panfrost_destroy(struct pipe_context *pipe)
+    }
+ 
+    util_dynarray_fini(&panfrost->global_buffers);
++   pipe_resource_reference(&panfrost->oq_shared.rsrc, NULL);
+ 
+    drmSyncobjDestroy(panfrost_device_fd(dev), panfrost->in_sync_obj);
+    if (panfrost->in_sync_fd != -1) {
+@@ -672,6 +673,68 @@ panfrost_destroy(struct pipe_context *pipe)
+    ralloc_free(pipe);
+ }
+ 
++static bool
++panfrost_occlusion_query_is_active(struct panfrost_context *ctx,
++                                   const struct panfrost_query *query)
++{
++   util_dynarray_foreach(&ctx->active_oqs, struct panfrost_query *, q) {
++      if (*q == query)
++         return true;
++   }
++   return false;
++}
++
++static void
++panfrost_drop_shared_counters(struct panfrost_query *q)
++{
++   util_dynarray_foreach(&q->shared, struct pipe_resource *, res)
++      pipe_resource_reference(res, NULL);
++   util_dynarray_clear(&q->shared);
++}
++
++/* The hardware counts a draw into one buffer. OpenGL has one occlusion query
++ * at a time, but Direct3D any number, nested or crossing each other. Where
++ * several are active the draws count into a buffer that belongs to all of
++ * them, a new one whenever the set changes, and each adds up its own. */
++static void
++panfrost_update_occlusion_query(struct panfrost_context *ctx)
++{
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
++   unsigned count =
++      util_dynarray_num_elements(&ctx->active_oqs, struct panfrost_query *);
++
++   ctx->dirty |= PAN_DIRTY_OQ;
++   pipe_resource_reference(&ctx->oq_shared.rsrc, NULL);
++   ctx->occlusion_query =
++      count ? util_dynarray_top(&ctx->active_oqs, struct panfrost_query *)
++            : NULL;
++   if (count < 2)
++      return;
++
++   unsigned size = sizeof(uint64_t) * dev->core_id_range;
++   struct pipe_resource *rsrc =
++      pipe_buffer_create(ctx->base.screen, PIPE_BIND_QUERY_BUFFER, 0, size);
++   if (!rsrc) {
++      mesa_loge("no memory to count for %u occlusion queries at once", count);
++      return;
++   }
++
++   uint8_t *zeroes = alloca(size);
++   memset(zeroes, 0, size);
++   pipe_buffer_write(&ctx->base, rsrc, 0, size, zeroes);
++
++   util_dynarray_foreach(&ctx->active_oqs, struct panfrost_query *, q) {
++      struct pipe_resource *ref = NULL;
++      pipe_resource_reference(&ref, rsrc);
++      util_dynarray_append(&(*q)->shared, ref);
++   }
++
++   /* A count answers a predicate too. */
++   ctx->oq_shared.type = PIPE_QUERY_OCCLUSION_COUNTER;
++   ctx->oq_shared.rsrc = rsrc;
++   ctx->occlusion_query = &ctx->oq_shared;
++}
++
+ static struct pipe_query *
+ panfrost_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
+ {
+@@ -683,6 +746,7 @@ panfrost_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
+ 
+    q->type = type;
+    q->index = index;
++   util_dynarray_init(&q->shared, q);
+ 
+    unsigned size = 0;
+ 
+@@ -724,8 +788,16 @@ panfrost_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
+ static void
+ panfrost_destroy_query(struct pipe_context *pipe, struct pipe_query *q)
+ {
++   struct panfrost_context *ctx = pan_context(pipe);
+    struct panfrost_query *query = (struct panfrost_query *)q;
+ 
++   if (panfrost_occlusion_query_is_active(ctx, query)) {
++      util_dynarray_delete_unordered(&ctx->active_oqs, struct panfrost_query *,
++                                     query);
++      panfrost_update_occlusion_query(ctx);
++   }
++   panfrost_drop_shared_counters(query);
++
+    if (query->rsrc)
+       pipe_resource_reference(&query->rsrc, NULL);
+ 
+@@ -764,8 +836,10 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
+       pipe_buffer_write(pipe, query->rsrc, 0, size, zeroes);
+ 
+       query->msaa = (ctx->pipe_framebuffer.samples > 1);
+-      ctx->occlusion_query = query;
+-      ctx->dirty |= PAN_DIRTY_OQ;
++      panfrost_drop_shared_counters(query);
++      if (!panfrost_occlusion_query_is_active(ctx, query))
++         util_dynarray_append(&ctx->active_oqs, query);
++      panfrost_update_occlusion_query(ctx);
+       break;
+    }
+ 
+@@ -811,8 +885,11 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
+    case PIPE_QUERY_OCCLUSION_COUNTER:
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+-      ctx->occlusion_query = NULL;
+-      ctx->dirty |= PAN_DIRTY_OQ;
++      if (!panfrost_occlusion_query_is_active(ctx, query))
++         break;
++      util_dynarray_delete_unordered(&ctx->active_oqs, struct panfrost_query *,
++                                     query);
++      panfrost_update_occlusion_query(ctx);
+       break;
+    case PIPE_QUERY_TIMESTAMP: {
+       struct panfrost_resource *rsrc = pan_resource(query->rsrc);
+@@ -879,6 +956,27 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+          vresult->b = !!result[0];
+       }
+ 
++      /* And what it counted together with other queries. */
++      util_dynarray_foreach(&query->shared, struct pipe_resource *, res) {
++         struct panfrost_resource *shared = pan_resource(*res);
++         uint64_t both = 0;
++
++         if (panfrost_bo_mmap(shared->bo))
++            continue;
++         panfrost_flush_writer(ctx, shared, "Shared occlusion query");
++         panfrost_bo_wait(shared->bo, INT64_MAX, false);
++         result = (uint64_t *)shared->bo->ptr.cpu;
++         for (int i = 0; i < dev->core_id_range; ++i)
++            both += result[i];
++
++         if (query->type != PIPE_QUERY_OCCLUSION_COUNTER)
++            vresult->b |= both != 0;
++         else if (dev->arch <= 5 && !query->msaa)
++            vresult->u64 += both / 4;
++         else
++            vresult->u64 += both;
++      }
++
+       break;
+ 
+    case PIPE_QUERY_TIMESTAMP: {
+@@ -1201,6 +1299,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    panfrost_afbc_context_init(ctx);
+ 
+    util_dynarray_init(&ctx->global_buffers, ctx);
++   util_dynarray_init(&ctx->active_oqs, ctx);
+ 
+    gallium->stream_uploader = u_upload_create_default(gallium);
+    gallium->const_uploader = gallium->stream_uploader;
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 8060cc5..d52257a 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -101,6 +101,10 @@ struct panfrost_query {
+ 
+    /* Whether an occlusion query is for a MSAA framebuffer */
+    bool msaa;
++
++   /* What an occlusion query shares with others that were active at the same
++    * time: struct pipe_resource *, counters like the one in rsrc */
++   struct util_dynarray shared;
+ };
+ 
+ struct panfrost_streamout_target {
+@@ -159,7 +163,11 @@ struct panfrost_context {
+    uint64_t prims_generated;
+    uint64_t tf_prims_generated;
+    uint64_t draw_calls;
++   /* What the draws count into: the one active occlusion query, or
++    * oq_shared while there are more of them (Direct3D) */
+    struct panfrost_query *occlusion_query;
++   struct panfrost_query oq_shared;
++   struct util_dynarray active_oqs; /* struct panfrost_query * */
+ 
+    unsigned drawid;
+    unsigned vertex_count;
+@@ -380,6 +388,10 @@ struct panfrost_fs_key {
+ 
+    bool line_smooth;
+ 
++   /* Color output 1 is the second source of target 0's blending: Direct3D
++    * says so in the blend state, OpenGL in the shader */
++   bool output1_is_src1;
++
+    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
+     * LD_VAR_BUF and byte offsets). Include the full layout in the key so
+     * the disk cache and in-memory variant cache correctly distinguish FS
+@@ -494,6 +506,12 @@ void panfrost_disk_cache_init(struct panfrost_screen *screen);
+ 
+ bool panfrost_nir_remove_fragcolor_stores(nir_shader *s, unsigned nr_cbufs);
+ 
++static inline bool
++panfrost_fs_writes_output1(const nir_shader *s)
++{
++   return s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA1);
++}
++
+ bool panfrost_nir_lower_sysvals(nir_shader *s, unsigned arch,
+                                 struct panfrost_sysvals *sysvals);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+index f74d21c..d4bdc6d 100644
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -9,6 +9,7 @@
+ 
+ #include "pan_shader.h"
+ #include "nir/tgsi_to_nir.h"
++#include "util/u_dual_blend.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+ #include "nir_builder.h"
+@@ -94,6 +95,28 @@ lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intrin,
+    return true;
+ }
+ 
++/* Direct3D's second blend source is the shader's color output 1. The other
++ * outputs go nowhere: dual source blending has one target. */
++static bool
++lower_output1_to_src1(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
++{
++   if (intrin->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   nir_io_semantics io = nir_intrinsic_io_semantics(intrin);
++   if (io.location < FRAG_RESULT_DATA1 || io.location > FRAG_RESULT_DATA7)
++      return false;
++
++   if (io.location == FRAG_RESULT_DATA1) {
++      io.location = FRAG_RESULT_DATA0;
++      io.dual_source_blend_index = 1;
++      nir_intrinsic_set_io_semantics(intrin, io);
++   } else {
++      nir_instr_remove(&intrin->instr);
++   }
++   return true;
++}
++
+ static void
+ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+                         struct util_debug_callback *dbg,
+@@ -145,6 +168,13 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+                   key->fs.nr_cbufs_for_fragcolor);
+       }
+ 
++      if (key->fs.output1_is_src1) {
++         NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_output1_to_src1,
++                  nir_metadata_control_flow, NULL);
++         s->info.outputs_written &=
++            ~BITFIELD64_RANGE(FRAG_RESULT_DATA1, 7);
++      }
++
+       if (key->fs.sprite_coord_enable) {
+          NIR_PASS(_, s, nir_lower_texcoord_replace_late,
+                   key->fs.sprite_coord_enable,
+@@ -360,6 +390,9 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
+          BITFIELD_MASK(MIN2(vs->nir->info.clip_distance_array_size +
+                                vs->nir->info.cull_distance_array_size, 8));
+ 
++   if (ctx->blend && panfrost_fs_writes_output1(nir))
++      key->output1_is_src1 = util_blend_state_is_dual(&ctx->blend->base, 0);
++
+    if (!key->clip_plane_enable)
+       key->vs_varying_layout = uncompiled->vs_varying_layout;
+ 

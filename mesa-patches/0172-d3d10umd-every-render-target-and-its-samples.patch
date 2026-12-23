@@ -1,0 +1,183 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: write every render target, and rasterize with its samples
+
+Board run of d3d11gaps on the Mali-G610, three cases:
+
+- 8 targets: only the first was written. Gallium's blend state says in
+  max_rt how many targets it describes; Panfrost turns those past it off,
+  softpipe never looks. It was left at 0. This is not behind a setting: a
+  program with one target sees no difference, and for one with more the
+  others stayed as they were.
+- Multisample load, sample rate shading: every state had multisample 0, so
+  Panfrost took the pixel's centre for all samples and ran the pixel shader
+  once a pixel. Direct3D rasterizes with the target's samples from 10_1 on.
+  A second state with multisample 1 is bound while a target has more than
+  one sample; with D3D11_FIX_FL11_REST (UmdD3D11Fixes 64) only.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index 42d8094..1dae487 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -32,6 +32,7 @@
+ 
+ 
+ #include "OutputMerger.h"
++#include "Rasterizer.h"
+ #include "State.h"
+ 
+ #include "Debug.h"
+@@ -631,6 +632,8 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
+ 
+    struct pipe_blend_state state;
+    memset(&state, 0, sizeof state);
++   /* Panfrost writes no target past this one. */
++   state.max_rt = D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT - 1;
+ 
+    for (i = 0; i < MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT); ++i) {
+       state.rt[i].blend_enable = pBlendDesc->BlendEnable[i];
+@@ -706,6 +709,7 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
+ 
+    struct pipe_blend_state state;
+    memset(&state, 0, sizeof state);
++   state.max_rt = D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT - 1;
+ 
+    state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
+    state.independent_blend_enable = pBlendDesc->IndependentBlendEnable;
+@@ -903,6 +907,8 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
+ 
+    /* Whether a depth-stencil view is bound decides the effective state. */
+    BindDepthStencilState(pDevice);
++   /* And their samples the rasterizer state. */
++   BindRasterizerState(pDevice);
+ }
+ 
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Rasterizer.cpp b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+index b95c842..205b58d 100644
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.cpp
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+@@ -36,6 +36,8 @@
+ 
+ #include "Debug.h"
+ 
++#include "util/u_framebuffer.h"
++
+ 
+ /*
+  * ----------------------------------------------------------------------
+@@ -260,6 +262,18 @@ CreateRasterizerState(
+    state.line_rectangular = 0;
+ 
+    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
++
++   /*
++    * From feature level 10_1 on every primitive is rasterized with the
++    * target's samples whatever MultisampleEnable says, which only chooses
++    * how lines are drawn. OpenGL's switch, and with it a driver, takes the
++    * pixel's centre for all of them without it.
++    */
++   pRasterizerState->multisampled = NULL;
++   if (CastDevice(hDevice)->fixes & D3D11_FIX_FL11_REST) {
++      state.multisample = 1;
++      pRasterizerState->multisampled = pipe->create_rasterizer_state(pipe, &state);
++   }
+ }
+ 
+ 
+@@ -281,10 +295,37 @@ DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,                     // IN
+ {
+    LOG_ENTRYPOINT();
+ 
+-   struct pipe_context *pipe = CastPipeContext(hDevice);
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
+    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
+ 
++   if (pDevice->rasterizer == pRasterizerState)
++      pDevice->rasterizer = NULL;
++   if (pDevice->rasterizer_handle == pRasterizerState->handle ||
++       pDevice->rasterizer_handle == pRasterizerState->multisampled)
++      pDevice->rasterizer_handle = NULL;
+    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
++   if (pRasterizerState->multisampled)
++      pipe->delete_rasterizer_state(pipe, pRasterizerState->multisampled);
++}
++
++
++/*
++ * The bound state, in the form for the targets that are bound: called when
++ * either changes.
++ */
++void
++BindRasterizerState(Device *pDevice)
++{
++   const RasterizerState *pState = pDevice->rasterizer;
++   void *handle = pState ? pState->handle : NULL;
++
++   if (pState && pState->multisampled && util_framebuffer_get_num_samples(&pDevice->fb) > 1)
++      handle = pState->multisampled;
++   if (handle == pDevice->rasterizer_handle)
++      return;
++   pDevice->rasterizer_handle = handle;
++   pDevice->pipe->bind_rasterizer_state(pDevice->pipe, handle);
+ }
+ 
+ 
+@@ -304,8 +345,8 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
+ {
+    LOG_ENTRYPOINT();
+ 
+-   struct pipe_context *pipe = CastPipeContext(hDevice);
+-   void *state = CastPipeRasterizerState(hRasterizerState);
++   Device *pDevice = CastDevice(hDevice);
+ 
+-   pipe->bind_rasterizer_state(pipe, state);
++   pDevice->rasterizer = CastRasterizerState(hRasterizerState);
++   BindRasterizerState(pDevice);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Rasterizer.h b/src/gallium/frontends/d3d10umd/Rasterizer.h
+index d78646b..3329a83 100644
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.h
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.h
+@@ -59,4 +59,7 @@ void APIENTRY DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,
+ void APIENTRY SetRasterizerState(D3D10DDI_HDEVICE hDevice,
+                         D3D10DDI_HRASTERIZERSTATE hRasterizerState);
+ 
++struct Device;
++void BindRasterizerState(Device *pDevice);
++
+ #endif   /* RASTERIZER_H */
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 39b0f97..482e50e 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -142,6 +142,7 @@ struct Shader
+ 
+ struct Query;
+ struct ElementLayout;
++struct RasterizerState;
+ 
+ struct Device
+ {
+@@ -180,6 +181,10 @@ struct Device
+    void *empty_fs;
+    void *empty_vs;
+ 
++   /* The bound one, and which of its two forms the driver has. */
++   const RasterizerState *rasterizer;
++   void *rasterizer_handle;
++
+    enum mesa_prim primitive;
+ 
+    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
+@@ -659,6 +664,8 @@ CastPipeDepthStencilState(D3D10DDI_HDEPTHSTENCILSTATE hDepthStencilState)
+ struct RasterizerState
+ {
+    void *handle;
++   void *multisampled;           /* for targets of more than one sample, with
++                                  * D3D11_FIX_FL11_REST; or NULL */
+ };
+ 
+ 

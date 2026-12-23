@@ -1196,8 +1196,28 @@ jobs:
           $r['g52'] = Run-Gap 'g52' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
           $env:MALIKM_FAKE_GPU = 'g610'
           $r['g610'] = Run-Gap 'g610' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
+          # What the G610 is told, where the pixels cannot be looked at (0172,
+          # 0173): all of eight targets written, each sample shaded.
+          $env:PAN_MESA_DEBUG = 'trace'
+          $told = [ordered]@{
+            '8 targets' = '(?s)Blend RT 7:(?:(?!Blend RT).)*?Enable: true'
+            'sample rate shading' = '(?s)DCD Flags 0(?:(?!DCD Flags).)*?Evaluate per-sample: true(?:(?!DCD Flags).)*?Multisample Enable: true' }
+          $untold = @()
+          foreach ($k in $told.Keys) {
+            Get-ChildItem -Filter 'pandecode.dump*' -ErrorAction SilentlyContinue | Remove-Item -Force
+            $c = Run-Gap 'trace' 'd3d11gaps.exe' "`"$dll`" nocheck `"only=$k`""
+            $dumps = @(Get-ChildItem -Filter 'pandecode.dump*' -ErrorAction SilentlyContinue)
+            $n = 0
+            foreach ($d in $dumps) { $n += [regex]::Matches((Get-Content $d.FullName -Raw), $told[$k]).Count }
+            Write-Host "d3d11gaps trace, ${k}: exit $c, $($dumps.Count) dumps, $n draws with it"
+            if ($dumps.Count -and -not $n) { $untold += $k }
+          }
+          Get-ChildItem -Filter 'pandecode.dump*' -ErrorAction SilentlyContinue | Remove-Item -Force
+          Remove-Item Env:PAN_MESA_DEBUG
           Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:D3D10UMD_UMDCOMPUTE, Env:D3D10UMD_UMDFIXES, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
           Remove-Item -Recurse -Force C:\mali\log
+
+          if ($untold.Count) { throw "d3d11gaps: the descriptors do not show: $($untold -join ', ')" }
 
           $t = @{}
           foreach ($k in $r.Keys) { $t[$k] = (Get-Content "gap-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }

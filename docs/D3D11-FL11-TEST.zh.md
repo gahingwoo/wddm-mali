@@ -22,6 +22,11 @@ reg query $k /v UmdCompute ; reg query $k /v UmdD3D11Fixes      # 记下原值�
 4. **`d3d11gaps.exe hw formats > gaps.txt`（4 分钟）**。**通过**：最后一行 `done, 0 failed`，
    SKIP 只有 10 项：深度视图的 ClearView、几何着色器、16 视口、流输出、双流、曲面细分 5 项。
    `REQ` 行只是列表，不算失败。真机第一次跑，个别 FAIL 是有用的结果，不用重跑。
+   只重跑修过的几项（1 分钟，值仍是 111）：
+   ```
+   d3d11gaps.exe hw all only=occlusion "only=multisample load" "only=sample rate" "only=8 targets" "only=dual source" > gaps5.txt
+   ```
+   共 7 项。`sample rate, the coverage read, 4x` 可能 FAIL（GPU 只给出当前采样点的那一位），其余 6 项应 PASS。
 5. **关掉并确认（2 分钟）**：两个值改回原值（原来没有就 `reg delete`），打开 Edge 放一段视频，
    画面和硬件解码与之前一样。
 6. 拷出 `cs.txt`、`gaps.txt`、`C:\mali\log` 和 `reg query "$k\maliwddm" /s`。
