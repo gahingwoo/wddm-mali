@@ -2,14 +2,14 @@
 
 Built into maliumd (mesa-patches 0078 and 0081; mesa.yml copies this
 directory to `src/gallium/frontends/d3d10umd/video`). The design and the
-board test are in [docs/VIDEO-DECODE.md](../docs/VIDEO-DECODE.md).
+board test are in [docs/dev/VIDEO-DECODE.md](../docs/dev/VIDEO-DECODE.md).
 
 - `vdec.c`, `vdec.h`: DXVA H.264, HEVC Main, VP9 profile 0 and AV1 Main
   (8 bit) pictures, and on the RK3588's VDPU381 HEVC Main 10 and VP9
   profile 2 (NV15 surfaces at MPP's pitch, unpacked to P010 by
   `vdec_picture_to_p010`) decoded through vdpu383.sys's bring-up interface, one
   decoder surface per DXVA surface index; each call an escape to maliwddm
-  (`vdec_kmd.h`, docs/CHROMIUM-VIDEO.md C2), or straight to the device when
+  (`vdec_kmd.h`, docs/dev/CHROMIUM-VIDEO.md C2), or straight to the device when
   that path is off; a fake decoder for CI
   (`D3D10UMD_VDEC_FAKE=1`); a register log (`D3D10UMD_VDEC_REGLOG=<file>`)
   that tests/vdec-host and mesa.yml compare with vdpu383test's.

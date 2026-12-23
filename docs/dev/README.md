@@ -1,7 +1,14 @@
-# Documents
+# Developer documentation
+
+How the driver works, for people who change it. User pages are in
+[woa-rockchip](https://github.com/gahingwoo/woa-rockchip#use-it).
+
+These files were in `docs/` until 2026-12-24. Comments in the source and in
+the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 
 | File | What it covers |
 |---|---|
+| [status.md](status.md) | What works on each chip, tested or not, with its setting; the hardware in short |
 | [SETTINGS.md](SETTINGS.md) | Every registry switch, with its default and meaning |
 | [M3.md](M3.md) | Mesa and Panfrost on Windows, `malikm`, the shim, GPU bring-up, tests without a board |
 | [M5.2-PLAN.md](M5.2-PLAN.md) | `maliwddm`'s memory and submission model |
@@ -23,7 +30,7 @@
 | [G610-M4.md](G610-M4.md) | The RK3588's Mali-G610 under `maliwddm` (M4): design, settings, board test |
 | [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md) | One GPU address space per process (`G610ProcessAs`): design, limits |
 | [G610-M6.md](G610-M6.md) | The RK3588's display (M6): scan-out through the VOP2's IOMMU, then mode set and hot-plug |
-| [RK3588-OTHER-BOARDS.md](RK3588-OTHER-BOARDS.md) | Running the driver on an RK3588 board other than the TaishanPi 4M: firmware, install, checks, reporting; also in [Chinese](RK3588-OTHER-BOARDS.zh-CN.md) |
+| [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md) | Running the driver on an RK3588 board other than the TaishanPi 4M: firmware, install, checks, reporting; also in [Chinese](../RK3588-OTHER-BOARDS.zh-CN.md) |
 | [RK3566.md](RK3566.md) | The RK3566 (TaishanPi 1M): what runs there and what the firmware does (board-tested) |
 | [USBC-DP.md](USBC-DP.md) | DisplayPort over USB-C as a second display (`UsbcDp`, default off) |
 | [CURSOR-GAMMA.md](CURSOR-GAMMA.md) | The VOP2 hardware cursor and gamma LUT (`HwCursor`, `VopGamma`, default off) |

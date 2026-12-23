@@ -1,6 +1,8 @@
 # Settings
 
-Every switch the driver reads. All are `REG_DWORD`. A value that is not
+Every switch. The few a user may want: [user-settings.md](../user-settings.md).
+
+All are `REG_DWORD`. A value that is not
 there means the default. Other docs link here instead of repeating this.
 
 ## Where they live
@@ -37,7 +39,7 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdMsaa` | 1 | Multisample answers. 0: none. 1: only in msedge.exe, chrome.exe, msedgewebview2.exe, d3dprobe.exe. 2: every process. 4 and 5 act as 1 and 2. Reboot to change. |
 | `UmdRedirect` | 3 at WDDM 2.x, 2 at 1.3 | DXGI redirection. 1: no process (at 2.x a D3D11 window then shows nothing). 2: the browsers above, by name. 3: every process. See [EDGE-PRESENT.md](EDGE-PRESENT.md). The files `C:\mali\noredirect` and `C:\mali\redirect` override it. |
 | `UmdReportFL11` | 1 | 0: off. 1: feature level 11_0 and the D3D11.1 interface for Chromium's GPU process only (`--type=gpu-process`). See [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md). |
-| `UmdCompute` | 0 | 1: Direct3D 11 compute shaders in the processes that have feature level 11_0 (Chromium's GPU process), and 11_0 for the test program `cstest.exe`. Applies to processes started afterwards. Not run on a board. See [D3D11-FL11.md](D3D11-FL11.md). |
+| `UmdCompute` | 0 | 1: Direct3D 11 compute shaders in the processes that have feature level 11_0 (Chromium's GPU process), and 11_0 for the test program `cstest.exe`. Applies to processes started afterwards. First run on the G610 only. See [D3D11-FL11.md](D3D11-FL11.md). |
 | `UmdD3D11Fixes` | 0 | A mask of Direct3D 11 corrections. 1: queries. 2: format answers and `ClearView`. 4: shader instructions. 8: buffers and unordered access views in draws, needs `UmdCompute`. 16: feature level 11_0 for applications, needs `UmdCompute`. 32: compute shaders through SPIR-V, needs `UmdCompute`. 64: vertex and pixel shaders through SPIR-V and what else feature level 11_0 requires, needs `UmdCompute`. 128: geometry, hull and domain shaders, in a build that has them, needs 64. Applies to processes started afterwards. Not run on a board. See [D3D11-FL11.md](D3D11-FL11.md). |
 | `UmdCopyOnGpu` | 1 | Texture copies on the GPU. 0: on the CPU. |
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
@@ -96,13 +98,13 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiDiag` | 0 | 1: VP0 colour bars after the mode set. 2: eight bars and a white frame in the driver's framebuffer. |
 | `HdmiExclusive` | 1 | Level 3 on a DSI boot: the panel is reported gone while HDMI is connected. 0: report both (HDMI stays black with one source). Ignored with `HdmiExtend` 1. |
 | `HdmiDefault60` | 1 | Level 3: the preferred mode is the largest size at the rate nearest 60 Hz. 0: the monitor's preferred timing. |
-| `HdmiExtend` | 0 (RK3588: 1) | 1, on a DSI boot with `HdmiHpd` 3: panel and HDMI as an extended desktop. RK3588: HDMI on VP0 next to the panel, board-tested ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). 0: exclusive. |
+| `HdmiExtend` | 0 (RK3566 and RK3588: 1) | 1, on a DSI boot with `HdmiHpd` 3: panel and HDMI as an extended desktop. RK3588: HDMI on VP0 next to the panel, board-tested ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). 0: exclusive. |
 | `HdmiDuplicate` | 0 | RK3588 with the panel: 1 allows Duplicate (Win+P), the second display showing the panel's desktop scaled and letterboxed ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). Board-tested; leaving Duplicate parks the second display black. Known issue: an orientation change in Duplicate does not apply. |
 | `PanelEdid` | 0 (RK3588: 1) | RK3588 with the panel: gives the panel an EDID so Win+P "PC screen only" and "Second screen only" pick the panel and the external display. Side effect: Windows sees the panel as a new monitor once (scale may reset). |
 | `HdmiMaxPixels` | 8294400 (3840x2160; RK3566: 1920x1080, 2560x1440 with `Rk356xIommu` 1) | Size of the level 3 framebuffer; larger modes are not offered. 1280x720 to 4096x2304. When that much contiguous memory is not there at start, 2560x1600 (`Hpd_ReserveFellBack`). |
 | `HdmiScrambling` | 1 | Level 3: modes above 340 MHz TMDS (up to 600) with HDMI 2.0 scrambling, for a sink whose EDID has SCDC. 0: nothing above 340 MHz. |
 | `UsbcDp` | 0 | 1, on an HDMI boot with `HdmiHpd` 3: a monitor on USB-C (DisplayPort Alt Mode) as a second display. Needs the firmware option "USB-C DisplayPort (experimental)" too. RK3588: also as a third display next to the panel and HDMI (HdmiExtend). Board-tested on the RK3588 only. RK3588: 2 adds hot-plug with woa-rockchip's `rkusbcpd` (board-tested). [USBC-DP.md](USBC-DP.md). |
-| `AfbcScanOut` | 0 | RK3588: the VOP2 reads the GPU's compressed (AFBC) frame. 1: for one start only, the driver writes 0 back. 2: every start. Not run on a board yet. [SCANOUT.md](SCANOUT.md). |
+| `AfbcScanOut` | 0 | RK3588: the VOP2 reads the GPU's compressed (AFBC) frame. 1: for one start only, the driver writes 0 back. 2: every start. Board-tested on the TaishanPi 4M (2026-12-23). [SCANOUT.md](SCANOUT.md). |
 | `HwCursor` | 0 | RK3576 and RK3588: 1 the VOP2 draws the mouse pointer ([CURSOR-GAMMA.md](CURSOR-GAMMA.md)); where it cannot, Windows draws it. Add 2: colour pointers are already premultiplied. Add 4: SetPointerPosition's X/Y is the hot spot. Add 8: pointer rows come bottom first. TaishanPi 4M: runs without errors, the look of the pointer not checked yet; not run on the RK3576. |
 | `VopGamma` | 0 | RK3576 and RK3588: 1 gamma ramps (Night light, calibration, DXGI) go to the port's gamma LUT. 3: also on an RK3576 VP0 the firmware set up. TaishanPi 4M: ramps load and reset without errors, the colours not checked yet; not run on the RK3576. |
 | `Hdmi10Bit` | 0 | RK3576 and RK3588 with `HdmiHpd` 3: 1 HDMI at 10 bits a component where the monitor and the rate allow it, 8 otherwise; on the RK3576 also 10-bit full-screen pictures. 2: the cable only. Not run on a board. [HDR10.md](HDR10.md). |

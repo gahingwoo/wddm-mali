@@ -1,7 +1,7 @@
 # The Direct3D user-mode driver
 
 The UMD is Mesa's d3d10umd frontend with Panfrost and the patches in
-[mesa-patches/](../mesa-patches/). Settings: see
+[mesa-patches/](../../mesa-patches/). Settings: see
 [SETTINGS.md](SETTINGS.md).
 
 ## What it offers

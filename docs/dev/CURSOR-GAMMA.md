@@ -3,8 +3,9 @@
 The VOP2 draws the mouse pointer in a window of its own, and applies
 gamma ramps (Night light, calibration, `IDXGIOutput::SetGammaControl`)
 in each port's gamma LUT. RK3576 (TaishanPi 3M, ROCK 4D, CM5-IO) and
-RK3588 (TaishanPi 4M) only. Both are off by default and have not been run
-on a board. Code: `drivers/maliwddm/vop2x.c`, the arithmetic in
+RK3588 (TaishanPi 4M) only. Both are off by default. On the
+TaishanPi 4M both run without errors, the look of the pointer and the colours
+are not checked yet; not run on the RK3576. Code: `drivers/maliwddm/vop2x.c`, the arithmetic in
 `vop2x_calc.h` (`tests/vop2x-host`).
 
 ## Turning them on

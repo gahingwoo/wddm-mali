@@ -183,12 +183,12 @@ Do not use the `tspi4m` board id: that list is for the 4M's own hardware.
 | `Started`, `GpuUp` | 1 | `GpuUp` holds the error code. Check `PcdGpuPowerOnAtBoot` |
 | `CsfFirmwareOpen`, `CsfStart` | 0 | Check that `mali_csffw.bin` is in `C:\Windows\System32\drivers` |
 | `CsfJobs` | rises while you move a window | The Mali is not drawing |
-| `R88_Off` | absent | HDMI hot-plug is off: 3 is a firmware output that is not one HDMI port, the rest are in [HDMI-HPD.md](HDMI-HPD.md#rk3588-taishanpi-4m) |
+| `R88_Off` | absent | HDMI hot-plug is off: 3 is a firmware output that is not one HDMI port, the rest are in [HDMI-HPD.md](dev/HDMI-HPD.md#rk3588-taishanpi-4m) |
 | `TsadcMapped` | 1 | No GPU temperature: the driver keeps the firmware's GPU clock by itself |
 
 Then try: unplug and replug HDMI, change the resolution, play a video, run a
-game or FurMark for a few minutes. All switches: [SETTINGS.md](SETTINGS.md),
-[G610-M4.md](G610-M4.md#settings-and-trace).
+game or FurMark for a few minutes. All switches: [SETTINGS.md](dev/SETTINGS.md),
+[G610-M4.md](dev/G610-M4.md#settings-and-trace).
 
 ## 5. Report it
 
