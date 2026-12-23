@@ -1873,6 +1873,9 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     UNREFERENCED_PARAMETER(Action);
+    /* DisplayOffSignal: the output's own signal (hpd.c). */
+    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && MwHpdOutputPower(a, Uid, State == PowerDeviceD0))
+        return STATUS_SUCCESS;
     if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.R88 && a->Hdmi.Extend)
         MwHpdChildPower(a, Uid, State == PowerDeviceD0);    /* RK3588 HdmiExtend: the panel's child only */
     else if (Uid != DISPLAY_ADAPTER_HW_ID)

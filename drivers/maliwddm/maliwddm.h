@@ -40,6 +40,7 @@
 #include "vop2x_calc.h"
 #include "afbc_calc.h"
 #include "fbkeep_calc.h"
+#include "dispoff_calc.h"
 #ifndef MW_NO_MEMCOUNT                  /* tests/kmd-fuzz has a WDK of its own */
 #include "../common/memcount.h"
 #endif
@@ -447,6 +448,13 @@ typedef struct _MW_HDMI {
     BOOLEAN Sources3;
 
     MW_DP Dp;
+
+    /* DisplayOffSignal (dispoff_calc.h, docs/HDMI-HPD.md), off by default:
+     * a monitor Windows powers down loses its signal, HDMI's and DP's. */
+    BOOLEAN SigSetting;
+    ULONG SigHoldMs;            /* DisplayOffHoldMs */
+    MW_SIG Sig[MW_SIG_N];
+    ULONG SigOffs, SigOns, SigFails, SigHeld;
 
     /* HdmiAudioJack (hdmisink.c, rk_hdmi_sink.h): the monitor's presence
      * and ELD for the HDMI audio driver, through \Callback\RkHdmiSink0.
@@ -1438,6 +1446,11 @@ void MwScanWin8(MW_ADAPTER *A);
 void MwCopyRow8(void *Dst, const void *Src, ULONG N, const struct _MW_ALLOCATION *P);
 void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why);
 void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
+/* DisplayOffSignal (hpd.c): a child's power, FALSE when the caller is to
+ * handle it as without the setting; a source made visible. PASSIVE_LEVEL,
+ * no lock held. */
+BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
+void MwHpdSourceVisible(MW_ADAPTER *A, ULONG Src);
 /* HdmiDuplicate (hpd.c): the second display's copy of a source-0 flip
  * (command.c, CopyLock held), and a rotation changed without a commit
  * (display.c). */
@@ -1514,6 +1527,12 @@ NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
 ULONG MwHdmiScrambleCheck(MW_ADAPTER *A);  /* hdmi.c: 0 fine, 1 lost, 2 lost and written again */
 NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch);
+/* DisplayOffSignal: would a mode set of T be tried and not refused, and
+ * HDMI's port and PHY off. HwLock held for the second. */
+BOOLEAN MwHdmiCanSet(MW_ADAPTER *A, const MW_TIMING *T);
+NTSTATUS MwHdmiSignalOff(MW_ADAPTER *A);
+BOOLEAN MwR68CanSet(MW_ADAPTER *A, const MW_TIMING *T);
+NTSTATUS MwR68SignalOff(MW_ADAPTER *A);
 NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN FromVp0);
 void MwHdmiVp2Park(MW_ADAPTER *A);
 /* dp.c (UsbcDp) */
@@ -1521,6 +1540,7 @@ BOOLEAN MwDpStart(MW_ADAPTER *A);
 BOOLEAN MwDpReadEdid(MW_ADAPTER *A);
 BOOLEAN MwDpSinkThere(MW_ADAPTER *A);
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
+BOOLEAN MwDpOtherSink(MW_ADAPTER *A);
 void MwDpPark(MW_ADAPTER *A);
 void MwDpUnmap(MW_ADAPTER *A);
 void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix);
@@ -1567,6 +1587,7 @@ NTSTATUS MwVxSetPointerShape(MW_ADAPTER *A, const DXGKARG_SETPOINTERSHAPE *Arg);
 NTSTATUS MwVxSetPointerPosition(MW_ADAPTER *A, const DXGKARG_SETPOINTERPOSITION *Arg);
 void MwVxGammaPath(MW_ADAPTER *A, const D3DKMDT_VIDPN_PRESENT_PATH *P);
 void MwVxVpOn(MW_ADAPTER *A, ULONG Vp, ULONG DspCtrl);
+void MwVxVpOff(MW_ADAPTER *A, ULONG Vp);
 void MwVxCommitted(MW_ADAPTER *A);
 void MwVxRetry(MW_ADAPTER *A);
 /* RK3588 (hdmi.c): MwR88Settings decides A->Hdmi.R88 from MwHpdSettings

@@ -4,3 +4,4 @@ copy-host
 *.inc
 *.inc.new
 scan-old.txt
+sig-host

@@ -1580,6 +1580,86 @@ NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pi
     }
 }
 
+/* ---- DisplayOffSignal: the signal away while Windows has the display off ---- */
+
+/* Is T one MwHdmiModeSet can set: asked before the signal is given up, as
+ * the way back is a mode set. HdmiSetup's and the mode sets' own checks. */
+BOOLEAN MwHdmiCanSet(MW_ADAPTER *A, const MW_TIMING *T)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_ROPLL cfg;
+    ULONG rate = MwDeepBitRate(T->Clock, 8);
+
+    if (T->Fw || T->Clock == 0)
+        return FALSE;
+    if (H->R68)
+        return MwR68CanSet(A, T);
+    if (!MwHdmiPowered(A) || !MwTimingUsable(T, 0xFFFFFFFFu) || !MwRopllFor(rate, &cfg))
+        return FALSE;
+    return rate <= MW_HDMI_TMDS14_MAX_KHZ * 10 || (H->ScrambleSetting && H->Sink.Scdc);
+}
+
+/* rk_hdptx_phy_disable (phy-rockchip-samsung-hdptx.c): the APB side reset,
+ * lanes and sideband off, then every reset asserted and the PLL, bias and
+ * bandgap off. */
+static void PhyDisable(MW_HDMI *H)
+{
+    static const USHORT off[][2] = {
+        { 0x207, 0x00 }, { 0x300, 0x82 }, { 0x10F, 0xC1 }, { 0x110, 0x01 },
+        { 0x301, 0x80 }, { 0x401, 0x80 }, { 0x501, 0x80 }, { 0x601, 0x80 },
+    };
+
+    PhyApbRst(H, TRUE);
+    Us(20);
+    PhyApbRst(H, FALSE);
+    for (ULONG i = 0; i < ARRAYSIZE(off); i++)
+        PhyW(H, off[i][0], off[i][1]);
+    PhyRst(H, MW_R88_RST_INIT | MW_R88_RST_CMN | MW_R88_RST_LANE, TRUE);
+    Hw(H->PhyGrf, GRF_HDPTX_CON0, HDPTX_I_PLL_EN | HDPTX_I_BIAS_EN | HDPTX_I_BGR_EN, 0);
+}
+
+static BOOLEAN R88VpStandbyOn(MW_HDMI *H, ULONG Vp);
+static void R88DclkOn(MW_HDMI *H, ULONG Vp, ULONG Sel);
+
+/* HDMI off, in the order the hardware sees on mainline: the scrambler
+ * (dw_hdmi_qp_bridge_atomic_disable), the port into standby at the end of
+ * its frame and its dclk back on the CRU (vop2_crtc_atomic_disable), and
+ * the PHY last: phy_power_off comes earlier there, but the PHY stays up as
+ * long as the dclk is its user. The controller's clocks stay on, so the
+ * EDID can be read, and HPD does not pass through it. STATUS_DEVICE_NOT_
+ * READY: nothing was written. PASSIVE_LEVEL, HwLock held, flips held off.
+ * Trace: Sig_Hold (DSP_HOLD_VALID seen), Sig_Phy (its status before). */
+NTSTATUS MwHdmiSignalOff(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG raw, phy, vp = H->R88 ? H->R88HdmiVp : 0;
+
+    if (H->R68)
+        return MwR68SignalOff(A);
+    if (!MwHdmiPowered(A) || !Clocked(H, &raw))
+        return STATUS_DEVICE_NOT_READY;
+    phy = Rd(H->PhyGrf, GRF_HDPTX_STATUS);
+    MwLog(A, L"Sig_Phy", phy);
+    /* No PLL: the RK3588's controller must not be touched, and there is no
+     * signal to take away. */
+    if (!(phy & HDPTX_O_PLL_LOCK_DONE))
+        return STATUS_DEVICE_NOT_READY;
+    H->Scrambling = FALSE;
+    Wr(H->Ctl, SCRAMB_CONFIG0, 0);
+    if (H->R88) {
+        MwLog(A, L"Sig_Hold", R88VpStandbyOn(H, vp));
+        if (vp == R88H_EXT_VP)
+            Wr(H->Cru, R88H_CRU_CLKSEL(R88H_DCLK_VOP0_SRC_SEL), R88H_DCLK_VOP0_SRC_SAFE);
+        R88DclkOn(H, vp, R88H_DCLK_VOP2_SRC);
+    } else {
+        MwLog(A, L"Sig_Hold", VpStandby(H));
+        DclkToCru(H, 0);
+    }
+    MwVxVpOff(A, vp);
+    PhyDisable(H);
+    return STATUS_SUCCESS;
+}
+
 /* The one VOP2 read the trace makes: VP0's interrupt raw status, the
  * register the firmware itself reads at the end of DwHdmiQpSetup ([12b])
  * and polls in its DSI handoff. Bit 4 POST_BUF_EMPTY: the timing generator

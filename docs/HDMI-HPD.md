@@ -146,6 +146,35 @@ Trace: `Sink_On`, `Sink_Open`, `Sink_State` (port, connected bit 4, audio
 bit 5, EDID bit 6, audio descriptors 11:8, ELD bytes 31:16), `Sink_Id`
 (manufacturer << 16 | product), `Sink_Notifies`, `Sink_Queries`.
 
+## Display off
+
+`DisplayOffSignal` 1 (default 0, not run on a board): when Windows
+switches the display off, the HDMI and DisplayPort outputs lose their
+signal and the monitors sleep. The panel only has its backlight switched.
+
+- Off, in mainline's order: scrambler, video port to standby, pixel clock
+  back to the CRU, PHY down. DisplayPort: stream, monitor to D3 over AUX,
+  transmitters, video port; the USB-C PHY stays up for AUX.
+- On: the ordinary mode set, so infoframes, scrambling, audio, 10 bits and
+  gamma come back with it. One that fails is repeated, eight times at most.
+- A mode Windows commits meanwhile is kept and set at the wake.
+- A monitor that drops hot plug while asleep, or up to `DisplayOffHoldMs`
+  after the wake, is not reported, so windows stay where they are. A real
+  unplug shows only after that; a pulled USB-C plug shows at once with
+  `UsbcDp` 2. A monitor plugged in, or swapped for another on HDMI, shows
+  while off; one swapped on DisplayPort shows at the wake.
+- Sound over HDMI stops with the signal, which carries it, and goes on at
+  the wake. The audio endpoint stays. For music with the display off, leave
+  the setting at 0.
+- An output still on the firmware's mode, when the driver does not know
+  that timing, stays on and black (`Sig_Why`).
+- A blue screen while the display is off is not visible.
+
+Trace: `Sig_Child` (child << 8 | on), `Sig_Offs`, `Sig_Ons`, `Sig_Fails`,
+`Sig_OffMs`, `Sig_OnMs`, `Sig_Why`, `Sig_Held`, `Sig_Hold`, `Sig_Phy`,
+`Sig_Defer`, `Sig_DpDefer`, `Sig_Other`, `Sig_DpOther` (hpd.c says what
+each means). Host test: `make -C tests/scan-host run`.
+
 ## DDC/CI (monitor brightness)
 
 With `DdcCi` 1 the driver offers the WDDM I2C interface
