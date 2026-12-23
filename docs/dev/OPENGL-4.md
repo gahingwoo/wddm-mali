@@ -1,7 +1,7 @@
 # OpenGL 3.2 to 4.0
 
 The driver reports **OpenGL 3.1**, and that does not change until a board has
-passed the test ([Chinese, 15 minutes](OPENGL-4-TEST.zh.md)). For one program
+passed the test ([Chinese, 10 minutes](OPENGL-4-TEST.zh.md)). For one program
 a variable in its environment asks for more:
 
 ```
@@ -12,7 +12,7 @@ set PAN_MESA_DEBUG=gl40
 `gl33`: geometry shaders and OpenGL 3.3. `gl40`: tessellation and OpenGL 4.0
 as well. No setting of the driver and no reinstall is needed.
 
-**Work in progress, in CI only so far.** The shader stages run through
+**In CI only so far, on no board.** The shader stages run through
 compute shaders: [GEOMETRY-TESSELLATION.md](GEOMETRY-TESSELLATION.md).
 
 ## What each version asks for
@@ -29,6 +29,7 @@ Mesa or the CPU does it; **missing**.
 | GLSL 1.50 | new | new |
 | *Geometry shaders* | new, compute | new, compute |
 | *Layered framebuffers* | new, one draw a layer | same |
+| *`glPolygonMode` with lines and points* (older than 3.2, and missing in 3.1) | new, compute | new, compute |
 | *Queries and stream output behind a geometry shader* | new, compute | new, compute |
 | `ARB_depth_clamp`, `ARB_draw_elements_base_vertex`, `ARB_fragment_coord_conventions`, `EXT_provoking_vertex`, `ARB_seamless_cube_map`, `ARB_sync`, `ARB_texture_multisample`, `EXT_vertex_array_bgra` | have | have |
 
@@ -56,8 +57,17 @@ Mesa or the CPU does it; **missing**.
 | `ARB_sample_shading`, `ARB_draw_buffers_blend`, `ARB_texture_cube_map_array`, `ARB_texture_buffer_object_rgb32` | have | have |
 | *`ARB_shader_subroutine`*, *`ARB_texture_gather`* | have, in Mesa's compiler | same |
 
-Still missing, in 3.1 already: `glPolygonMode` with lines or points draws
-filled triangles.
+From 4.1 there is `ARB_viewport_array` with 16 viewports (one draw for each).
+4.1 itself is not reported: `ARB_vertex_attrib_64bit` is missing.
+
+Not as the specification has it:
+
+- Primitives of different layers or viewports that overlap are not drawn in
+  their own order, but layer by layer.
+- `glPolygonMode` with different modes for front and back takes that of the
+  front. Quad strips and polygons show the lines between their triangles.
+- Mesa's own list of tests that fail on a G610 and a G52
+  (`src/panfrost/ci`) goes for the driver under this as well.
 
 ## Test numbers
 
