@@ -916,14 +916,19 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
      * scanned out (flips made meanwhile were not). Under CopyLock, which
      * keeps the primary from being freed under it. PASSIVE_LEVEL. */
     if (Arg->Visible) {
+        BOOLEAN on;
+
         ExAcquireFastMutex(&dev->CopyLock);
-        if (MwScanUsable(dev, dev->ScanAlloc))
-            MwScanFlip(dev, dev->ScanAlloc);
-        else if (dev->Hdmi.Switch && dev->ScanAlloc != NULL)
+        on = MwScanFlip(dev, dev->ScanAlloc);
+        if (!on && dev->Hdmi.Switch && dev->ScanAlloc != NULL)
             /* Not scanned out: copy it again at the next vsync, or the
              * framebuffer cleared above stays black until the next flip. */
             InterlockedExchange(&dev->ShownSeq, dev->FlipSeq - 1);
         ExReleaseFastMutex(&dev->CopyLock);
+        /* And at once: with the vsync off, or the primary's pages gone by
+         * then, that copy would not come. */
+        if (!on)
+            MwRepaint(dev, 0);
     }
     return STATUS_SUCCESS;
 }

@@ -431,8 +431,12 @@ void MwScanStart(MW_ADAPTER *A)
     A->VopVa = (PUCHAR)MmMapIoSpaceEx(vop, VOP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (A->VopVa == NULL)
         goto fail;
-    for (int i = 0; i < MW_SCAN_SLOTS_MAX; i++)
+    for (int i = 0; i < MW_SCAN_SLOTS_MAX; i++) {
         A->ScanSlot[i] = NULL;
+        A->ScanSlotLeft[i] = 0;
+    }
+    A->ScanWinIova = A->Hdmi.S2.WinIova = A->Hdmi.S3.WinIova = 0;
+    A->ScanSaved = A->ScanSlotWaits = 0;
     A->ScanReady = TRUE;
     A->Vx.BufMapped = cur != 0;
     A->Scaled = FALSE;
@@ -456,6 +460,43 @@ void MwScanStart(MW_ADAPTER *A)
 fail:
     MmFreeContiguousMemorySpecifyCache(A->ScanTables, (SIZE_T)SCAN_TABLES * PAGE_SIZE, MmNonCached);
     A->ScanTables = NULL;
+}
+
+/* ---- which primary a window shows ----
+ *
+ * Every write of a window's address says which slot it is on now
+ * (ScanWinIova, MW_SRC2 WinIova; 0 the framebuffer), before the register is
+ * written and before Showing is set. The write takes effect at the next
+ * frame start: a slot the window has just left is still read until then. */
+#define SCAN_SLOT_HOLD          700000ull   /* 70 ms: a frame at 24 Hz and a clock tick */
+
+/* A window goes off Iova now. Any IRQL. */
+static void SlotLeft(MW_ADAPTER *A, ULONG Iova)
+{
+    ULONG s;
+
+    if (Iova < SCAN_IOVA_BASE)
+        return;                         /* 0: the framebuffer */
+    s = (Iova - SCAN_IOVA_BASE) / SCAN_SLOT_BYTES;
+    if (s < A->ScanSlotCount)
+        A->ScanSlotLeft[s] = KeQueryInterruptTime();
+}
+
+static void WinMoves(MW_ADAPTER *A, volatile ULONG *Win, ULONG Iova)
+{
+    ULONG old = *Win;
+
+    if (old == Iova)
+        return;
+    SlotLeft(A, old);
+    *Win = Iova;
+    KeMemoryBarrier();
+}
+
+/* Does the window show, or is it about to show, the primary at Iova. */
+static BOOLEAN WinShows(BOOLEAN Showing, ULONG Win, ULONG Iova)
+{
+    return Showing && Iova != 0 && Win == Iova;
 }
 
 /* ---- 10-bit primaries (Hdmi10Bit, deep_calc.h, docs/HDR10.md) ----
@@ -514,6 +555,7 @@ void MwScanToFb(MW_ADAPTER *A)
     /* Source 0's window: Esmart0 on VP0 unless HdmiExtend has the panel,
      * source 0's, on VP2. */
     WinFormat(A, A->Win0Mst, FALSE);
+    WinMoves(A, &A->ScanWinIova, 0);
     W(A, A->Win0Mst, A->Fb.PhysicAddress.LowPart);
     CfgDone(A, A->Win0Cfg);
     A->ScanShowing = FALSE;
@@ -574,6 +616,19 @@ static ULONG PteOf(MW_ADAPTER *A, ULONG Iova)
                      (SIZE_T)(((ULONG64)(dt[d] & 0xFFFFF000u) - (ULONG64)A->ScanTablesPa.QuadPart))))[(Iova >> 12) & 0x3FF];
 }
 
+/* The windows were moved to the framebuffers and flips are copied from now
+ * on: the current primaries too, at the next vsync, not only the next
+ * flips. Any IRQL. */
+static void CopyAgain(MW_ADAPTER *A)
+{
+    if (A->ScanAlloc != NULL)
+        InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
+    if (A->Hdmi.S2.ScanAlloc != NULL)
+        InterlockedExchange(&A->Hdmi.S2.ShownSeq, A->Hdmi.S2.FlipSeq - 1);
+    if (A->Hdmi.S3.ScanAlloc != NULL)
+        InterlockedExchange(&A->Hdmi.S3.ShownSeq, A->Hdmi.S3.FlipSeq - 1);
+}
+
 /* RK3566: a page fault of either instance stops the fetch of both ports.
  * The windows back on the framebuffers, and both instances reset, which
  * ends the fault and the translation: the VOP2 reads the framebuffers at
@@ -608,6 +663,7 @@ static void R68FaultOff(MW_ADAPTER *A)
     A->Hdmi.ToFbFrom = 5;
     MwScanToFb(A);
     MwScan2ToFb(A);
+    CopyAgain(A);
     A->ScanPaging = !MwR68MmuReset(&io);
     A->ScanPagingOffs++;
 }
@@ -667,6 +723,7 @@ static void R68FaultCheck(MW_ADAPTER *A)
         A->Hdmi.ToFbFrom = 5;
         MwScanToFb(A);
         MwScan2ToFb(A);
+        CopyAgain(A);
         A->ScanAutoOff++;
     }
     if (fixable)
@@ -715,6 +772,7 @@ void MwScanCheck(MW_ADAPTER *A)
     A->Hdmi.ToFbFrom = 5;
     MwScanToFb(A);
     MwScan2ToFb(A);
+    CopyAgain(A);
     /* The rest of the frame being read can fault again before the window
      * moves: acknowledge for a little while, about a millisecond. */
     for (int i = 0; i < 64; i++) {
@@ -793,12 +851,18 @@ void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
  * SetVidPnSourceAddress is. */
 BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
+    ULONG iova;
+
     if (!MwScanUsable(A, P) || A->Hdmi.Busy || A->Hdmi.Hold)
+        return FALSE;
+    iova = P->ScanIova;
+    if (iova == 0)
         return FALSE;
     /* Compressed: another window, on at the same config done (afbc.c). */
     if (P->Flags & MW_ALLOC_AFBC) {
         if (!MwAfbcFlip(A, P))
             return FALSE;
+        WinMoves(A, &A->ScanWinIova, iova);
         CfgDone(A, A->Win0Cfg);
         A->ScanShowing = TRUE;
         A->ScanFlips++;
@@ -819,7 +883,8 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
     WinFormat(A, A->Win0Mst, IsTen(P));
     if (IsTen(P))
         A->TenFlips++;
-    W(A, A->Win0Mst, P->ScanIova);
+    WinMoves(A, &A->ScanWinIova, iova);
+    W(A, A->Win0Mst, iova);
     CfgDone(A, A->Win0Cfg);
     A->ScanShowing = TRUE;
     A->ScanFlips++;
@@ -856,12 +921,18 @@ ULONG MwScan2Why(MW_ADAPTER *A, MW_ALLOCATION *P)
 /* At the level SetVidPnSourceAddress is. */
 BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
 {
+    ULONG iova;
+
     if (MwScanXWhy(A, S, P) != 0 || A->Hdmi.Busy || A->Hdmi.Hold)
+        return FALSE;
+    iova = P->ScanIova;
+    if (iova == 0)
         return FALSE;
     WinFormat(A, S->WinMst, IsTen(P));
     if (IsTen(P))
         A->TenFlips++;
-    W(A, S->WinMst, P->ScanIova);
+    WinMoves(A, &S->WinIova, iova);
+    W(A, S->WinMst, iova);
     CfgDone(A, S->WinCfg);
     S->Showing = TRUE;
     S->ScanFlips++;
@@ -879,6 +950,7 @@ void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
     if (!A->Hdmi.Extend || !A->ScanReady || !S->Showing || S->WinMst == 0 || A->Hdmi.Busy || A->Hdmi.Hold)
         return;
     WinFormat(A, S->WinMst, FALSE);
+    WinMoves(A, &S->WinIova, 0);
     W(A, S->WinMst, S->FbPa.LowPart);
     CfgDone(A, S->WinCfg);
     S->Showing = FALSE;
@@ -1000,6 +1072,43 @@ void MwScanNativeWindow(MW_ADAPTER *A)
     MwLog(A, L"Scl_Native", A->SclApplied);
 }
 
+/* The slot a primary goes in: its own, else the free one no window has been
+ * on for the longest. The display reads a slot to the end of the frame in
+ * which its window left it, so with only such slots free this waits for
+ * that frame. -1: none. Under MmuLock (APC_LEVEL). */
+static int SlotFor(MW_ADAPTER *A, MW_ALLOCATION *P)
+{
+    ULONG64 now = KeQueryInterruptTime(), best = 0;
+    int s = -1;
+
+    for (int i = 0; i < (int)A->ScanSlotCount; i++) {
+        ULONG iova = SCAN_IOVA_BASE + (ULONG)i * SCAN_SLOT_BYTES;
+        ULONG64 left = A->ScanSlotLeft[i];
+
+        if (A->ScanSlot[i] == P)
+            return i;
+        if (A->ScanSlot[i] != NULL)
+            continue;
+        /* Still there: a mode set held the window (Hdmi.Busy). */
+        if (WinShows(A->ScanShowing, A->ScanWinIova, iova) ||
+            WinShows(A->Hdmi.S2.Showing, A->Hdmi.S2.WinIova, iova) ||
+            WinShows(A->Hdmi.S3.Showing, A->Hdmi.S3.WinIova, iova))
+            left = now;
+        if (s < 0 || left < best) {
+            s = i;
+            best = left;
+        }
+    }
+    if (s >= 0 && best != 0 && now < best + SCAN_SLOT_HOLD) {
+        LARGE_INTEGER t;
+
+        t.QuadPart = -(LONGLONG)(best + SCAN_SLOT_HOLD - now);
+        KeDelayExecutionThread(KernelMode, FALSE, &t);
+        A->ScanSlotWaits++;
+    }
+    return s;
+}
+
 /* VidMm has given a primary its pages. Under MmuLock. */
 void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
 {
@@ -1029,10 +1138,8 @@ void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
         A->ScanLastPitch = P->Pitch;
         return;
     }
-    for (s = 0; s < (int)A->ScanSlotCount; s++)
-        if (A->ScanSlot[s] == P || A->ScanSlot[s] == NULL)
-            break;
-    if (s == (int)A->ScanSlotCount) {
+    s = SlotFor(A, P);
+    if (s < 0) {
         A->ScanNoSlot++;
         return;
     }
@@ -1048,24 +1155,129 @@ void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
     A->ScanMaps++;
 }
 
-/* The primary is losing its pages or going away. Under MmuLock. */
-void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
+/* A flip came while a window was taken off a primary: its write may have
+ * been before ours. Again, then. Under CopyLock or MmuLock, either of which
+ * keeps ScanAlloc from being freed (MwCopyForget, FreeAllocation). */
+static void FlippedMeanwhile(MW_ADAPTER *A, LONG Seq)
+{
+    if (A->FlipSeq != Seq && A->SourceVisible)
+        (void)MwScanFlip(A, A->ScanAlloc);
+}
+
+static void XFlippedMeanwhile(MW_ADAPTER *A, MW_SRC2 *S, LONG Seq)
+{
+    if (S->FlipSeq != Seq && S->Visible)
+        (void)MwScanXFlip(A, S, S->ScanAlloc);
+}
+
+/* An extra source's part of MwScanLeave. CopyLock held. */
+static void LeaveX(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P, ULONG Iova)
+{
+    LONG seq = S->FlipSeq;
+    MW_ALLOCATION *cur = S->ScanAlloc;
+
+    if (!S->Showing && cur == P && S->Visible && S->ShownSeq != seq) {
+        MwDualSave(A, S, P);            /* its copy was still to come */
+        A->ScanSaved++;
+        return;
+    }
+    if (!WinShows(S->Showing, S->WinIova, Iova))
+        return;
+    A->ScanSaved++;
+    if (cur != P && S->Visible && MwScanXFlip(A, S, cur))
+        return;
+    MwDualSave(A, S, P);
+    MwScanXToFb(A, S);
+    XFlippedMeanwhile(A, S, seq);
+}
+
+/* P is about to lose its pages, and the CPU can still read them. Nothing
+ * for a primary no window shows: dwm.exe lets go of its spare ones when the
+ * desktop is idle, and the one on the screen stays there. For the one that
+ * is shown: the newest flip's primary if that is another and can be shown,
+ * else the framebuffer, once it has the picture. The framebuffer holds none
+ * otherwise, and with nothing drawn no flip comes to put that right (black
+ * until the mouse moved, TaishanPi 4M, 2026-12-23). A compressed primary
+ * (AfbcScanOut) cannot be copied.
+ *
+ * With flips copied, the current primary's copy is made at a vsync, and
+ * one asked for again after the framebuffer was cleared may still be to
+ * come when the pages go: it is made now.
+ *
+ * PASSIVE_LEVEL, no lock held: CopyLock is never taken inside MmuLock. */
+static BOOLEAN CopyOwed(MW_ADAPTER *A, const MW_ALLOCATION *P)
+{
+    return !A->ScanShowing && A->ScanAlloc == P && A->SourceVisible && A->ShownSeq != A->FlipSeq;
+}
+
+void MwScanLeave(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     ULONG iova = P->ScanIova;
 
+    if (P->Mdl == NULL)
+        return;                         /* no pages: left already */
+    if (!CopyOwed(A, P) && A->Hdmi.S2.ScanAlloc != P && A->Hdmi.S3.ScanAlloc != P &&
+        !WinShows(A->ScanShowing, A->ScanWinIova, iova) &&
+        !WinShows(A->Hdmi.S2.Showing, A->Hdmi.S2.WinIova, iova) &&
+        !WinShows(A->Hdmi.S3.Showing, A->Hdmi.S3.WinIova, iova))
+        return;
+    ExAcquireFastMutex(&A->CopyLock);
+    if (CopyOwed(A, P)) {
+        MwShowSave(A, P);
+        A->ScanSaved++;
+    }
+    if (WinShows(A->ScanShowing, A->ScanWinIova, iova)) {
+        LONG seq = A->FlipSeq;
+        MW_ALLOCATION *cur = A->ScanAlloc;
+
+        A->ScanSaved++;
+        if (cur == P || !A->SourceVisible || !MwScanFlip(A, cur)) {
+            MwShowSave(A, P);
+            A->Hdmi.ToFbFrom = 4;
+            MwScanToFb(A);
+            FlippedMeanwhile(A, seq);
+        }
+    }
+    LeaveX(A, &A->Hdmi.S2, P, iova);
+    LeaveX(A, &A->Hdmi.S3, P, iova);
+    ExReleaseFastMutex(&A->CopyLock);
+}
+
+/* The primary is losing its pages or going away. Under MmuLock. MwScanLeave
+ * has taken the windows off it; one that is on it all the same goes to its
+ * framebuffer, and only that one. */
+void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
+{
+    ULONG iova = P->ScanIova;
+    LONG seq = A->FlipSeq, seq2 = A->Hdmi.S2.FlipSeq, seq3 = A->Hdmi.S3.FlipSeq;
+
     if (!A->ScanReady || iova == 0)
         return;
-    P->ScanIova = 0;
-    if (A->ScanShowing)
+    P->ScanIova = 0;                    /* no flip to it from here on */
+    KeMemoryBarrier();
+    /* A mode set takes a window off without saying so (hpd.c UseFb, BindX,
+     * DualBind): the slot counts as left now. */
+    if (A->ScanWinIova == iova || A->Hdmi.S2.WinIova == iova || A->Hdmi.S3.WinIova == iova)
+        SlotLeft(A, iova);
+    if (WinShows(A->ScanShowing, A->ScanWinIova, iova)) {
         A->Hdmi.ToFbFrom = 4;
-        MwScanToFb(A);          /* whichever primary it was: be safe */
-    MwScan2ToFb(A);             /* HdmiExtend's source 1 likewise; nothing without it */
+        MwScanToFb(A);
+        FlippedMeanwhile(A, seq);
+    }
+    if (WinShows(A->Hdmi.S2.Showing, A->Hdmi.S2.WinIova, iova)) {
+        MwScanXToFb(A, &A->Hdmi.S2);
+        XFlippedMeanwhile(A, &A->Hdmi.S2, seq2);
+    }
+    if (WinShows(A->Hdmi.S3.Showing, A->Hdmi.S3.WinIova, iova)) {
+        MwScanXToFb(A, &A->Hdmi.S3);
+        XFlippedMeanwhile(A, &A->Hdmi.S3, seq3);
+    }
     /* The entries stay. The window moves at the next frame start, and
      * until then the VOP2 is still reading this primary: with the entries
      * cleared it faulted (IOMMU status 0x40b, seen when dwm.exe was ended
      * a dozen times in a row). It reads at most one frame from pages that
-     * are no longer ours, and the next primary in the slot overwrites the
-     * entries. */
+     * are no longer ours, and the slot is not given to another primary
+     * before that frame is over (SlotFor). */
     for (int s = 0; s < (int)A->ScanSlotCount; s++)
         if (A->ScanSlot[s] == P)
             A->ScanSlot[s] = NULL;

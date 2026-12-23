@@ -221,6 +221,7 @@ typedef struct _MW_SRC2 {
     struct _MW_ALLOCATION *volatile ScanAlloc;
     volatile LONG FlipSeq, ShownSeq;
     volatile BOOLEAN Showing;   /* the window is on a primary, not on FbPa */
+    volatile ULONG WinIova;     /* while Showing: that primary's IO address (scanout.c) */
     volatile LONG CopyBusy;     /* the vsync DPC asked the copy thread for a copy */
     ULONG RefNum, RefDen;       /* the committed target mode's refresh rate */
     ULONG Flips, ScanFlips, Copies, CopySkips, NotMapped, Invisible, Vsyncs, ToFbs, Blts;
@@ -911,6 +912,13 @@ struct _MW_ADAPTER {
     ULONG IrqLines;             /* interrupts in GPU0's resources (MapGpu) */
     volatile BOOLEAN ScanShowing;
     volatile LONG ScanOn;
+    /* Which primary: while ScanShowing, the IO address source 0's window
+     * (or the AFBC one) was last pointed at. ScanSlotLeft: when a window
+     * last went off each slot (interrupt time), so that it is not given to
+     * another primary while the display may still read it. */
+    volatile ULONG ScanWinIova;
+    volatile ULONG64 ScanSlotLeft[MW_SCAN_SLOTS_MAX];
+    ULONG ScanSaved, ScanSlotWaits;     /* shown primaries that went away, waits for a slot */
     ULONG ScanFlips, ScanMaps, ScanToFbs, ScanMismatch, ScanNoSlot, ScanFaults, ScanFaultAddr;
     /* The ScanOut setting as read at the start (on unless it is 0), scan-out
      * to be turned on again when the adapter is back in D0, IOMMU faults
@@ -1440,6 +1448,16 @@ void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa);
 UINT MwFlipDegrees(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages);
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
+/* Before MwScanUnmap, while the CPU can still read P: what a window shows
+ * of it goes to the framebuffer first. PASSIVE_LEVEL, no lock held. */
+void MwScanLeave(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
+/* P's picture into the framebuffer of source 0 (command.c) and of an extra
+ * source (hpd.c), for MwScanLeave: CopyLock held. */
+void MwShowSave(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
+void MwDualSave(MW_ADAPTER *A, MW_SRC2 *S, struct _MW_ALLOCATION *P);
+/* hpd.c: source Src's current primary on the screen again now, after its
+ * framebuffer was cleared or its window set. PASSIVE_LEVEL, no lock held. */
+void MwRepaint(MW_ADAPTER *A, ULONG Src);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
 void MwCommandInit(MW_ADAPTER *A);
 /* The CSF backend's hooks into the command path (command.c). */

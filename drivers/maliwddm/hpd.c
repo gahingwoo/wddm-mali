@@ -591,6 +591,42 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
 
 static void DualSnapshot(MW_ADAPTER *A);
 
+/* What source 0's framebuffer holds, whether or not the window is on it:
+ * Fb_Lit (every 16th pixel of every 16th line but the first, those not
+ * black), Fb_Line0 (pixels of the first line not black), Fb_Line0At (the
+ * first and the last of them) and Fb_Line0Px (the first one's value). A
+ * screen that is black but for dots in its first line: with Fb_Line0 0 they
+ * are not in memory. PASSIVE_LEVEL. */
+static void FbTrace(MW_ADAPTER *A)
+{
+    ULONG lit = 0, dots = 0, first = 0xFFFF, last = 0, px = 0;
+
+    ExAcquireFastMutex(&A->CopyLock);
+    if (A->FbVa != NULL) {
+        for (ULONG x = 0; x < A->Fb.Width; x++) {
+            ULONG v = ((const ULONG *)A->FbVa)[x] & 0xFFFFFFu;
+            if (v == 0)
+                continue;
+            if (dots++ == 0) {
+                first = x;
+                px = v;
+            }
+            last = x;
+        }
+        for (ULONG y = 16; y < A->Fb.Height; y += 16) {
+            const ULONG *row = (const ULONG *)(A->FbVa + (SIZE_T)y * A->Fb.Pitch);
+            for (ULONG x = 0; x < A->Fb.Width; x += 16)
+                lit += (row[x] & 0xFFFFFFu) != 0 ? 1u : 0u;
+        }
+    }
+    ExReleaseFastMutex(&A->CopyLock);
+    MwLog(A, L"Fb_Lit", lit);
+    MwLog(A, L"Fb_Line0", dots);
+    MwLog(A, L"Fb_Line0At", first << 16 | (last & 0xFFFF));
+    MwLog(A, L"Fb_Line0Px", px);
+    MwLog(A, L"Fb_Owed", (A->ScanAlloc != NULL ? 1u : 0) | (A->ShownSeq != A->FlipSeq ? 2u : 0));
+}
+
 /* From the poll thread: Chk1_* and the one VOP2 read 3 s after a mode set;
  * Per_* every 5 s for 2 minutes, then every 30 s (Per_N counts them); Blk_*
  * once, at the first poll after a blanking event, with Blk_Why and
@@ -620,9 +656,11 @@ static void Periodic(MW_ADAPTER *A)
         MwLog(A, L"Blk_AfterMs", (ULONG)(((ULONG64)H->BlackTick - H->MsetTick) / 10000));
         Snapshot(A, L"Blk");
         MwR88Readback(A, L"R88BlkRb");
+        FbTrace(A);
     }
     if (now >= H->NextPer) {
         Snapshot(A, L"Per");
+        FbTrace(A);
         MwLog(A, L"Per_Sup2Path", (ULONG)H->Sup2Path);
         if (H->Extend)
             DualSnapshot(A);
@@ -2059,6 +2097,7 @@ NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg)
         MwLog(A, L"CommitSourceHeight", h);
     }
     MwSetRotation(A, deg, L"CommitRotation");
+    MwRepaint(A, 0);            /* Apply may have cleared the framebuffer (DualBind likewise) */
     MwLog(A, L"CommitStatus", 0);
     return STATUS_SUCCESS;
 }
@@ -2525,6 +2564,9 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
                 x->RefNum = sig.VSyncFreq.Numerator;
                 x->RefDen = sig.VSyncFreq.Denominator;
             }
+            /* ApplyHdmi and ApplyDp may have set the output's timing just
+             * now, and its window onto a cleared framebuffer. */
+            MwRepaint(A, Src);
             MwLog(A, Src == 0 ? L"Dual_Same0" : Src == 1 ? L"Dual_Same1" : L"Dual_Same2", Target);
             return;
         }
@@ -3101,11 +3143,14 @@ NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible)
         return STATUS_SUCCESS;
     }
     ExAcquireFastMutex(&A->CopyLock);
-    if (MwScanXWhy(A, s, s->ScanAlloc) == 0)
-        (void)MwScanXFlip(A, s, s->ScanAlloc);
-    else if (s->ScanAlloc != NULL)
+    if (MwScanXFlip(A, s, s->ScanAlloc)) {
+        ExReleaseFastMutex(&A->CopyLock);
+        return STATUS_SUCCESS;
+    }
+    if (s->ScanAlloc != NULL)
         InterlockedExchange(&s->ShownSeq, s->FlipSeq - 1);
     ExReleaseFastMutex(&A->CopyLock);
+    MwRepaint(A, Src);                  /* at once too (display.c, source 0's) */
     return STATUS_SUCCESS;
 }
 
@@ -3154,6 +3199,74 @@ ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const MW_ALLOCATION *P)
     return src;
 }
 
+/* An extra source's primary into its framebuffer. FALSE: no view of its
+ * pages. CopyLock held and Mdl not NULL: the pages are still mapped. */
+static BOOLEAN DualPixels(MW_ADAPTER *A, MW_SRC2 *s, MW_ALLOCATION *p)
+{
+    PUCHAR src = MwAllocKva(p, p->Mdl);
+    ULONG w = min(p->Width ? p->Width : s->FbW, s->FbW);
+    ULONG h = min(p->Height ? p->Height : s->FbH, s->FbH);
+    ULONG pitch = p->Pitch ? p->Pitch : w * 4;
+
+    if (src == NULL) {
+        s->CopySkips++;
+        return FALSE;
+    }
+    if (MwPixelsFit(w, h, pitch, MwAllocKvaBytes(p))) {
+        /* What an earlier copy left in the CPU's caches is not what the
+         * GPU has drawn since (command.c ShowPrimary). */
+        if (A->Csf != NULL && !(p->Flags & MW_ALLOC_CPU))
+            MwDcCleanInvalidate(src, MwAllocKvaBytes(p));
+        for (ULONG y = 0; y < h; y++)
+            MwCopyRow8(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, w, p);
+        s->Copies++;
+    } else {
+        s->CopySkips++;
+    }
+    return TRUE;
+}
+
+/* MwScanLeave (scanout.c): the primary an extra source shows, into the
+ * framebuffer its window goes back to. CopyLock held. */
+void MwDualSave(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
+{
+    if (P->Mdl != NULL && !(P->Flags & MW_ALLOC_AFBC) && S->Visible && S->FbVa != NULL && !A->Hdmi.Hold &&
+        !A->Stopping)
+        (void)DualPixels(A, S, P);
+}
+
+/* The current primary of source Src on the screen again, now: a mode set
+ * cleared its framebuffer and put the window on it, or the framebuffer was
+ * cleared while the source was invisible. Nothing else may come to do it:
+ * on an idle desktop there is no flip, and the vsync that asks the copy
+ * thread can be off. Only a primary of the size that is shown; one of
+ * another is the last mode's, and the new mode's flip is on its way.
+ * PASSIVE_LEVEL, no lock held. */
+void MwRepaint(MW_ADAPTER *A, ULONG Src)
+{
+    ExAcquireFastMutex(&A->CopyLock);
+    if (Src == 0) {
+        MW_ALLOCATION *p = A->ScanAlloc;
+
+        if (p != NULL && p->Mdl != NULL && A->SourceVisible && !A->Stopping && A->FbVa != NULL &&
+            ((p->Width == MwScrW(A) && p->Height == MwScrH(A)) || MwFlipDegrees(A, p) != 0) && !MwScanFlip(A, p)) {
+            MwShowSave(A, p);
+            A->Hdmi.ToFbFrom = 3;
+            MwScanToFb(A);
+        }
+    } else {
+        MW_SRC2 *s = MwDualSrc(A, Src);
+        MW_ALLOCATION *p = s->ScanAlloc;
+
+        if (p != NULL && p->Mdl != NULL && s->Active && s->Visible && !A->Stopping && p->Width == s->FbW &&
+            p->Height == s->FbH && !MwScanXFlip(A, s, p)) {
+            MwDualSave(A, s, p);
+            MwScanXToFb(A, s);
+        }
+    }
+    ExReleaseFastMutex(&A->CopyLock);
+}
+
 /* One extra source's copy, CopyLock held: the current primary scanned out
  * if it can be now, else copied into the source's framebuffer and the
  * window put on that; then the flip is shown. */
@@ -3170,23 +3283,8 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
         MwAfbcDeny(A, MW_AFBC_DENY_SOURCE);     /* source 0's only, and not rows of pixels (afbc.c) */
         s->CopySkips++;
     } else if (p != NULL && p->Mdl != NULL && s->Visible && s->FbVa != NULL && !A->Hdmi.Hold && !A->Stopping) {
-        /* CopyLock held and Mdl not NULL: the pages are still mapped. */
-        PUCHAR src = MwAllocKva(p, p->Mdl);
-        if (src != NULL) {
-            ULONG w = min(p->Width ? p->Width : s->FbW, s->FbW);
-            ULONG h = min(p->Height ? p->Height : s->FbH, s->FbH);
-            ULONG pitch = p->Pitch ? p->Pitch : w * 4;
-            if (MwPixelsFit(w, h, pitch, MwAllocKvaBytes(p))) {
-                for (ULONG y = 0; y < h; y++)
-                    MwCopyRow8(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, w, p);
-                s->Copies++;
-            } else {
-                s->CopySkips++;
-            }
+        if (DualPixels(A, s, p))
             MwScanXToFb(A, s);
-        } else {
-            s->CopySkips++;
-        }
     } else if (p != NULL) {
         s->CopySkips++;
     }

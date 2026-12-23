@@ -2984,6 +2984,8 @@ static void StatsTrace(MW_ADAPTER *a)
     MwLog(a, L"T_LastFlipFlags", a->LastFlipFlags);
     MwLog(a, L"T_LastFlipContexts", a->LastFlipContexts);
     MwLog(a, L"T_ScanAllocSet", a->ScanAlloc != NULL);
+    MwLog(a, L"T_ScanSaved", a->ScanSaved);
+    MwLog(a, L"T_ScanSlotWaits", a->ScanSlotWaits);
     MwLog(a, L"T_ShownAllocSet", a->ShownAlloc != NULL);
     MwLog(a, L"T_ScanAddrLow", a->ScanAddr.LowPart);
     MwLog(a, L"T_FlipCopies", a->FlipCopies);

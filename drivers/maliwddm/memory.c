@@ -331,6 +331,8 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
 
 static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
 {
+    /* on the screen: the picture stays there without it (scanout.c) */
+    MwScanLeave(A, Alloc);
     /* no present finds it any more, and one that is copying finishes */
     MwAllocDead(A, Alloc);
     /* the video decoder lets go of its pages first (vdecexport.c) */
@@ -637,6 +639,7 @@ NTSTATUS APIENTRY MwCloseAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_CLOSE
  * the display's, the video decoder and the CPU's copies. */
 static void PagesGone(MW_ADAPTER *a, MW_ALLOCATION *alloc)
 {
+    MwScanLeave(a, alloc);              /* on the screen: the picture stays there */
     ExAcquireFastMutex(&a->MmuLock);
     MwScanUnmap(a, alloc);
     if (alloc->Mapped && a->GpuUp) {

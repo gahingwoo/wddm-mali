@@ -1706,6 +1706,14 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     MwTickAdd(&A->FlipCopyTicks, &A->FlipCopyMaxTicks, t0);
 }
 
+/* MwScanLeave (scanout.c): the primary on the screen, into the framebuffer
+ * the window goes back to. CopyLock held, P's pages still there. */
+void MwShowSave(MW_ADAPTER *A, MW_ALLOCATION *P)
+{
+    if (A->SourceVisible && !A->Stopping)
+        ShowPrimary(A, P);
+}
+
 /* One vsync of the sources in V->Srcs. DISPATCH_LEVEL, one at a time. */
 static void VsyncTick(const MW_VSYNC *V)
 {
