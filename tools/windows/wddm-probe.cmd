@@ -170,7 +170,7 @@ exit /b 0
 :default
 for %%v in (WddmProbe WddmProbeArmed WddmProbeConfirmed WddmProbeFellBack WddmProbeFellBackBoot WddmProbeFellBackBuild WddmProbeFellBackReason WddmProbeFellBackIgnored WddmProbeStage WddmProbeHardMisses WddmProbeSoftMisses WddmProbeLastMiss WddmProbeArmFailed WddmProbeUnknown WddmProbeKeep WddmProbeCaps WddmProbeFellToDefault ProbeUart ProbeWatchdog Wddm2Shape Wddm2Budget Wddm2LocalBudget Wddm2PowerDdis Wddm2RotOffset Wddm2AcquireHandle) do reg delete %PARAMS% /v %%v /f >nul 2>&1
 reg delete %AUTO% /f >nul 2>&1
-echo The default from the next boot: WDDM 2.0, with the fallback to 1.3. REBOOT to apply.
+echo The default from the next boot: WDDM 2.0, with the fallback to 1.3 (none on the RK3588). REBOOT to apply.
 exit /b 0
 
 :check
