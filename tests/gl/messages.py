@@ -3,7 +3,8 @@
 """What failing piglit tests printed, grouped by message.
 
   messages.py RESULTS compare.txt     the regressions that compare.py lists
-  messages.py RESULTS --crashes       every crash and timeout; exit 1 if any
+  messages.py RESULTS --crashes KNOWN every crash and timeout that KNOWN does
+                                      not list; exit 1 if any
 """
 import bz2
 import collections
@@ -25,6 +26,8 @@ def load(path):
 tests = load(sys.argv[1])
 if sys.argv[2] == "--crashes":
     names = [n for n, t in tests.items() if t["result"] in ("crash", "timeout", "incomplete")]
+    known = {x.split("#")[0].strip() for x in open(sys.argv[3])}
+    names = [n for n in names if n not in known]
 else:
     names = [m.group(1) for m in re.finditer(r"^  (?:fail|crash|timeout|incomplete) +(\S.*)$",
                                              open(sys.argv[2]).read(), re.M)]
