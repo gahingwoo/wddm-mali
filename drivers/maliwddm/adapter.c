@@ -2620,7 +2620,7 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
 {
     ULONG64 csfBusy = 0;
 
-    D->GpuUp = A->GpuUp;
+    D->GpuUp = A->GpuUp && !A->GpuLost;
     D->Renders = A->Renders;
     D->Presents = A->Presents;
     D->Submits = A->Submits;

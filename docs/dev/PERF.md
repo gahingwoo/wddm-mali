@@ -293,6 +293,18 @@ resume as before. `PreemptAnswer` 0 restores the old behaviour (requests
 at `TimeSlice` 0 dropped) for an A/B run. The copy node answers its own
 requests.
 
+### A frozen picture with no TDR
+
+The driver ends a chain that fails or runs for 2 s itself, resets the GPU
+and reports the fence, so dxgkrnl sees nothing. If the GPU did not come up
+after that reset, every later submission was reported done without having
+run: the screen stayed as it was until a restart. Since 2026-12-24 the GPU
+is tried again, five times with the queue held and then once a second
+(`GpuGone` in command.c, `tests/jobqueue-host`; not seen on a board). In the
+key `Device Parameters\maliwddm\Probe<version>` that shows as `Wd_GpuUp` 0,
+`Wd_GpuLosses` and `Wd_GpuRevived`; `Wd_JobsFailed` and `Wd_JobsTimedOut`
+count what the driver ended itself.
+
 ### The TDR snapshot
 
 At every `ResetEngine` and `ResetFromTimeout`, before anything is reset,

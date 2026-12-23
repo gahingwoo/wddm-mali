@@ -779,7 +779,7 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
     counters[8] = A->Flips;
     counters[9] = A->Presents;
     counters[10] = (ULONG)Seq;
-    counters[11] = A->GpuUp;
+    counters[11] = A->GpuUp && !A->GpuLost;
     /* wddm2x.c: copy-node submits and fence, processes, root page tables
      * set, virtual submits (all, node 0), PTEs written, page-table updates
      * refused. */
@@ -816,6 +816,11 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
         PutDword(key, L"Wd_Seconds", Seconds);
         PutString(key, L"Wd_Recent", RecentFormat(A));
         PutDword(key, L"Wd_Visible", A->SourceVisible);
+        /* command.c GpuGone: how often the GPU did not come up after a reset,
+         * and how often it did later. */
+        PutDword(key, L"Wd_JobsTimedOut", A->JobsTimedOut);
+        PutDword(key, L"Wd_GpuLosses", A->GpuLosses);
+        PutDword(key, L"Wd_GpuRevived", A->GpuRevived);
         PutDword(key, L"Wd_SinceDdiMs", RecentTick != 0 ? MsSince(A, RecentTick) : 0xFFFFFFFFu);
         PutString(key, L"Wd_Stall", stall ? stallText : L"none");
         if (last != NULL) {

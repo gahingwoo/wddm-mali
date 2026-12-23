@@ -46,6 +46,9 @@ C_ASSERT(MW_DESKTOP_NODE == MW_CSF_DESKTOP_NODE);
 #define MW_POLL_MAX_MS          50
 #define MW_STOP_SLOW_MS         100     /* a soft-stop not taken by then is counted */
 #define MW_SLICE_MAX_MS         1000
+#define MW_LOST_TRIES           5       /* GpuGone: tries with the queue held... */
+#define MW_LOST_RETRY_MS        100     /* ... this far apart, below TdrDelay's 2 s */
+#define MW_LOST_LATE_MS         1000    /* and from then on, with it let through */
 
 /* ---- settings ---- */
 
@@ -1212,6 +1215,55 @@ static void FinishPreempt(MW_ADAPTER *A)
     A->NeedDpc = TRUE;
 }
 
+/* The GPU did not come up after a reset. Until 2026-12-24 that was final:
+ * GpuUp went FALSE, and from then on every submission was reported done
+ * without having run. dxgkrnl saw an idle, healthy GPU, so no TDR came, and
+ * the screen kept its last picture until the PC was restarted.
+ *
+ * Now the GPU is tried again, every MW_LOST_RETRY_MS from the poll timer
+ * with the queue held, and after MW_LOST_TRIES of them once a second as
+ * submissions come, which are let through as before (held for longer they
+ * would end in one TDR after another, and a bugcheck). GpuUp stays TRUE:
+ * what VidMm maps meanwhile must be in the page tables when the GPU is
+ * back. Its registers are left alone (Ready FALSE) and its interrupts are
+ * masked. Interrupt level. */
+static void GpuGone(MW_ADAPTER *A)
+{
+    MkGpuStop(&A->Gpu);
+    A->GpuLost = TRUE;
+    A->GpuLosses++;
+    A->GpuLostTries = 0;
+    A->GpuLostTryAt = KeQueryInterruptTime();
+}
+
+/* May a chain start: TRUE with the GPU there, or back now. FALSE: *Hold
+ * says whether the queue waits for it. */
+static BOOLEAN GpuThere(MW_ADAPTER *A, BOOLEAN *Hold)
+{
+    ULONG64 now;
+    BOOLEAN late;
+
+    *Hold = FALSE;
+    if (!A->GpuLost)
+        return TRUE;
+    now = KeQueryInterruptTime();
+    late = A->GpuLostTries >= MW_LOST_TRIES;
+    if ((now - A->GpuLostTryAt) / 10000 >= (late ? MW_LOST_LATE_MS : MW_LOST_RETRY_MS)) {
+        if (!late)
+            A->GpuLostTries++;
+        A->Gpu.Resets++;
+        if (MkGpuBringup(&A->Gpu)) {
+            A->Gpu.Ready = TRUE;
+            A->GpuLost = FALSE;
+            A->GpuRevived++;
+            return TRUE;
+        }
+        A->GpuLostTryAt = KeQueryInterruptTime();
+    }
+    *Hold = A->GpuLostTries < MW_LOST_TRIES;
+    return FALSE;
+}
+
 /* Start the next job chain, completing every submission that has none left
  * and answering a preemption request when nothing is running. Called with
  * the queue owned (interrupt level). */
@@ -1219,8 +1271,9 @@ static void Kick(MW_ADAPTER *A)
 {
     while (!A->Running && A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
+        BOOLEAN hold = FALSE;
 
-        if (!A->GpuUp || s->Next >= s->Count) {
+        if (!A->GpuUp || s->Next >= s->Count || (!GpuThere(A, &hold) && !hold)) {
             if (s->Count != 0 && s->SubmitTick != 0)
                 Sample(A, MwTick() - s->SubmitTick, &A->FenceCount, &A->FenceTicks, &A->FenceMaxTicks,
                        A->FenceHist);
@@ -1229,6 +1282,8 @@ static void Kick(MW_ADAPTER *A)
             A->QCount--;
             continue;
         }
+        if (hold)
+            return;             /* the poll timer comes back (SyncPoll) */
         if (A->PreemptPending && A->Slice != 0) {
             /* Nothing is running: answer before anything else starts. */
             if (FenceBefore(s->FenceId, A->PreemptFence) && s->Next != 0 && s->ResumeTail == 0)
@@ -1380,7 +1435,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     A->Queue[A->QHead].ResumeTail = 0;
     gpu->Resets++;
     if (!MkGpuBringup(gpu))
-        A->GpuUp = FALSE;
+        GpuGone(A);
     return TRUE;
 }
 
@@ -1476,7 +1531,7 @@ static BOOLEAN SyncPoll(PVOID Context)
 
     a->PollRuns++;
     a->LastPollTick = MwTick();
-    if (Reap(a, TRUE))
+    if (Reap(a, TRUE) || (a->GpuLost && !a->Running))
         Kick(a);
     MaybeStop(a);
     if (a->NeedDpc) {
@@ -2776,10 +2831,16 @@ static BOOLEAN SyncReset(PVOID Context)
     a->StopAsked = FALSE;
     MwHitchForget();
     a->ResetGen++;
-    /* A CSF Mali that did not start, or has stopped: no job manager there. */
-    if (a->Gpu.Regs != NULL && !MwSocHas(a, MK_SOC_CAP_CSF)) {
+    /* A CSF Mali, or a GPU that did not start or has stopped (no page
+     * tables): no job manager there. */
+    if (a->Gpu.Regs != NULL && a->GpuUp && !MwSocHas(a, MK_SOC_CAP_CSF)) {
         a->Gpu.Resets++;
-        a->GpuUp = MkGpuBringup(&a->Gpu);
+        if (MkGpuBringup(&a->Gpu)) {
+            a->Gpu.Ready = TRUE;
+            a->GpuLost = FALSE;
+        } else {
+            GpuGone(a);
+        }
     }
     return TRUE;
 }
