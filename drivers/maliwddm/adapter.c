@@ -1298,6 +1298,10 @@ static void StopGpu(MW_ADAPTER *A)
 {
     /* Before the registers are unmapped: the worker and the MCU stop. */
     CsfDetach(A);
+    if (A->GpuLost) {           /* nobody tries it again (command.c GpuThere) */
+        A->GpuUp = FALSE;
+        A->GpuLost = FALSE;
+    }
     MkGpuStop(&A->Gpu);
     MkMmuFree(&A->Gpu);
     if (A->Gpu.Regs != NULL) {
@@ -2039,7 +2043,7 @@ static ULONG ScanState(const MW_ADAPTER *A)
 
 static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
 {
-    D->GpuUp = A->GpuUp;
+    D->GpuUp = A->GpuUp && !A->GpuLost;
     D->Renders = A->Renders;
     D->Presents = A->Presents;
     D->Submits = A->Submits;
