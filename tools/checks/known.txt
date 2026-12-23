@@ -1,0 +1,3 @@
+# Faults that are known, and what looks like one and is not: shown, but they
+# do not fail the run. One text per line that the message contains.
+MwDdiEnter > BcWrite   # only at PASSIVE_LEVEL: MwDdiEnter asks KeGetCurrentIrql first
