@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* The world the display half of maliwddm runs in here: host.c. */
+#pragma once
+#include <stdio.h>
+#include <stdlib.h>
+#include KMD_H
+#include KMD_H2
+
+/* ---- the board ---- */
+#define PORTS 2
+typedef struct {
+    int hpd[PORTS];             /* a monitor on HDMI0, HDMI1 */
+    const UCHAR *edid[PORTS];
+    int edidBlocks[PORTS];
+    int phyFail[PORTS];         /* the PHY does not lock */
+    int dp;                     /* a DP sink answers */
+    const UCHAR *dpEdid;
+    int dpTrainFail;
+    ULONG ramMb;                /* contiguous memory there is */
+    int allocFail;              /* fail that many large allocations, then succeed */
+} BOARD;
+extern BOARD Bd;
+#define BOOT_DSI_VP2    0       /* today's firmware, the panel */
+#define BOOT_HDMI0      1       /* today's firmware, HDMI0 on VP2 */
+#define BOOT_DSI_VP3    2       /* the four display firmware, the panel on VP3 */
+#define BOOT_HDMI1      3
+void HwReset(int boot);         /* what the firmware left */
+ULONG HwRd(ULONG pa);
+void HwPut(ULONG pa, ULONG v);  /* behind the driver's back */
+extern int HwBoot;
+
+/* ---- what the driver wrote ---- */
+typedef struct { ULONG pa, v; } HWW;
+extern HWW *HwLog;
+extern unsigned HwLogN;
+extern int HwQuiet;             /* registers of the PHYs and controllers out of the printout */
+void HwLogReset(void);
+extern void (*HwOnWrite)(ULONG pa, ULONG v);
+
+/* ---- dxgkrnl and the rest ---- */
+extern MW_ADAPTER *Ad;
+void SetSetting(const char *name, ULONG v);
+void ClearSettings(void);
+ULONG Trace(const char *name);  /* the last value logged; 0xDEADDEAD none */
+int AdapterStart(void);         /* 1 started */
+void AdapterStop(int release);
+void Pump(int polls);           /* the poll thread, that many periods; the copy thread */
+extern ULONG64 Now;
+extern unsigned VsyncBy[8];     /* vsyncs notified, by target */
+extern ULONG64 VsyncAddr[8];
+extern int Told[8];             /* connection last indicated, by child; -1 never */
+extern unsigned Indicates;
+extern int fails, checks;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+    printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+/* A VidPN: up to 5 paths. */
+typedef struct {
+    ULONG src, tgt;
+    UINT w, h;                  /* the source mode to pin; 0 the target's */
+    ULONG hz;                   /* the target mode to pin: nearest; 0 the preferred */
+    int rot;                    /* 0, 90, 180, 270 */
+} PATH;
+typedef struct {
+    int n;
+    PATH p[5];
+} TOPO;
+/* As dxgkrnl does: IsSupported, enumerate, pin, enumerate again, commit.
+ * Returns the commit's status; 1 refused before that. */
+int Set(const TOPO *t);
+/* The modes a path is offered with the others pinned as in t. */
+int Offered(const TOPO *t, int path, UINT w, UINT h, ULONG hz);
+int Supported(const TOPO *t);
+MW_ALLOCATION *Primary(ULONG src, UINT w, UINT h);      /* created, mapped */
+void Unprimary(MW_ALLOCATION *a);
+void Flip(ULONG src, MW_ALLOCATION *a);

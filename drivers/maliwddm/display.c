@@ -581,8 +581,9 @@ NTSTATUS APIENTRY MwQueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, 
 
     if (dev->Hdmi.Expose)
         InterlockedIncrement(&dev->Hdmi.DescCalls);
-    /* HDMI's EDID from DDC, and UsbcDp's DP child's from AUX (hpd.c). */
-    if (dev->Hdmi.Expose && (ChildUid == dev->Hdmi.HdmiChild || (dev->Hdmi.Dp.On && ChildUid == dev->Hdmi.Dp.Child)))
+    /* HDMI's EDID from DDC, and UsbcDp's DP child's from AUX (hpd.c); a
+     * child that is no output is refused there. */
+    if (dev->Hdmi.Expose && MwOutOfChild(dev, ChildUid) != MW_OUT_PANEL)
         return MwHpdQueryDeviceDescriptor(dev, ChildUid, DeviceDescriptor);
     /* The panel's, built at start (PanelEdid, hpd.c). */
     if (dev->Hdmi.Expose && dev->Hdmi.Dsi && ChildUid == 0 && dev->Hdmi.PanelEdidSize != 0) {

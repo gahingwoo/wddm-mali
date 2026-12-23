@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# maliwddm's display half on a pretend RK3588 and a pretend dxgkrnl: hpd.c,
+# four.c, scanout.c, hdmi.c, dp.c, display.c and what they need, whole.
+# `make run`. KMD=path builds another tree's driver (make golden).
+OPT ?= -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment,shift -fno-omit-frame-pointer
+KMD ?= ../../drivers/maliwddm
+CFLAGS = $(OPT) -std=gnu11 -w -D_KERNEL_MODE -DMW_NO_MEMCOUNT -Iwdk -DKMD_H='"$(KMD)/maliwddm.h"' -DKMD_H2='"$(KMD)/wddm2.h"' -I$(KMD) -I$(KMD)/../../include -I$(KMD)/../g610probe
+CUT = python3 ../kmd-fuzz/cut.py
+OUT ?= .
+DRV = $(filter-out four.c outwin.c hdmiport.c,hpd.c scanout.c hdmi.c dp.c display.c vop2x.c afbc.c backlight.c fbkeep.c usbcport.c hdmisink.c rk356x.c) \
+      $(notdir $(wildcard $(KMD)/four.c $(KMD)/outwin.c $(KMD)/hdmiport.c))
+OBJ = $(DRV:%.c=$(OUT)/%.drv.o)
+HDR = $(wildcard $(KMD)/*.h wdk/*.h ../kmd-fuzz/wdk/*.h) host.h
+
+$(OUT)/%.drv.o: $(KMD)/%.c $(HDR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+$(OUT)/cmd.inc: $(KMD)/command.c $(KMD)/memory.c
+	$(CUT) $(KMD)/command.c type:MW_VSYNC '#defines' PtMs PtPa PtNonZero PtBefore PtAfter Synchronize SyncVsync \
+	    MwFlipDegrees FlushGpuCaches ShowPrimary MwShowSave VsyncTick VsyncDpc VsyncWant VsyncExNext VsyncExArm \
+	    VsyncExCancel VsyncExCallback CopyThread MwCopyForget MwControlInterrupt > $@.new
+	$(CUT) $(KMD)/memory.c MwDescribeAllocation >> $@.new
+	mv $@.new $@
+$(OUT)/cmd.o: cmd.c $(OUT)/cmd.inc $(HDR)
+	$(CC) $(CFLAGS) -I$(OUT) -c -o $@ $<
+$(OUT)/host.o $(OUT)/legacy.o $(OUT)/test.o: $(OUT)/%.o: %.c $(HDR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+$(OUT)/legacy: $(OUT)/legacy.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread
+$(OUT)/displays4-host: $(OUT)/test.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread

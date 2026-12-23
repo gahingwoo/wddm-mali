@@ -132,9 +132,9 @@ void MwShowSave(MW_ADAPTER *a, MW_ALLOCATION *P)
         flip(0, q);
 }
 
-void MwDualSave(MW_ADAPTER *a, MW_SRC2 *S, MW_ALLOCATION *P) { copied(S == &A.Hdmi.S2 ? 1 : 2, P); }
+void MwDualSave(MW_ADAPTER *a, MW_SRC2 *S, MW_ALLOCATION *P) { copied(S == &A.Hdmi.X[0] ? 1 : 2, P); }
 
-MW_SRC2 *MwDualSrc(MW_ADAPTER *a, ULONG Src) { return Src == 2 ? &a->Hdmi.S3 : &a->Hdmi.S2; }
+MW_SRC2 *MwDualSrc(MW_ADAPTER *a, ULONG Src) { return Src == 2 ? &a->Hdmi.X[1] : &a->Hdmi.X[0]; }
 
 #include "scan.inc"
 
@@ -145,8 +145,8 @@ static void OldUnmap(MW_ALLOCATION *P)
         return;
     P->ScanIova = 0;
     MwScanToFb(&A);
-    MwScanXToFb(&A, &A.Hdmi.S2);
-    MwScanXToFb(&A, &A.Hdmi.S3);
+    MwScanXToFb(&A, &A.Hdmi.X[0]);
+    MwScanXToFb(&A, &A.Hdmi.X[1]);
     for (int s = 0; s < (int)A.ScanSlotCount; s++)
         if (A.ScanSlot[s] == P)
             A.ScanSlot[s] = NULL;
@@ -186,10 +186,9 @@ static void start(int sources)
     A.Fb.PhysicAddress.QuadPart = FB_PA(0);
     A.FbVa = (PUCHAR)vop;               /* only looked at for NULL */
     A.Hdmi.Switch = TRUE;
-    A.Hdmi.Extend = sources > 1;
-    A.Hdmi.Sources3 = sources > 2;
+    A.Hdmi.Sources = sources;
     for (int s = 1; s < sources; s++) {
-        MW_SRC2 *x = s == 1 ? &A.Hdmi.S2 : &A.Hdmi.S3;
+        MW_SRC2 *x = s == 1 ? &A.Hdmi.X[0] : &A.Hdmi.X[1];
         x->Active = x->Visible = TRUE;
         x->FbW = x->FbH = SIDE;
         x->FbPitch = SIDE * 4;
@@ -255,7 +254,7 @@ static void gone(int i)
 /* SetVidPnSourceAddress (display.c, hpd.c). */
 static void flip(int src, MW_ALLOCATION *P)
 {
-    MW_SRC2 *x = src == 1 ? &A.Hdmi.S2 : &A.Hdmi.S3;
+    MW_SRC2 *x = src == 1 ? &A.Hdmi.X[0] : &A.Hdmi.X[1];
 
     if (src == 0) {
         A.ScanAlloc = P;
@@ -270,7 +269,7 @@ static void flip(int src, MW_ALLOCATION *P)
 
 static BOOLEAN showing(int src)
 {
-    return src == 0 ? A.ScanShowing : src == 1 ? A.Hdmi.S2.Showing : A.Hdmi.S3.Showing;
+    return src == 0 ? A.ScanShowing : src == 1 ? A.Hdmi.X[0].Showing : A.Hdmi.X[1].Showing;
 }
 
 /* Every source shows the picture it should, and from pages it has. */
@@ -417,10 +416,10 @@ static void cleared(int sources, int copy)
     if (copy) {
         A.ScanOn = 0;
         MwScanToFb(&A);
-        MwScanXToFb(&A, &A.Hdmi.S2);
-        MwScanXToFb(&A, &A.Hdmi.S3);
+        MwScanXToFb(&A, &A.Hdmi.X[0]);
+        MwScanXToFb(&A, &A.Hdmi.X[1]);
     } else {                            /* as the mode set leaves it */
-        A.ScanShowing = A.Hdmi.S2.Showing = FALSE;
+        A.ScanShowing = A.Hdmi.X[0].Showing = FALSE;
         for (int s = 0; s < 3; s++)
             vop[MST(s) / 4] = FB_PA(s);
     }
@@ -441,7 +440,7 @@ static void owed(int sources)
     start(sources);
     A.ScanOn = 0;
     for (int s = 0; s < sources; s++) {
-        MW_SRC2 *x = s == 1 ? &A.Hdmi.S2 : &A.Hdmi.S3;
+        MW_SRC2 *x = s == 1 ? &A.Hdmi.X[0] : &A.Hdmi.X[1];
 
         map(s, 10 + s);
         want[s] = 10 + s;

@@ -248,7 +248,6 @@ typedef struct _MW_DP {
     BOOLEAN Live;               /* VP1 and the link are running */
     PUCHAR Ctl, Pma, Grf;
     mwh_u8 Pad[4];              /* the PHY pads of DP lanes 0..3 (the RK3576 uses 0 and 1) */
-    ULONG Child;                /* the DP child and VidPN target: MW_DPX_DP, on the RK3588 after the others */
     ULONG Lanes;                /* lanes trained: MW_DP_LANES on the RK3576; RK3588 2 or 4 (rk3588_dp_calc.h) */
     /* RK3588 (rk3588_dp_calc.h): this path, the firmware's lanes, GPLL and
      * CPLL as read at start, the overlay with Esmart1 on VP1, the dclk. */
@@ -294,6 +293,28 @@ typedef struct _MW_DP {
     ULONG PollN, Misses, AuxFails, ModeSets, ModeSetFails, TrainFails, Changes;
 } MW_DP;
 
+/* An output (docs/FOUR-DISPLAYS.md): a connector, the child and VidPN target
+ * it is reported as, and with Displays4 what shows it. */
+#define MW_OUT_PANEL    0u
+#define MW_OUT_HDMI0    1u      /* HDMI port p is MW_OUT_HDMI0 + p */
+#define MW_OUT_HDMI1    2u
+#define MW_OUT_DP       3u
+#define MW_OUTS         4u
+#define MW_OUT_NONE     0xFFu
+#define MW_SRC_EXTRA    3u      /* sources next to source 0 */
+typedef struct _MW_OUT {
+    BOOLEAN Present;            /* reported, as child Child */
+    ULONG Child;
+    /* Displays4 (four.c) from here on. */
+    ULONG Vp, Win;              /* the port and Esmart it is on, MW_OUT_NONE not running */
+    BOOLEAN Live;               /* driven at Wire */
+    MW_TIMING Wire;
+    PUCHAR FbVa;                /* its own framebuffer; the panel's is the firmware's */
+    PHYSICAL_ADDRESS FbPa;
+    SIZE_T FbBytes;
+    ULONG ModeSets, Fails;
+} MW_OUT;
+
 typedef struct _MW_HDMI {
     ULONG Level;                /* the HdmiHpd setting */
     ULONG Source;               /* HdmiHpdSource: 0 IOC LEVEL_INT, 1 IOC PORT_LEVEL, 2 GPIO4_PC1 pad */
@@ -307,7 +328,6 @@ typedef struct _MW_HDMI {
     volatile BOOLEAN Scrambling; /* the mode on the wire is scrambled (hdmi.c) */
     ULONG ScrChecks, ScrLost, ScrRewrites, ScrSeen;
     ULONG64 NextScrCheck;
-    ULONG HdmiChild;            /* the HDMI child's id: 0 on an HDMI boot, 1 next to the panel */
     ULONG Children;
 
     /* Registers, mapped by hdmi.c; Mapped has a bit for each. */
@@ -429,7 +449,7 @@ typedef struct _MW_HDMI {
      * DSI boot at level 3 with the panel's timing known. PanelVp is the
      * port the panel is on (MW_PANEL_*): VP0 except while both outputs are
      * in use. With Extend off none of this is used. */
-    BOOLEAN ExtendSetting, Extend;
+    BOOLEAN ExtendSetting;
     ULONG PanelVp;
     ULONG DualCommits, DualFails, LastDualSup, LastDualSup3;
     /* Dual_SupRing* / Dual_ComRing* (hpd.c SupRing): words written, the last one. */
@@ -439,12 +459,19 @@ typedef struct _MW_HDMI {
     ULONG IndConn[4], IndDisc[4];
     ULONG EnumFails;
     ULONG Sup3N, LastSup3W, LastSup3X;  /* Dual_Sup3* */
-    volatile LONG DescNoId, DescAmbig, DescBySrc[3];   /* Per_SrcOf* (MwDualSourceOfAlloc) */
-    MW_SRC2 S2;
-    /* RK3588 UsbcDp next to HdmiExtend (a DSI boot): source 2, DP's. With
-     * Sources3 FALSE it is never used. */
-    MW_SRC2 S3;
-    BOOLEAN Sources3;
+    volatile LONG DescNoId, DescAmbig, DescBySrc[MW_DUAL_SOURCES_MAX];   /* Per_SrcOf* (MwDualSourceOfAlloc) */
+    /* How many VidPN sources were reported: 1, 2 with HdmiExtend or
+     * UsbcDp, 3 with both (RK3588), up to 4 with Displays4. X[s - 1] is the
+     * state of source s; those past Sources are never used. */
+    ULONG Sources;
+    MW_SRC2 X[MW_SRC_EXTRA];
+
+    /* The outputs, one entry each whichever source shows it (MwOutOfChild
+     * finds one by its child). Without Displays4 HDMI is one output on
+     * whichever port has the monitor, and is MW_OUT_HDMI0's entry; only
+     * Present and Child are used then. */
+    MW_OUT Out[MW_OUTS];
+    BOOLEAN Four;               /* Displays4 (RK3588, four.c): one entry a connector */
 
     MW_DP Dp;
 
@@ -714,6 +741,7 @@ typedef struct _MW_AFBC {
  * docs/CURSOR-GAMMA.md), behind HwCursor and VopGamma (both 0 by
  * default). Per driver source (MwSrcIn): its cursor and its ramp. Lock
  * (after Hdmi.HwLock when both are held) guards all of it. */
+/* Three: with Displays4 both settings are off, no window is left. */
 #define MW_VX_SOURCES   3u
 typedef struct _MW_VX_CUR {
     BOOLEAN Shape;              /* a shape is in Buf, the hardware draws it */
@@ -908,7 +936,8 @@ struct _MW_ADAPTER {
      * thread the DPC copies as before. */
     /* Scan-out by the VOP2 through its IOMMU (scanout.c). */
 #define MW_SCAN_SLOTS 6
-#define MW_SCAN_SLOTS_MAX 10    /* HdmiExtend: two sources' primaries */
+#define MW_SCAN_SLOTS_DUAL 10   /* HdmiExtend: two sources' primaries */
+#define MW_SCAN_SLOTS_MAX 16    /* Displays4: four sources' */
     PUCHAR VopVa;
     /* The SoC's VOP2 for scanout.c (MwScanStart): where it is, how much is
      * mapped, its two IOMMU instances, and the first IO address of the slots. */
@@ -1467,7 +1496,7 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 ULONG MwScan2Why(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 BOOLEAN MwScan2Flip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScan2ToFb(MW_ADAPTER *A);
-/* The same for a given extra source (S2 or S3); MwScan2ToFb does both. */
+/* The same for a given extra source; MwScan2ToFb does all. */
 ULONG MwScanXWhy(MW_ADAPTER *A, const MW_SRC2 *S, struct _MW_ALLOCATION *P);
 BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, struct _MW_ALLOCATION *P);
 void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S);
@@ -1639,12 +1668,20 @@ ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
 void MwDualCopy(MW_ADAPTER *A);
 static __inline BOOLEAN MwDualOn(const MW_ADAPTER *A)
 {
-    return A->Hdmi.Extend;
+    return A->Hdmi.Sources > 1;
 }
-/* An extra source's id is one this adapter reported (1, or 2 with Sources3). */
+/* An extra source's id is one this adapter reported (1 to Sources - 1). */
 static __inline BOOLEAN MwDualSrcOk(const MW_ADAPTER *A, ULONG Src)
 {
-    return A->Hdmi.Extend && (Src == 1 || (Src == 2 && A->Hdmi.Sources3));
+    return Src != 0 && Src < A->Hdmi.Sources;
+}
+/* The output a child is, MW_OUT_NONE for none. */
+static __inline ULONG MwOutOfChild(const MW_ADAPTER *A, ULONG Child)
+{
+    for (ULONG o = 0; o < MW_OUTS; o++)
+        if (A->Hdmi.Out[o].Present && A->Hdmi.Out[o].Child == Child)
+            return o;
+    return MW_OUT_NONE;
 }
 /* display.c's, for hpd.c */
 UINT MwPathDegrees(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R);

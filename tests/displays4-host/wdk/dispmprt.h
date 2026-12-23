@@ -1,0 +1,267 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* dispmprt.h and d3dkmddi.h as far as the display half of maliwddm uses
+ * them: written from Microsoft's documentation of each structure. */
+#pragma once
+#include "ntddk.h"
+
+#define DXGKDDI_WDDMv2 0x2000u
+#define DXGKDDI_INTERFACE_VERSION_WDDM2_2 0x6010u
+typedef UINT D3DKMT_HANDLE;
+typedef ULONG D3DDDIFORMAT, D3DDDI_VIDEO_PRESENT_SOURCE_ID, D3DDDI_VIDEO_PRESENT_TARGET_ID;
+typedef PVOID PCALLBACK_OBJECT;
+typedef const void *IN_CONST_PVOID;
+#define IN_CONST_D3DDDI_VIDEO_PRESENT_TARGET_ID const D3DDDI_VIDEO_PRESENT_TARGET_ID
+#define IN_BOOLEAN BOOLEAN
+#define IN_ULONG ULONG
+#define OUT
+#define D3DDDIFMT_A8R8G8B8 21
+#define D3DDDIFMT_X8R8G8B8 22
+#define D3DDDIFMT_A2B10G10R10 31
+
+typedef struct { UINT cx, cy; } D3DKMDT_2DREGION;
+typedef struct { ULONG Numerator, Denominator; } D3DDDI_RATIONAL;
+typedef struct _GUID { ULONG Data1; USHORT Data2, Data3; UCHAR Data4[8]; } GUID;
+typedef struct { const GUID *InterfaceType; USHORT Size, Version; PVOID Interface, InterfaceSpecificData; } QUERY_INTERFACE, *PQUERY_INTERFACE;
+
+typedef struct {
+    UINT Width, Height, Pitch;
+    D3DDDIFORMAT ColorFormat;
+    PHYSICAL_ADDRESS PhysicAddress;
+    UINT TargetId, AcpiId;
+} DXGK_DISPLAY_INFORMATION, *PDXGK_DISPLAY_INFORMATION;
+
+/* ---- children ---- */
+enum { TypeUninitialized, TypeVideoOutput, TypeOther };
+enum { HpdAwarenessUninitialized, HpdAwarenessAlwaysConnected, HpdAwarenessNone, HpdAwarenessPolled, HpdAwarenessInterruptible };
+enum { StatusUninitialized, StatusConnection, StatusRotation };
+enum { D3DKMDT_MOA_NONE = 0 };
+enum { D3DKMDT_VOT_HDMI = 5, D3DKMDT_VOT_DISPLAYPORT_EXTERNAL = 10 };
+#define D3DKMDT_VOT_INTERNAL ((int)0x80000000)
+typedef struct {
+    int ChildDeviceType;
+    struct {
+        union { struct { int InterfaceTechnology, MonitorOrientationAwareness; BOOLEAN SupportsSdtvModes; } VideoOutput; } Type;
+        int HpdAwareness;
+    } ChildCapabilities;
+    ULONG AcpiUid, ChildUid;
+} DXGK_CHILD_DESCRIPTOR, *PDXGK_CHILD_DESCRIPTOR;
+typedef struct {
+    int Type;
+    ULONG ChildUid;
+    union { struct { BOOLEAN Connected; } HotPlug; struct { UCHAR Angle; } Rotation; };
+} DXGK_CHILD_STATUS, *PDXGK_CHILD_STATUS;
+typedef PDXGK_CHILD_STATUS INOUT_PDXGK_CHILD_STATUS;
+typedef struct { ULONG DescriptorOffset, DescriptorLength; PVOID DescriptorBuffer; } DXGK_DEVICE_DESCRIPTOR, *PDXGK_DEVICE_DESCRIPTOR;
+typedef PDXGK_DEVICE_DESCRIPTOR INOUT_PDXGK_DEVICE_DESCRIPTOR;
+
+/* ---- the VidPN ---- */
+typedef ULONG_PTR D3DKMDT_HVIDPN, D3DKMDT_HVIDPNTOPOLOGY, D3DKMDT_HVIDPNSOURCEMODESET, D3DKMDT_HVIDPNTARGETMODESET;
+enum { D3DKMDT_RMT_UNINITIALIZED, D3DKMDT_RMT_GRAPHICS };
+enum { D3DKMDT_CB_UNINITIALIZED, D3DKMDT_CB_INTENSITY, D3DKMDT_CB_SRGB };
+enum { D3DKMDT_PVAM_UNINITIALIZED, D3DKMDT_PVAM_DIRECT };
+enum { D3DKMDT_VSS_OTHER = 255 };
+enum { D3DDDI_VSSLO_PROGRESSIVE = 1 };
+enum { D3DKMDT_MP_UNINITIALIZED, D3DKMDT_MP_PREFERRED, D3DKMDT_MP_NOTPREFERRED };
+enum { D3DKMDT_MCO_DRIVER = 2 };
+enum { D3DKMDT_BITS_PER_COMPONENT_06 = 1, D3DKMDT_BITS_PER_COMPONENT_08 = 2, D3DKMDT_BITS_PER_COMPONENT_10 = 4 };
+typedef enum { D3DKMDT_VPPS_UNINITIALIZED = 0, D3DKMDT_VPPS_IDENTITY = 1, D3DKMDT_VPPS_CENTERED = 2, D3DKMDT_VPPS_STRETCHED = 3,
+    D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX = 4, D3DKMDT_VPPS_UNPINNED = 254, D3DKMDT_VPPS_NOTSPECIFIED = 255 } D3DKMDT_VIDPN_PRESENT_PATH_SCALING;
+typedef enum { D3DKMDT_VPPR_UNINITIALIZED = 0, D3DKMDT_VPPR_IDENTITY = 1, D3DKMDT_VPPR_ROTATE90 = 2, D3DKMDT_VPPR_ROTATE180 = 3,
+    D3DKMDT_VPPR_ROTATE270 = 4, D3DKMDT_VPPR_UNPINNED = 254, D3DKMDT_VPPR_NOTSPECIFIED = 255 } D3DKMDT_VIDPN_PRESENT_PATH_ROTATION;
+typedef enum { D3DKMDT_EPT_UNINITIALIZED, D3DKMDT_EPT_VIDPNSOURCE, D3DKMDT_EPT_VIDPNTARGET, D3DKMDT_EPT_SCALING, D3DKMDT_EPT_ROTATION,
+    D3DKMDT_EPT_NOPIVOT } D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE;
+typedef struct {
+    int VideoStandard;
+    D3DKMDT_2DREGION TotalSize, ActiveSize;
+    D3DDDI_RATIONAL VSyncFreq, HSyncFreq;
+    SIZE_T PixelRate;
+    int ScanLineOrdering;
+} D3DKMDT_VIDEO_SIGNAL_INFO;
+typedef struct {
+    ULONG Id;
+    int Type;
+    struct { struct {
+        D3DKMDT_2DREGION PrimSurfSize, VisibleRegionSize;
+        ULONG Stride;
+        D3DDDIFORMAT PixelFormat;
+        int ColorBasis, PixelValueAccessMode;
+    } Graphics; } Format;
+} D3DKMDT_VIDPN_SOURCE_MODE;
+typedef struct {
+    ULONG Id;
+    D3DKMDT_VIDEO_SIGNAL_INFO VideoSignalInfo;
+    union { int Preference; struct { UINT Preference : 2, Rgb : 6; } WireFormatAndPreference; };
+} D3DKMDT_VIDPN_TARGET_MODE;
+typedef struct {
+    ULONG Id;
+    D3DKMDT_VIDEO_SIGNAL_INFO VideoSignalInfo;
+    int ColorBasis;
+    struct { UINT FirstChannel, SecondChannel, ThirdChannel, FourthChannel; } ColorCoeffDynamicRanges;
+    int Origin, Preference;
+} D3DKMDT_MONITOR_SOURCE_MODE;
+typedef struct { UINT Identity : 1, Centered : 1, Stretched : 1, AspectRatioCenteredMax : 1; } D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT;
+typedef struct { UINT Identity : 1, Rotate90 : 1, Rotate180 : 1, Rotate270 : 1, Offset0 : 1; } D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT;
+typedef struct {
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling;
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT ScalingSupport;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT RotationSupport;
+} D3DKMDT_VIDPN_PRESENT_PATH_TRANSFORMATION;
+enum { D3DDDI_GAMMARAMP_UNINITIALIZED, D3DDDI_GAMMARAMP_DEFAULT, D3DDDI_GAMMARAMP_RGB256x3x16, D3DDDI_GAMMARAMP_DXGI_1 };
+typedef struct { USHORT Red[256], Green[256], Blue[256]; } D3DDDI_GAMMA_RAMP_RGB256x3x16;
+typedef struct { float Scale[3], Offset[3], GammaCurve[1025][3]; } D3DDDI_GAMMA_RAMP_DXGI_1;
+typedef struct { int Type; SIZE_T DataSize; union { D3DDDI_GAMMA_RAMP_RGB256x3x16 *pRgb256x3x16; D3DDDI_GAMMA_RAMP_DXGI_1 *pDxgi1; } Data; } D3DKMDT_GAMMA_RAMP;
+enum { D3DKMDT_VPPI_PRIMARY = 1 };
+typedef struct {
+    ULONG VidPnSourceId, VidPnTargetId;
+    int ImportanceOrdinal;
+    D3DKMDT_VIDPN_PRESENT_PATH_TRANSFORMATION ContentTransformation;
+    D3DKMDT_GAMMA_RAMP GammaRamp;
+} D3DKMDT_VIDPN_PRESENT_PATH;
+
+#define MK_SET(T, HS, M) typedef struct { \
+    NTSTATUS (*pfnAcquirePinnedModeInfo)(HS, const M **); \
+    NTSTATUS (*pfnReleaseModeInfo)(HS, const M *); \
+    NTSTATUS (*pfnCreateNewModeInfo)(HS, M **); \
+    NTSTATUS (*pfnAddMode)(HS, M *); } T;
+MK_SET(DXGK_VIDPNSOURCEMODESET_INTERFACE, D3DKMDT_HVIDPNSOURCEMODESET, D3DKMDT_VIDPN_SOURCE_MODE)
+MK_SET(DXGK_VIDPNTARGETMODESET_INTERFACE, D3DKMDT_HVIDPNTARGETMODESET, D3DKMDT_VIDPN_TARGET_MODE)
+MK_SET(DXGK_MONITORSOURCEMODESET_INTERFACE, ULONG_PTR, D3DKMDT_MONITOR_SOURCE_MODE)
+typedef struct {
+    NTSTATUS (*pfnAcquireFirstPathInfo)(D3DKMDT_HVIDPNTOPOLOGY, const D3DKMDT_VIDPN_PRESENT_PATH **);
+    NTSTATUS (*pfnAcquireNextPathInfo)(D3DKMDT_HVIDPNTOPOLOGY, const D3DKMDT_VIDPN_PRESENT_PATH *, const D3DKMDT_VIDPN_PRESENT_PATH **);
+    NTSTATUS (*pfnReleasePathInfo)(D3DKMDT_HVIDPNTOPOLOGY, const D3DKMDT_VIDPN_PRESENT_PATH *);
+    NTSTATUS (*pfnUpdatePathSupportInfo)(D3DKMDT_HVIDPNTOPOLOGY, const D3DKMDT_VIDPN_PRESENT_PATH *);
+} DXGK_VIDPNTOPOLOGY_INTERFACE;
+#define DXGK_VIDPN_INTERFACE_VERSION_V1 1
+typedef struct {
+    NTSTATUS (*pfnGetTopology)(D3DKMDT_HVIDPN, D3DKMDT_HVIDPNTOPOLOGY *, const DXGK_VIDPNTOPOLOGY_INTERFACE **);
+    NTSTATUS (*pfnAcquireSourceModeSet)(D3DKMDT_HVIDPN, ULONG, D3DKMDT_HVIDPNSOURCEMODESET *, const DXGK_VIDPNSOURCEMODESET_INTERFACE **);
+    NTSTATUS (*pfnReleaseSourceModeSet)(D3DKMDT_HVIDPN, D3DKMDT_HVIDPNSOURCEMODESET);
+    NTSTATUS (*pfnCreateNewSourceModeSet)(D3DKMDT_HVIDPN, ULONG, D3DKMDT_HVIDPNSOURCEMODESET *, const DXGK_VIDPNSOURCEMODESET_INTERFACE **);
+    NTSTATUS (*pfnAssignSourceModeSet)(D3DKMDT_HVIDPN, ULONG, D3DKMDT_HVIDPNSOURCEMODESET);
+    NTSTATUS (*pfnAcquireTargetModeSet)(D3DKMDT_HVIDPN, ULONG, D3DKMDT_HVIDPNTARGETMODESET *, const DXGK_VIDPNTARGETMODESET_INTERFACE **);
+    NTSTATUS (*pfnReleaseTargetModeSet)(D3DKMDT_HVIDPN, D3DKMDT_HVIDPNTARGETMODESET);
+    NTSTATUS (*pfnCreateNewTargetModeSet)(D3DKMDT_HVIDPN, ULONG, D3DKMDT_HVIDPNTARGETMODESET *, const DXGK_VIDPNTARGETMODESET_INTERFACE **);
+    NTSTATUS (*pfnAssignTargetModeSet)(D3DKMDT_HVIDPN, ULONG, D3DKMDT_HVIDPNTARGETMODESET);
+} DXGK_VIDPN_INTERFACE;
+
+typedef struct { D3DKMDT_HVIDPN hDesiredVidPn; BOOLEAN IsVidPnSupported; } DXGKARG_ISSUPPORTEDVIDPN;
+typedef struct { D3DKMDT_HVIDPN hConstrainingVidPn; D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE EnumPivotType;
+    struct { ULONG VidPnSourceId, VidPnTargetId; } EnumPivot; } DXGKARG_ENUMVIDPNCOFUNCMODALITY;
+typedef struct { D3DKMDT_HVIDPN hFunctionalVidPn; ULONG AffectedVidPnSourceId; } DXGKARG_COMMITVIDPN;
+typedef struct { ULONG x; } DXGKARG_RECOMMENDFUNCTIONALVIDPN;
+typedef struct { ULONG VidPnSourceId; BOOLEAN Visible; } DXGKARG_SETVIDPNSOURCEVISIBILITY;
+typedef struct { D3DKMDT_VIDPN_PRESENT_PATH VidPnPresentPathInfo; } DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH;
+typedef struct { ULONG VideoPresentTargetId; ULONG_PTR hMonitorSourceModeSet;
+    const DXGK_MONITORSOURCEMODESET_INTERFACE *pMonitorSourceModeSetInterface; } DXGKARG_RECOMMENDMONITORMODES;
+typedef struct { D3DKMDT_HVIDPN hFunctionalVidPn; ULONG SourceId; struct { UINT DriverRotation : 1; } VidPnHWCaps; } DXGKARG_QUERYVIDPNHWCAPABILITY;
+typedef struct { ULONG VidPnSourceId; PHYSICAL_ADDRESS PrimaryAddress; HANDLE hAllocation; ULONG ContextCount; struct { UINT Value; } Flags; } DXGKARG_SETVIDPNSOURCEADDRESS;
+typedef struct { UINT x; } DXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS, *PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS;
+typedef struct { HANDLE hAllocation; UINT Width, Height; D3DDDIFORMAT Format; struct { UINT NumSamples, NumQualityLevels; } MultisampleMethod;
+    D3DDDI_RATIONAL RefreshRate; UINT PrivateDriverFormatAttribute; } DXGKARG_DESCRIBEALLOCATION;
+typedef struct { union { UINT Value; }Flags; UINT Width, Height, Pitch; ULONG VidPnSourceId; const void *pPixels; UINT XHot, YHot; } DXGKARG_SETPOINTERSHAPE;
+typedef struct { ULONG VidPnSourceId; INT X, Y; struct { UINT Visible : 1; } Flags; } DXGKARG_SETPOINTERPOSITION;
+typedef struct { UINT MaxPointerWidth, MaxPointerHeight; struct { UINT Monochrome : 1, Color : 1, MaskedColor : 1; } PointerCaps;
+    struct { UINT Gamma_Rgb256x3x16 : 1; } GammaRampCaps; } DXGK_DRIVERCAPS;
+
+/* ---- interrupts ---- */
+typedef enum { DXGK_INTERRUPT_CRTC_VSYNC = 3 } DXGK_INTERRUPT_TYPE;
+#define IN_CONST_DXGK_INTERRUPT_TYPE const DXGK_INTERRUPT_TYPE
+typedef struct { DXGK_INTERRUPT_TYPE InterruptType; struct { ULONG VidPnTargetId; PHYSICAL_ADDRESS PhysicalAddress; } CrtcVsync; } DXGKARGCB_NOTIFY_INTERRUPT_DATA;
+
+/* ---- brightness ---- */
+typedef struct { union { ULONG Value; struct { UINT SmoothBrightness : 1; }; }; } DXGK_BRIGHTNESS_CAPS;
+typedef struct { UINT SmoothBrightness : 1; } DXGK_BRIGHTNESS_STATE;
+typedef int DXGK_BACKLIGHT_OPTIMIZATION_LEVEL;
+typedef struct { USHORT BacklightUsersetting, BacklightEffective; D3DDDI_GAMMA_RAMP_RGB256x3x16 GammaRamp; } DXGK_BACKLIGHT_INFO;
+#define DXGK_BRIGHTNESS_INTERFACE_VERSION_1 1
+#define DXGK_BRIGHTNESS_INTERFACE_VERSION_2 2
+typedef struct { USHORT Size, Version; PVOID Context, InterfaceReference, InterfaceDereference, GetPossibleBrightness, SetBrightness, GetBrightness; } DXGK_BRIGHTNESS_INTERFACE;
+typedef struct { USHORT Size, Version; PVOID Context, InterfaceReference, InterfaceDereference, GetPossibleBrightness, SetBrightness, GetBrightness,
+    GetBrightnessCaps, SetBrightnessState, SetBacklightOptimization, GetBacklightReduction; } DXGK_BRIGHTNESS_INTERFACE_2;
+
+/* ---- the device's resources and ACPI ---- */
+enum { CmResourceTypePort = 1, CmResourceTypeInterrupt = 2, CmResourceTypeMemory = 3 };
+typedef struct { UCHAR Type; struct { struct { PHYSICAL_ADDRESS Start; ULONG Length; } Memory; } u; } CM_PARTIAL_RESOURCE_DESCRIPTOR, *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
+typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[8]; } CM_PARTIAL_RESOURCE_LIST, *PCM_PARTIAL_RESOURCE_LIST;
+typedef struct { CM_PARTIAL_RESOURCE_LIST PartialResourceList; } CM_FULL_RESOURCE_DESCRIPTOR;
+typedef struct { ULONG Count; CM_FULL_RESOURCE_DESCRIPTOR List[1]; } CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
+typedef struct { PCM_RESOURCE_LIST TranslatedResourceList; } DXGK_DEVICE_INFO;
+typedef struct { ULONG Signature, MethodNameAsUlong, Size, ArgumentCount; } ACPI_EVAL_INPUT_BUFFER_COMPLEX, *PACPI_EVAL_INPUT_BUFFER_COMPLEX;
+#define ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE 1u
+#define ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE 2u
+#define ACPI_METHOD_ARGUMENT_BUFFER 2
+typedef struct { USHORT Type, DataLength; UCHAR Data[4]; } ACPI_METHOD_ARGUMENT;
+typedef struct { ULONG Signature, Length, Count; ACPI_METHOD_ARGUMENT Argument[1]; } ACPI_EVAL_OUTPUT_BUFFER, *PACPI_EVAL_OUTPUT_BUFFER;
+
+typedef BOOLEAN (*PKSYNCHRONIZE_ROUTINE)(PVOID);
+typedef struct {
+    HANDLE DeviceHandle;
+    NTSTATUS (*DxgkCbAcquirePostDisplayOwnership)(HANDLE, DXGK_DISPLAY_INFORMATION *);
+    NTSTATUS (*DxgkCbEvalAcpiMethod)(HANDLE, ULONG, ACPI_EVAL_INPUT_BUFFER_COMPLEX *, ULONG, ACPI_EVAL_OUTPUT_BUFFER *, ULONG);
+    NTSTATUS (*DxgkCbGetDeviceInformation)(HANDLE, DXGK_DEVICE_INFO *);
+    NTSTATUS (*DxgkCbIndicateChildStatus)(HANDLE, DXGK_CHILD_STATUS *);
+    NTSTATUS (*DxgkCbQueryVidPnInterface)(D3DKMDT_HVIDPN, int, const DXGK_VIDPN_INTERFACE **);
+    void (*DxgkCbNotifyInterrupt)(HANDLE, DXGKARGCB_NOTIFY_INTERRUPT_DATA *);
+    void (*DxgkCbNotifyDpc)(HANDLE);
+    BOOLEAN (*DxgkCbQueueDpc)(HANDLE);
+    NTSTATUS (*DxgkCbSynchronizeExecution)(HANDLE, PKSYNCHRONIZE_ROUTINE, PVOID, ULONG, BOOLEAN *);
+} DXGKRNL_INTERFACE;
+
+typedef struct { HANDLE hDevice; union { UINT Value; } Flags; void *pPrivateDriverData; UINT PrivateDriverDataSize; HANDLE hContext; } DXGKARG_ESCAPE;
+#define MW_OPAQUE(n) typedef struct n##_ n;
+MW_OPAQUE(DXGKARG_QUERYADAPTERINFO)
+MW_OPAQUE(DXGKARG_BUILDPAGINGBUFFER)
+
+typedef NTSTATUS DXGKDDI_QUERY_CHILD_RELATIONS(IN_CONST_PVOID, PDXGK_CHILD_DESCRIPTOR, ULONG);
+typedef NTSTATUS DXGKDDI_QUERY_CHILD_STATUS(IN_CONST_PVOID, PDXGK_CHILD_STATUS, BOOLEAN);
+typedef NTSTATUS DXGKDDI_QUERY_DEVICE_DESCRIPTOR(IN_CONST_PVOID, ULONG, PDXGK_DEVICE_DESCRIPTOR);
+typedef NTSTATUS DXGKDDI_ISSUPPORTEDVIDPN(const HANDLE, DXGKARG_ISSUPPORTEDVIDPN *);
+typedef NTSTATUS DXGKDDI_RECOMMENDFUNCTIONALVIDPN(const HANDLE, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *);
+typedef NTSTATUS DXGKDDI_ENUMVIDPNCOFUNCMODALITY(const HANDLE, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *);
+typedef NTSTATUS DXGKDDI_SETVIDPNSOURCEVISIBILITY(const HANDLE, const DXGKARG_SETVIDPNSOURCEVISIBILITY *);
+typedef NTSTATUS DXGKDDI_COMMITVIDPN(const HANDLE, const DXGKARG_COMMITVIDPN *);
+typedef NTSTATUS DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH(const HANDLE, const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *);
+typedef NTSTATUS DXGKDDI_RECOMMENDMONITORMODES(const HANDLE, const DXGKARG_RECOMMENDMONITORMODES *);
+typedef NTSTATUS DXGKDDI_QUERYVIDPNHWCAPABILITY(const HANDLE, DXGKARG_QUERYVIDPNHWCAPABILITY *);
+typedef NTSTATUS DXGKDDI_SETVIDPNSOURCEADDRESS(const HANDLE, const DXGKARG_SETVIDPNSOURCEADDRESS *);
+typedef NTSTATUS DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP(IN_CONST_PVOID, const D3DDDI_VIDEO_PRESENT_TARGET_ID, PDXGK_DISPLAY_INFORMATION);
+typedef NTSTATUS DXGKDDI_SYSTEM_DISPLAY_ENABLE(IN_CONST_PVOID, const D3DDDI_VIDEO_PRESENT_TARGET_ID, PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS, UINT *, UINT *, D3DDDIFORMAT *);
+typedef void DXGKDDI_SYSTEM_DISPLAY_WRITE(IN_CONST_PVOID, IN_CONST_PVOID, UINT, UINT, UINT, UINT, UINT);
+typedef void DXGKDDI_CREATEALLOCATION(void);
+typedef void DXGKDDI_DESTROYALLOCATION(void);
+typedef NTSTATUS DXGKDDI_DESCRIBEALLOCATION(const HANDLE, DXGKARG_DESCRIBEALLOCATION *);
+typedef void DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA(void);
+typedef void DXGKDDI_OPENALLOCATIONINFO(void);
+typedef void DXGKDDI_CLOSEALLOCATION(void);
+typedef void DXGKDDI_BUILDPAGINGBUFFER(void);
+typedef void DXGKDDI_CREATEDEVICE(void);
+typedef void DXGKDDI_DESTROYDEVICE(void);
+typedef void DXGKDDI_CREATECONTEXT(void);
+typedef void DXGKDDI_DESTROYCONTEXT(void);
+typedef void DXGKDDI_RENDER(void);
+typedef void DXGKDDI_RENDERKM(void);
+typedef void DXGKDDI_PRESENT(void);
+typedef void DXGKDDI_PATCH(void);
+typedef void DXGKDDI_SUBMITCOMMAND(void);
+typedef void DXGKDDI_PREEMPTCOMMAND(void);
+typedef void DXGKDDI_QUERYCURRENTFENCE(void);
+typedef void DXGKDDI_RESETFROMTIMEOUT(void);
+typedef void DXGKDDI_RESTARTFROMTIMEOUT(void);
+typedef void DXGKDDI_COLLECTDBGINFO(void);
+typedef void DXGKDDI_GETNODEMETADATA(void);
+typedef void DXGKDDI_RESETENGINE(void);
+typedef void DXGKDDI_QUERYENGINESTATUS(void);
+typedef void DXGKDDI_QUERYDEPENDENTENGINEGROUP(void);
+typedef void DXGKDDI_CANCELCOMMAND(void);
+typedef NTSTATUS DXGKDDI_CONTROLINTERRUPT(const HANDLE, const DXGK_INTERRUPT_TYPE, BOOLEAN);
+typedef void DXGKDDI_GETSCANLINE(void);
+typedef void DXGKDDI_COLLECTDIAGNOSTICINFO(void);
+typedef void DXGKDDI_CREATEPROCESS(void);
+typedef void DXGKDDI_DESTROYPROCESS(void);
+typedef void DXGKDDI_SETROOTPAGETABLE(void);
+typedef void DXGKDDI_GETROOTPAGETABLESIZE(void);
+typedef void DXGKDDI_SUBMITCOMMANDVIRTUAL(void);
+typedef void DXGKDDI_CALIBRATEGPUCLOCK(void);
+typedef void DXGKDDI_SETSTABLEPOWERSTATE(void);

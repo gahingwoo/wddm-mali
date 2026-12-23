@@ -1515,10 +1515,10 @@ void MwArmPoll(MW_ADAPTER *A)
 
 /* ---- VSync, emulated ---- */
 
-/* What one tick reports: Srcs, the sources (bits 0 to 2). Addr, for 0 and
+/* What one tick reports: Srcs, the sources (bits 0 to 3). Addr, for 0 and
  * 1: the flip to report when it is not the last one shown (RK3566, the
  * VOP2's interrupt: MwR68Latch); 0 the last one shown. */
-#define MW_VSYNC_ALL 7u
+#define MW_VSYNC_ALL 15u
 typedef struct {
     MW_ADAPTER *A;
     ULONG Srcs;
@@ -1545,8 +1545,8 @@ static BOOLEAN SyncVsync(PVOID Context)
         /* HdmiDuplicate: the same vsync, the same flip, on the clone's
          * second target, as two CRTCs would raise it (dual_calc.h
          * MwCloneVsyncTarget). CloneTgt is set before Clone goes TRUE. */
-        tgt = MwCloneVsyncTarget(a->Hdmi.Clone, a->Hdmi.CloneTgt, n.CrtcVsync.VidPnTargetId, a->Hdmi.S2.Active,
-                                 a->Hdmi.S2.Target, a->Hdmi.Children);
+        tgt = MwCloneVsyncTarget(a->Hdmi.Clone, a->Hdmi.CloneTgt, n.CrtcVsync.VidPnTargetId, a->Hdmi.X[0].Active,
+                                 a->Hdmi.X[0].Target, a->Hdmi.Children);
         if (tgt != MW_DUAL_NONE) {
             n.CrtcVsync.VidPnTargetId = tgt;
             MwRing(MW_RING_VSYNC, tgt, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
@@ -1554,33 +1554,25 @@ static BOOLEAN SyncVsync(PVOID Context)
             a->Hdmi.CloneVsyncs++;
         }
     }
-    /* And source 1's target, from the same emulated tick (hpd.c). */
-    /* Target read once, then checked (dual_calc.h MwDualVsyncTarget):
+    /* And the other sources' targets, from the same emulated tick (hpd.c).
+     * Target read once, then checked (dual_calc.h MwDualVsyncTarget):
      * DualBind may be unbinding the source on another processor. */
-    tgt = MwDualOn(a) && (v->Srcs & 2u)
-              ? MwDualVsyncTarget(a->Hdmi.S2.Active, a->Hdmi.S2.Target, a->Hdmi.Children)
-              : MW_DUAL_NONE;
-    if (tgt != MW_DUAL_NONE) {
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA n2 = {0};
-        n2.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n2.CrtcVsync.VidPnTargetId = tgt;
-        n2.CrtcVsync.PhysicalAddress = a->Hdmi.S2.ShownAddr;
-        if (v->Addr[1] != 0)
-            n2.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[1];
-        MwRing(MW_RING_VSYNC, n2.CrtcVsync.VidPnTargetId, (ULONG64)n2.CrtcVsync.PhysicalAddress.QuadPart);
-        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n2);
-    }
-    /* RK3588 UsbcDp next to HdmiExtend: source 2's target too. */
-    tgt = MwDualOn(a) && a->Hdmi.Sources3 && (v->Srcs & 4u)
-              ? MwDualVsyncTarget(a->Hdmi.S3.Active, a->Hdmi.S3.Target, a->Hdmi.Children)
-              : MW_DUAL_NONE;
-    if (tgt != MW_DUAL_NONE) {
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA n3 = {0};
-        n3.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n3.CrtcVsync.VidPnTargetId = tgt;
-        n3.CrtcVsync.PhysicalAddress = a->Hdmi.S3.ShownAddr;
-        MwRing(MW_RING_VSYNC, n3.CrtcVsync.VidPnTargetId, (ULONG64)n3.CrtcVsync.PhysicalAddress.QuadPart);
-        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n3);
+    for (ULONG s = 1; s < a->Hdmi.Sources; s++) {
+        const MW_SRC2 *x = &a->Hdmi.X[s - 1];
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA nx = {0};
+
+        if (!(v->Srcs & (1u << s)))
+            continue;
+        tgt = MwDualVsyncTarget(x->Active, x->Target, a->Hdmi.Children);
+        if (tgt == MW_DUAL_NONE)
+            continue;
+        nx.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        nx.CrtcVsync.VidPnTargetId = tgt;
+        nx.CrtcVsync.PhysicalAddress = x->ShownAddr;
+        if (s < ARRAYSIZE(v->Addr) && v->Addr[s] != 0)
+            nx.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[s];
+        MwRing(MW_RING_VSYNC, nx.CrtcVsync.VidPnTargetId, (ULONG64)nx.CrtcVsync.PhysicalAddress.QuadPart);
+        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &nx);
     }
     return TRUE;
 }
@@ -1800,8 +1792,8 @@ static void VsyncTick(const MW_VSYNC *V)
      * Without the copy thread it is shown as it stands (a copy takes
      * CopyLock, which a DPC cannot). */
 extra:
-    for (ULONG x = 1; MwDualOn(a) && x <= (a->Hdmi.Sources3 ? 2u : 1u); x++) {
-        MW_SRC2 *s2 = x == 1 ? &a->Hdmi.S2 : &a->Hdmi.S3;
+    for (ULONG x = 1; x < a->Hdmi.Sources; x++) {
+        MW_SRC2 *s2 = &a->Hdmi.X[x - 1];
         LONG seq = s2->FlipSeq;
         if (!s2->Active || !(V->Srcs & (1u << x)))
             continue;
@@ -2021,14 +2013,12 @@ static VOID CopyThread(PVOID Context)
             if (flipped != 0)
                 MwTickAdd(&a->FlipWaitTicks, &a->FlipWaitMaxTicks, flipped);
         }
-        if (MwDualOn(a) && (a->Hdmi.S2.CopyBusy || (a->Hdmi.Sources3 && a->Hdmi.S3.CopyBusy)))
+        if (MwDualOn(a))
             MwDualCopy(a);
         ExReleaseFastMutex(&a->CopyLock);
         InterlockedExchange(&a->CopyBusy, 0);
-        if (MwDualOn(a)) {
-            InterlockedExchange(&a->Hdmi.S2.CopyBusy, 0);
-            InterlockedExchange(&a->Hdmi.S3.CopyBusy, 0);
-        }
+        for (ULONG x = 1; x < a->Hdmi.Sources; x++)
+            InterlockedExchange(&a->Hdmi.X[x - 1].CopyBusy, 0);
     }
     MwAt(MW_ST_COPY, MW_AT_ENDED);
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -2044,8 +2034,8 @@ void MwCopyForget(MW_ADAPTER *A, MW_ALLOCATION *Alloc, BOOLEAN Freed)
         if (A->ShownAlloc == Alloc)
             A->ShownAlloc = NULL;
         /* HdmiExtend's source 1; NULL without it. */
-        InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S2.ScanAlloc, NULL, Alloc);
-        InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S3.ScanAlloc, NULL, Alloc);
+        for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+            InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.X[x].ScanAlloc, NULL, Alloc);
     } else {
         /* Mdl = NULL, once the presents copying from it are done; under
          * CopyLock still, for the copy thread. */

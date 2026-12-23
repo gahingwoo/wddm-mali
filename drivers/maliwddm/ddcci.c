@@ -329,7 +329,7 @@ static NTSTATUS Target(MW_ADAPTER *A, D3DDDI_VIDEO_PRESENT_TARGET_ID Tgt, ULONG 
 {
     MW_HDMI *H = &A->Hdmi;
 
-    if (!H->DdcCiOn || !H->Started || !H->Expose || H->R68 || Tgt != H->HdmiChild)
+    if (!H->DdcCiOn || !H->Started || !H->Expose || H->R68 || MwOutOfChild(A, Tgt) != MW_OUT_HDMI0)
         return STATUS_GRAPHICS_I2C_NOT_SUPPORTED;
     if (MwDdcCiAddr(Addr) == 0)
         return STATUS_INVALID_PARAMETER;

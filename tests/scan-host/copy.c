@@ -64,7 +64,7 @@ ULONG MwScanWhy(MW_ADAPTER *a, MW_ALLOCATION *P) { return MW_SCAN_WHY_OFF; }
 void MwAfbcDeny(MW_ADAPTER *a, ULONG Why) { }
 void MwScanToFb(MW_ADAPTER *a) { }
 void MwScanXToFb(MW_ADAPTER *a, MW_SRC2 *S) { }
-MW_SRC2 *MwDualSrc(MW_ADAPTER *a, ULONG Src) { return &a->Hdmi.S2; }
+MW_SRC2 *MwDualSrc(MW_ADAPTER *a, ULONG Src) { return &a->Hdmi.X[0]; }
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *a, const MW_ALLOCATION *P) { return 0; }
 void MwHpdCloneCopy(MW_ADAPTER *a, MW_ALLOCATION *P, const UCHAR *Src) { }
 void MwCopyRow8(void *Dst, const void *Src, ULONG N, const MW_ALLOCATION *P) { memcpy(Dst, Src, (SIZE_T)N * 4); }
@@ -87,7 +87,7 @@ static void show(int how)
         return;
     }
     if (how == 1) {
-        NEED(DualPixels(&A.Hdmi.S2, &prim));
+        NEED(DualPixels(&A.Hdmi.X[0], &prim));
         return;
     }
     memset(&op, 0, sizeof(op));
@@ -114,9 +114,9 @@ int main(void)
             A.FbVa = (PUCHAR)fb[0];
             A.Fb.Width = A.Fb.Height = A.ScrW = A.ScrH = SIDE;
             A.Fb.Pitch = SIDE * 4;
-            A.Hdmi.S2.FbVa = (PUCHAR)fb[1];
-            A.Hdmi.S2.FbW = A.Hdmi.S2.FbH = SIDE;
-            A.Hdmi.S2.FbPitch = SIDE * 4;
+            A.Hdmi.X[0].FbVa = (PUCHAR)fb[1];
+            A.Hdmi.X[0].FbW = A.Hdmi.X[0].FbH = SIDE;
+            A.Hdmi.X[0].FbPitch = SIDE * 4;
             prim.Mdl = &mdl;
             prim.Flags = MW_ALLOC_PRIMARY | MW_ALLOC_NOEXEC;
             prim.Width = prim.Height = SIDE;

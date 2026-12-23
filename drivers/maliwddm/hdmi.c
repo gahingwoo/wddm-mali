@@ -2502,8 +2502,8 @@ void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix)
     v[k].N = L"Mmu0Fault"; v[k++].V = f;
     v[k].N = L"Mmu1St"; v[k++].V = MwScanMmuStatus(A, 1, &f);
     v[k].N = L"Mmu1Fault"; v[k++].V = f;
-    v[k].N = L"S2Pte"; v[k++].V = MwScanDiag(A, H->S2.ScanAddr.LowPart, &d0, &d1);
-    v[k].N = L"S2Addr"; v[k++].V = H->S2.ScanAddr.LowPart;
+    v[k].N = L"S2Pte"; v[k++].V = MwScanDiag(A, H->X[0].ScanAddr.LowPart, &d0, &d1);
+    v[k].N = L"S2Addr"; v[k++].V = H->X[0].ScanAddr.LowPart;
     v[k].N = L"MmuDte"; v[k++].V = d0 == d1 ? d0 : 0xFFFFFFFFu;
     v[k].N = L"BlOff"; v[k++].V = A->BlOff ? 1u : 0u;
     v[k].N = L"PanelD3"; v[k++].V = H->R88PanelD3 ? 1u : 0u;

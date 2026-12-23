@@ -969,7 +969,7 @@ static BOOLEAN R88DpStart(MW_ADAPTER *A)
     /* The overlay: on top of HdmiExtend's (VP0's layer 0, MwR88DualMix)
      * when it runs, else on what the firmware left; HdmiExtend's overlay
      * write (hdmi.c R88Overlay) then carries both. */
-    if (H->Dsi && H->Extend) {
+    if (H->Dsi && H->Sources > 1) {
         base0 = H->R88MixPortSel;
         base1 = H->R88MixLayerSel;
     } else {
@@ -984,7 +984,7 @@ static BOOLEAN R88DpStart(MW_ADAPTER *A)
     }
     D->R88PortSel = nps;
     D->R88LayerSel = nls;
-    if (H->Dsi && H->Extend) {
+    if (H->Dsi && H->Sources > 1) {
         H->R88MixPortSel = nps;
         H->R88MixLayerSel = nls;
         H->R88MixOn = Rd(H->Vop, R88H_OVL_PORT_SEL) == nps && Rd(H->Vop, R88H_OVL_LAYER_SEL) == nls;

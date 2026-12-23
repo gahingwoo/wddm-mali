@@ -366,7 +366,7 @@ static void Use(int what)
         break;
     case EXTEND:
         Window(HDMI, 1, res);
-        H->S2.OnRes = TRUE;
+        H->X[0].OnRes = TRUE;
         break;
     case DUPLICATE:
         Window(HDMI, 1, res);
@@ -377,7 +377,7 @@ static void Use(int what)
         Window(PANEL, 1, res);
         Screen(res, 1, 0);
         Window(DP, 1, dp);
-        H->S2.OnDpRes = TRUE;
+        H->X[0].OnDpRes = TRUE;
         H->Dp.ModeSets++;
         break;
     case DP_ALONE:
@@ -572,7 +572,7 @@ static void Anything(unsigned seed, int faults)
             ninflight = rand() & 1 ? ninflight : 0;
         }
         /* A window that is off, or shows the panel again. */
-        if (rand() % 4 == 0 && !A.Hdmi.S2.OnRes && !A.Hdmi.Clone)
+        if (rand() % 4 == 0 && !A.Hdmi.X[0].OnRes && !A.Hdmi.Clone)
             Window(HDMI, 0, 0);
         readable = !faults || rand() % 4 != 0;
         if (faults) {
