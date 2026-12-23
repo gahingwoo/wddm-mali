@@ -451,9 +451,20 @@ static void wddm_step(u8 kind, u8 *b, usize len, u32 *fence)
     case 12:
         (void)csf_wddm_preempt(&wd);
         break;
-    case 13:
-        csf_wddm_context_gone(&wd, &ctxs[get8(&in) & 3]);
+    case 13: {
+        u8 what = get8(&in);
+        u64 va = 0x2000000ull + (u64)get8(&in) * 4096;
+
+        /* 0x80 and up: what process_as is told */
+        switch (what >> 4) {
+        case 8: case 9: case 10: (void)csf_wddm_open(&wd, owner, va); break;
+        case 11: case 12: csf_wddm_close(&wd, owner, va); break;
+        case 13: csf_wddm_forget(&wd, va); break;
+        case 14: case 15: (void)csf_wddm_join(&wd, owner, &owners[what & 1]); break;
+        default: csf_wddm_context_gone(&wd, &ctxs[what & 3]); break;
+        }
         break;
+    }
     case 14:
         csf_wddm_owner_gone(&wd, owner);
         break;
@@ -479,6 +490,14 @@ static void wddm(struct in in)
             (void)csf_wddm_set_lanes(&wd, 2);
         if (how & 8)
             (void)csf_wddm_set_nodes(&wd, 2);
+        if (how & 16 && csf_wddm_set_process_as(&wd) == 0) {
+            u32 i;
+
+            (void)csf_wddm_join(&wd, &owners[0], &owners[0]);
+            (void)csf_wddm_join(&wd, &owners[1], &owners[how >> 5 & 1]);
+            for (i = 0; i < 32; i++)
+                (void)csf_wddm_open(&wd, &owners[i & 1], 0x2000000ull + i / 2 * 4096);
+        }
         while ((b = step(&kind, &len, 0)) != NULL) {
             st.os.lock(&st);
             wddm_step(kind, b, len, &fence);

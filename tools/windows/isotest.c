@@ -13,6 +13,11 @@
  * What should happen depends on the chip and the setting: reachable, except
  * on the RK3588 with G610ProcessAs 1 in effect.
  *
+ * isotest --many N SECONDS [BAD]: N programs at once (more than the GPU has
+ * address spaces, say 12), each with jobs on its own memory only, checked one
+ * by one. BAD of them also send jobs to an address nobody has, over and
+ * over: the others must not notice.
+ *
  * Exit: 0 as it should be, 1 not, 2 a step failed (nothing is known), 3 no
  * maliwddm adapter. Only the D3DKMT thunks, as m5test.
  */
@@ -358,6 +363,94 @@ static int child(D3DKMT_HANDLE adapter, int csf, UINT64 there, UINT32 secret)
     return ret;
 }
 
+/* ---- many programs ---- */
+
+#define MANY_MAX        48
+#define NOWHERE         0x7000000000ull         /* above every allocation (4 GB) */
+#define JOBS_MAX        0x00ffffffu
+#define JOBS_WRONG      0x40000000u             /* or a step failed */
+
+/* One of them: its exit code is the number of jobs that came out right. */
+static int worker(D3DKMT_HANDLE adapter, int csf, UINT32 ms, UINT32 me, int bad)
+{
+    struct side s;
+    UINT32 n = 0, wrong = 0;
+    ULONGLONG end;
+
+    if (!side_open(&s, adapter))
+        return (int)JOBS_WRONG;
+    end = GetTickCount64() + ms;
+    while (GetTickCount64() < end && n < JOBS_MAX) {
+        UINT32 v = me << 24 | (n & 0xffffffu);
+
+        if (bad && n % 16 == 15)
+            (void)gpu_copy(&s, csf, 0, v, NOWHERE);
+        if (!gpu_copy(&s, csf, 0, v, s.va + AT_OWN) || word(&s, AT_OWN) != v) {
+            /* A bad one's own next job may go with its group. */
+            if (!bad && wrong++ == 0)
+                printf("  program %u: job %u left 0x%08x, not 0x%08x\n", me, n, word(&s, AT_OWN), v);
+            if (wrong >= 8)
+                break;
+        }
+        n++;
+    }
+    side_close(&s);
+    return (int)(n | (wrong ? JOBS_WRONG : 0));
+}
+
+static int many(UINT32 n, UINT32 seconds, UINT32 bad)
+{
+    PROCESS_INFORMATION pi[MANY_MAX];
+    char self[MAX_PATH], line[MAX_PATH + 96];
+    UINT32 started = 0, wrong = 0, idle = 0;
+    ULONGLONG jobs = 0;
+
+    if (n < 1 || n > MANY_MAX || bad >= n || seconds < 1 || seconds > 600) {
+        printf("isotest --many N SECONDS [BAD]: N 1 to %d, BAD below N, at most 600 s\n", MANY_MAX);
+        return 2;
+    }
+    memset(pi, 0, sizeof(pi));
+    printf("isotest: %u programs for %u s, %u of them with jobs to an address nobody has\n", n, seconds, bad);
+    GetModuleFileNameA(NULL, self, sizeof(self));
+    for (UINT32 i = 0; i < n; i++) {
+        STARTUPINFOA si = {0};
+
+        si.cb = sizeof(si);
+        sprintf_s(line, sizeof(line), "\"%s\" --worker %u %u %u", self, seconds * 1000, i + 1, i < bad ? 1u : 0u);
+        if (!CreateProcessA(self, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i])) {
+            printf("  program %u did not start (%lu)\n", i + 1, GetLastError());
+            break;
+        }
+        started++;
+    }
+    for (UINT32 i = 0; i < started; i++) {
+        DWORD code = JOBS_WRONG;
+
+        if (WaitForSingleObject(pi[i].hProcess, (seconds + 60) * 1000) != WAIT_OBJECT_0)
+            TerminateProcess(pi[i].hProcess, JOBS_WRONG);
+        else
+            GetExitCodeProcess(pi[i].hProcess, &code);
+        printf("  program %u%s: %lu jobs%s\n", i + 1, i < bad ? " (bad)" : "", code & JOBS_MAX,
+               code & ~JOBS_MAX && i >= bad ? ", NOT RIGHT" : "");
+        if (i >= bad) {
+            wrong += (code & ~JOBS_MAX) != 0;
+            idle += (code & JOBS_MAX) == 0;
+            jobs += code & JOBS_MAX;
+        }
+        CloseHandle(pi[i].hThread);
+        CloseHandle(pi[i].hProcess);
+    }
+    if (started != n)
+        return 2;
+    printf("  %llu right jobs of the good programs, %llu a second\n", jobs, jobs / seconds);
+    if (wrong || idle) {
+        printf("FAIL: %u programs with a wrong or lost job, %u that got no turn\n", wrong, idle);
+        return 1;
+    }
+    printf("PASS: every job of every good program came out right\n");
+    return 0;
+}
+
 /* ---- the first ---- */
 
 static DWORD reg(const char *path, const char *name)
@@ -398,6 +491,11 @@ int main(int argc, char **argv)
     }
     if (argc == 4 && strcmp(argv[1], "--second") == 0)
         return child(adapter, csf, _strtoui64(argv[2], NULL, 16), strtoul(argv[3], NULL, 16));
+    if (argc == 5 && strcmp(argv[1], "--worker") == 0)
+        return worker(adapter, csf, strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10), argv[4][0] == '1');
+    if (argc >= 4 && strcmp(argv[1], "--many") == 0)
+        return many(strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10),
+                    argc > 4 ? strtoul(argv[4], NULL, 10) : 0);
 
     apart = csf && process_as();
     printf("isotest: Mali-%s, %s: another program's memory should be %s\n", csf ? "G610" : "G52",

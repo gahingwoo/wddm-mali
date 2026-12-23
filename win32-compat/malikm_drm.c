@@ -2466,8 +2466,11 @@ wmerge_flush(void)
 
 /* WaitForSingleObject, giving up when the device is lost: the event of a
  * submission the adapter was stopped under is not known to be signalled. 0
- * signalled, 1 lost, -1 the time is up. */
+ * signalled, 1 lost, -1 the time is up. An engine reset is no loss, but what
+ * the device had queued dxgkrnl may have thrown away, and the event with
+ * it: 0 too, as there is nothing left to wait for. */
 #define WLOST_LOOK_MS 500
+static int ptw_reset_since(void);       /* malikm_panthor.c */
 static int
 w_wait_event(HANDLE ev, DWORD ms)
 {
@@ -2481,6 +2484,8 @@ w_wait_event(HANDLE ev, DWORD ms)
       wlast_status = 0;
       if (step == WLOST_LOOK_MS && w_probe_lost("a wait for the GPU"))
          return 1;
+      if (step == WLOST_LOOK_MS && ptw_reset_since())
+         return 0;
       if (waited >= ms)
          return -1;
    }
@@ -5153,7 +5158,7 @@ s_wait_seq(int w, unsigned dev, uint64_t seq, ULONGLONG end, int infinite)
       /* A device dxgkrnl has reset (D3DKMT_DEVICEEXECUTION_RESET and up)
        * never signals: what it had queued was thrown away. The group's state
        * then says that the work did not run. */
-      if (w_device_state() > 1)
+      if (w_device_state() > 1 || ptw_reset_since())
          sdone[dev] = wseq;
    }
    /* As after an idle, when this was the last of it. */

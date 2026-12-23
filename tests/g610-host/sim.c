@@ -201,13 +201,23 @@ static void check_unmapped(struct sim *s, struct sim_mem *m)
     }
 }
 
+/* A page of m the GPU wrote and no flush has cleaned since. */
+static void check_clean(struct sim *s, const struct sim_mem *m)
+{
+    for (u32 i = 0; i < s->ndirty; i++)
+        if (s->dirty[i] >= m->pa && s->dirty[i] < m->pa + m->size)
+            sim_errf(s, "memory freed with dirty GPU cache lines", s->dirty[i], m->pa);
+}
+
 void sim_mem_free(struct sim *s, void *va)
 {
     for (u32 i = 0; i < s->nmem; i++)
         if (s->mem[i].live && s->mem[i].va == va) {
             s->mem[i].live = 0;
-            if (s->cfg.check_frees)
+            if (s->cfg.check_frees) {
                 check_unmapped(s, &s->mem[i]);
+                check_clean(s, &s->mem[i]);
+            }
             page_free(va);
             return;
         }
@@ -315,6 +325,55 @@ int sim_translate(struct sim *s, u64 va, int write, int exec, struct sim_xlat *x
     return sim_translate_as(s, 0, va, write, exec, x);
 }
 
+/* The access goes through the TLB of a group's AS: an entry that the
+ * tables no longer back is a page some unmap left reachable. */
+static void tlb_use(struct sim *s, u32 as, u64 va, const struct sim_xlat *x)
+{
+    struct sim_as *a = &s->as[as];
+    u64 page = va >> 12;
+    u32 i;
+
+    for (i = 0; i < a->ntlb; i++)
+        if (a->tlb[i].page == page) {
+            if (a->tlb[i].pte != x->pte)
+                sim_errf(s, "GPU access through a stale TLB entry", as, va);
+            return;
+        }
+    if (x->fault)
+        return;                 /* only what translates is kept */
+    i = a->ntlb < SIM_TLB ? a->ntlb++ : (u32)(page % SIM_TLB);
+    a->tlb[i].page = page;
+    a->tlb[i].pte = x->pte;
+}
+
+static void tlb_drop(struct sim_as *a, u64 base, u64 size)
+{
+    u32 i, n = 0;
+
+    for (i = 0; i < a->ntlb; i++) {
+        u64 va = a->tlb[i].page << 12;
+
+        if (va >= base && va - base < size)
+            continue;
+        a->tlb[n++] = a->tlb[i];
+    }
+    a->ntlb = n;
+}
+
+static void page_dirty(struct sim *s, const struct sim_xlat *x)
+{
+    u64 pa = x->pa & ~0xfffull;
+    u32 i;
+
+    if (!((x->pte >> 2) & 7))
+        return;                 /* attribute 0: not cached */
+    for (i = 0; i < s->ndirty; i++)
+        if (s->dirty[i] == pa)
+            return;
+    if (s->ndirty < SIM_DIRTY)
+        s->dirty[s->ndirty++] = pa;
+}
+
 /* A GPU access of len bytes through an address space, any alignment. */
 static int gpu_rw(struct sim *s, u32 as, u64 va, void *buf, u32 len, int write)
 {
@@ -326,8 +385,19 @@ static int gpu_rw(struct sim *s, u32 as, u64 va, void *buf, u32 len, int write)
 
         if (n > len)
             n = len;
-        if (sim_translate_as(s, as, va, write, 0, &x))
+        if (sim_translate_as(s, as, va, write, 0, &x)) {
+            /* A write to a read-only page: the entry itself is right. */
+            if (write)
+                (void)sim_translate_as(s, as, va, 0, 0, &x);
+            if (as)
+                tlb_use(s, as, va, &x);
             return -1;
+        }
+        if (as) {
+            tlb_use(s, as, va, &x);
+            if (write)
+                page_dirty(s, &x);
+        }
         if (write)
             memcpy(x.host, b, n);
         else
@@ -1203,6 +1273,8 @@ static int cs_exec(struct sim *s, u32 g, u32 c, u64 ins, u64 pc)
             return 0;
         }
         cs->flushes++;
+        if (l2 == 3 && lsc == 3 && !s->cfg.flush2_ignored)
+            s->ndirty = 0;
         s->flush_id++;
         if (s->flush_page)
             *s->flush_page = s->flush_id;
@@ -1590,6 +1662,15 @@ static void csg_process(struct sim *s, u32 g)
         nack = (nack & ~7u) | st;
         cg->state = st;
     }
+    /* ENDPOINT_CONFIG: the request again, for a group that runs. Two groups
+     * of one priority: neither gives way when both want the same endpoints
+     * (panthor and Arm's driver never do that). */
+    if ((nack ^ req) & 0x10u)
+        mcu_rd(s, CSG_IN_VA(g) + (s->cfg.glb_version >= 0x04000000u ? O_CSG_EP_REQ2 : O_CSG_EP_REQ),
+               &cg->ep_req);
+    for (c = 0; started && c < SIM_GROUPS; c++)
+        if (c != g && s->csg[c].running && s->csg[c].ep_req >> 28 == cg->ep_req >> 28)
+            sim_errf(s, "two groups with one CSG priority", c, g);
     /* ENDPOINT_CONFIG and STATUS_UPDATE: acknowledged by copying. */
     nack = (nack & ~0x30u) | (req & 0x30u);
     mcu_wr(s, CSG_OUT_VA(g) + O_CSGO_ACK, nack);
@@ -1721,7 +1802,12 @@ static void reset_done(struct sim *s)
         s->as[i].act_transtab = s->as[i].act_memattr = 0;
         s->as[i].act_transcfg = AS_TRANSCFG_ADRMODE_UNMAPPED;
         s->as[i].locked = 0;
+        s->as[i].ntlb = 0;
+        s->as[i].parked = 0;
     }
+    s->ndirty = 0;
+    s->cfg.as_stuck = 0;        /* what a reset is for */
+    s->cfg.gpu_flush_never = 0;
     memset(s->csg, 0, sizeof(s->csg));
     s->gpu_raw |= GPU_IRQ_RESET_COMPLETED;
 }
@@ -1736,7 +1822,7 @@ static u32 as_rd(struct sim *s, u32 as, u32 r)
     case AS_FAULTSTATUS: return a->fault_status;
     case AS_FAULTADDRESS: return (u32)a->fault_addr;
     case AS_FAULTADDRESS + 4: return (u32)(a->fault_addr >> 32);
-    case AS_STATUS: return 0;
+    case AS_STATUS: return s->cfg.as_stuck & (1u << as) ? AS_STATUS_ACTIVE : 0;
     default: return 0;
     }
 }
@@ -1763,6 +1849,8 @@ static void as_wr(struct sim *s, u32 as, u32 r, u32 v)
         sim_err(s, "write to an AS register the sim does not know");
         return;
     }
+    if (s->cfg.as_stuck & (1u << as))
+        return;
     /* On CSF GPUs MMU_INT bits 16 to 31 are REQ_COMPLETE, one per AS, not
      * bus faults (panthor_mmu_fault_mask()): every command raises one. */
     if (v == AS_COMMAND_UPDATE || v == AS_COMMAND_LOCK || v == AS_COMMAND_UNLOCK)
@@ -1775,8 +1863,17 @@ static void as_wr(struct sim *s, u32 as, u32 r, u32 v)
         a->act_memattr = a->memattr;
         a->act_transcfg = a->transcfg;
         a->updates++;
-        if ((a->act_transcfg & 0xf) == AS_TRANSCFG_ADRMODE_UNMAPPED)
+        a->ntlb = 0;
+        if ((a->act_transcfg & 0xf) == AS_TRANSCFG_ADRMODE_UNMAPPED) {
             as_release_stalls(s, as);
+            a->parked = s->flushes + 1;
+        } else {
+            /* The next owner's: nothing of the last one's may still come
+             * out of the caches (panthor_mmu_as_disable()). */
+            if (a->parked && s->flushes < a->parked)
+                sim_errf(s, "address space reused with no cache flush since it was unmapped", as, 0);
+            a->parked = 0;
+        }
         return;
     case AS_COMMAND_LOCK: {
         u32 w = (u32)(a->lockaddr & 0x3f);
@@ -1799,6 +1896,7 @@ static void as_wr(struct sim *s, u32 as, u32 r, u32 v)
             sim_err(s, "AS UNLOCK with no cache flush since the LOCK");
         a->locked = 0;
         a->unlocks++;
+        tlb_drop(a, a->lock_base, a->lock_size);
         a->unlocked_base = a->lock_base;
         a->unlocked_size = a->lock_size;
         a->unlocked_after_boot = s->mcu_booted;
@@ -1890,6 +1988,9 @@ static void plat_wr(void *ctx, u32 off, u32 v)
             reset_done(s);
         } else if ((v & 0xff) == 4) {
             s->flushes++;
+            if (s->cfg.gpu_flush_never)
+                return;
+            s->ndirty = 0;
             s->flush_id++;
             if (s->flush_page)
                 *s->flush_page = s->flush_id;
@@ -1918,6 +2019,7 @@ static void plat_wr(void *ctx, u32 off, u32 v)
             s->mcu_status = MCU_STATUS_DISABLED;
             s->mcu_booted = 0;
             memset(s->csg, 0, sizeof(s->csg));
+            s->ndirty = 0;      /* the L2 goes off next, which cleans it */
         }
         return;
     case CSF_DOORBELL(0):
@@ -2004,13 +2106,10 @@ u32 sim_take_mmu(struct sim *s, u32 *status, u64 *addr)
 {
     u32 st = s->mmu_raw & s->mmu_mask;
 
-    *status = 0;
-    *addr = 0;
     for (u32 i = 0; i < 8; i++)
         if (st & (1u << i)) {           /* as CsfMmuIsr(): bits 16 to 31 are REQ_COMPLETE */
-            *status = s->as[i].fault_status;
-            *addr = s->as[i].fault_addr;
-            break;
+            status[i] = s->as[i].fault_status;
+            addr[i] = s->as[i].fault_addr;
         }
     s->mmu_raw &= ~st;
     return st;

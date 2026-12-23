@@ -83,14 +83,17 @@ struct csf_os {
     void (*wait)(void *ctx, u32 us);
     /* Something completed: wake the waiters. */
     void (*wake)(void *ctx);
-    /* MMU_INT bits the ISR saw since the last call, with the fault status
-     * and address of the lowest AS in them, as the ISR read them. */
+    /* MMU_INT bits the ISR saw since the last call. status and addr have
+     * CSF_AS_COUNT entries: the fault registers of each AS in the bits, as
+     * the ISR read them. */
     u32 (*take_mmu_irq)(void *ctx, u32 *status, u64 *addr);
 };
 
 /* ---------------------------------------------------------------- */
 /* Objects                                                           */
 /* ---------------------------------------------------------------- */
+
+#define CSF_AS_COUNT            8
 
 struct csf_dev;
 struct csf_vm;
@@ -167,6 +170,7 @@ struct csf_vm {
     u32 refs;                   /* handle, groups, exclusive BOs */
     u8 destroyed;
     u8 unusable;                /* an MMU fault: VM_GET_STATE says UNUSABLE */
+    u64 tag;                    /* whose it is, for the fault log (a process id); 0 nobody's */
     struct csf_ptn root;
     u32 va_bits, start_level;
     u64 user_start, user_end;   /* KMD_VA maps go here */
@@ -248,6 +252,7 @@ struct csf_group {
      * rings, new ones wait in pending, and its VM keeps the address space
      * until csf_group_resume binds a slot again. */
     u8 suspended;
+    u8 no_as;                   /* suspended by csf_group_evict: the address space went back too */
 };
 
 struct csf_umap {
@@ -257,7 +262,8 @@ struct csf_umap {
     void *cookie;
 };
 
-#define CSF_FILE_VMS            32
+#define CSF_FILE_VMS            128
+#define CSF_FILE_VMS_USER       32      /* a process's own file; the rest is for maliwddm's G610ProcessAs */
 #define CSF_FILE_GROUPS         64
 
 struct csf_file {
@@ -284,6 +290,10 @@ struct csf_slot {
     volatile u32 *cs_in[CSF_MAX_QUEUES];
     volatile const u32 *cs_out[CSF_MAX_QUEUES];
     struct csf_group *g;
+    /* Its CSG priority (prio_assign): no two groups have the same one. */
+    u64 turn;                   /* the lower, the higher among groups of one GROUP_PRIORITY */
+    u8 prio;
+    u8 started;                 /* prio is the firmware's too */
 };
 
 #define CSF_EXPORTS             4096
@@ -305,6 +315,13 @@ struct csf_dev {
     u32 suspend_size, protm_size;
     struct csf_slot slots[MAX_CSGS];
     struct csf_vm *as_owner[8];
+    u32 mmu_bits;               /* faults taken from the ISR and not looked at yet (csf_service) */
+    u32 mmu_status[CSF_AS_COUNT];       /* and the fault registers of each AS in them */
+    u64 mmu_addr[CSF_AS_COUNT];
+    /* An AS command or a cache flush under one that did not finish: a page
+     * may still be reachable that was taken out. Panthor resets the GPU
+     * then; csf_wddm.c does with process_as. Cleared by csf_wddm.c. */
+    u32 mmu_failed, mmu_failures;
     u32 mcu_va_start, mcu_va_end;
     struct csf_vma *mcu_maps;   /* kernel objects in the MCU VM, sorted */
     u32 nmcu, mcu_cap;
@@ -323,6 +340,10 @@ struct csf_dev {
      * dump (maliwddm csfgpu.c MwCsfDescribe); 0 none yet. */
     u32 last_cs_fault, last_cs_fatal;
     u64 last_cs_fault_info, last_cs_fatal_info;
+    u64 prio_turn, prio_at;     /* the slots' turns, and when they last changed */
+    u32 prio_dirty, prio_rotations;
+    u32 last_mmu_status;        /* the same for the last MMU fault, and its VM's tag */
+    u64 last_mmu_addr, last_mmu_tag;
     u32 slow_jobs;              /* jobs still running after CSF_SLOW_JOB_US */
     u32 doorbell_retries;       /* jobs the CS had not fetched after CSF_UNFETCHED_US: rung again */
 };
@@ -355,12 +376,19 @@ int csf_transport(struct csf_dev *d, struct csf_file *f, u32 code, void *buf, us
 void *csf_zalloc(struct csf_dev *d, usize n);
 void csf_free(struct csf_dev *d, void *p);
 void csf_log(struct csf_dev *d, const char *name, u64 v);
+/* The nth of something a program can cause as often as it likes: is it
+ * worth a log value? (In maliwddm each is a registry write and a flush.) */
+static inline int csf_log_nth(u32 n)
+{
+    return n <= 16 || !(n & (n - 1));
+}
 void csf_msg(struct csf_dev *d, const char *text);
 u32 csf_rd(struct csf_dev *d, u32 off);
 void csf_wr(struct csf_dev *d, u32 off, u32 v);
 u64 csf_now_us(struct csf_dev *d);
 
 int csf_gpu_flush(struct csf_dev *d);
+void csf_take_faults(struct csf_dev *d);
 u64 csf_vm_lookup(struct csf_dev *d, struct csf_vm *vm, u64 va);
 int csf_mcu_map(struct csf_dev *d, struct csf_mem *m, u32 prot, u32 *mcu_va);
 void csf_mcu_unmap(struct csf_dev *d, u32 mcu_va, u64 size);
@@ -419,6 +447,10 @@ void csf_sched_kick(struct csf_dev *d);
  * group already in that state. */
 int csf_group_suspend(struct csf_dev *d, struct csf_group *g);
 int csf_group_resume(struct csf_dev *d, struct csf_group *g);
+/* Suspend for a group with nothing to do, and its VM's address space goes
+ * back too if no other group holds it; csf_group_resume then needs a free
+ * one (-MK_EBUSY without). -MK_EBUSY also while the group has jobs. */
+int csf_group_evict(struct csf_dev *d, struct csf_group *g);
 /* Jobs of g not completed yet (in the rings or waiting). */
 int csf_group_busy(const struct csf_group *g);
 

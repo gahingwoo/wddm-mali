@@ -424,7 +424,8 @@ buffer.
 A command names its group and queue (`MW_CSF_COMMAND`); Render refuses a
 group the device did not make. A GPU error in a Vulkan group ends that group
 alone and the program gets `VK_ERROR_DEVICE_LOST`. An MMU fault still ends
-every group: there is one address space.
+every group: there is one address space, unless
+[`G610ProcessAs`](GPU-PROCESS-AS.md) is 1 (not board-tested).
 
 With the other settings of the G610:
 
@@ -463,9 +464,11 @@ With the other settings of the G610:
 | `MALI_VK_PRESENT=flip` | 2: into a shared Direct3D 11 texture, then into the back buffer of a flip-model swap chain | none |
 
 `MALI_VK_PRESENT` is an environment variable of the program
-([SETTINGS.md](SETTINGS.md)). It is off by default: CI has run it with
-Windows' software renderer as the Direct3D device, no board has. If Direct3D
-refuses, the program gets GDI and says so on stderr.
+([SETTINGS.md](SETTINGS.md)). It is off by default. On the board
+(15.8.8.272) `vkprobe` presented 1450 frames a second with it, but `vkcube`
+stopped twice after a GPU engine timeout. What was changed for that has not
+been on a board yet. If Direct3D refuses, the program gets GDI and says so on
+stderr.
 
 FIFO (vsync) waits for the compositor. Before, it did not, so older frame
 rates here are those of what is now `IMMEDIATE`. `MAILBOX` exists with `flip`
@@ -511,8 +514,9 @@ Open, the first three being conditions:
    drivers only: recovery after a lost device, waits, `flip`, x64 and x86.
 2. The 1 GB segment and the one address space. One program can fill the
    segment for everyone, dwm.exe included, and a shader with a wild pointer
-   can write into another program's buffers. That needs page tables per
-   process (WDDM 2.0 GpuMmu, [WDDM2.md](WDDM2.md)).
+   can write into another program's buffers. The second is what
+   [`G610ProcessAs`](GPU-PROCESS-AS.md) ends (off until its board test);
+   the first needs WDDM 2.0 GpuMmu ([WDDM2.md](WDDM2.md)).
 3. A conformance run (Khronos CTS). None was made on Windows.
 4. `vulkan-1.dll` for ARM64, x64 and x86 in the package, as `OpenCL.dll` is.
 5. Four queues at once for the whole machine; the fifth `vkCreateDevice`

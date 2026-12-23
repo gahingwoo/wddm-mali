@@ -8,7 +8,7 @@ Yes, today, on every chip, with one exception that is off by default.
 | RK3588 | Mali-G610, CSF | `G610ProcessAs` 0 (default) | one VM for everybody, Vulkan groups too | readable and writable by address |
 | RK3588 | Mali-G610, CSF | `G610ProcessAs` 1 | one VM per process | out of reach; a try is an MMU fault that ends the work of the one who tried |
 
-`G610ProcessAs` is not in this branch; it is in `gpu-process-as`.
+How the setting works: [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md).
 
 What this means:
 
@@ -28,7 +28,8 @@ What this means:
 
 - `isotest.exe` on a board: two programs, a secret, and what this chip and
   setting should give (PASS as expected, FAIL otherwise).
-- In CI: `tests/malikm-host` (a simulated G52: the second program's job
-  writes into the first one's buffer) and `tests/kmd-fuzz` (the CSF backend's
-  one VM). Both say so when it changes. The tests of `G610ProcessAs` are in
-  `tests/g610-host` on its branch.
+- `isotest.exe --many 12 30 2`: twelve programs at once for 30 s, two of them
+  faulting all the time. Every job of the other ten must come out right.
+- In CI: `tests/g610-host`, on a simulated G610, with and without the setting.
+- Also in CI: `tests/malikm-host`, a simulated G52, where the second program's
+  job writes into the first one's buffer. It says so when that changes.

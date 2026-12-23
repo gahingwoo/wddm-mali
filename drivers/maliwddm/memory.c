@@ -353,6 +353,14 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
         } else
             MkMmuUnmapPages(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
     }
+    /* G610ProcessAs: no process has it open any more, whatever dxgkrnl
+     * closed, before the address is another allocation's. */
+    if (Alloc->GpuVa != 0) {
+        MW_CSF *c = MwCsfGet(A);    /* NULL: the GPU has stopped */
+        if (c != NULL)
+            MwCsfForget(c, Alloc->GpuVa);
+        MwCsfPut(A, c);
+    }
     if (Alloc->GpuVa != 0 && A->GpuUp)
         MkVaFree(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
     ExReleaseFastMutex(&A->MmuLock);
@@ -608,10 +616,34 @@ MW_ALLOCATION *MwAllocPinHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
     return FromHandle(A, H, TRUE);
 }
 
+/* G610ProcessAs: the allocation is open in the device's process, or not any
+ * more. Without the setting nothing happens. */
+static NTSTATUS SpaceOpen(MW_DEVICE *Dev, MW_ALLOCATION *Alloc, BOOLEAN Open)
+{
+    MW_CSF *c;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    if (Alloc == NULL)
+        return STATUS_SUCCESS;
+    c = MwCsfGet(Dev->Adapter);
+    if (c != NULL && MwCsfProcessAs(c) && MwAllocPinLive(Dev->Adapter, Alloc)) {
+        if (Alloc->GpuVa != 0) {
+            if (Open)
+                st = MwCsfOpen(c, Dev, Alloc->GpuVa);
+            else
+                MwCsfClose(c, Dev, Alloc->GpuVa);
+        }
+        MwAllocUnpin(Alloc);
+    }
+    MwCsfPut(Dev->Adapter, c);
+    return st;
+}
+
 NTSTATUS APIENTRY MwOpenAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_OPENALLOCATION *Arg)
 {
     MW_DEVICE *dev = (MW_DEVICE *)hDevice;
     static volatile LONG opens, unresolved;
+    NTSTATUS st;
 
     for (UINT i = 0; i < Arg->NumAllocations; i++) {
         MW_ALLOCATION *a = MwAllocFromHandle(dev->Adapter, Arg->pOpenAllocation[i].hAllocation);
@@ -621,14 +653,23 @@ NTSTATUS APIENTRY MwOpenAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_OPENAL
             MwBc("OpenAllocation: handle 0x%x not resolved (%hs), %d of %d so far",
                  (ULONG)Arg->pOpenAllocation[i].hAllocation,
                  MwPlan.AcquireHandleData ? "AcquireHandleData" : "GetHandleData", unresolved, opens);
+        st = SpaceOpen(dev, a, TRUE);
+        if (!NT_SUCCESS(st)) {
+            /* dxgkrnl closes nothing of a failed open. */
+            while (i-- > 0)
+                (void)SpaceOpen(dev, (MW_ALLOCATION *)Arg->pOpenAllocation[i].hDeviceSpecificAllocation, FALSE);
+            return st;
+        }
     }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY MwCloseAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *Arg)
 {
-    UNREFERENCED_PARAMETER(hDevice);
-    UNREFERENCED_PARAMETER(Arg);
+    MW_DEVICE *dev = (MW_DEVICE *)hDevice;
+
+    for (UINT i = 0; i < Arg->NumAllocations; i++)
+        (void)SpaceOpen(dev, (MW_ALLOCATION *)Arg->pOpenHandleList[i], FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -690,7 +731,8 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         if (alloc->Kva != NULL)
             MwCopyForget(a, alloc, FALSE);
         ExAcquireFastMutex(&a->MmuLock);
-        /* A CSF Mali: into the one VM of csf_wddm.c, executable (whether
+        /* A CSF Mali: into the one VM of csf_wddm.c (with G610ProcessAs
+         * that of each process that has it open), executable (whether
          * a buffer holds shaders is known only to Mesa's VM_BIND, which
          * does not reach the KMD here; docs/G610-M4.md). */
         if (MwSocHas(a, MK_SOC_CAP_CSF)) {

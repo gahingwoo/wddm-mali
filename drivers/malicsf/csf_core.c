@@ -103,15 +103,28 @@ int csf_gpu_flush(struct csf_dev *d)
     return -1;
 }
 
+/* Where panthor schedules a GPU reset (as_send_cmd_and_wait(),
+ * panthor_vm_unlock_region()): counted, and left for the caller of
+ * csf_service. */
+static int mmu_result(struct csf_dev *d, int ret)
+{
+    if (ret) {
+        d->mmu_failed = 1;
+        if (d->mmu_failures++ < 16)
+            csf_log(d, "CsfMmuCmdFailures", d->mmu_failures);
+    }
+    return ret;
+}
+
 /* panthor_vm_lock_region(). */
 static int as_lock(struct csf_dev *d, u32 as, u64 start, u64 size)
 {
     if (d->gone)
         return 0;
     if (as_wait(d, as))
-        return -1;
+        return mmu_result(d, -1);
     wr64(d, AS_BASE(as) + AS_LOCKADDR, g610_lock_region(start, size));
-    return as_cmd(d, as, AS_COMMAND_LOCK);
+    return mmu_result(d, as_cmd(d, as, AS_COMMAND_LOCK));
 }
 
 /* panthor_vm_unlock_region(): flush, then UNLOCK. */
@@ -121,7 +134,7 @@ static int as_unlock(struct csf_dev *d, u32 as)
 
     if (as_cmd(d, as, AS_COMMAND_UNLOCK))
         ret = -1;
-    return ret;
+    return mmu_result(d, ret);
 }
 
 /* panthor_mmu_as_enable(). */
@@ -130,21 +143,27 @@ static int as_enable(struct csf_dev *d, u32 as, struct csf_vm *vm)
     csf_wr(d, MMU_INT_CLEAR, MMU_IRQ_AS(as));
     csf_wr(d, MMU_INT_MASK, csf_rd(d, MMU_INT_MASK) | MMU_IRQ_AS(as));
     if (as_wait(d, as))
-        return -1;
+        return mmu_result(d, -1);
     wr64(d, AS_BASE(as) + AS_TRANSTAB, vm->root.pa);
     wr64(d, AS_BASE(as) + AS_MEMATTR, g610_mair_to_memattr(G610_S1_MAIR, 0));
     wr64(d, AS_BASE(as) + AS_TRANSCFG, g610_transcfg(vm->va_bits, 0));
-    return as_cmd(d, as, AS_COMMAND_UPDATE);
+    return mmu_result(d, as_cmd(d, as, AS_COMMAND_UPDATE));
 }
 
-/* panthor_mmu_as_disable(): flush, then point the AS nowhere. */
+/*
+ * panthor_mmu_as_disable(), in the order of Linux 7.4 (9a96e169c926): the AS
+ * points nowhere first, then the caches are flushed. The UPDATE drops the
+ * AS's TLB entries, and with nothing more to be fetched through it the
+ * flush leaves no line of its pages in the L2, dirty or not, when the
+ * memory goes back or the AS is the next process's. Always a whole
+ * disable, also when another VM takes the AS at once (a431d4ec5d93).
+ */
 static int as_disable(struct csf_dev *d, u32 as)
 {
-    int ret;
+    int ret = 0;
 
     if (d->gone)
         return 0;
-    ret = csf_gpu_flush(d);
     if (as_wait(d, as))
         ret = -1;
     wr64(d, AS_BASE(as) + AS_TRANSTAB, 0);
@@ -152,8 +171,26 @@ static int as_disable(struct csf_dev *d, u32 as)
     wr64(d, AS_BASE(as) + AS_TRANSCFG, AS_TRANSCFG_ADRMODE_UNMAPPED);
     if (as_cmd(d, as, AS_COMMAND_UPDATE))
         ret = -1;
+    if (csf_gpu_flush(d))
+        ret = -1;
     csf_wr(d, MMU_INT_MASK, csf_rd(d, MMU_INT_MASK) & ~MMU_IRQ_AS(as));
-    return ret;
+    return mmu_result(d, ret);
+}
+
+/* What the ISR saw, kept until csf_service looks: the first fault of each
+ * AS, with that AS's own registers. */
+void csf_take_faults(struct csf_dev *d)
+{
+    u32 status[CSF_AS_COUNT] = {0}, bits, as;
+    u64 addr[CSF_AS_COUNT] = {0};
+
+    bits = d->os->take_mmu_irq(CTX(d), status, addr) & MMU_IRQ_FAULTS;
+    for (as = 0; as < CSF_AS_COUNT; as++)
+        if ((bits & MMU_AS_FAULT(as)) && !(d->mmu_bits & MMU_AS_FAULT(as))) {
+            d->mmu_status[as] = status[as];
+            d->mmu_addr[as] = addr[as];
+        }
+    d->mmu_bits |= bits;
 }
 
 /* ---------------------------------------------------------------- */
@@ -469,6 +506,10 @@ int csf_vm_as_get(struct csf_dev *d, struct csf_vm *vm)
             break;
     if (as == 8)
         return -MK_EBUSY;
+    /* A fault the VM before this one raised here and nobody has looked at
+     * is not this one's: the others' are kept for csf_service. */
+    csf_take_faults(d);
+    d->mmu_bits &= ~MMU_AS_FAULT(as);
     if (as_enable(d, as, vm)) {
         (void)as_disable(d, as);
         return -MK_EIO;
@@ -522,7 +563,7 @@ s32 csf_vm_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         return -MK_EINVAL;
     for (i = 0; i < CSF_FILE_VMS && f->vms[i]; i++)
         ;
-    if (i == CSF_FILE_VMS)
+    if (i >= (u32)(f->kernel ? CSF_FILE_VMS : CSF_FILE_VMS_USER))
         return -MK_ENOSPC;
     user = a->user_va_range ? a->user_va_range : (full > (1ull << 32) ? full / 2 : full - (256ull << 20));
     if (user > full - (256ull << 20)) {
@@ -666,6 +707,10 @@ static int vm_unmap_range(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size
     if (ret)
         return ret;
     pt_unmap(vm, va, size / 4096);
+    /* The TLB and the caches first: the last reference to a BO may go
+     * below, and its pages with it. */
+    if (vm_update_end(d, vm))
+        ret = -MK_EIO;
     i = vma_lower(vm->maps, vm->nmaps, va);
     while (i < vm->nmaps && vm->maps[i].va < va + size) {
         struct csf_vma *m = &vm->maps[i];
@@ -702,8 +747,6 @@ static int vm_unmap_range(struct csf_dev *d, struct csf_vm *vm, u64 va, u64 size
             vma_remove(vm->maps, &vm->nmaps, i);
         }
     }
-    if (vm_update_end(d, vm) && !ret)
-        ret = -MK_EIO;
     return ret;
 }
 

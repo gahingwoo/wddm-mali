@@ -625,13 +625,106 @@ static u32 popcount64(u64 x)
     return n;
 }
 
+/*
+ * The CSG priorities, as tick_ctx_apply() gives them (Arm's own driver too,
+ * get_slot_priority()): 15 down, by GROUP_PRIORITY and then by turn, and
+ * never the same one twice. Until 2026-12-23 every MEDIUM group had 7. As
+ * long as everybody shared one group that was one group; a Vulkan program's
+ * own group beside the lane's was the first pair, and both could want the
+ * tiler and the shader cores at once with neither to give way (vkcube
+ * presenting through Direct3D 11 on the board: engine timeouts, 0x141).
+ */
+#define CSG_PRIO_MAX            15u
+#define CSG_PRIORITIES          4u              /* PANTHOR_CSG_PRIORITY_COUNT */
+#define CSG_ROTATE_US           10000ull        /* sched->tick_period */
+
+static void endpoint_req(struct csf_dev *d, struct csf_slot *s, const struct csf_group *g)
+{
+    u32 ep = CSG_EP_REQ_COMPUTE(g->max_compute) | CSG_EP_REQ_FRAGMENT(g->max_fragment) |
+             CSG_EP_REQ_TILER(g->max_tiler) | CSG_EP_REQ_PRIORITY(s->prio);
+
+    if (d->g.glb.version >= CSF_IFACE_VERSION(4, 0, 0))
+        set64(s->csg_in, CSG_IN_ENDPOINT_REQ2, ep);
+    else
+        s->csg_in[CSG_IN_ENDPOINT_REQ] = ep;
+}
+
+static void prio_set(struct csf_dev *d, u32 slot, u32 prio)
+{
+    struct csf_slot *s = &d->slots[slot];
+
+    if (s->prio == prio)
+        return;
+    if (s->started) {
+        if ((s->csg_in[CSG_IN_REQ] ^ s->csg_out[CSG_OUT_ACK]) & CSG_ENDPOINT_CONFIG) {
+            d->prio_dirty = 1;  /* the last change is not taken yet: again later */
+            return;
+        }
+        s->prio = (u8)prio;
+        endpoint_req(d, s, s->g);
+        d->os->p.barrier(CTX(d));
+        update(s->csg_in, CSG_IN_REQ, s->csg_out[CSG_OUT_ACK] ^ CSG_ENDPOINT_CONFIG, CSG_ENDPOINT_CONFIG);
+        ring_csg_doorbell(d, slot);
+    }
+    s->prio = (u8)prio;
+}
+
+static void prio_assign(struct csf_dev *d)
+{
+    u32 next = CSG_PRIO_MAX, done = 0, class, slot;
+
+    d->prio_dirty = 0;
+    for (class = CSG_PRIORITIES; class-- > 0;)
+        for (;;) {
+            u32 best = d->csg_count;
+
+            for (slot = 0; slot < d->csg_count; slot++)
+                if (d->slots[slot].g && !(done & (1u << slot)) && d->slots[slot].g->priority == class &&
+                    (best == d->csg_count || d->slots[slot].turn < d->slots[best].turn))
+                    best = slot;
+            if (best == d->csg_count)
+                break;
+            done |= 1u << best;
+            prio_set(d, best, next--);
+        }
+}
+
+/* Groups of one GROUP_PRIORITY with work take turns at being first. */
+static void prio_rotate(struct csf_dev *d, u64 now)
+{
+    u32 class, slot;
+
+    if (now - d->prio_at >= CSG_ROTATE_US) {
+        d->prio_at = now;
+        for (class = 0; class < CSG_PRIORITIES; class++) {
+            u32 busy = 0, first = 0;
+
+            for (slot = 0; slot < d->csg_count; slot++) {
+                const struct csf_group *g = d->slots[slot].g;
+
+                if (!g || g->priority != class || g->state || !csf_group_busy(g))
+                    continue;
+                if (!busy++ || d->slots[slot].turn < d->slots[first].turn)
+                    first = slot;
+            }
+            if (busy > 1) {
+                d->slots[first].turn = ++d->prio_turn;
+                d->prio_dirty = 1;
+                d->prio_rotations++;
+            }
+        }
+    }
+    if (d->prio_dirty)
+        prio_assign(d);
+}
+
 /* cs_slot_prog_locked() and csg_slot_prog_locked(), then START, or RESUME
  * for a group that was suspended (its streams go on from the suspend
  * buffer). */
 static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot, u32 state)
 {
     struct csf_slot *s = &d->slots[slot];
-    u32 prio = (u32)g->priority * 4 + 3, ep, q, cs_mask = 0;
+    u32 q, cs_mask = 0;
     u64 end;
 
     for (q = 0; q < g->nqueues; q++) {
@@ -654,15 +747,14 @@ static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot, u32 sta
                CS_IDLE_SYNC_WAIT | CS_IDLE_EMPTY | CS_STATE_MASK);
         cs_mask |= 1u << q;
     }
-    ep = CSG_EP_REQ_COMPUTE(g->max_compute) | CSG_EP_REQ_FRAGMENT(g->max_fragment) |
-         CSG_EP_REQ_TILER(g->max_tiler) | CSG_EP_REQ_PRIORITY(prio);
+    /* After those of its kind; the others make room for it now. */
+    s->started = 0;
+    s->turn = ++d->prio_turn;
+    prio_assign(d);
     set64(s->csg_in, CSG_IN_ALLOW_COMPUTE, g->compute_mask);
     set64(s->csg_in, CSG_IN_ALLOW_FRAGMENT, g->fragment_mask);
     s->csg_in[CSG_IN_ALLOW_OTHER] = (u32)g->tiler_mask;
-    if (d->g.glb.version >= CSF_IFACE_VERSION(4, 0, 0))
-        set64(s->csg_in, CSG_IN_ENDPOINT_REQ2, ep);
-    else
-        s->csg_in[CSG_IN_ENDPOINT_REQ] = ep;
+    endpoint_req(d, s, g);
     s->csg_in[CSG_IN_CONFIG] = (u32)g->vm->as;
     set64(s->csg_in, CSG_IN_SUSPEND_BUF, g->suspend_mcu_va);
     set64(s->csg_in, CSG_IN_PROTM_SUSPEND_BUF, g->protm.size ? g->protm_mcu_va : 0);
@@ -670,6 +762,7 @@ static int group_start(struct csf_dev *d, struct csf_group *g, u32 slot, u32 sta
     toggle(s->csg_in, CSG_IN_DOORBELL_REQ, s->csg_out, CSG_OUT_DOORBELL_ACK, cs_mask);
     if (csg_request(d, slot, state, 1))
         return -1;
+    s->started = 1;
 
     /* Each stream's START is acknowledged with the group's doorbell. */
     end = csf_now_us(d) + CSG_ACK_TIMEOUT_US;
@@ -764,8 +857,10 @@ void csf_group_kill(struct csf_dev *d, struct csf_group *g, u32 state, s32 error
         }
         g->state |= state;
         d->groups_killed++;
-        csf_log(d, "CsfGroupsKilled", d->groups_killed);
-        csf_log(d, "CsfLastKillState", state);
+        if (csf_log_nth(d->groups_killed)) {
+            csf_log(d, "CsfGroupsKilled", d->groups_killed);
+            csf_log(d, "CsfLastKillState", state);
+        }
     }
     for (q = 0; q < g->nqueues; q++)
         queue_fail_all(d, g->queues[q], error);
@@ -774,7 +869,9 @@ void csf_group_kill(struct csf_dev *d, struct csf_group *g, u32 state, s32 error
     if (g->suspended) {
         /* Off its slot already: nothing runs, the AS goes back. */
         g->suspended = 0;
-        csf_vm_as_put(d, g->vm);
+        if (!g->no_as)
+            csf_vm_as_put(d, g->vm);
+        g->no_as = 0;
     }
     d->progress++;
     d->os->wake(CTX(d));
@@ -853,7 +950,7 @@ s32 csf_group_create(struct csf_dev *d, struct csf_file *f, u8 *b, usize len)
         !csf_in_buf(len, a->queues.array, a->queues.count, a->queues.stride))
         return -MK_EINVAL;
     /* LOW and MEDIUM, as GROUP_PRIORITIES_INFO says; HIGH for the kernel's
-     * own client (CSG_EP_REQ priority 11 against MEDIUM's 7). */
+     * own client. */
     if (a->priority > (f->kernel ? CSF_GROUP_PRIORITY_HIGH : 1u))
         return -MK_EINVAL;
     if ((a->compute_core_mask & ~d->info.shader_present) || (a->fragment_core_mask & ~d->info.shader_present) ||
@@ -1035,6 +1132,22 @@ int csf_group_suspend(struct csf_dev *d, struct csf_group *g)
     return 0;
 }
 
+int csf_group_evict(struct csf_dev *d, struct csf_group *g)
+{
+    int r;
+
+    if (csf_group_busy(g))
+        return -MK_EBUSY;
+    r = csf_group_suspend(d, g);
+    if (r)
+        return r;
+    if (g->suspended && !g->no_as) {
+        g->no_as = 1;
+        csf_vm_as_put(d, g->vm);
+    }
+    return 0;
+}
+
 /* group_bind_locked() on a free slot, csg_slot_prog_locked() and
  * CSG_STATE_RESUME; then the jobs that came while it was off go in. */
 int csf_group_resume(struct csf_dev *d, struct csf_group *g)
@@ -1048,6 +1161,17 @@ int csf_group_resume(struct csf_dev *d, struct csf_group *g)
         ;
     if (slot == d->csg_count)
         return -MK_EBUSY;
+    if (g->no_as) {
+        int r = csf_vm_as_get(d, g->vm);
+
+        if (r == -MK_EBUSY)
+            return r;
+        if (r) {
+            csf_group_kill(d, g, CSF_GROUP_STATE_FATAL_FAULT, -MK_EIO);
+            return -MK_EIO;
+        }
+        g->no_as = 0;
+    }
     d->slots[slot].g = g;
     g->slot = (int)slot;
     g->suspended = 0;
@@ -1653,8 +1777,10 @@ static void process_slot(struct csf_dev *d, u32 slot)
             d->last_cs_fault = out[CS_OUT_FAULT];
             d->last_cs_fault_info = get64(out, CS_OUT_FAULT_INFO);
             g->queues[cs]->faults++;
-            csf_log(d, "CsfCsFault", out[CS_OUT_FAULT]);
-            csf_log(d, "CsfCsFaultInfo", get64(out, CS_OUT_FAULT_INFO));
+            if (csf_log_nth(d->cs_faults)) {
+                csf_log(d, "CsfCsFault", out[CS_OUT_FAULT]);
+                csf_log(d, "CsfCsFaultInfo", get64(out, CS_OUT_FAULT_INFO));
+            }
             toggle(s->csg_in, CSG_IN_DOORBELL_REQ, s->csg_out, CSG_OUT_DOORBELL_ACK, 1u << cs);
         }
         update(in, CS_IN_REQ, cack, CS_FATAL | CS_FAULT);
@@ -1680,22 +1806,32 @@ void csf_service(struct csf_dev *d)
 {
     u64 progress = d->progress, now;
     struct csf_file *f;
-    u32 i, q, bits, status = 0;
-    u64 addr = 0;
+    u32 i, q, bits;
 
     if (!d->up)
         return;
     (void)d->os->p.wait_job_irq(CTX(d), 0, 0);  /* what the ISR saw; the interfaces say more */
-    bits = d->os->take_mmu_irq(CTX(d), &status, &addr) & MMU_IRQ_FAULTS;
-    for (i = 1; bits && i < 8; i++)
+    csf_take_faults(d);
+    bits = d->mmu_bits;
+    d->mmu_bits = 0;
+    for (i = 1; bits && i < CSF_AS_COUNT; i++)
         if ((bits & MMU_AS_FAULT(i)) && d->as_owner[i]) {
+            u64 addr = d->mmu_addr[i];
+
             d->mmu_faults++;
-            csf_log(d, "CsfMmuFaultAs", i);
-            csf_log(d, "CsfMmuFaultStatus", status);
-            /* A log value saturates at 32 bits (0xffffffff on the board
-             * was a kernel-range VA): both halves. */
-            csf_log(d, "CsfMmuFaultAddress", (u32)addr);
-            csf_log(d, "CsfMmuFaultAddressHi", (u32)(addr >> 32));
+            d->last_mmu_status = d->mmu_status[i];
+            d->last_mmu_addr = addr;
+            d->last_mmu_tag = d->as_owner[i]->tag;
+            if (csf_log_nth(d->mmu_faults)) {
+                csf_log(d, "CsfMmuFaultAs", i);
+                if (d->last_mmu_tag)    /* the process, with G610ProcessAs */
+                    csf_log(d, "CsfMmuFaultPid", d->last_mmu_tag);
+                csf_log(d, "CsfMmuFaultStatus", d->last_mmu_status);
+                /* A log value saturates at 32 bits (0xffffffff on the board
+                 * was a kernel-range VA): both halves. */
+                csf_log(d, "CsfMmuFaultAddress", (u32)addr);
+                csf_log(d, "CsfMmuFaultAddressHi", (u32)(addr >> 32));
+            }
             csf_vm_fault(d, d->as_owner[i]);
         }
     process_global(d);
@@ -1737,6 +1873,7 @@ void csf_service(struct csf_dev *d)
                 }
             }
         }
+    prio_rotate(d, now);
     csf_sched_kick(d);
     if (d->progress != progress)
         d->os->wake(CTX(d));
