@@ -49,7 +49,8 @@ static ULONGLONG now_ms = 1000;
 static ULONGLONG k_up_at, k_there_at;   /* when the adapter answers, when it is listed */
 
 ULONGLONG GetTickCount64(void) { return now_ms; }
-void Sleep(DWORD ms) { now_ms += ms; }
+static void k_run(void);
+void Sleep(DWORD ms) { now_ms += ms; k_run(); }
 
 void
 mock_lock(SRWLOCK *l, const char *name)
@@ -101,7 +102,6 @@ DuplicateHandle(HANDLE sp, HANDLE h, HANDLE dp, HANDLE *out, DWORD a, BOOL i, DW
    return TRUE;
 }
 
-static void k_run(void);
 static int waited_locked;               /* a wait for the GPU kept every other thread out */
 
 DWORD
@@ -136,13 +136,16 @@ static struct {
    unsigned adapters, ours;             /* listed; which of them is ours */
    struct { void *cpu; size_t size; uint64_t va; int used; } a[KALLOCS];
    uint64_t va;
-   void *cmd[3];                        /* the DMA buffer and lists handed out last */
+   void *cmds[16][3];                   /* each device's DMA buffer and lists handed out last */
+   unsigned at;                         /* whose they are now (k_dev) */
    struct event *q[KQUEUE];
    unsigned nq;
    uint64_t fence, renders;
    UINT64 paging;
    uint32_t heaps;
 } k;
+#define cmd_now cmds[k.at]
+static void k_dev(HANDLE d) { k.at = (unsigned)((uintptr_t)d & 15); }
 
 /* What the run without a failure made, for the ones with. */
 #define KCALLS 4096
@@ -150,9 +153,12 @@ static struct calls { unsigned n; uint8_t render[KCALLS]; } made;
 
 /* 0, or the status this call fails with. Closing never fails for want of
  * memory. */
+static int k_fail_signal;               /* SignalSynchronizationObject2 fails */
 static int32_t
 k_call(const char *name, int close)
 {
+   if (k_fail_signal && !strcmp(name, "Signal"))
+      return (int32_t)0xC0000017;
    k.n++;
    if (k.n < KCALLS)
       made.render[k.n] = !strcmp(name, "Render");
@@ -215,13 +221,13 @@ static void
 k_buffers(void **cmd, UINT *cs, D3DDDI_ALLOCATIONLIST **al, UINT *as, D3DDDI_PATCHLOCATIONLIST **pl, UINT *ps)
 {
    for (int i = 0; i < 3; i++)
-      free(k.cmd[i]);
+      free(k.cmd_now[i]);
    *cs = 32 * sizeof(MW_COMMAND);
    *as = 512;
    *ps = 1;
-   *cmd = k.cmd[0] = malloc(*cs);
-   *al = k.cmd[1] = malloc(*as * sizeof(**al));
-   *pl = k.cmd[2] = malloc(sizeof(**pl));
+   *cmd = k.cmd_now[0] = malloc(*cs);
+   *al = k.cmd_now[1] = malloc(*as * sizeof(**al));
+   *pl = k.cmd_now[2] = malloc(sizeof(**pl));
 }
 
 static int32_t
@@ -233,11 +239,11 @@ k_render(const UINT len, UINT nalloc)
       return st;
    if (st > 0)
       return st;
-   CHECK(len && k.cmd[0] && nalloc <= 512);
-   if (*(uint32_t *)k.cmd[0] != (uint32_t)(k.g610 ? MW_CMD_CSF : MW_CMD_JOB))
+   CHECK(len && k.cmd_now[0] && nalloc <= 512);
+   if (*(uint32_t *)k.cmd_now[0] != (uint32_t)(k.g610 ? MW_CMD_CSF : MW_CMD_JOB))
       return (int32_t)0xC000000D;       /* MwRender refuses it (render_probe) */
    for (UINT i = 0; i < nalloc; i++) {
-      uint32_t h = ((D3DDDI_ALLOCATIONLIST *)k.cmd[1])[i].hAllocation;
+      uint32_t h = ((D3DDDI_ALLOCATIONLIST *)k.cmd_now[1])[i].hAllocation;
       CHECK(h && h < KALLOCS && k.a[h].used);
    }
    k.renders++;
@@ -365,6 +371,11 @@ k_escape(void *data, UINT size)
 #define RT_ADAPTER ((HANDLE)(uintptr_t)0xA0000)
 #define RT_RESOURCE ((HANDLE)(uintptr_t)0xE0000)
 static int note_removed_in_render;
+/* Not NULL: the device whose DDI the runtime is in. Its callbacks are to be
+ * called from there, and no other device's: that one's own thread may hold
+ * the runtime's lock of it and wait for wddm_lock. */
+static HANDLE rt_in;
+static unsigned rt_foreign;
 static struct { uint32_t h; HANDLE res; } k_res[8];
 
 static HRESULT
@@ -415,6 +426,8 @@ static HRESULT cb_escape(HANDLE a, const D3DDDICB_ESCAPE *e)
 static HRESULT
 cb_render(HANDLE d, D3DDDICB_RENDER *r)
 {
+   k_dev(d);
+   rt_foreign += rt_in && d != rt_in;
    int32_t st = k_render(r->CommandLength, r->NumAllocations);
    /* The runtime moves the function table from inside the callback that
     * lost the device. */
@@ -434,7 +447,7 @@ static HRESULT
 cb_context(HANDLE d, D3DDDICB_CREATECONTEXT *c)
 {
    int32_t st = k_call("CreateContext", 0);
-   (void)d;
+   k_dev(d);
    if (st < 0)
       return cb_hr(st);
    c->hContext = (HANDLE)(uintptr_t)0xC0000;
@@ -523,6 +536,7 @@ kmt_context(void *p)
 {
    D3DKMT_CREATECONTEXT *c = p;
    int32_t st = k_call("CreateContext", 0);
+   k_dev(NULL);
    if (st < 0)
       return st;
    c->hContext = 0x60000;
@@ -604,6 +618,8 @@ static NTSTATUS
 kmt_render(void *p)
 {
    D3DKMT_RENDER *r = p;
+   if (r->hContext == 0x60000)
+      k_dev(NULL);                      /* else render_probe, on the runtime's context */
    int32_t st = k_render(r->CommandLength, r->AllocationCount);
    if (st == 0)
       k_buffers(&r->pNewCommandBuffer, &r->NewCommandBufferSize, &r->pNewAllocationList,
@@ -986,8 +1002,8 @@ static void
 finish(void)
 {
    k_run();
-   for (int i = 0; i < 3; i++)
-      free(k.cmd[i]);
+   for (int i = 0; i < 3 * 16; i++)
+      free(k.cmds[i / 3][i % 3]);
    for (int i = 0; i < KALLOCS; i++)
       free(k.a[i].cpu);
 }
@@ -1267,6 +1283,151 @@ t_d3d_reset(void)
    malikm_unbind_d3dddi(rt);
 }
 
+/* The wait for a buffer Panfrost shares (every surface that is presented or
+ * composed, panthor_kmod_bo_wait): a sync file of all its device submitted,
+ * and sync_wait on it, which is malikm_poll. ms: when to give up here; the
+ * driver's own is 24 days. 1 it is done, 0 the time is up. */
+static int
+wait_shared(struct dev *d, struct buf *b, int ms)
+{
+   struct mk_dma_buf_sync_file e = {0};
+   struct pollfd p = {.events = POLLIN};
+   int fd = -1, r;
+
+   CHECK(drmPrimeHandleToFD(d->fd, b->h, 0, &fd) == 0);
+   CHECK(drmIoctl(fd, 0xc0086202ul, &e) == 0);
+   close(fd);
+   p.fd = e.fd;
+   r = malikm_poll(&p, 1, ms);
+   CHECK(!wddm_lock.held && !wddm_held);
+   close(e.fd);
+   return r;
+}
+
+/* A program's shared surface when the completion event of its last frame does
+ * not come. Every other wait of the shim looks after half a second what became
+ * of the device (w_wait_event); this one waited for ever: one program stood
+ * still, the GPU was idle, dxgkrnl saw no timeout and other programs went
+ * on. */
+static void
+t_shared_wait(void)
+{
+   void *rt = RT_DEVICE(1);
+   struct dev d = {.fd = -1, .i = 1};
+   ULONGLONG t0;
+
+   if (!k.g610)
+      return;                           /* the G52 waits with WAIT_BO */
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   malikm_primary_begin_create(rt, RT_RESOURCE, 16, 16, 64, 0, 0);
+   CHECK(buf_new(&d, &d.b[2], 4096) == 0);
+   CHECK(malikm_shared_end() != 0);
+
+   /* Slow is not lost: as long as the work, and no lock held. */
+   waited_locked = 0;
+   k_busy_until = now_ms + 3000;
+   t0 = now_ms;
+   CHECK(draw(&d) == 0);
+   CHECK(wait_shared(&d, &d.b[2], 0) == 0);
+   CHECK(wait_shared(&d, &d.b[2], 60000) == 1);
+   CHECK(now_ms - t0 >= 3000 && now_ms - t0 < 4000);
+   CHECK(!waited_locked);
+
+   /* The signal behind the last frame could not be queued: no event at all. */
+   k_fail_signal = 1;
+   CHECK(draw(&d) == 0);
+   k_fail_signal = 0;
+   t0 = now_ms;
+   CHECK(wait_shared(&d, &d.b[2], 60000) == 1);
+   CHECK(now_ms - t0 <= 1500);
+
+   /* An engine reset: dxgkrnl threw away what the device had queued. */
+   CHECK(draw(&d) == 0);
+   k_state = 2;
+   k_gen++;
+   t0 = now_ms;
+   CHECK(wait_shared(&d, &d.b[2], 60000) == 1);
+   CHECK(now_ms - t0 <= 1500);
+   CHECK(!malikm_device_lost(rt));
+   k_state = 1;
+   context_down(&d);
+   CHECK(context_up(&d) == 0);
+
+   /* The adapter stops under it. */
+   k_busy_until = now_ms + 100000;
+   CHECK(draw(&d) == 0);
+   k.mode = LOST;
+   k.dead = 1;
+   t0 = now_ms;
+   CHECK(wait_shared(&d, &d.b[2], 60000) == 1);
+   CHECK(now_ms - t0 <= 1500);
+   CHECK(malikm_device_lost(rt));
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+   memset(k_res, 0, sizeof(k_res));
+}
+
+/* The G52: a batch's vertex/tiler chain is kept for its fragment chain
+ * (wmerge). Between the two another thread comes in with another device: the
+ * kept chain stays with its own. It was rendered at once, through the first
+ * device's callback, in the middle of the second one's call. */
+static void
+t_merge_two(void)
+{
+   struct dev d[2] = {{.fd = -1, .i = 1}, {.fd = -1, .i = 2}};
+   struct drm_panfrost_submit s = {0};
+   uint32_t bos[2];
+   uint64_t before;
+
+   if (k.g610)
+      return;
+   for (int i = 0; i < 2; i++) {
+      CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1 + i), &callbacks, &dxgi_callbacks) == 0);
+      CHECK(screen_up(&d[i]) == 0);
+      malikm_bind_done();
+      CHECK(buf_new(&d[i], &d[i].b[0], 8192) == 0 && buf_new(&d[i], &d[i].b[1], 8192) == 0);
+   }
+   mock_count_flags = MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT;
+   before = k.renders;
+   rt_in = RT_DEVICE(1);
+   bos[0] = d[0].b[0].h;
+   bos[1] = d[0].b[1].h;
+   s.jc = d[0].b[0].va;
+   s.bo_handles = (uintptr_t)bos;
+   s.bo_handle_count = 2;
+   CHECK(io(&d[0], DRM_IOCTL_PANFROST_SUBMIT, &s) == 0);
+   CHECK(k.renders == before);          /* kept */
+   rt_in = RT_DEVICE(2);
+   CHECK(draw(&d[1]) == 0);             /* its two chains, one render */
+   CHECK(wait_buf(&d[1], &d[1].b[1], INT64_MAX) == 0);
+   CHECK(rt_foreign == 0);
+   CHECK(k.renders == before + 1);
+   rt_in = RT_DEVICE(1);
+   s.requirements = PANFROST_JD_REQ_FS;
+   s.out_sync = d[0].sync;
+   CHECK(io(&d[0], DRM_IOCTL_PANFROST_SUBMIT, &s) == 0);
+   CHECK(k.renders == before + 2);      /* with the kept one */
+   CHECK(wait_buf(&d[0], &d[0].b[1], INT64_MAX) == 0);
+   /* A chain kept when its device goes is not the next one's. */
+   s.requirements = 0;
+   s.out_sync = 0;
+   CHECK(io(&d[0], DRM_IOCTL_PANFROST_SUBMIT, &s) == 0);
+   before = k.renders;
+   malikm_unbind_d3dddi(RT_DEVICE(1));
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1), &callbacks, &dxgi_callbacks) == 0);
+   malikm_bind_done();
+   malikm_unbind_d3dddi(RT_DEVICE(1));
+   CHECK(k.renders == before);
+   CHECK(rt_foreign == 0);
+   rt_in = NULL;
+   screen_down(&d[1]);
+   malikm_unbind_d3dddi(RT_DEVICE(2));
+}
+
 /* The VkInstance's own device is lost too, and made again. */
 static void
 t_vk_instance(void)
@@ -1530,6 +1691,7 @@ main(int argc, char **argv)
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
+      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},

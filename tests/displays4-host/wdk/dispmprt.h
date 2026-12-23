@@ -166,7 +166,7 @@ typedef struct { UINT MaxPointerWidth, MaxPointerHeight; struct { UINT Monochrom
     struct { UINT Gamma_Rgb256x3x16 : 1; } GammaRampCaps; } DXGK_DRIVERCAPS;
 
 /* ---- interrupts ---- */
-typedef enum { DXGK_INTERRUPT_DMA_COMPLETED = 1, DXGK_INTERRUPT_DMA_PREEMPTED, DXGK_INTERRUPT_CRTC_VSYNC } DXGK_INTERRUPT_TYPE;
+typedef enum { DXGK_INTERRUPT_DMA_COMPLETED = 1, DXGK_INTERRUPT_DMA_PREEMPTED = 2, DXGK_INTERRUPT_CRTC_VSYNC = 3 } DXGK_INTERRUPT_TYPE;
 #define IN_CONST_DXGK_INTERRUPT_TYPE const DXGK_INTERRUPT_TYPE
 typedef struct { DXGK_INTERRUPT_TYPE InterruptType; struct { ULONG VidPnTargetId; PHYSICAL_ADDRESS PhysicalAddress; } CrtcVsync;
     struct { UINT SubmissionFenceId, NodeOrdinal, EngineOrdinal; } DmaCompleted;

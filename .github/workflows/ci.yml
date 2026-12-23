@@ -220,6 +220,8 @@ jobs:
         run: make -C tests/scan-host run
       - name: maliwddm's HDMI outputs, one as before and two at once (hdmi.c, hdmiport.c)
         run: make -C tests/four-host run
+      - name: the CSF worker's completions and preemption answers against dxgkrnl's rules (csfgpu.c, command.c)
+        run: make -C tests/csf-notify-host run
       - name: maliwddm's display half whole, Displays4 and the writes without it (four.c, hpd.c, scanout.c, dp.c)
         run: make -C tests/displays4-host run
       - name: maliwddm's compressed scan-out on the RK3588, AfbcScanOut (afbc_calc.h)
