@@ -85,7 +85,7 @@ A siege fails when a picture is wrong, a device is lost, everybody's work was
 thrown away (`CsfResetGen`, a full reset), a wait is too long, or the driver
 counted no error: then the attack did not happen.
 
-## 10 bits (RK3588)
+## 10 bits (RK3588, and RK3576 with HDMI)
 
 ```
 powershell -ExecutionPolicy Bypass -File C:\mali\board-test.ps1 -Mode tenbit -AllowBlackScreen

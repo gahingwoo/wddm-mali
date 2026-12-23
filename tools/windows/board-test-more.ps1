@@ -2,7 +2,7 @@
 # need somebody at the screen (docs/dev/BOARD-TEST.md):
 #
 #   board-test.ps1 -Mode isolation -AllowBlackScreen    RK3588
-#   board-test.ps1 -Mode tenbit -AllowBlackScreen       RK3588
+#   board-test.ps1 -Mode tenbit -AllowBlackScreen       RK3588, RK3576 on HDMI
 #   board-test.ps1 -Mode d3d11 -AllowBlackScreen        UmdD3D11Fixes
 #
 # isolation: programs that draw known pictures and check every pixel, and
@@ -297,7 +297,7 @@ function Step-as-endless { $x = Get-SpaceReason; if ($x) { return $x }; Invoke-S
 # ------------------------------------------------------------------ 10 bits
 
 function Step-ten-on {
-    if ($script:Cfg.chip -ne 'RK3588') { return Skip "10-bit video is for the RK3588 only (this is the $($script:Cfg.chip))" }
+    if ($script:Cfg.chip -notin 'RK3588', 'RK3576') { return Skip "no 10-bit video on the $($script:Cfg.chip)" }
     $w = Get-DarkReason
     if ($w) { return Skip $w }
     $r = Set-HeldSettings @{ UmdVideo10Bit = 1; Hdmi10Bit = 1 } '10 bits'
@@ -363,6 +363,12 @@ function Step-ten-cable {
 function Step-ten-plane {
     $x = Get-TenReason; if ($x) { return $x }
     $t = Read-Trace $script:Dev
+    if ($script:Cfg.chip -eq 'RK3576') {
+        # Per_Ten: bit 0 now, above it the flips of 10-bit primaries. The desktop's own are 8 bits.
+        $v = Get-Num $t 'Per_Ten'; $e = @("Per_Ten=$v")
+        if ($v -shr 1) { return Pass "the window has read 10-bit pixels ($($v -shr 1) pictures)" @{} $e }
+        return Skip 'no full-screen program with 10-bit pictures has run'
+    }
     if ($null -eq $t['R88Rb_WRegion0']) { return Skip 'the window''s format cannot be read back here (only HDMI next to the panel); by its code the driver shows 8-bit pictures on the RK3588' }
     $v = Get-Num $t 'R88Rb_WRegion0'; $f = ($v -shr 1) -band 31; $e = @('R88Rb_WRegion0=0x{0:x8}, format {1}' -f $v, $f)
     if (-not ($v -band 1)) { return Fail 'the window is off' @{} $e }
