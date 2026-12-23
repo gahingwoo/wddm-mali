@@ -505,6 +505,40 @@ static void setting_off(void)
     CHECK(mon[0].sets == 1, "no mode set");
 }
 
+/* The RK3576 with a panel, the setting off: the panel's backlight follows
+ * the panel's own power, and only while the panel has the picture. */
+static void panel_backlight(int sig)
+{
+    MW_TIMING t = mode(1920, 1080, 148500);
+
+    /* HdmiExclusive: HDMI has taken the picture over from the panel. */
+    start(sig, 1, 0, 0);
+    H->R88 = FALSE;
+    H->Sources = 1;
+    H->X[0].Active = FALSE;
+    H->PanelVp = MW_PANEL_VP0;
+    H->WireKind = MW_WIRE_DSI;
+    CHECK(NT_SUCCESS(ApplyHdmi(&A, &t, 0, FALSE)) && !backlight, "HDMI on: the panel is dark");
+    H->ActiveTarget = 1;
+    power(0);
+    run(60000);
+    power(1);
+    CHECK(!backlight, "sig %d: the panel lit up after a display timeout while HDMI has the picture", sig);
+    H->WireKind = MW_WIRE_DSI;
+    power(0);
+    CHECK(!backlight, "the panel's own timeout");
+    power(1);
+    CHECK(backlight, "and back");
+
+    /* HdmiExtend: "Second screen only" and back powers HDMI's child down and
+     * up; the lit panel is not touched. */
+    start(sig, 1, 0, 0);
+    H->R88 = FALSE;
+    if (!MwHpdOutputPower(&A, 1, FALSE))
+        MwBacklightPower(&A, FALSE);
+    CHECK(backlight, "sig %d: the panel went dark with HDMI's monitor", sig);
+}
+
 /* Unplugged, swapped or plugged in while off. */
 static void plugs(void)
 {
@@ -667,6 +701,8 @@ int main(void)
     order(1, 2);
     order(1, 0);
     setting_off();
+    panel_backlight(0);
+    panel_backlight(1);
     for (int i = 0; i < 8; i++)
         sleep_wake(i & 1, i >> 1 & 1, i >> 2);
     plugs();

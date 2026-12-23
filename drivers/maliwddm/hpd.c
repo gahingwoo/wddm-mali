@@ -4011,8 +4011,12 @@ BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
     MW_HDMI *H = &A->Hdmi;
     ULONG k;
 
-    if (!H->SigSetting || !H->Switch)
+    if (!H->Switch || (!H->SigSetting && (!H->Dsi || (H->R88 && MwDualOn(A)))))
         return FALSE;
+    /* With a panel, whatever the setting: only the panel's child is the
+     * backlight's. HDMI's lit the panel up after every display timeout while
+     * HDMI had the picture (HdmiExclusive), and switched it off with HDMI's
+     * monitor (HdmiExtend). */
     if (H->Dsi && Uid == MW_DUAL_PANEL) {
         /* The panel: its backlight, while it has a port. */
         if (H->R88 && MwDualOn(A))
@@ -4020,6 +4024,8 @@ BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
         MwBacklightPower(A, On && (MwDualOn(A) ? H->PanelVp != MW_PANEL_OFF : H->WireKind == MW_WIRE_DSI));
         return TRUE;
     }
+    if (!H->SigSetting)
+        return TRUE;
     MwLog(A, L"Sig_Child", (Uid & 0xFFFFFF) << 8 | (On ? 1u : 0u));
     if (Uid == H->Out[MW_OUT_HDMI0].Child)
         k = MW_SIG_HDMI;
