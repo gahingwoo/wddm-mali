@@ -402,9 +402,11 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * instructions in every stage, 8 buffers and
                                          * unordered access views in draws, 16 feature
                                          * level 11_0 for applications, 32 compute
-                                         * shaders by way of SPIR-V (Mesa patches 0141
-                                         * to 0144 and 0150, docs/D3D11-FL11.md); 0
-                                         * none (default 0) */
+                                         * shaders by way of SPIR-V, 64 what else 11_0
+                                         * requires, 128 geometry, hull and domain
+                                         * shaders in a build that has them (Mesa
+                                         * patches 0141 to 0144, 0150 and 0151,
+                                         * docs/D3D11-FL11.md); 0 none (default 0) */
     mw_u32 Compute;                     /* UmdCompute: 1 compute shaders and unordered
                                          * access views where the UMD offers 11_0, and
                                          * 11_0 for cstest.exe, the test of them (Mesa
@@ -415,8 +417,8 @@ typedef struct _MW_UMD_ADAPTER_INFO {
  * 0141, Adapter.cpp); adapter.c checks where they are. */
 typedef char mw_umd_info_size[sizeof(MW_UMD_ADAPTER_INFO) == 16 * sizeof(mw_u32) ? 1 : -1];
 /* MW_UMD_ADAPTER_INFO.Fixes: all of them, and those ignored without Compute. */
-#define MW_UMD_FIX_ALL              0x3Fu
-#define MW_UMD_FIX_NEED_COMPUTE     0x38u
+#define MW_UMD_FIX_ALL              0xFFu
+#define MW_UMD_FIX_NEED_COMPUTE     0xF8u
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0
  * the KMD adds, from Device Parameters (Mesa patch 0081, Video.cpp):

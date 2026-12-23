@@ -1,0 +1,219 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: clip distances, the first vertex, 32 shader buffers
+
+Clip distances that a vertex shader writes were stored and never looked at:
+no Mali clips by them, and only the clip planes of the rasterizer state made
+the pixel shader do it. The bound vertex shader's now do too. Cull distances
+come after them and clip as well, which is right for a primitive that is out
+altogether and takes a part of one that crosses.
+
+load_first_vertex, what SV_VertexID counts from: the start of a draw without
+indices, the bias of one with. load_base_vertex is 0 for the first kind, as
+OpenGL has it.
+
+32 shader buffers a stage instead of 16, Gallium's own number, and room for
+the system values that go with them before v9.
+
+17 constant buffers: the frontend uses two past Direct3D's 14, and the
+geometry stages by compute one more.
+
+A constant buffer slot without a buffer reads zeros before v9: its descriptor
+said 4096 entries at address 0. A target the shader does not write has no
+register format: an integer one ended the process.
+
+tgsi_to_nir takes the number of cull distances, which ended the process.
+
+tgsi_exec: vertices of several streams, and DEMOTE, which nir_to_tgsi makes of
+a discard: for the tests on softpipe.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index 91e9482..b37a373 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -2877,6 +2877,9 @@ ttn_compile_init(const void *tgsi_tokens,
+       case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
+          s->info.clip_distance_array_size = value;
+          break;
++      case TGSI_PROPERTY_NUM_CULLDIST_ENABLED:
++         s->info.cull_distance_array_size = value;
++         break;
+       case TGSI_PROPERTY_LEGACY_MATH_RULES:
+          s->info.use_legacy_math_rules = value;
+          break;
+diff --git a/src/gallium/auxiliary/tgsi/tgsi_exec.c b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+index 47cfbbe..622f317 100644
+--- a/src/gallium/auxiliary/tgsi/tgsi_exec.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+@@ -1888,6 +1888,16 @@ emit_vertex(struct tgsi_exec_machine *mach,
+       if (mach->Primitives[stream_id][prim_count] >= mach->MaxOutputVertices)
+          return;
+ 
++      /* The vertices of a primitive are read from its offset on: one of
++       * another stream since the last ends it (streams are points). */
++      if (mach->Primitives[stream_id][prim_count] &&
++          mach->PrimitiveOffsets[stream_id][prim_count] +
++             mach->Primitives[stream_id][prim_count] * mach->NumOutputs !=
++             mach->OutputVertexOffset) {
++         prim_count = ++mach->OutputPrimCount[stream_id];
++         mach->Primitives[stream_id][prim_count] = 0;
++      }
++
+       if (mach->Primitives[stream_id][prim_count] == 0)
+          mach->PrimitiveOffsets[stream_id][prim_count] = mach->OutputVertexOffset;
+       mach->OutputVertexOffset += mach->NumOutputs;
+@@ -1923,6 +1933,12 @@ static void
+ conditional_emit_primitive(struct tgsi_exec_machine *mach)
+ {
+    if (MESA_SHADER_GEOMETRY == mach->ShaderType) {
++      for (unsigned s = 1; s < PIPE_MAX_VERTEX_STREAMS; s++) {
++         if (mach->Primitives[s][mach->OutputPrimCount[s]]) {
++            ++mach->OutputPrimCount[s];
++            mach->Primitives[s][mach->OutputPrimCount[s]] = 0;
++         }
++      }
+       int emitted_verts = mach->Primitives[0][mach->OutputPrimCount[0]];
+       if (emitted_verts) {
+          emit_primitive(mach, NULL);
+@@ -5124,6 +5140,7 @@ exec_instruction(
+       exec_vector_unary(mach, inst, micro_ddy, TGSI_EXEC_DATA_FLOAT);
+       break;
+ 
++   case TGSI_OPCODE_DEMOTE:   /* a killed pixel runs on here either way */
+    case TGSI_OPCODE_KILL:
+       exec_kill (mach);
+       break;
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 57f7704..fdd046a 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -412,7 +412,9 @@ panfrost_emit_blend(struct panfrost_batch *batch, void *rts,
+                cfg.fixed_function.alpha_one_store = info.alpha_one_store;
+             }
+ 
+-            if (fs->info.fs.untyped_color_outputs) {
++            /* No type: the shader does not write the target. */
++            if (fs->info.fs.untyped_color_outputs &&
++                fs->info.bifrost.blend[i].type) {
+                cfg.fixed_function.conversion.register_format = GENX(
+                   pan_fixup_blend_type)(fs->info.bifrost.blend[i].type, format);
+             } else {
+@@ -1514,6 +1516,8 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
+          uniforms[i].u[0] = batch->ctx->offset_start;
+          uniforms[i].u[1] = batch->ctx->base_vertex;
+          uniforms[i].u[2] = batch->ctx->base_instance;
++         /* What load_vertex_id counts from: Vulkan's BaseVertex. */
++         uniforms[i].u[3] = batch->ctx->first_vertex;
+          break;
+       case PAN_SYSVAL_DRAWID:
+          uniforms[i].u[0] = batch->ctx->drawid;
+@@ -1675,6 +1679,16 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+             panfrost_map_constant_buffer_gpu(batch, stage, buf, ubo_adj);
+       }
+ 
++#if PAN_ARCH < 9
++      /* A descriptor of no entries cannot be said: zeros behind a slot with
++       * no buffer, which is what Direct3D reads there. */
++      if (!usz) {
++         static const uint32_t zeroes[4];
++         usz = sizeof(zeroes);
++         address = pan_pool_upload_aligned(&batch->pool.base, zeroes, usz, 16);
++      }
++#endif
++
+       panfrost_emit_ubo(ubos.cpu, ubo, address, usz);
+    }
+ 
+@@ -3584,6 +3598,7 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
+       draw->count + (info->index_size ? abs(draw->index_bias) : 0);
+    ctx->instance_count = info->instance_count;
+    ctx->base_vertex = info->index_size ? draw->index_bias : 0;
++   ctx->first_vertex = info->index_size ? draw->index_bias : draw->start;
+    ctx->base_instance = info->start_instance;
+    ctx->drawid = drawid_offset;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 86e9c6c..8060cc5 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -166,6 +166,7 @@ struct panfrost_context {
+    unsigned instance_count;
+    unsigned offset_start;
+    unsigned base_vertex;
++   unsigned first_vertex;
+    unsigned base_instance;
+    /* Valhall: the base instance the vertex attributes were last emitted
+     * for (per-instance attributes carry it in their offsets). */
+@@ -287,7 +288,8 @@ struct pan_linkage {
+ };
+ 
+ /* System value infrastructure */
+-#define MAX_SYSVAL_COUNT 32
++/* One a shader buffer before v9, of 32, and all the others. */
++#define MAX_SYSVAL_COUNT 64
+ 
+ /* Allow 2D of sysval IDs, while allowing nonparametric sysvals to equal
+  * their class for equal comparison */
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index 34c239c..f240596 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -40,7 +40,8 @@ extern "C" {
+ #define PAN_VA_USER_END (1ull << 48ull)
+ 
+ /* Driver limits */
+-#define PAN_MAX_CONST_BUFFERS 16
++/* Direct3D has 14, its frontend two of its own, and u_geom.h one. */
++#define PAN_MAX_CONST_BUFFERS 17
+ 
+ /* TODO: Mali hardware can texture up to 64k textures, but the
+  * Gallium interface limits us to 32k at the moment
+diff --git a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+index e6fbcb5..668cc2a 100644
+--- a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
++++ b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+@@ -72,6 +72,9 @@ sysval_for_intrinsic(unsigned arch, nir_intrinsic_instr *intr, unsigned *offset)
+    case nir_intrinsic_load_base_vertex:
+       *offset = 4;
+       return PAN_SYSVAL_VERTEX_INSTANCE_OFFSETS;
++   case nir_intrinsic_load_first_vertex:
++      *offset = 12;
++      return PAN_SYSVAL_VERTEX_INSTANCE_OFFSETS;
+    case nir_intrinsic_load_base_instance:
+       *offset = 8;
+       return PAN_SYSVAL_VERTEX_INSTANCE_OFFSETS;
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 23659ae..d2eaf1b 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -594,7 +594,7 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
+       STATIC_ASSERT(PIPE_MAX_SHADER_SAMPLER_VIEWS < 0x10000);
+       caps->max_sampler_views = PIPE_MAX_SHADER_SAMPLER_VIEWS;
+       caps->supported_irs = (1 << PIPE_SHADER_IR_NIR);
+-      caps->max_shader_buffers = allow_side_effects ? 16 : 0;
++      caps->max_shader_buffers = allow_side_effects ? PIPE_MAX_SHADER_BUFFERS : 0;
+       caps->max_shader_images = allow_side_effects ? PIPE_MAX_SHADER_IMAGES : 0;
+    }
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+index 1f277c1..f74d21c 100644
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -350,6 +350,16 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
+          key->line_smooth = rast->line_smooth;
+    }
+ 
++   /* The distances a vertex shader writes itself: no hardware clips by them.
++    * The cull distances come after the clip distances, and here clip too: a
++    * primitive with all of one below zero is gone, as it should be; one that
++    * crosses zero loses the part below. */
++   struct panfrost_uncompiled_shader *vs = ctx->uncompiled[MESA_SHADER_VERTEX];
++   if (vs && vs->nir)
++      key->clip_plane_enable |=
++         BITFIELD_MASK(MIN2(vs->nir->info.clip_distance_array_size +
++                               vs->nir->info.cull_distance_array_size, 8));
++
+    if (!key->clip_plane_enable)
+       key->vs_varying_layout = uncompiled->vs_varying_layout;
+ 

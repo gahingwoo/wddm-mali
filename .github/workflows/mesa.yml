@@ -22,6 +22,7 @@ on:
       - 'tools/windows/indirecttest.cpp'
       - 'tools/windows/cstest.cpp'
       - 'tools/windows/d3d11gaps.cpp'
+      - 'tools/windows/fl11*.h'
       - 'tools/windows/vdectest/**'
       - 'video/**'
       - 'drivers/malicsf/**'
@@ -182,7 +183,18 @@ jobs:
             || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
           ninja -C build src/gallium/sm5-host/spirv/sm5-host-spirv > build.log 2>&1 \
             || { grep -E 'error|FAILED|undefined' build.log | head -80; tail -20 build.log; exit 1; }
-          ASAN_OPTIONS=detect_leaks=0 ./build/src/gallium/sm5-host/spirv/sm5-host-spirv
+          set -o pipefail
+          ASAN_OPTIONS=detect_leaks=0 ./build/src/gallium/sm5-host/spirv/sm5-host-spirv 2>&1 | tee sm5-host-spirv.txt \
+            || { NIR_DEBUG=print ASAN_OPTIONS=detect_leaks=0 ./build/src/gallium/sm5-host/spirv/sm5-host-spirv -v > sm5-host-verbose.txt 2>&1; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log-sm5-host
+          path: |
+            build.log
+            sm5-host-*.txt
+          if-no-files-found: ignore
 
   libpan-spirv:
     # Panfrost precompiles a few OpenCL C kernels (libpan). mesa_clc needs
@@ -1166,7 +1178,13 @@ jobs:
           # Every correction but 11_0 for applications: another program stays at 10_1.
           $env:D3D10UMD_UMDFIXES = '15'
           $r['other'] = Run-Gap 'other' 'someapp.exe' "`"$dll`""
-          $r['softpipe'] = Run-Gap 'softpipe' 'd3d11gaps.exe' "`"$dll`" formats"
+          # Without 64 some of what 11_0 requires is missing: listed.
+          $r['softpipe'] = Run-Gap 'softpipe' 'd3d11gaps.exe' "`"$dll`" formats list"
+          # softpipe reads buffers of 12-byte texels wrong, and the last element
+          # past the end of one, in either path.
+          # Everything (0151, 64), and all of it without the TGSI translator's help.
+          $env:D3D10UMD_UMDFIXES = '111'
+          $r['all'] = Run-Gap 'all' 'd3d11gaps.exe' "`"$dll`" formats `"known=typed buffers of three floats`" `"known=typed buffers, reads past the end`""
           # With 32 (0150), the compute shader of these by way of SPIR-V.
           $env:D3D10UMD_UMDFIXES = '47'
           $r['spirv'] = Run-Gap 'spirv' 'd3d11gaps.exe' "`"$dll`" only=compute"
@@ -1174,6 +1192,7 @@ jobs:
           $r['app'] = Run-Gap 'app' 'someapp.exe' "`"$dll`" only=event"
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '1'
+          $env:D3D10UMD_UMDFIXES = '111'
           $r['g52'] = Run-Gap 'g52' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
           $env:MALIKM_FAKE_GPU = 'g610'
           $r['g610'] = Run-Gap 'g610' 'd3d11gaps.exe' "`"$dll`" nocheck formats"
@@ -1187,7 +1206,7 @@ jobs:
             if ($r[$k] -ne 3 -or $t[$k] -notmatch 'feature level 10_1') { throw "d3d11gaps ${k}: expected 10_1, exit 3 ($($r[$k]))" }
           }
           if (-not (Select-String -Path gap-spirv-umd.txt -Pattern 'compute: shader through SPIR-V' -Quiet)) { throw 'd3d11gaps spirv: no shader through SPIR-V' }
-          foreach ($k in 'app', 'softpipe', 'spirv', 'g52', 'g610') {
+          foreach ($k in 'app', 'spirv', 'all', 'g52', 'g610') {
             if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done, 0 failed') { throw "d3d11gaps ${k} failed ($($r[$k]))" }
             if ($t[$k] -notmatch 'feature level 11_0') { throw "d3d11gaps ${k}: not at 11_0" }
           }
@@ -1195,6 +1214,21 @@ jobs:
             $e = (Get-Content "gap-$k.err", "gap-$k.txt" -ErrorAction SilentlyContinue) -join "`n"
             if ($e -notmatch 'malikm-fake: submit') { throw "d3d11gaps ${k}: nothing was submitted" }
           }
+          # 0151: which shaders went which way. Only these may go by TGSI:
+          # what dxbc-spirv does not take is in docs/D3D11-FL11.md.
+          foreach ($k in 'all', 'g52', 'g610') {
+            $u = Get-Content "gap-$k-umd.txt" -ErrorAction SilentlyContinue
+            $not = @($u | Select-String 'shader not through SPIR-V')
+            foreach ($s in 'vertex', 'fragment', 'compute') {
+              $n = @($u | Select-String "${s}: shader through SPIR-V").Count
+              Write-Host "d3d11gaps ${k}: $n $s shaders through SPIR-V"
+              if (-not $n) { throw "d3d11gaps ${k}: no $s shader through SPIR-V" }
+            }
+            $not | Group-Object Line | ForEach-Object { Write-Host "  $($_.Count)x $($_.Name)" }
+            if ($not.Count) { throw "d3d11gaps ${k}: $($not.Count) shaders not through SPIR-V" }
+          }
+          # What was there before stays right.
+          if (@($t['softpipe'] -split "`n" | Select-String '^PASS').Count -lt 19) { throw 'd3d11gaps softpipe: a correction that worked before 0151 does not' }
           # A ClearView of a depth view that cleared nothing is the runtime's
           # doing only if it never reached the UMD.
           if ($t['softpipe'] -match 'SKIP ClearView of a depth view' -and
@@ -1338,6 +1372,12 @@ jobs:
           name: mesa-d3d10umd-panfrost-arm64
           path: out/
 
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log-arm64
+          path: build.log
+          if-no-files-found: ignore
 
   panfrost-emulated:
     # The same UMD for the processes Windows on Arm emulates: x64 (loaded
@@ -1507,6 +1547,13 @@ jobs:
           if ($all -match 'using softpipe') { throw 'fell back to softpipe' }
           if ($all -notmatch 'malikm-fake: submit') { throw 'no job was submitted' }
           if ($r -ne 0 -and $r -ne 2) { throw "triangle.exe died ($r)" }
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log-${{ matrix.arch }}
+          path: build.log
+          if-no-files-found: ignore
 
   arm64x-forwarder:
     # maliumd.dll as an ARM64X pure forwarder (learn.microsoft.com/windows/

@@ -14,6 +14,7 @@ on:
       - 'tools/windows/emucheck.cpp'
       - 'tools/windows/d3d11diff.cpp'
       - 'tools/windows/d3d11gaps.cpp'
+      - 'tools/windows/fl11*.h'
       - 'tools/windows/d2ddiff.cpp'
       - 'tools/windows/scrcap.c'
       - 'tools/windows/vkprobe.cpp'
@@ -152,8 +153,8 @@ jobs:
           # d3d11gaps, WARP against WARP: every shader compiles and every
           # case runs. It goes on after a failure, so one run lists them all.
           # First, and here: mesa.yml needs an hour to get to it.
-          VC x64 'cl /nologo /W3 /EHsc /O2 /MT tools\windows\d3d11gaps.cpp /Fo:gen\d3d11gaps.obj /Fe:gen\d3d11gaps.exe'
-          .\gen\d3d11gaps.exe warp
+          VC x64 'cl /nologo /W3 /EHsc /O2 /MT tools\windows\d3d11gaps.cpp /Fo:gen\d3d11gaps.obj /Fe:gen\d3d11gaps.exe >gen\d3d11gaps-build.txt || (type gen\d3d11gaps-build.txt & exit 1)'
+          .\gen\d3d11gaps.exe warp formats | Tee-Object gen\d3d11gaps-warp.txt
           if ($LASTEXITCODE) { throw "d3d11gaps, WARP against WARP: $LASTEXITCODE" }
           python tools\windows\abicheck.py . gen\abicheck.c
           if ($LASTEXITCODE) { throw 'abicheck.py failed' }
@@ -177,6 +178,11 @@ jobs:
             throw 'the UMD-to-KMD structs differ between x64 and x86'
           }
           Write-Host "x64 and x86 agree on $((Get-Content out\abi-x64.txt).Count) sizes and offsets"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d11gaps-warp
+          path: gen/d3d11gaps-*.txt
       - uses: actions/upload-artifact@v4
         with:
           name: board-tests-x86-x64
