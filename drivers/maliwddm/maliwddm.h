@@ -471,7 +471,8 @@ typedef struct _MW_HDMI {
      * did not end (each up to 20 ms at DISPATCH_LEVEL). R68Recopy: how many more
      * times to ask for a copy of what is shown. */
     BOOLEAN R68Guarded;
-    ULONG R68Guard, R68Dry, R68ResetFails;
+    ULONG R68Guard, R68ResetFails;
+    unsigned R68Dry;            /* MwR68Dry's count */
     ULONG64 R68GoodSince;
     volatile LONG R68MmuBusy, R68Bad, R68Recopy;
     ULONG R68PanelVp, R68HdmiEsmart, R68Mix, R68Version, R68PhyType;
