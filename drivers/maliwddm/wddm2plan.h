@@ -28,6 +28,18 @@
  * 2.0, the run G configuration. WddmProbe 0x1300 forces 1.3. */
 #define MW2_WDDM_DEFAULT    MW2_WDDM_2_0
 
+/* The RK3588's default stays at 2.0 whatever the boots before it did: 1.3 is
+ * no working desktop there, and nothing on disk tells a boot that crashed
+ * from one that was cut short, restarted early or had no display. Two boots
+ * without a frame took a good package to 1.3 for as long as it was
+ * installed (4M, 2026-12-24). An earlier fallback is dropped; the misses are
+ * counted for the trace alone. The other chips keep the fallback: their
+ * desktop works at 1.3. */
+static __inline unsigned Mw2NoFallback(int Rk3588, unsigned Default)
+{
+    return Rk3588 && Default >= MW2_WDDM_2_0 ? 1u : 0u;
+}
+
 #define MW2_RESULT_NONE         0   /* 1.3 is the version wanted (WddmProbe 0x1300, or a 1.3 default) */
 #define MW2_RESULT_ACTIVE       1   /* a 2.x version in effect, WddmProbe's or the default */
 #define MW2_RESULT_FELL_BACK    2   /* the last boot with it never confirmed: 1.3 */
@@ -51,6 +63,7 @@ typedef struct {
      * WddmProbeSoftMisses). Only read when Armed says it never confirmed. */
     unsigned Stage;
     unsigned HardMisses, SoftMisses;
+    unsigned NoBack;        /* Mw2NoFallback: the default never goes to 1.3 */
 } MW2_BOOT_IN;
 
 typedef struct {
@@ -65,6 +78,7 @@ typedef struct {
     unsigned Class;
     unsigned HardMisses, SoftMisses;
     unsigned Reason;
+    unsigned ArmMust;       /* with Arm: 1.3 when the arming does not read back */
 } MW2_BOOT_OUT;
 
 /* How far an armed 2.x boot got (version.c writes WddmProbeStage, flushed,
@@ -131,6 +145,7 @@ static __inline unsigned Mw2Wanted(unsigned Want, unsigned Default)
 static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
 {
     unsigned want = Mw2Wanted(In->Want, In->Default);
+    unsigned noBack = In->Want == 0 && In->NoBack;
 
     Out->Result = MW2_RESULT_NONE;
     Out->Wanted = want;
@@ -140,13 +155,14 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
     Out->HardMisses = In->HardMisses;
     Out->SoftMisses = In->SoftMisses;
     Out->Reason = MW2_REASON_NONE;
+    Out->ArmMust = !noBack;
     if (want == 0 || want == MW2_WDDM_1_3)
         return;
     if (!In->Known) {
         Out->Result = MW2_RESULT_UNKNOWN;
         return;
     }
-    if (In->Want == 0 && In->FellBack == want && In->FellBackBuild == In->Build && !In->Keep) {
+    if (!noBack && In->Want == 0 && In->FellBack == want && In->FellBackBuild == In->Build && !In->Keep) {
         Out->Result = MW2_RESULT_STAYED_BACK;
         return;
     }
@@ -164,7 +180,8 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
         } else {
             Out->HardMisses = In->HardMisses + 1;
         }
-        if (Out->HardMisses >= MW2_HARD_LIMIT || Out->HardMisses + Out->SoftMisses >= MW2_MISS_LIMIT) {
+        if (!noBack &&
+            (Out->HardMisses >= MW2_HARD_LIMIT || Out->HardMisses + Out->SoftMisses >= MW2_MISS_LIMIT)) {
             Out->Result = MW2_RESULT_FELL_BACK;
             Out->FallBack = 1;
             Out->Reason = Out->HardMisses >= MW2_HARD_LIMIT ?

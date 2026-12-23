@@ -54,6 +54,10 @@
  *     (MW_PROBE_STAYED_BACK) without arming: no alternating 2.0 and 1.3
  *     boots. A new package tries 2.0 once more; wddm-probe set/default
  *     clear it.
+ *   - Not on the RK3588 (Mw2NoFallback): its default never falls back, as
+ *     1.3 is no working desktop there. The misses are counted, nothing
+ *     more, and a boot whose arming does not read back is 2.0 too. A driver
+ *     that crashes at 2.0 does so at every boot, until Windows recovery.
  *
  * So a refused probe costs one boot, a refused default two or three. WddmProbeKeep = 1 turns the arming
  * off (for repeating a probe that is known to start; never for a first
@@ -174,6 +178,22 @@ static void ParamDelete(PCWSTR Name)
     ZwClose(key);
 }
 
+/* DriverEntry runs before there is a device: an RK3588's GPU0 is known by
+ * its ACPI enumeration, which exists before the driver of the device that
+ * made it is loaded. Read only. */
+static BOOLEAN Rk3588Enumerated(void)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\RKCP7410");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa)))
+        return FALSE;
+    ZwClose(key);
+    return TRUE;
+}
+
 static const MW_WDDM_LEVEL *FindLevel(ULONG Caps)
 {
     for (ULONG i = 0; i < RTL_NUMBER_OF(Levels); i++)
@@ -225,6 +245,7 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     in.Stage = ParamRead(L"WddmProbeStage", 0);
     in.HardMisses = ParamRead(L"WddmProbeHardMisses", 0);
     in.SoftMisses = ParamRead(L"WddmProbeSoftMisses", 0);
+    in.NoBack = Mw2NoFallback(Rk3588Enumerated(), in.Default);
     Mw2BootDecide(&in, &out);
     /* How the last armed boot ended, when it never confirmed, and the
      * misses in a row (wddm2plan.h): kept whatever is decided. */
@@ -238,6 +259,15 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
         MwWddmFallbackReason = MW2_REASON_FORCED;
     else if (out.Result == MW_PROBE_STAYED_BACK)
         MwWddmFallbackReason = ParamRead(L"WddmProbeFellBackReason", MW2_REASON_NONE);
+
+    if (in.NoBack && in.Want == 0 && in.FellBack == in.Default) {
+        /* A fallback an older driver kept to: over. wddm-probe check shows
+         * the build it was, and no fallback. */
+        ParamWrite(L"WddmProbeFellBackIgnored", in.FellBackBuild);
+        ParamDelete(L"WddmProbeFellBack");
+        ParamDelete(L"WddmProbeFellBackBuild");
+        ParamDelete(L"WddmProbeFellBackReason");
+    }
 
     if (out.Result == MW_PROBE_UNKNOWN)
         ParamWrite(L"WddmProbeUnknown", in.Want);
@@ -258,8 +288,8 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     if (out.Arm) {
         ParamWrite(L"WddmProbeStage", MW2_STAGE_ARMED);
         ParamWrite(L"WddmProbeArmed", out.Wanted);
-        out.Result = Mw2BootArmed(out.Result, out.Arm, ParamRead(L"WddmProbeArmed", 0), out.Wanted);
-        if (out.Result == MW_PROBE_ARM_FAILED)
+        out.Result = Mw2BootArmed(out.Result, out.Arm && out.ArmMust, ParamRead(L"WddmProbeArmed", 0), out.Wanted);
+        if (ParamRead(L"WddmProbeArmed", 0) != out.Wanted)     /* the RK3588's default runs all the same */
             ParamWrite(L"WddmProbeArmFailed", out.Wanted);
     }
     MwWddmProbeResult = out.Result;

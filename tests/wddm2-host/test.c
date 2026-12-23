@@ -152,6 +152,8 @@ static void check_per_node(void)
 #define B_NOFRAME   1   /* hangs, bugchecks or is cut before any frame */
 #define B_TDRS      2   /* frames, then a TDR storm */
 #define B_CUT       3   /* frames, then a power cut or reset before the confirm */
+#define B_NODISPLAY 4   /* up and rendering, no monitor: never a present */
+#define B_QUICK     5   /* restarted before the 10th present */
 
 typedef struct {
     unsigned Want, Armed, Keep, FellBack, FellBackBuild, Confirmed;
@@ -160,6 +162,7 @@ typedef struct {
     unsigned Build;             /* MW_BUILD of the installed package */
     unsigned Default;           /* MW2_WDDM_DEFAULT */
     unsigned LastFallbackReason;
+    unsigned NoBack;            /* Mw2NoFallback of the chip */
 } REG;
 
 static unsigned known(unsigned v)
@@ -181,6 +184,10 @@ static void run(REG *r, int how)
             renders += 30;
             presents += 5;
         }
+        if (how == B_NODISPLAY)
+            presents = 0;
+        if (how == B_QUICK && t == 4)
+            break;
         if (how == B_TDRS && t >= 5)
             tdrs = t - 4;
         if (how == B_CUT && t == 12)
@@ -211,7 +218,7 @@ static void run(REG *r, int how)
 static unsigned boot(REG *r, int how)
 {
     MW2_BOOT_IN in = { r->Want, r->Default, known(Mw2Wanted(r->Want, r->Default)), r->Armed, r->Keep,
-                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft };
+                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft, r->NoBack };
     MW2_BOOT_OUT out;
     unsigned result;
 
@@ -237,7 +244,7 @@ static unsigned boot(REG *r, int how)
         r->Stage = MW2_STAGE_ARMED;
         r->Armed = out.Wanted;
     }
-    result = Mw2BootArmed(out.Result, out.Arm, r->Armed, out.Wanted);
+    result = Mw2BootArmed(out.Result, out.Arm && out.ArmMust, r->Armed, out.Wanted);
     if (result != MW2_RESULT_ACTIVE)
         return MW2_WDDM_1_3;
     run(r, how);
@@ -377,7 +384,7 @@ static void check_fallback(void)
     for (int i = 0; i < 3; i++)
         CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_1_3 && r.Armed == 0 && r.FellBack == 0, "0x1300: 1.3, untouched");
     {
-        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
+        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
         MW2_BOOT_OUT out;
         Mw2BootDecide(&in, &out);
         CHECK(out.Result == MW2_RESULT_NONE && !out.Arm && !out.FallBack, "0x1300: result NONE, no arming");
@@ -406,6 +413,61 @@ static void check_fallback(void)
 }
 
 /* ---- what each start-up gives the driver: the plan version.c builds ---- */
+
+/* The RK3588: whatever the boots do, the next one is 2.0, also with a
+ * fallback an older driver left behind and when the arming does not stick. */
+static void check_rk3588_stays(void)
+{
+    REG r;
+
+    CHECK(Mw2NoFallback(1, MW2_WDDM_DEFAULT) && !Mw2NoFallback(0, MW2_WDDM_DEFAULT), "the RK3588 alone never falls back");
+    for (unsigned pat = 0; pat < 65536; pat++) {
+        reg_init(&r, 0);
+        r.Default = MW2_WDDM_DEFAULT;
+        r.NoBack = Mw2NoFallback(1, r.Default);
+        if (pat & 1) {
+            r.FellBack = r.Default;
+            r.FellBackBuild = r.Build;
+        }
+        for (int i = 0; i < 8; i++)
+            CHECK(boot(&r, (pat >> (2 * i)) & 3) == MW2_WDDM_2_0, "RK3588 pattern %04x boot %d: 2.0", pat, i);
+    }
+    /* The 4M on 2026-12-24: two boots without a present, and build 987 stayed
+     * at 1.3. Neither those, nor any number of them, nor what is left of it. */
+    for (int how = B_NOFRAME; how <= B_QUICK; how++) {
+        reg_init(&r, 0);
+        r.NoBack = 1;
+        for (int i = 0; i < 10; i++)
+            CHECK(boot(&r, how) == MW2_WDDM_2_0 && r.FellBack == 0, "RK3588: ten boots of kind %d, 2.0", how);
+        CHECK(boot(&r, B_OK) == MW2_WDDM_2_0 && r.Hard == 0 && r.Soft == 0, "RK3588: a good one clears the counts");
+    }
+    reg_init(&r, 0);
+    r.NoBack = 1;
+    r.Build = r.FellBackBuild = 987;
+    r.FellBack = MW2_WDDM_2_0;
+    r.Reason = MW2_REASON_NO_PRESENT;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "RK3588: build 987's fallback is not kept to");
+    /* Elsewhere as before: 1.3 is a working desktop there. */
+    for (int how = B_NODISPLAY; how <= B_QUICK; how++) {
+        reg_init(&r, 0);
+        CHECK(boot(&r, how) == MW2_WDDM_2_0 && boot(&r, how) == MW2_WDDM_2_0 && boot(&r, how) == MW2_WDDM_1_3 &&
+              r.Reason == MW2_REASON_NO_PRESENT, "RK3576: two boots of kind %d, then 1.3", how);
+    }
+    reg_init(&r, 0);
+    r.NoBack = 1;
+    r.RegistryBroken = 1;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "RK3588: 2.0 with no arming too");
+    /* Asked for, 1.3 is still 1.3, and a probe is still one-shot. */
+    reg_init(&r, MW2_WDDM_1_3);
+    r.NoBack = 1;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_1_3, "RK3588: 0x1300 forces 1.3");
+    reg_init(&r, 0x2100u);
+    r.NoBack = 1;
+    CHECK(boot(&r, B_CUT) == 0x2100u, "RK3588: a probe");
+    (void)boot(&r, B_OK);
+    CHECK(r.Want == 0 && r.Reason == MW2_REASON_PROBE, "RK3588: a refused probe is deleted");
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "RK3588: and the boots after it are 2.0");
+}
 
 static void check_default_plans(void)
 {
@@ -487,6 +549,7 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    check_rk3588_stays();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
