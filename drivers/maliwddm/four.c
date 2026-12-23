@@ -277,7 +277,10 @@ void MwFourStart(MW_ADAPTER *A)
         H->R88MixPortSel = why == 0 ? p2 : ps;
         H->R88MixLayerSel = why == 0 ? l2 : ls;
     } else {
-        MwFourOverlay(H->FourPanelWin, &H->R88MixPortSel, &H->R88MixLayerSel);
+        mwh_u32 ps, ls;
+        MwFourOverlay(H->FourPanelWin, &ps, &ls);
+        H->R88MixPortSel = ps;
+        H->R88MixLayerSel = ls;
         H->FourPorts = 3;
     }
     H->FourMixOn = VR(H, R88H_OVL_PORT_SEL) == H->R88MixPortSel && VR(H, R88H_OVL_LAYER_SEL) == H->R88MixLayerSel;

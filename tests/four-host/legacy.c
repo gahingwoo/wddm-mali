@@ -46,11 +46,25 @@ void MwOutWindow(MW_ADAPTER *a, ULONG o, ULONG w, ULONG h, ULONG p, ULONG f, BOO
 
 #include "../../drivers/maliwddm/hdmi.c"
 
+/* Reads that follow each other, by address: C leaves open in which order
+ * the arguments of one call are read, and x86 and ARM compilers differ. */
+static int by_pa(const void *X, const void *Y)
+{
+    const OP *a = X, *b = Y;
+
+    return a->Pa != b->Pa ? (a->Pa < b->Pa ? -1 : 1) : a->Val != b->Val ? (a->Val < b->Val ? -1 : 1) : 0;
+}
+
 static void done(const char *Name)
 {
     unsigned long long h = 0xcbf29ce484222325ull;
     int w = 0;
 
+    for (int i = 0, k; i < nop; i = k + 1) {
+        for (k = i; k < nop && op[k].Op == 'R'; k++)
+            ;
+        qsort(op + i, (size_t)(k - i), sizeof(op[0]), by_pa);
+    }
     for (int i = 0; i < nop; i++) {
         const unsigned char *b = (const unsigned char *)&op[i];
         for (unsigned k = 0; k < sizeof(OP); k++)
