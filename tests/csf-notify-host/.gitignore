@@ -1,0 +1,3 @@
+*.o
+*.inc
+csf-notify-host

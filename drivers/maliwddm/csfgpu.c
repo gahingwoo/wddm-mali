@@ -807,7 +807,7 @@ static void Work(MW_CSF *c)
 {
     MW_CSF_IN *in = &c->WorkIn;
     struct csf_wddm_cmd cmds[CSF_WDDM_MAX_CMDS];
-    u32 fence = 0, before, popped, before_node[CSF_WDDM_NODES], mask, k;
+    u32 fence = 0, before, popped, before_node[CSF_WDDM_NODES], popped_node[CSF_WDDM_NODES], mask, k;
     int done;
     BOOLEAN idle, recovered = FALSE, preempt;
     ULONG serial;
@@ -913,12 +913,8 @@ static void Work(MW_CSF *c)
     /* Under the lock: a reset (which zeroes Busy) is either before or after. */
     if (popped)
         InterlockedAdd(&c->Busy, -(LONG)popped);
-    for (k = 0; k < CSF_WDDM_NODES; k++) {
-        u32 p = before_node[k] - csf_wddm_busy_node(&c->W, k);
-
-        if (p)
-            InterlockedAdd(&c->BusyNode[k], -(LONG)p);
-    }
+    for (k = 0; k < CSF_WDDM_NODES; k++)
+        popped_node[k] = before_node[k] - csf_wddm_busy_node(&c->W, k);
     if (c->BusyOn && c->Busy == 0) {
         KeAcquireSpinLock(&c->InLock, &irql);   /* Work's own irql */
         if (c->Busy == 0)
@@ -952,6 +948,15 @@ static void Work(MW_CSF *c)
                 c->LastCompleted = c->W.node_completed[0];
             c->Hooks.Completed(c->Hooks.Owner, k ? MW_CSF_DESKTOP_NODE : 0, c->W.node_completed[k]);
         }
+    /* A node is idle (MwCsfBusyNode) once dxgkrnl knows of its last fence,
+     * not before: PreemptCommand answers for an idle node at once, with the
+     * last fence it was told of. Until 2026-12-24 the count went down above,
+     * and a request that came in between was told "preempted" of a buffer that
+     * was done: dxgkrnl took it back to run it again, and then its old fence
+     * completed. Still under the lock, for the resets. */
+    for (k = 0; k < CSF_WDDM_NODES; k++)
+        if (popped_node[k])
+            InterlockedAdd(&c->BusyNode[k], -(LONG)popped_node[k]);
     OsUnlock(c);
     Step(c, MW_HXS_REST);
     /* After the completions: DMA_PREEMPTED names the last one. */
