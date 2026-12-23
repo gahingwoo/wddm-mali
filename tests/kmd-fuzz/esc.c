@@ -289,8 +289,17 @@ NTSTATUS MwCsfProbePrimary(MW_ADAPTER *a, MW_CSF_PROBE_DATA *D) { (void)a; memse
 
 void MwScanToFb(MW_ADAPTER *a) { a->ScanShowing = FALSE; }
 void MwScan2ToFb(MW_ADAPTER *a) { (void)a; }
+/* The check of the RK3566's scan-out itself is in tests/rk3568-host. Here:
+ * held once, let go once, and nothing switched outside of it. */
+static void R68MmuHold(MW_ADAPTER *a, BOOLEAN on)
+{
+    if (!a->Hdmi.R68)
+        return;
+    NEED(a->Hdmi.R68MmuBusy != on);
+    a->Hdmi.R68MmuBusy = on;
+}
 static mwh_u32 r68_rd(void *Ctx, mwh_u32 Off) { NEED(Off < sizeof(vop)); return ((ULONG *)Ctx)[Off / 4]; }
-static void r68_wr(void *Ctx, mwh_u32 Off, mwh_u32 Val) { NEED(Off < sizeof(vop)); ((ULONG *)Ctx)[Off / 4] = Val; }
+static void r68_wr(void *Ctx, mwh_u32 Off, mwh_u32 Val) { NEED(Off < sizeof(vop) && A.Hdmi.R68MmuBusy); ((ULONG *)Ctx)[Off / 4] = Val; }
 static void r68_us(void *Ctx, mwh_u32 Us) { (void)Ctx; now += Us; }
 MW_R68_IO MwR68Io(PUCHAR Vop) { MW_R68_IO io = { Vop, r68_rd, r68_wr, r68_us }; return io; }
 
@@ -304,7 +313,7 @@ static NO_COVERAGE void check(const void *b, const void *was, size_t len)
     uint64_t v;
     unsigned k;
 
-    NEED(locks == 0 && maps_live == 0 && irps == 0);
+    NEED(locks == 0 && maps_live == 0 && irps == 0 && !A.Hdmi.R68MmuBusy);
     for (k = 0; k < 4; k++)
         NEED(allocs[k].Pins == 0);
     if (A.Csf && EscCsfError(A.Csf)) {

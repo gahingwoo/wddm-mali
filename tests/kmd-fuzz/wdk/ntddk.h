@@ -109,6 +109,7 @@ static inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY h)
 #define InterlockedIncrement64(p) __atomic_add_fetch((p), 1, __ATOMIC_SEQ_CST)
 #define InterlockedAdd64(p, v) __atomic_add_fetch((p), (v), __ATOMIC_SEQ_CST)
 #define InterlockedExchange(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#define InterlockedOr(p, v) __atomic_fetch_or((p), (v), __ATOMIC_SEQ_CST)
 #define InterlockedExchangePointer(p, v) __atomic_exchange_n((PVOID *)(p), (PVOID)(v), __ATOMIC_SEQ_CST)
 static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG n, LONG o)
 { __atomic_compare_exchange_n(p, &o, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return o; }
