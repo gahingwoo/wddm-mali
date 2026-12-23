@@ -1,0 +1,32 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] glsl: software doubles round ties to even
+
+The tie test of SoftFloat, zFrac2 + zFrac2 == 0, had become another one, and
+ties were rounded up: 0.22 + 0.25 was not 0.47. For denormal results the
+round bit was tested with an unsigned comparison, which is never true.
+piglit's arb_gpu_shader_fp64 fs-ubo-load.indirect.3.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/compiler/glsl/float64.glsl b/src/compiler/glsl/float64.glsl
+index c65aada..ca20ca5 100644
+--- a/src/compiler/glsl/float64.glsl
++++ b/src/compiler/glsl/float64.glsl
+@@ -532,7 +532,7 @@ __roundAndPackFloat64(uint zSign,
+          zFrac0, zFrac1, zFrac2, -zExp, zFrac0, zFrac1, zFrac2);
+       zExp = 0;
+       if (roundNearestEven) {
+-         increment = zFrac2 < 0u;
++         increment = int(zFrac2) < 0;
+       } else {
+          if (zSign != 0u) {
+             increment = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) &&
+@@ -546,7 +546,7 @@ __roundAndPackFloat64(uint zSign,
+ 
+    if (increment) {
+       __add64(zFrac0, zFrac1, 0u, 1u, zFrac0, zFrac1);
+-      zFrac1 &= ~((zFrac2 + uint(zFrac2 == 0u)) & uint(roundNearestEven));
++      zFrac1 &= ~(uint(zFrac2 + zFrac2 == 0u) & uint(roundNearestEven));
+    } else {
+       zExp = mix(zExp, 0, (zFrac0 | zFrac1) == 0u);
+    }
