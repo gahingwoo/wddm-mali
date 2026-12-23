@@ -159,7 +159,7 @@ reg add HKLM\S\ControlSet001\Services\maliwddm /v Start /t REG_DWORD /d 4 /f
 reg unload HKLM\S
 ```
 
-重启后 Windows 会重新通过 Basic Display 使用固件的画面。不要靠反复重启碰运气：失败两三次后驱动会退到 WDDM 1.3，而 1.3 没有在 RK3588 上跑过。
+重启后 Windows 会重新通过 Basic Display 使用固件的画面。不要靠反复重启碰运气：在 RK3588 上，启动失败多少次驱动都不会自己换别的模式。
 
 要删除第 3 步装的全部东西，用同一个包运行下面的命令，然后重启：
 

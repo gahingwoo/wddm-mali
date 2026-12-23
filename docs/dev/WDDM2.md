@@ -103,6 +103,11 @@ Decided in `Mw2BootDecide` (`wddm2plan.h`), run in DriverEntry:
 - **The default** falls back after two failures in a row, or three
   unconfirmed boots of any kind in a row. A confirmed boot clears both
   counts.
+- **On the RK3588 the default never falls back:** WDDM 1.3 gives no working
+  desktop there. The misses are still counted, an earlier fallback is
+  removed (`WddmProbeFellBackIgnored` keeps its build). `WddmProbe` 0x1300
+  still forces 1.3. The price: a build that crashes at 2.0 crashes at every
+  boot, until safe mode, Windows recovery or a registry edit.
 - **An explicit `WddmProbe`** is one-shot: one unconfirmed boot falls back
   whatever its stage, and the value is deleted.
 - **A fallback sticks per build:** the default stays at 1.3
