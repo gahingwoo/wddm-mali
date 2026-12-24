@@ -33,7 +33,7 @@ new file mode 100644
 index 0000000..078fda2
 --- /dev/null
 +++ b/src/gallium/drivers/llvmpipe/lp_geom.c
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,136 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Test only, never in a build that ships: with GEOM_TEST=33 or 40 llvmpipe
@@ -83,6 +83,13 @@ index 0000000..078fda2
 +   static nir_shader_compiler_options options;
 +   struct pipe_caps *caps = (struct pipe_caps *)&screen->caps;
 +   const bool gl40 = version() >= 40;
++
++   /* What a Mali draws by itself. u_vbuf converts the rest before u_geom
++    * sees it, unless u_geom_init_caps() says otherwise. */
++   if (getenv("GEOM_TEST_MALI_PRIMS")) {
++      caps->supported_prim_modes = BITFIELD_MASK(MESA_PRIM_QUADS);
++      caps->supported_prim_modes_with_restart = caps->supported_prim_modes;
++   }
 +
 +   u_geom_init_caps(screen, gl40);
 +   caps->glsl_feature_level = gl40 ? 400 : 330;

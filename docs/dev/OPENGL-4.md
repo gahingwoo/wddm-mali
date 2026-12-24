@@ -106,6 +106,14 @@ copied 32 of the 64 bits of its index buffer's address
 upstream d00b719c). Every tessellated triangle was lost.
 The software renderer could not show it: LLVM compiles the shaders there.
 
+The second fault of that run, all tessellated positions wrong, was before the
+first shader. Panfrost did not list patches among the primitives it takes, so
+Mesa's `u_vbuf` gave each such draw an index buffer, from a table that has no
+entry for patches: 32-bit indices, read as 16-bit ones (0 0 1 0 for 0 1 2 3).
+llvmpipe lists all primitives; `GEOM_TEST_MALI_PRIMS=1` gives it a Mali's list,
+and CI runs `gl40test` that way too. `gl40test --dump-tess` found it: it
+compares every step of the tessellation on a board with the renderer's.
+
 ## What doubles cost
 
 The hardware has none. The same pixel shader, 16 steps of `z = z * z + c`:
