@@ -256,6 +256,37 @@ static void restart(void)
         }
 }
 
+/* The same with DisplayPort alone, from the panel and from Extend. */
+static void restartDp(void)
+{
+    for (int from = 0; from < 2; from++) {
+        TOPO a = { 1, { { 0, 0 } } }, t = { 1, { { 0, 2 } } };
+        VM_PICTURE p;
+        snprintf(what, sizeof(what), "DSI, DP alone from %s, restart", from ? "Extend" : "the panel");
+        if (from) { a.n = 2; a.p[1].src = 1; a.p[1].tgt = 1; }
+        ClearSettings();
+        SetSetting("UsbcDp", 1);
+        CHECK(boot(F_DSI, 1, 800, 1280, 1), "%s: no start", what);
+        AdapterStop(0);                         /* boot() has no monitor on USB-C with the panel */
+        Bd.dp = 1; Bd.dpEdid = e1440;
+        CHECK(AdapterStart(), "%s: no start with it", what);
+        Pump(14);
+        CHECK(Ad->Hdmi.Dp.On && Ad->Hdmi.Children == 3, "%s: DP %u, children %u", what, Ad->Hdmi.Dp.On, Ad->Hdmi.Children);
+        CHECK(Set(&a) == 0 && Set(&t) == 0, "%s: no commit", what);
+        for (int n = 0; n < 2; n++) {
+            AdapterStop(1);
+            CHECK(AdapterStart(), "%s: no second start", what);
+            CHECK(Ad->Hdmi.Level == 3 && Trace("R88_Off") == 0 && Ad->Hdmi.Dsi, "%s: level %u, R88_Off %u", what, Ad->Hdmi.Level,
+                  Trace("R88_Off"));
+            CHECK(VmShows(&vm, 2, &p) && p.Win >= 0 && p.W == 800 && p.H == 1280, "%s: the panel is dark", what);
+            Pump(14);
+            CHECK(Set(&t) == 0, "%s: no commit after it", what);
+        }
+        AdapterStop(0);
+        ClearSettings();
+    }
+}
+
 /* Rk3588LateHdmi 0: a single HDMI or panel output is taken over, nothing
  * else, and hot plug works on it without the first plug's own handling. */
 static void off(void)
@@ -283,7 +314,7 @@ static void off(void)
 int main(void)
 {
     mon(e1080, &T1080, 1, 0); mon(e1440, &T1440, 2, 0);
-    sets(); odd(); off(); restart();
+    sets(); odd(); off(); restart(); restartDp();
     printf("late: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

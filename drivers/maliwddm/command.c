@@ -252,33 +252,35 @@ static void SpaceLeave(MW_DEVICE *Dev)
 {
     MW_ADAPTER *a = Dev->Adapter;
     MW_SPACE_DROP d;
-    BOOLEAN last;
 
-    ExAcquireFastMutex(&a->MmuLock);
     d.A = a;
-    d.Space = MwDeviceSpace(Dev);
-    last = d.Space != NULL && d.Space->Users == 1;
-    ExReleaseFastMutex(&a->MmuLock);
-    if (d.Space == NULL)
-        return;
     /* dxgkrnl destroys a device when its work is done; its tables are not
      * freed on that word alone. A chain that hangs is ended by its timeout. */
-    d.Busy = FALSE;
-    for (ULONG ms = 0; last && ms < 2 * MW_JOB_TIMEOUT_MS; ms++) {
+    for (ULONG ms = 0;; ms++) {
         LARGE_INTEGER t;
+        BOOLEAN done = TRUE;
 
-        (void)Synchronize(a, SyncSpaceDrop, &d);
-        if (!d.Busy)
-            break;
+        /* Asked anew each time, and dropped under the lock: another device
+         * of the process may join meanwhile, and its work is to run. */
+        ExAcquireFastMutex(&a->MmuLock);
+        d.Space = MwDeviceSpace(Dev);
+        d.Busy = FALSE;
+        if (d.Space != NULL) {
+            if (d.Space->Users == 1)
+                (void)Synchronize(a, SyncSpaceDrop, &d);
+            if (!d.Busy)
+                MkSpaceLeave(&a->Spaces, d.Space);
+            else if (ms < 2 * MW_JOB_TIMEOUT_MS)
+                done = FALSE;
+            else
+                a->SpaceLeaks++;                /* it stays until the adapter stops */
+        }
+        ExReleaseFastMutex(&a->MmuLock);
+        if (done)
+            return;
         t.QuadPart = -10000;
         (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
     }
-    ExAcquireFastMutex(&a->MmuLock);
-    if (d.Busy)
-        a->SpaceLeaks++;                        /* it stays until the adapter stops */
-    else if (MwDeviceSpace(Dev) != NULL)
-        MkSpaceLeave(&a->Spaces, d.Space);
-    ExReleaseFastMutex(&a->MmuLock);
 }
 
 /* ---- devices and contexts ---- */

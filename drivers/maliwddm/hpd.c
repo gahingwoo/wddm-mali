@@ -3419,10 +3419,12 @@ void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
     MW_HDMI *H = &A->Hdmi;
     NTSTATUS st;
 
-    /* The RK3588's panel never leaves VP2; only a desktop on HDMI alone
-     * has to come back to it. */
-    if (H->R68 || H->Four || !H->Dsi || !MwDualOn(A) || H->PanelVp == MW_PANEL_VP0 ||
-        (H->R88 && H->PanelVp != MW_PANEL_OFF))
+    if (H->R68 || H->Four || !H->Dsi || !MwDualOn(A))
+        return;
+    /* The RK3588's panel never leaves VP2, and PanelVp does not say that
+     * its window is off; only a desktop on HDMI or DisplayPort alone, which
+     * is source 0's then, has to come back to it. */
+    if (H->R88 ? !H->OnRes && !H->Dp.OnRes0 : H->PanelVp == MW_PANEL_VP0)
         return;
     CloneSet(A, FALSE);
     if (H->CloneWinOn) {
@@ -3431,7 +3433,13 @@ void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
     }
     if (H->Dp.On)
         (void)DualDp(A, NULL);
-    st = DualSteps(A, MW_PANEL_VP0, FALSE, NULL, 0);
+    if (H->R88) {
+        st = DualStep(A, MW_DSTEP_PANEL_VP0, NULL, 0);          /* HDMI off VP0, the panel's window on */
+        if (NT_SUCCESS(st))
+            st = DualStep(A, MW_DSTEP_BL_ON, NULL, 0);
+    } else {
+        st = DualSteps(A, MW_PANEL_VP0, FALSE, NULL, 0);
+    }
     MwLog(A, L"Dual_HandBack", (ULONG)st);
     if (!NT_SUCCESS(st))
         return;
