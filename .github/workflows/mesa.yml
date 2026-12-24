@@ -1232,6 +1232,7 @@ jobs:
             if (-not (Select-String -Path "xaml-$g-keyboard.txt", "xaml-$g-keyboard.err" -Pattern 'malikm-fake: submit' -Quiet)) { $bad += "${g}: nothing was submitted" }
           }
           if ($bad) { throw "xamlcalls: $($bad -join ', ')" }
+          exit 0 # not the last lost-device run's, which is told of errors
 
       - uses: actions/upload-artifact@v4
         if: always()
