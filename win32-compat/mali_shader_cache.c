@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* See mali_shader_cache.h. */
+/*
+ * See mali_shader_cache.h.
+ *
+ * One cache may be used from several threads without a lock: the counters may then lose a count,
+ * and two sweeps at once only find some files already gone.
+ */
 #include "mali_shader_cache.h"
 
 #include <stdio.h>
@@ -453,7 +458,8 @@ mali_shader_cache_put(struct mali_shader_cache *c, const uint8_t *key, const voi
       return;
    if (!size || size > MALI_SHADER_CACHE_MAX_ENTRY || size > c->max_bytes / 4 ||
        !msc_entry_path(c, key, path, sizeof(path)) ||
-       snprintf(tmp, sizeof(tmp), "%s" MSC_SEP "tmp-%x-%x", c->dir, msc_pid(), c->tmp_seq++) >=
+       snprintf(tmp, sizeof(tmp), "%s" MSC_SEP "tmp-%x-%x-%x", c->dir, msc_pid(),
+                (unsigned)((uintptr_t)&h >> 4), c->tmp_seq++) >=
           (int)sizeof(tmp)) {
       c->stats.store_failures++;
       return;
