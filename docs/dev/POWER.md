@@ -57,8 +57,10 @@ Not run on a board. The model tests are what there is.
 
 ## D0
 
-1. Bit 1: PD_GPU on (the PMU says; the firmware and ACPI switch it, the
-   driver has no method of its own) and GPU_ID the SoC's. Then:
+1. Bit 1: PD_GPU on (the PMU says) and GPU_ID the SoC's. GPU0 has no
+   `_PS0`, `_PS3` or power resource in the DSDT, so there is no ACPI method
+   to switch the domain or a clock with: the firmware turns PD_GPU on at
+   every boot, and that is what a resume finds. Then:
    - Mali-G52: soft reset, cores on, AS 0 on its tables, each process's
      address space bound again at its next job, interrupts on. RK3576: the
      clock the adapter left D0 with, at most 594 MHz.

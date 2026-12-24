@@ -1934,14 +1934,16 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
  *
  * Down: the job manager's queue held and its interrupts masked (command.c),
  * or the MCU stopped (csfgpu.c); the RK3576's clock remembered. Nothing of
- * the GPU's is touched after this: the firmware's power resource, or the
- * board's power, takes PD_GPU away.
+ * the GPU's is touched after this. GPU0 has no _PS0, _PS3 or power
+ * resource in the firmware's DSDT (Gpu.asl: _STA, _CRS and EDID), so
+ * nothing switches PD_GPU at D3 or D0: it goes with the board's power and
+ * comes back with the firmware, which turns it on at every boot.
  *
- * Up, in the order a start has: PD_GPU on (the PMU says; the firmware and
- * acpi.sys's _PS0 did it, the driver has no power domain of its own to
- * switch), GPU_ID the SoC's, then on the RK3588 the clock before the MCU
- * boots and the firmware loaded again, on a job manager the soft reset,
- * the cores and the address spaces, then the RK3576's clock. A GPU that
+ * Up, in the order a start has: PD_GPU on (the PMU says, as at a start;
+ * there is no method to turn it on with), GPU_ID the SoC's, then on the
+ * RK3588 the clock before the MCU boots and the firmware loaded again, on
+ * a job manager the soft reset, the cores and the address spaces, then
+ * the RK3576's clock. A GPU that
  * does not come back is let go of as at a start where it did not come up:
  * the adapter displays, submissions complete without running, nothing
  * waits for it. */

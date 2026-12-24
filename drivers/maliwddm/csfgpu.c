@@ -1662,8 +1662,8 @@ ULONG MwCsfReset(MW_CSF *c)
 
 /* PowerResume (power.c, docs/dev/POWER.md): the adapter leaves D0. The MCU
  * stops, the GPU's interrupts are masked, and no register is touched until
- * MwCsfPowerUp: the bus driver may take PD_GPU away after this
- * (Microsoft Learn, DxgkDdiSetPowerState). PASSIVE_LEVEL. */
+ * MwCsfPowerUp: for a hibernation the board's power goes after this.
+ * PASSIVE_LEVEL. */
 void MwCsfPowerDown(MW_CSF *c)
 {
     if (c == NULL)
