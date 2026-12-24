@@ -73,7 +73,7 @@ jobs:
           $i2c  = Join-Path $kits "bin\$env:WDK_VERSION\x86\inf2cat.exe"
           $pw   = 'rk3576-test'
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=wddm-mali-g52 test signing' `
-                    -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5)
+                    -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -NotBefore (Get-Date '2026-01-01') -NotAfter (Get-Date).AddYears(5)
           Export-PfxCertificate -Cert $cert -FilePath C:\t.pfx -Password (ConvertTo-SecureString $pw -Force -AsPlainText) | Out-Null
           $iv = (Get-ChildItem $kits -Recurse -Filter infverif.exe -ErrorAction SilentlyContinue |
                    Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1).FullName
@@ -522,7 +522,7 @@ jobs:
           $i2c  = Join-Path $kits "bin\$env:WDK_VERSION\x86\inf2cat.exe"
           $pw   = [guid]::NewGuid().ToString()
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=wddm-mali-g52 test signing' `
-                    -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5)
+                    -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -NotBefore (Get-Date '2026-01-01') -NotAfter (Get-Date).AddYears(5)
           Export-PfxCertificate -Cert $cert -FilePath C:\t.pfx -Password (ConvertTo-SecureString $pw -Force -AsPlainText) | Out-Null
           Export-Certificate -Cert $cert -FilePath wddm-mali-g52-test.cer | Out-Null
           "CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
