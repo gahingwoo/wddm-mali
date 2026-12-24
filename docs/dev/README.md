@@ -31,6 +31,7 @@ the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 | [RESTART-LEAK.md](RESTART-LEAK.md) | Does a restart of the adapter leave memory behind; `restart-leak.ps1` |
 | [G610-M4.md](G610-M4.md) | The RK3588's Mali-G610 under `maliwddm` (M4): design, settings, board test |
 | [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md) | One GPU address space per process (`G610ProcessAs`): design, limits |
+| [G610-FAULTS.md](G610-FAULTS.md) | GPU memory faults on the G610: the fault log (`CsfFaultLog`), `AllocListSize`; board sheet [G610-FAULTS-TEST.zh.md](G610-FAULTS-TEST.zh.md) |
 | [G610-M6.md](G610-M6.md) | The RK3588's display (M6): scan-out through the VOP2's IOMMU, then mode set and hot-plug |
 | [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md) | Running the driver on an RK3588 board other than the TaishanPi 4M: firmware, install, checks, reporting; also in [Chinese](../RK3588-OTHER-BOARDS.zh-CN.md) |
 | [RK3566.md](RK3566.md) | The RK3566 (TaishanPi 1M): what runs there and what the firmware does (board-tested) |

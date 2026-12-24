@@ -41,6 +41,7 @@ C_ASSERT(MW_DESKTOP_NODE == MW_CSF_DESKTOP_NODE);
 #define MW_DMA_MAGIC            0x4D57444Du /* 'MWDM' in the private data */
 #define MW_DMA_BUFFER_SIZE      (16 * 1024)
 #define MW_LIST_SIZE            256     /* Panfrost submits reference many BOs */
+#define MW_LIST_SIZE_MAX        4096    /* the setting AllocListSize */
 #define MW_JOB_TIMEOUT_MS       2000
 #define MW_POLL_MS              1       /* the default of the setting PollMs */
 #define MW_POLL_MAX_MS          50
@@ -97,6 +98,14 @@ void MwCommandSettings(MW_ADAPTER *A)
         MwLog(A, L"DesktopNode", A->DeskNode);
         MwLog(A, L"Nodes", MwNodeCount());
     }
+    /* AllocListSize (default 256): how many allocations one render can
+     * name. At WDDM 1.3 VidMm makes resident only what a list names, and
+     * the UMD of a CSF Mali names every buffer of its process in every
+     * list: what does not fit is left out (docs/dev/G610-FAULTS.md). */
+    v = MwSetting(A, L"AllocListSize", MW_LIST_SIZE);
+    A->ListSize = v < MW_LIST_SIZE ? MW_LIST_SIZE : v > MW_LIST_SIZE_MAX ? MW_LIST_SIZE_MAX : v;
+    if (A->ListSize != MW_LIST_SIZE)
+        MwLog(A, L"AllocListSize", A->ListSize);
     A->SliceRead = TRUE;
 }
 
@@ -236,8 +245,12 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
     Arg->ContextInfo.DmaBufferSize = MW_DMA_BUFFER_SIZE;
     Arg->ContextInfo.DmaBufferSegmentSet = 0;           /* system memory, as viogpu3d */
     Arg->ContextInfo.DmaBufferPrivateDataSize = sizeof(MW_DMA_PRIVATE);
-    Arg->ContextInfo.AllocationListSize = MW_LIST_SIZE;
-    Arg->ContextInfo.PatchLocationListSize = MW_LIST_SIZE;
+    {
+        ULONG list = ctx->Device->Adapter->ListSize != 0 ? ctx->Device->Adapter->ListSize : MW_LIST_SIZE;
+
+        Arg->ContextInfo.AllocationListSize = list;
+        Arg->ContextInfo.PatchLocationListSize = list;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2256,9 +2269,12 @@ static NTSTATUS CsfSubmit(MW_ADAPTER *A, MW_CSF *Csf, const MW_SUBMISSION *Sub, 
     MW_SYNC sync;
     /* dwm's contexts on the high lane (G610Csg); paging buffers have none. */
     ULONG prio = Sub->Ctx != NULL && Sub->Ctx->Device->HighPriority ? 1 : 0;
-    NTSTATUS st = MwCsfSubmitNode(Csf, Node, Sub->FenceId,
-                                  Sub->Ctx != NULL ? (const void *)Sub->Ctx->Device : NULL, prio, Sub->Ctx,
-                                  Sub->Commands, Sub->Count / 2);
+    NTSTATUS st;
+
+    if (Sub->Ctx != NULL)
+        MwCsfOwnerPid(Csf, Sub->Ctx->Device, Sub->Ctx->Device->Pid);
+    st = MwCsfSubmitNode(Csf, Node, Sub->FenceId, Sub->Ctx != NULL ? (const void *)Sub->Ctx->Device : NULL, prio,
+                         Sub->Ctx, Sub->Commands, Sub->Count / 2);
 
     if (NT_SUCCESS(st)) {
         sync.A = A;
@@ -2473,6 +2489,46 @@ static void CsfLogEnd(void *Owner, LONG Token)
     MwLogEnd((MW_ADAPTER *)Owner, Token, TRUE);
 }
 
+/* CsfFaultLog: the live allocation that holds Addr, or the one that ends
+ * just below it. From the CSF worker, PASSIVE_LEVEL. */
+static void CsfFaultAlloc(void *Owner, ULONG64 Addr, MW_CSF_FAULT_ALLOC *Out)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Owner;
+    ULONG64 near_by = 16ull << PAGE_SHIFT;
+    PLIST_ENTRY e;
+    KIRQL irql;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    KeAcquireSpinLock(&a->LiveLock, &irql);
+    for (e = a->LiveAllocs.Flink; e != &a->LiveAllocs; e = e->Flink) {
+        const MW_ALLOCATION *al = CONTAINING_RECORD(e, MW_ALLOCATION, Live);
+        ULONG64 end = al->GpuVa + ((ULONG64)al->Pages << PAGE_SHIFT);
+
+        if (al->GpuVa == 0 || Addr < al->GpuVa)
+            continue;
+        if (Addr < end) {
+            Out->Va = al->GpuVa;
+            Out->Pages = al->Pages;
+            Out->Flags = al->Flags;
+            Out->Maps = al->Maps;
+            Out->Mapped = al->Mapped ? 1 : 0;
+            Out->Width = al->Width;
+            Out->Height = al->Height;
+            if (al->MemSlot != 0)
+                Out->Pid = (ULONG)a->MemProc[al->MemSlot - 1].Pid;
+            Out->Past = 0;
+            break;
+        }
+        if (Addr - end < near_by) {
+            near_by = Addr - end;
+            Out->Past = (ULONG)near_by + 1;
+        }
+    }
+    KeReleaseSpinLock(&a->LiveLock, irql);
+    Out->ListMax = (ULONG)a->RenderAllocsMax;
+    Out->ListSize = a->ListSize;
+}
+
 void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
 {
     RtlZeroMemory(H, sizeof(*H));
@@ -2489,6 +2545,9 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
     /* CsfIsolate (default 1): csfgpu.h, docs/SETTINGS.md. */
     H->Isolate = MwSetting(A, L"CsfIsolate", 1) != 0;
+    /* CsfFaultLog (default 0): csfgpu.h, docs/dev/G610-FAULTS.md. */
+    H->FaultLog = MwSetting(A, L"CsfFaultLog", 0) != 0;
+    H->FaultAlloc = CsfFaultAlloc;
     /* G610Csg: MwCommandSettings above, docs/G610-M4.md, csfgpu.h. */
     MwCommandSettings(A);
     H->Csg = A->CsfCsg;

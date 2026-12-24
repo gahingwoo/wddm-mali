@@ -23,6 +23,21 @@ extern volatile LONG MwKdPrintOn;
 /* G610Csg 3's node ordinal (wddm2.h MW_DESKTOP_NODE; 1 is the copy node). */
 #define MW_CSF_DESKTOP_NODE     2u
 
+/* CsfFaultLog: what the adapter knows of an MMU fault's address
+ * (MW_CSF_HOOKS.FaultAlloc, docs/dev/G610-FAULTS.md). */
+typedef struct _MW_CSF_FAULT_ALLOC {
+    ULONG64 Va;         /* the live allocation that holds the address; 0: none does */
+    ULONG Pages, Flags; /* its size and MW_ALLOC_* */
+    ULONG Maps;         /* how often VidMm has made it resident */
+    ULONG Mapped;       /* 1: resident now, by the adapter's books */
+    ULONG Pid;          /* the process that created it, 0 not known */
+    ULONG Width, Height;
+    ULONG Past;         /* in none: 1 + bytes past the end of the nearest live one below, if
+                         * within 16 pages; else 0 */
+    ULONG ListMax;      /* the most allocation-list entries of any render so far */
+    ULONG ListSize;     /* and how many a list holds */
+} MW_CSF_FAULT_ALLOC;
+
 typedef struct _MW_CSF_HOOKS {
     void *Owner;
     /* A value for the device's registry trace. */
@@ -81,6 +96,12 @@ typedef struct _MW_CSF_HOOKS {
      * may be NULL. The RK3588's clock governor (r88dvfs.c) rate-limits
      * itself. */
     void (*Tick)(void *Owner, ULONG64 BusyTime);
+    /* The setting CsfFaultLog (default 0): 1, every MMU fault's address is
+     * looked up in what is and was mapped and in the adapter's allocations
+     * (FaultAlloc; under the core's lock, PASSIVE_LEVEL, may be NULL), and
+     * the trace gets CsfFl_* (docs/dev/G610-FAULTS.md). */
+    ULONG FaultLog;
+    void (*FaultAlloc)(void *Owner, ULONG64 Addr, MW_CSF_FAULT_ALLOC *Out);
 } MW_CSF_HOOKS;
 
 /* The object, touching no hardware. Regs is the GPU's register block,
@@ -162,6 +183,11 @@ void MwCsfGroupRendered(MW_CSF *C, const void *Owner, ULONG Handle, ULONG Stream
  * (MW_ALLOC_GPU_UNCACHED). */
 NTSTATUS MwCsfMap(MW_CSF *C, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN Uncached);
 void MwCsfUnmap(MW_CSF *C, ULONG64 Va);
+
+/* CsfFaultLog (without it this does nothing; C may be NULL): the WDDM
+ * device Owner is of the process Pid, for the fault log's "whose job was
+ * running". Any IRQL. */
+void MwCsfOwnerPid(MW_CSF *C, const void *Owner, ULONG Pid);
 
 /* G610ProcessAs (without it these do nothing and succeed; C may be NULL).
  * The WDDM device Owner belongs to the process Pid, until MwCsfOwnerGone;

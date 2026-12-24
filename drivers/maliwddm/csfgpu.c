@@ -26,6 +26,7 @@
 #include "../malicsf/csf_wddm.h"
 #include "maliwddm_abi.h"
 #include "csfgpu.h"
+#include "csffault_calc.h"
 #include "hitch.h"
 #include "stage.h"
 #include "../common/memcount.h"
@@ -47,6 +48,20 @@ typedef struct {
     const void *Ctx;                    /* the WDDM context, NULL for paging */
     MW_CSF_COMMAND Cmds[MW_MAX_CSF_COMMANDS];
 } MW_CSF_IN;
+
+/* CsfFaultLog (docs/dev/G610-FAULTS.md): csffault_calc.h decides what an
+ * MMU fault's address was. */
+C_ASSERT(MW_FL_WHERE_RESIDENT == CSF_FAULT_RESIDENT && MW_FL_WHERE_GONE == CSF_FAULT_GONE &&
+         MW_FL_WHERE_UNKNOWN == CSF_FAULT_UNKNOWN && MW_FL_WHERE_OUTSIDE == CSF_FAULT_OUTSIDE);
+#define FL_KINDS        MW_FL_KINDS
+#define FL_RECS         CSF_WDDM_FAULT_RECS
+#define FL_PIDS         4
+#define FL_OWNERS       32
+typedef struct {
+    struct csf_wddm_fault F;
+    MW_CSF_FAULT_ALLOC A;
+    ULONG Kind, RunPid;
+} MW_CSF_FL;
 
 /* A registry value waiting for the trace writer. */
 #define TRACE_DEPTH     128
@@ -111,6 +126,16 @@ struct _MW_CSF {
     PKTHREAD Tracer;
     volatile LONG StopTracer, TraceRunning;
     volatile LONG WantPublish, WantOwnerPublish;
+    /* CsfFaultLog. FlSeen, Fl, FlKind, FlReq, FlPid: the worker's, under
+     * the core's lock; FlKept is written last, FlLogged is the trace
+     * writer's. FlOwner under InLock. */
+    ULONG FlSeen, FlLogged;
+    volatile LONG FlKept;
+    MW_CSF_FL Fl[FL_RECS], FlLast;
+    ULONG FlKind[FL_KINDS], FlTmu, FlListMax;
+    struct { ULONG Pid, N; } FlPid[FL_PIDS];
+    struct { const void *Owner; ULONG Pid; } FlOwner[FL_OWNERS];
+    ULONG FlOwnerNext;
     ULONG WorkMaxMs;                    /* the longest Work() round */
     /* When the worker was first called since it last woke (a submission,
      * the DPC), 0 not; and the longest it was ready and did not run. */
@@ -205,6 +230,71 @@ static void Defer(MW_CSF *c, PCWSTR Name, ULONG Value)
 static BOOLEAN WriteNow(MW_CSF *c)
 {
     return !c->TraceRunning || KeGetCurrentThread() == c->Tracer;
+}
+
+void MwCsfOwnerPid(MW_CSF *c, const void *Owner, ULONG Pid)
+{
+    KIRQL irql;
+    ULONG i;
+
+    if (c == NULL || !c->Hooks.FaultLog || Owner == NULL)
+        return;
+    KeAcquireSpinLock(&c->InLock, &irql);
+    for (i = 0; i < FL_OWNERS; i++)
+        if (c->FlOwner[i].Owner == Owner)
+            break;
+    if (i == FL_OWNERS) {
+        i = c->FlOwnerNext;
+        c->FlOwnerNext = (c->FlOwnerNext + 1) % FL_OWNERS;
+        c->FlOwner[i].Owner = Owner;
+    }
+    c->FlOwner[i].Pid = Pid;
+    KeReleaseSpinLock(&c->InLock, irql);
+}
+
+/* The fault csf_wddm_poll just noted: with the adapter's word on the
+ * address, one of MW_FL_*. The worker, under the core's lock. */
+static void FaultTake(MW_CSF *c)
+{
+    const struct csf_wddm *w = &c->W;
+    MW_CSF_FL r;
+    KIRQL irql;
+    ULONG i, least = 0;
+
+    c->FlSeen = w->fault_n;
+    RtlZeroMemory(&r, sizeof(r));
+    r.F = w->fault_last;
+    if (c->Hooks.FaultAlloc != NULL)
+        c->Hooks.FaultAlloc(c->Hooks.Owner, r.F.addr, &r.A);
+    r.Kind = MwFlKind(r.F.where, r.F.va, r.A.Va, r.A.Maps, r.A.Mapped != 0, r.A.Past != 0 || r.F.past != 0);
+    if (r.F.owner != NULL) {
+        KeAcquireSpinLock(&c->InLock, &irql);
+        for (i = 0; i < FL_OWNERS; i++)
+            if (c->FlOwner[i].Owner == r.F.owner)
+                r.RunPid = c->FlOwner[i].Pid;
+        KeReleaseSpinLock(&c->InLock, irql);
+    }
+    c->FlKind[r.Kind]++;
+    c->FlListMax = r.A.ListMax;
+    if (MwFlIsTextureRead(r.F.status))
+        c->FlTmu++;
+    for (i = 0; i < FL_PIDS; i++) {
+        if (c->FlPid[i].N != 0 && c->FlPid[i].Pid == r.RunPid)
+            break;
+        if (c->FlPid[i].N < c->FlPid[least].N)
+            least = i;
+    }
+    if (i == FL_PIDS) {
+        i = least;
+        c->FlPid[i].Pid = r.RunPid;
+        c->FlPid[i].N = 0;
+    }
+    c->FlPid[i].N++;
+    c->FlLast = r;
+    if (c->FlKept < FL_RECS) {
+        c->Fl[c->FlKept] = r;
+        InterlockedIncrement(&c->FlKept);
+    }
 }
 
 static void Log(MW_CSF *c, PCWSTR Name, ULONG Value)
@@ -865,6 +955,8 @@ static void Work(MW_CSF *c)
     for (k = 0; k < CSF_WDDM_NODES; k++)
         before_node[k] = csf_wddm_busy_node(&c->W, k);
     done = csf_wddm_poll(&c->W, &fence);
+    if (c->W.fault_n != c->FlSeen)
+        FaultTake(c);
     mask = c->W.done_mask;
     /* The group ended by itself (CS fatal, MMU fault): until 2026-12-16 its
      * fences waited for dxgkrnl's TDR, 2 s with the 3D node stalled and a
@@ -1337,6 +1429,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     r = csf_wddm_init(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize);
     c->W.flush_mode = (c->Hooks.FlushMode & 1) ? CSF_WDDM_FLUSH_NO_SKIP : 0;
     c->W.isolate = c->Hooks.Isolate ? 1 : 0;
+    c->W.fault_log = c->Hooks.FaultLog ? 1 : 0;
     /* G610Csg: the high-priority lane's group. Without it (no slot, no
      * memory) everything stays on the one group. */
     if (!r && c->Hooks.Csg >= 1)
@@ -1357,6 +1450,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     c->HoldMaxUs = 0;           /* bringing the firmware up is no hitch */
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);
     Log(c, L"CsfIsolate", c->W.isolate);
+    Log(c, L"CsfFaultLog", c->W.fault_log);
     Log(c, L"G610Csg", c->Hooks.Csg);
     Log(c, L"G610Vulkan", c->W.client_max != 0 ? 1 : 0);        /* in effect */
     if (c->Hooks.ProcessAs) {
@@ -1829,10 +1923,92 @@ void MwCsfPublish(MW_CSF *c)
     KeSetEvent(&c->TraceEvent, IO_NO_INCREMENT, FALSE);
 }
 
+static ULONG Sat32(u64 v)
+{
+    return v > 0xffffffffull ? 0xffffffffu : (ULONG)v;
+}
+
+static void FlLog(MW_CSF *c, ULONG Index, PCWSTR Field, ULONG Value)
+{
+    WCHAR name[TRACE_NAME] = L"CsfFl00_";
+    ULONG n = 8;
+
+    name[5] = (WCHAR)(L'0' + Index / 10 % 10);
+    name[6] = (WCHAR)(L'0' + Index % 10);
+    while (*Field != 0 && n < TRACE_NAME - 1)
+        name[n++] = *Field++;
+    name[n] = 0;
+    Log(c, name, Value);
+}
+
+static void FlLogRec(MW_CSF *c, ULONG i, const MW_CSF_FL *r)
+{
+    FlLog(c, i, L"Addr", (ULONG)r->F.addr);
+    FlLog(c, i, L"AddrHi", (ULONG)(r->F.addr >> 32));
+    FlLog(c, i, L"Status", r->F.status);
+    FlLog(c, i, L"Kind", r->Kind);
+    FlLog(c, i, L"Va", (ULONG)(r->A.Va != 0 ? r->A.Va : r->F.va));
+    FlLog(c, i, L"Pages", r->A.Va != 0 ? r->A.Pages : Sat32(r->F.pages));
+    FlLog(c, i, L"Flags", r->A.Flags);
+    FlLog(c, i, L"WH", r->A.Width << 16 | (r->A.Height & 0xffff));
+    FlLog(c, i, L"Maps", r->A.Maps);
+    FlLog(c, i, L"Pid", r->A.Pid);
+    FlLog(c, i, L"RunPid", r->RunPid);
+    FlLog(c, i, L"Lanes", r->F.lanes << 8 | r->F.lane);
+    FlLog(c, i, L"AgeUs", Sat32(r->F.age_us));
+    FlLog(c, i, L"Pte", (ULONG)r->F.pte);
+    FlLog(c, i, L"PteHi", (ULONG)(r->F.pte >> 32));
+    FlLog(c, i, L"Past", r->A.Past != 0 ? r->A.Past : Sat32(r->F.past));
+    FlLog(c, i, L"Stream", (ULONG)r->F.stream);
+    FlLog(c, i, L"InStream", r->F.in_stream);
+    FlLog(c, i, L"AtMs", Sat32(r->F.at_us / 1000));
+}
+
+/* The fault log's part of the live trace: the counts every time, each kept
+ * fault once (four a round: each value is a registry write), the last one
+ * as index 99. */
+static void FlPublish(MW_CSF *c)
+{
+    static const PCWSTR kinds[FL_KINDS] = {
+        L"CsfFl_Kind0", L"CsfFl_Mapped", L"CsfFl_Evicted", L"CsfFl_Destroyed", L"CsfFl_Never",
+        L"CsfFl_EvictedOld", L"CsfFl_PastEnd", L"CsfFl_Free", L"CsfFl_Outside",
+    };
+    const struct csf_wddm *w = &c->W;
+    ULONG i, kept = (ULONG)c->FlKept;
+
+    Log(c, L"CsfFl_N", w->fault_n);
+    if (w->fault_n == 0)
+        return;
+    for (i = 1; i < FL_KINDS; i++)
+        Log(c, kinds[i], c->FlKind[i]);
+    Log(c, L"CsfFl_Atomic", w->fault_access[0]);
+    Log(c, L"CsfFl_Exec", w->fault_access[1]);
+    Log(c, L"CsfFl_Read", w->fault_access[2]);
+    Log(c, L"CsfFl_Write", w->fault_access[3]);
+    Log(c, L"CsfFl_Tmu", c->FlTmu);
+    Log(c, L"CsfFl_ListMax", c->FlListMax);
+    for (i = 0; i < FL_PIDS; i++) {
+        if (c->FlPid[i].N == 0)
+            continue;
+        FlLog(c, i, L"ByPid", c->FlPid[i].Pid);
+        FlLog(c, i, L"ByPidN", c->FlPid[i].N);
+    }
+    for (i = 0; i < 4 && c->FlLogged < kept; i++, c->FlLogged++)
+        FlLogRec(c, c->FlLogged, &c->Fl[c->FlLogged]);
+    if (w->fault_n > FL_RECS) {
+        MW_CSF_FL last = c->FlLast;     /* the worker may be writing it: a trace, not a proof */
+
+        FlLogRec(c, 99, &last);
+    }
+}
+
 static void PublishNow(MW_CSF *c)
 {
     const struct csf_wddm *w = &c->W;
     const struct csf_dev *d = &c->Dev;
+
+    if (c->Hooks.FaultLog)
+        FlPublish(c);
 
     Log(c, L"CsfState", w->state);
     Log(c, L"CsfResetGen", w->reset_gen);

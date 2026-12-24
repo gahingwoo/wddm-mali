@@ -548,6 +548,128 @@ static void test_mmu_fault(void)
     }
 }
 
+/* One faulting store by dev at va, then the worker's recovery. */
+static void fault_at(struct wctx *t, struct alloc *cs, const void *dev, u32 fence, u64 va)
+{
+    struct csf_wddm_cmd c = {0};
+    u32 f = 0;
+
+    c.stream_addr = cs->va;
+    c.stream_size = stream_store(cs, va, 1);
+    CHECK_EQ(csf_wddm_submit_owned(&t->w, fence, dev, &c, 1), 0);
+    CHECK_EQ(poll_for(t, 4, 1000), 0);
+    CHECK_EQ(t->w.state, CSF_WDDM_UP | CSF_WDDM_HUNG);
+    CHECK_EQ(csf_wddm_recover(&t->w, &f), 1);
+    CHECK_EQ(f, fence);
+    CHECK_EQ(t->w.state, CSF_WDDM_UP);
+}
+
+/*
+ * The fault log (CsfFaultLog). The board (2026-12-24, 20.51.42.732, no
+ * display): 1781 MMU faults in one run of desktop tests, and all the trace
+ * had was the last one's address (0x4d70300, a read by a shader core's
+ * texture unit). Whether that address was an allocation never made
+ * resident, one just evicted or destroyed, or past the end of one is what
+ * decides the cause, and only the driver knows it at the time.
+ */
+static void test_fault_log(void)
+{
+    struct wctx t;
+    struct alloc cs, data, gone;
+    static int dev_a, dev_b;
+    const struct csf_wddm_fault *f;
+
+    puts("== csf_wddm fault log: off, nothing is noted");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    t.w.isolate = 1;
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x2000), 0);
+    fault_at(&t, &cs, &dev_a, 1, VA_DATA + 0x100000);
+    CHECK_EQ(t.h.dev.mmu_faults, 1);
+    CHECK_EQ(t.w.fault_n, 0);
+    CHECK_EQ(t.w.gone_n, 0);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    CHECK_EQ(t.w.gone_n, 0);
+    stop(&t);
+
+    puts("== csf_wddm fault log: an address in nothing, one past an end, one unmapped, each with its device");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    t.w.isolate = 1;
+    t.w.fault_log = 1;
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x2000), 0);
+
+    /* In the allocations' range, far from any. */
+    fault_at(&t, &cs, &dev_a, 1, VA_DATA + 0x100300);
+    CHECK_EQ(t.w.fault_n, 1);
+    f = &t.w.faults[0];
+    CHECK_EQ(f->addr, VA_DATA + 0x100300);
+    CHECK_EQ(f->where, CSF_FAULT_UNKNOWN);
+    CHECK_EQ(f->past, 0);
+    CHECK_EQ(f->va, 0);
+    CHECK_EQ(f->pte, 0);
+    CHECK_EQ(f->status, 0xc3);                      /* as the simulator reports it: no access type */
+    CHECK(f->owner == &dev_a);
+    CHECK_EQ(f->lanes, 1);
+    CHECK_EQ(f->stream, VA_STREAM);
+    CHECK_EQ(f->in_stream, 0);
+    CHECK_EQ(t.w.fault_access[(0xc3 >> 8) & 3], 1);
+
+    /* 0x300 past the end of the two pages at VA_DATA. */
+    fault_at(&t, &cs, &dev_b, 2, VA_DATA + 0x2300);
+    CHECK_EQ(t.w.fault_n, 2);
+    f = &t.w.faults[1];
+    CHECK_EQ(f->where, CSF_FAULT_UNKNOWN);
+    CHECK_EQ(f->past, 0x301);
+    CHECK(f->owner == &dev_b);
+    CHECK_EQ(t.w.fault_past, 1);
+
+    /* Unmapped (evicted, or destroyed) a moment ago. */
+    CHECK_EQ(alloc_map(&t, &gone, VA_DATA + 0x40000, 0x3000), 0);
+    alloc_free(&t, &gone);
+    CHECK_EQ(t.w.gone_n, 1);
+    fault_at(&t, &cs, &dev_a, 3, VA_DATA + 0x42008);
+    CHECK_EQ(t.w.fault_n, 3);
+    f = &t.w.faults[2];
+    CHECK_EQ(f->where, CSF_FAULT_GONE);
+    CHECK_EQ(f->va, VA_DATA + 0x40000);
+    CHECK_EQ(f->pages, 3);
+    CHECK(f->age_us > 0);
+    CHECK_EQ(f->pte, 0);
+    CHECK_EQ(t.w.fault_where[CSF_FAULT_GONE], 1);
+    CHECK_EQ(t.w.fault_where[CSF_FAULT_UNKNOWN], 2);
+    CHECK_EQ(t.w.fault_where[CSF_FAULT_RESIDENT], 0);
+
+    /* Mapped again at the same address: it is that one's again, and a
+     * store there is no fault. */
+    CHECK_EQ(alloc_map(&t, &gone, VA_DATA + 0x40000, 0x3000), 0);
+    {
+        struct csf_wddm_cmd c = {0};
+
+        c.stream_addr = VA_STREAM;
+        c.stream_size = stream_store(&cs, VA_DATA + 0x42008, 0x77);
+        CHECK_EQ(csf_wddm_submit_owned(&t.w, 4, &dev_a, &c, 1), 0);
+        CHECK_EQ(poll_for(&t, 4, 100), 4);
+        CHECK_EQ(((u32 *)gone.mem.kva)[0x2008 / 4], 0x77);
+    }
+    CHECK_EQ(t.w.fault_n, 3);
+
+    /* More than the log holds: counted, the first ones kept, the last one too. */
+    for (u32 i = 0; i < CSF_WDDM_FAULT_RECS; i++)
+        fault_at(&t, &cs, &dev_b, 10 + i, VA_DATA + 0x200000 + i * 0x1000);
+    CHECK_EQ(t.w.fault_n, 3 + CSF_WDDM_FAULT_RECS);
+    CHECK_EQ(t.w.faults[2].where, CSF_FAULT_GONE);
+    CHECK_EQ(t.w.faults[CSF_WDDM_FAULT_RECS - 1].addr, VA_DATA + 0x200000 + (CSF_WDDM_FAULT_RECS - 4) * 0x1000);
+    CHECK_EQ(t.w.fault_last.addr, VA_DATA + 0x200000 + (CSF_WDDM_FAULT_RECS - 1) * 0x1000);
+    CHECK_EQ(t.h.dev.mmu_faults, 3 + CSF_WDDM_FAULT_RECS);
+    CHECK_EQ(t.w.resets_full, 0);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &data);
+    alloc_free(&t, &gone);
+    stop(&t);
+}
+
 /*
  * The board (2026-12-16, 00b0e13): TDR after TDR, every one with fences
  * queued behind a group the GPU had ended (CsfCsFatal 0x3149,
@@ -2346,6 +2468,7 @@ int main(int argc, char **argv)
     test_back_to_back();
     test_probe();
     test_mmu_fault();
+    test_fault_log();
     test_recover();
     test_isolate();
     test_escape();
