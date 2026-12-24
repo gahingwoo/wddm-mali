@@ -755,6 +755,35 @@ jobs:
           Remove-Item Env:D3D10UMD_UMDVIDEO, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER
           foreach ($v in '0', '3') { if ($res[$v] -ne 0) { throw "minprectest with UmdVideo $v failed ($($res[$v]))" } }
 
+      - name: What a program releases without a Flush is destroyed (destroytest, 0182)
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          # The D3D11 runtime destroys nothing under a driver with its own
+          # interface until the driver gives it the time. Without that
+          # (D3D10UMD_NO_AMORTIZED=1) the test has to fail, or it tests nothing.
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          cl /nologo /W3 /O2 /EHsc /MD tools\windows\destroytest.cpp /Fe:destroytest.exe
+          if ($LASTEXITCODE) { throw 'destroytest build failed' }
+          $env:GALLIUM_DRIVER = 'softpipe'
+          $env:D3D10UMD_UMDDDI = '101'
+          $res = @{}
+          $env:D3D10UMD_UMDVIDEO = '3'          # the D3D11.1 interface for all
+          foreach ($no in '0', '1') {
+            $env:D3D10UMD_NO_AMORTIZED = $no
+            foreach ($mode in 'query', 'draw') {
+              & .\destroytest.exe $dll $mode | Out-Host
+              $res["$no$mode"] = $LASTEXITCODE
+              Write-Host "===== destroytest $mode, NO_AMORTIZED ${no}: exit $LASTEXITCODE"
+            }
+          }
+          Remove-Item Env:D3D10UMD_UMDVIDEO, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_NO_AMORTIZED
+          foreach ($mode in 'query', 'draw') {
+            if ($res["0$mode"] -ne 0) { throw "destroytest $mode failed ($($res["0$mode"]))" }
+            if ($res["1$mode"] -ne 1) { throw "destroytest $mode without the callback did not fail ($($res["1$mode"])): it tests nothing" }
+          }
+          $global:LASTEXITCODE = 0
+
       - name: Feature level 11_0 for Chromium's GPU process only (fl11test, UmdReportFL11)
         timeout-minutes: 15
         shell: pwsh

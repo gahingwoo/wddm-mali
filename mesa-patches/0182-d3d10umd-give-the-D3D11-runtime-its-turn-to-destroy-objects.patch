@@ -1,0 +1,193 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: give the D3D11 runtime its turn to destroy objects
+
+The Direct3D 11 runtime keeps what an application releases on a queue of
+its own. It works that queue off when the driver submits: for a driver with a
+Direct3D 10 interface it hooks pfnRenderCb, for one with the Direct3D 11
+interface the driver has to call pfnPerformAmortizedProcessingCb itself (WDK,
+"Changes from Direct3D 10", "pfnRenderCb Versus
+pfnPerformAmortizedProcessingCb"). This driver never did, so there only an
+explicit Flush of the application destroyed anything.
+
+Edge's GPU process has the D3D11.1 interface (0080). Under a WebGL page the
+Mali-G610 cannot keep up with, one more texture of the canvas's size stayed
+alive about every 18 frames, 17 MB a second, DestroyResource was not called
+for any, and a hundred went at once when the tab was hidden. That is what a
+queue nobody works off looks like; the board has yet to confirm it.
+
+Called now after a Flush, a Present and with a question about a query, at
+most once a millisecond, and with a draw or a clear at most every four. The
+runtime calls the Destroy functions from inside, so it comes before the entry
+point has looked at anything, or after it is through.
+
+D3D10UMD_NO_AMORTIZED=1 leaves it out (tools/windows/destroytest.cpp).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 66379b3..0bb6403 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -51,6 +51,7 @@
+ #include "util/u_sampler.h"
+ #include "util/u_framebuffer.h"
+ #include "util/os_misc.h"
++#include "util/os_time.h"
+ #include "util/u_debug.h"
+ #include "util/format/u_format.h"
+ 
+@@ -299,6 +300,8 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+    pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
+    pDevice->KTCallbacks = *pCreateData->pKTCallbacks;
+    pDevice->UMCallbacks = *pCreateData->pUMCallbacks;
++   if (pDevice->ddi11_1 && !debug_get_bool_option("D3D10UMD_NO_AMORTIZED", false))
++      pDevice->UMCallbacks11 = pCreateData->p11UMCallbacks;
+    pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
+ 
+    pDevice->draw_so_target = NULL;
+@@ -667,6 +670,35 @@ RelocateDeviceFuncs1(D3D10DDI_HDEVICE hDevice,                           // IN
+ }
+ 
+ 
++/*
++ * The Direct3D 11 runtime does not destroy an object when the application
++ * releases it, but when it next gets the time to. A Direct3D 10 driver gives
++ * it that with each pfnRenderCb, which the runtime hooks. For a driver with
++ * the Direct3D 11 interface it does not: "drivers that support the Direct3D
++ * version 11 DDI must manually call the pfnPerformAmortizedProcessingCb
++ * [...] after the driver submits a command buffer on the immediate context
++ * (or similar frequency)" (WDK, Changes from Direct3D 10). Without the call
++ * the queue waits for the application's own Flush, however long it grows
++ * (tools/windows/destroytest.cpp).
++ *
++ * On the thread of the immediate context, not more often than every min_ns.
++ */
++void
++AmortizedProcessing(Device *pDevice, int64_t min_ns)
++{
++   if (!pDevice->UMCallbacks11 || pDevice->amortized_now ||
++       !pDevice->UMCallbacks11->pfnPerformAmortizedProcessingCb)
++      return;
++   const int64_t now = os_time_get_nano();
++   if (now - pDevice->amortized_time < min_ns)
++      return;
++   pDevice->amortized_time = now;
++   pDevice->amortized_now = true;
++   pDevice->UMCallbacks11->pfnPerformAmortizedProcessingCb(pDevice->hRTCoreLayer);
++   pDevice->amortized_now = false;
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -688,6 +721,7 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+ 
+    pipe->flush(pipe, NULL, 0);
+    (void)DeviceLost(hDevice);
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_SUBMIT_NS);
+ }
+ 
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index 4e168fe..cf93a16 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -236,6 +236,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+      UINT StartVertexLocation)   // IN
+ {
+    LOG_ENTRYPOINT();
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+    LogDraw(pDevice, "Draw", VertexCount, 1, StartVertexLocation, 0, 0);
+@@ -271,6 +272,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+             INT BaseVertexLocation)    // IN
+ {
+    LOG_ENTRYPOINT();
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+    LogDraw(pDevice, "DrawIndexed", IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
+@@ -336,6 +338,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+               UINT StartInstanceLocation)    // IN
+ {
+    LOG_ENTRYPOINT();
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+    LogDraw(pDevice, "DrawInstanced", VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation);
+@@ -380,6 +383,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+                      UINT StartInstanceLocation) // IN
+ {
+    LOG_ENTRYPOINT();
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+    LogDraw(pDevice, "DrawIndexedInstanced", IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index 4071657..d474ccd 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -700,6 +700,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
+    HRESULT hr = PresentImpl(pPresentData);
+ 
+    DebugFrameEnd();
++   AmortizedProcessing(CastDevice(pPresentData->hDevice), AMORTIZED_SUBMIT_NS);
+    return DxgiResult("Present", hr);
+ }
+ 
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index 862b969..698181c 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -209,6 +209,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+                       FLOAT pColorRGBA[4])                           // IN
+ {
+    LOG_ENTRYPOINT();
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    ClearRenderTargetRects(hDevice, hRenderTargetView, pColorRGBA, NULL, 0);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 0e534e3..9943c19 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -442,6 +442,7 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+              UINT Flags)                                    // IN
+ {
+    LOG_ENTRYPOINT();
++   AmortizedProcessing(CastDevice(hDevice), AMORTIZED_SUBMIT_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 9fe344a..7512b2e 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -234,6 +234,11 @@ struct Device
+ 
+    D3DDDI_DEVICECALLBACKS KTCallbacks;
+    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
++   /* D3D11.1 interface: the runtime's own table, which it may change; when
++    * AmortizedProcessing last called it, and whether it is in there now. */
++   const D3D11DDI_CORELAYER_DEVICECALLBACKS *UMCallbacks11;
++   int64_t amortized_time;
++   bool amortized_now;
+    DXGI_DDI_BASE_CALLBACKS *pDXGIBaseCallbacks;
+ 
+    INT LastEmittedQuerySeqNo;
+@@ -364,6 +369,13 @@ SetErrorAt(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *ddi)
+  */
+ #define DeviceLost(hDevice) DeviceLostAt((hDevice), __func__)
+ 
++/* The runtime's turn to destroy what the application has let go of; Device.cpp.
++ * It calls the Destroy functions from inside: only where no pointer to an
++ * object is held but to those the entry point was given. */
++#define AMORTIZED_SUBMIT_NS 1000000     /* after a submission */
++#define AMORTIZED_DRAW_NS 4000000       /* while drawing */
++void AmortizedProcessing(Device *pDevice, int64_t min_ns);
++
+ static inline bool
+ DeviceLostAt(D3D10DDI_HDEVICE hDevice, const char *ddi)
+ {
