@@ -77,6 +77,7 @@ void MwBcClose(void);
  * a bugcheck (ProbeUart 1): probe.c. */
 extern ULONG MwStepNow;
 void MwStepNote(ULONG Step);
+void MwProbeStep(ULONG Step);       /* probe.c: the step on the debug UART */
 void MwBugInit(MW_ADAPTER *A);
 void MwBugDxgkrnl(PVOID Callback);
 void MwBugExit(void);

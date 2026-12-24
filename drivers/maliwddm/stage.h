@@ -49,6 +49,11 @@
 #define MW_STEP_ADD             0x02
 #define MW_STEP_START           0x03
 #define MW_STEP_RUNNING         0x04    /* StartDevice has returned */
+/* In StartDevice, each with its own hardware. */
+#define MW_STEP_START_VOP       0x05    /* the PMU and the CRU, whether the VOP2 is there (vopgate_calc.h) */
+#define MW_STEP_START_DISPLAY   0x06    /* the VOP2, its IOMMU, HDMI's first look */
+#define MW_STEP_START_GPU       0x07    /* the GPU, its firmware and clock */
+#define MW_STEP_START_HPD       0x08    /* backlight, HDMI's EDID, DisplayPort */
 #define MW_STEP_STOP_VDEC       0x10
 #define MW_STEP_STOP_COMMAND    0x11    /* timers, the copy thread */
 #define MW_STEP_STOP_CSF        0x12    /* the worker and the trace writer end, the MCU stops */

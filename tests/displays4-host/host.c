@@ -432,6 +432,7 @@ ULONG Trace(const char *n) { for (int i = 0; i < ntr; i++) if (!strcmp(tr[i].n, 
 LONG MwLogBegin(void) { return 0; }
 void MwLogEnd(MW_ADAPTER *A, LONG t, BOOLEAN f) { }
 void MwBc(PCSTR f, ...) { }
+void MwStepNote(ULONG Step) { }
 NTSTATUS RtlStringCchPrintfW(WCHAR *b, SIZE_T n, PCWSTR f, ...)
 {
     wchar_t g[64]; int k = 0; va_list v;

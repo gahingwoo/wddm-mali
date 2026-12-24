@@ -1653,6 +1653,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     /* The GPU is optional to starting: without it the adapter still
      * displays, and submissions complete without running. On a CSF Mali
      * MkMmuInit is for the VA allocator alone (memory.c). */
+    MwStepNote(MW_STEP_START_GPU);
     st = MapGpu(a);
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
@@ -1666,6 +1667,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */
+    MwStepNote(MW_STEP_START_HPD);
     MwBacklightStart(a);
     /* HDMI hot-plug (hpd.c): after the backlight, which says whether the
      * screen is the panel. Nothing at HdmiHpd 0. */

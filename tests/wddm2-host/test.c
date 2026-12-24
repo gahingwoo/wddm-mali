@@ -375,6 +375,7 @@ static void check_stage_marker(void)
     MwAt(MW_ST_USBC, MW_AT_RUN);
     CHECK(MwStagePack(0) == 0xFF000008u && MwStagePack(4) == 0x00020000u, "the thread bytes packed");
     CHECK(!MwStepDied(0) && !MwStepDied(MW_STEP_RUNNING) && !MwStepDied(MW_STEP_UNLOADED), "no crash");
+    CHECK(MwStepDied(MW_STEP_START_VOP) && MwStepDied(MW_STEP_START_DISPLAY) && MwStepDied(MW_STEP_START_GPU) && MwStepDied(MW_STEP_START_HPD), "a crash in one of the start's steps");
     CHECK(MwStepDied(MW_STEP_START) && MwStepDied(MW_STEP_STOP_CSF) && MwStepDied(MW_STEP_UNLOAD), "a crash");
 }
 

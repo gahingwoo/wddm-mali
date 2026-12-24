@@ -22,7 +22,7 @@ $(OUT)/cmd.inc: $(KMD)/command.c $(KMD)/memory.c
 	mv $@.new $@
 $(OUT)/cmd.o: cmd.c $(OUT)/cmd.inc $(HDR)
 	$(CC) $(CFLAGS) -I$(OUT) -c -o $@ $<
-$(OUT)/host.o $(OUT)/legacy.o $(OUT)/late.o $(OUT)/test.o $(OUT)/rk3576.o: $(OUT)/%.o: %.c $(HDR)
+$(OUT)/host.o $(OUT)/legacy.o $(OUT)/late.o $(OUT)/test.o $(OUT)/rk3576.o $(OUT)/start.o: $(OUT)/%.o: %.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(OUT)/legacy: $(OUT)/legacy.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
@@ -31,12 +31,15 @@ $(OUT)/displays4-host: $(OUT)/test.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 $(OUT)/late: $(OUT)/late.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 
+$(OUT)/start: $(OUT)/start.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 $(OUT)/rk3576: $(OUT)/rk3576.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 
 # The pretend adapter is thrown away between two scenarios.
 run golden: export ASAN_OPTIONS = detect_leaks=0
-run: $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host $(OUT)/rk3576
+run: $(OUT)/start $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host $(OUT)/rk3576
+	$(OUT)/start
 	$(OUT)/legacy | diff legacy.txt - && echo "Displays4 0: every register write as before"
 	$(OUT)/late
 	$(OUT)/displays4-host
@@ -51,6 +54,6 @@ golden: $(OUT)/legacy
 	$(OUT)/legacy > legacy.txt
 
 clean:
-	rm -f *.o *.inc *.inc.new legacy late displays4-host rk3576
+	rm -f *.o *.inc *.inc.new legacy late start displays4-host rk3576
 
 .PHONY: run golden clean

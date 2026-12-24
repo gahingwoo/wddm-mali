@@ -488,6 +488,18 @@ static void UartPuts(const char *S)
     UartPutsTo(Uart, S);
 }
 
+/* From MwStepNote (stage.h), with ProbeUart 1. */
+void MwProbeStep(ULONG Step)
+{
+    char s[17 + 12] = "mw: step 0x";
+
+    if (Uart == NULL)
+        return;
+    MwHexText(s + 11, Step);
+    UartPuts(s);
+    UartPuts("\n");
+}
+
 /* ---- a bugcheck, on the UART ----
  * With ProbeUart 1, whatever the WDDM version: the code and its parameters
  * as the kernel has them (the event log's may be zeroed), the exception's

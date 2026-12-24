@@ -11,6 +11,7 @@
  * scanout.c or the flip copy in command.c puts them on the screen.
  */
 #include "maliwddm.h"
+#include "vopgate_calc.h"
 #include "wddm2.h"
 #include <acpiioct.h>
 
@@ -342,6 +343,49 @@ static void ReadEdid(MW_ADAPTER *A)
 /* ---- PnP ---- */
 
 
+/* ---- is the display controller there ---- */
+
+/* MW_VOP_* (vopgate_calc.h), before anything of this driver reads or writes
+ * the VOP2 or its IOMMU. The RK3566 has its own check (rk356x.c). Trace:
+ * VopReach, VopPower, VopIdle, VopGate, VopRst, the words as read. */
+static ULONG VopReach(MW_ADAPTER *A)
+{
+    const MW_VOP_GATE *g = A->Gpu.Soc == NULL ? NULL :
+                           A->Gpu.Soc->Id == MK_SOC_RK3588 ? &MwVopGate3588 :
+                           A->Gpu.Soc->Id == MK_SOC_RK3576 ? &MwVopGate3576 : NULL;
+    PHYSICAL_ADDRESS pa;
+    PUCHAR pmu, cru;
+    ULONG power = 0, idle = 0, gate = 0, rst = 0, why = MW_VOP_NO_MAP;
+
+    if (g == NULL)
+        return MW_VOP_REACHABLE;
+    pa.QuadPart = g->PmuPa;
+    pmu = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = g->CruPa;
+    cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (pmu != NULL && cru != NULL) {
+        power = READ_REGISTER_ULONG((volatile ULONG *)(pmu + g->PowerOff));
+        if (g->IdleMask != 0)
+            idle = READ_REGISTER_ULONG((volatile ULONG *)(pmu + g->IdleOff));
+        gate = READ_REGISTER_ULONG((volatile ULONG *)(cru + g->GateOff));
+        rst = READ_REGISTER_ULONG((volatile ULONG *)(cru + g->RstOff));
+        why = MwVopGateWhy(g, power, idle, gate, rst);
+    }
+    if (pmu != NULL)
+        MmUnmapIoSpace(pmu, PAGE_SIZE);
+    if (cru != NULL)
+        MmUnmapIoSpace(cru, PAGE_SIZE);
+    MwLog(A, L"VopReach", why);
+    MwLog(A, L"VopPower", power);
+    MwLog(A, L"VopIdle", idle);
+    MwLog(A, L"VopGate", gate);
+    MwLog(A, L"VopRst", rst);
+    if (why != MW_VOP_REACHABLE)
+        MwBc("the display controller is not reachable (%u: 1 not mapped, 2 power, 3 bus idle, 4 clock, 5 reset): "
+             "power 0x%x idle 0x%x gates 0x%x resets 0x%x", why, power, idle, gate, rst);
+    return why;
+}
+
 /* ---- the firmware framebuffer ---- */
 
 NTSTATUS MwDisplayStart(MW_ADAPTER *A)
@@ -364,6 +408,12 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     MwLog(A, L"FbFormat", (ULONG)A->Fb.ColorFormat);
     MwLog(A, L"FbTargetId", A->Fb.TargetId);
     MwLog(A, L"FbAcpiId", A->Fb.AcpiId);
+    /* Refused here, not hung there: Basic Display goes on. VopCheck 0 goes
+     * on without looking at the answer. */
+    MwStepNote(MW_STEP_START_VOP);
+    if (VopReach(A) != MW_VOP_REACHABLE && MwSetting(A, L"VopCheck", 1) != 0)
+        return STATUS_DEVICE_POWER_FAILURE;
+    MwStepNote(MW_STEP_START_DISPLAY);
     A->Pt.StartMs = (ULONG)(KeQueryInterruptTime() / 10000);
     A->SrcWidth = A->Fb.Width;
     A->SrcHeight = A->Fb.Height;

@@ -205,6 +205,8 @@ void MwStepNote(ULONG Step)
     HANDLE key;
 
     MwStepNow = Step;
+    /* First on the debug UART (ProbeUart): the disk may be what hangs. */
+    MwProbeStep(Step);
     v[0] = Step;
     v[1] = MwStagePack(0);
     v[2] = MwStagePack(4);

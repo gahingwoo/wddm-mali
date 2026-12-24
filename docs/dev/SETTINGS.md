@@ -82,6 +82,7 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | Name | Default | Meaning |
 |---|---|---|
 | `ScanOut` | 1 | The VOP2 reads primaries directly. 0: every frame is copied into the firmware framebuffer. |
+| `VopCheck` | 1 | RK3576 and RK3588. 1: at a start the driver reads the PMU and the CRU first and refuses to start when the display controller has no power, clock or is in reset (`VopReach`: 2 power, 3 bus idle, 4 clock, 5 reset). 0: starts all the same, which can hang the board. |
 | `Rk356xDisplay` | 1 | RK3566 only: the driver drives the VOP2 and HDMI. 0: the desktop is copied into the firmware framebuffer ([RK3566.md](RK3566.md)). |
 | `Rk356xIommu` | 0 | RK3566 only: 1, the VOP2 reads primaries directly on both displays. 0: every frame is copied. 2: as 1 without the guard below, for tests. Not board-tested. |
 | `Rk356xIommuGuard` | 0 | Written by the driver with `Rk356xIommu` 1. 1: a start has not yet run two minutes without trouble; 2: scan-out failed. Not 0 at a start: frames are copied. Delete it to try again. |
@@ -188,7 +189,7 @@ writes them; the numbers are in `drivers/maliwddm/stage.h`.
 
 | Value | Meaning |
 | --- | --- |
-| `LastStep` | The step this load is at (4: running, 0x10 to 0x17: stopping, 0x31: unloaded). |
+| `LastStep` | The step this load is at (3 to 8: starting, 5 looks whether the display controller is powered, 6 the display, 7 the GPU, 8 hot plug; 4: running, 0x10 to 0x17: stopping, 0x31: unloaded). With `ProbeUart` 1 each step is on the debug UART too, before it goes to disk. |
 | `CrashStep` | The last step of the last load that ended while starting, stopping or unloading. Not set for a crash while running: use `ProbeUart` for that. |
 | `CrashStepThreads0`, `CrashStepThreads1` | One byte per driver thread when that step began. |
 | `CrashStepWddm` | The WDDM version of that load. |
