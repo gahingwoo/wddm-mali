@@ -48,11 +48,11 @@ diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/
 +}
 +
 +/*
-+ * pSrc: the part of the source to take, left, top, right, bottom (Blt1,
++ * pFrom: the part of the source to take, left, top, right, bottom (Blt1,
 + * where it "is typically a dirty subrectangle"), or NULL for all of it.
 + */
 +HRESULT
-+BltFrom(DXGI_DDI_ARG_BLT *Blt, const UINT *pSrc)
++BltFrom(DXGI_DDI_ARG_BLT *Blt, const UINT *pFrom)
  {
     LOG_ENTRYPOINT();
     /* Counted (m5test perf): DXGI uses it for a present between surfaces of
@@ -62,12 +62,12 @@ diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/
     info.src.box.depth = 1;
 +   /* A rectangle that is none, or not within the source, is not followed:
 +    * the whole source then, as before 0183 for every Blt1. */
-+   if (pSrc && pSrc[0] < pSrc[2] && pSrc[1] < pSrc[3] &&
-+       pSrc[2] <= (UINT)info.src.box.width && pSrc[3] <= (UINT)info.src.box.height) {
-+      info.src.box.x = (int)pSrc[0];
-+      info.src.box.y = (int)pSrc[1];
-+      info.src.box.width = (int)(pSrc[2] - pSrc[0]);
-+      info.src.box.height = (int)(pSrc[3] - pSrc[1]);
++   if (pFrom && pFrom[0] < pFrom[2] && pFrom[1] < pFrom[3] &&
++       pFrom[2] <= (UINT)info.src.box.width && pFrom[3] <= (UINT)info.src.box.height) {
++      info.src.box.x = (int)pFrom[0];
++      info.src.box.y = (int)pFrom[1];
++      info.src.box.width = (int)(pFrom[2] - pFrom[0]);
++      info.src.box.height = (int)(pFrom[3] - pFrom[1]);
 +   }
     info.dst.resource = dst;
     info.dst.level = dst_level;
@@ -91,6 +91,6 @@ diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.h b/src/gallium/frontends/d3
  HRESULT APIENTRY _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES * );
  HRESULT APIENTRY _Blt( DXGI_DDI_ARG_BLT * );
 +/* The same from a part of the source: left, top, right, bottom; or NULL. */
-+HRESULT BltFrom( DXGI_DDI_ARG_BLT *, const UINT *pSrc );
++HRESULT BltFrom( DXGI_DDI_ARG_BLT *, const UINT *pFrom );
  
  #endif
