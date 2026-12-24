@@ -40,6 +40,14 @@ void MkJobStart(MK_GPU *g, ULONG slot, ULONG64 jc, BOOLEAN flag)
     /* Chain 0xbad faults, the others are done at the next look. */
     InterlockedOr(&g->JobIrqStatus, (LONG)(jc == 0xbad ? 1u << (16 + slot) : 1u << slot));
 }
+/* G52ProcessAs off, everything in address space 0 (jm-host has it on). */
+void MkJobStartAs(MK_GPU *g, ULONG slot, ULONG64 jc, BOOLEAN flag, ULONG as)
+{
+    CHECK(as == 0, "address space %u", as);
+    MkJobStart(g, slot, jc, flag);
+}
+ULONG MkSpaceBind(MK_SPACES *s, MK_SPACE *sp) { CHECK(0, "a space without the setting"); return 0; }
+MK_SPACE *MwDeviceSpace(const MW_DEVICE *d) { return NULL; }
 ULONG MkJobTakeStatus(MK_GPU *g, ULONG slot)
 {
     ULONG mine = 1u << slot | 1u << (16 + slot);
