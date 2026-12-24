@@ -2,7 +2,8 @@
 #
 # These have "#version 420" in a shader and look only for an extension, or for
 # nothing at all: a context of OpenGL 4.0 takes GLSL up to 4.00. CI runs them
-# again with MESA_GLSL_VERSION_OVERRIDE=420, and there they have to pass.
+# again with MESA_GL_VERSION_OVERRIDE=4.2 and MESA_GLSL_VERSION_OVERRIDE=420, and
+# there they have to pass.
 KHR-GL32.CommonBugs.CommonBug_ParenthesisInLayoutQualifierIntegerValue
 KHR-GL33.CommonBugs.CommonBug_ParenthesisInLayoutQualifierIntegerValue
 KHR-GL33.cull_distance.coverage

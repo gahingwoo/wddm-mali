@@ -25,7 +25,7 @@ env:
 jobs:
   piglit-build:
     name: piglit (Linux)
-    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -108,7 +108,7 @@ jobs:
   piglit-run:
     name: piglit, ${{ matrix.name }}
     needs: [piglit-build, mesa-build]
-    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -265,14 +265,16 @@ jobs:
 
   cts:
     # Khronos' own tests of OpenGL 3.2, 3.3 and 4.0, on llvmpipe with its own
-    # stages and with u_geom's. [cts] in the message runs these and no others.
+    # stages and with u_geom's. [cts] in the message runs these and no others,
+    # [cts known] only those of known-cts.txt, with their reason taken away.
     name: OpenGL conformance tests
     needs: mesa-build
-    if: contains(github.event.head_commit.message, '[wide]') || contains(github.event.head_commit.message, '[cts]')
+    if: contains(github.event.head_commit.message, '[wide]') || contains(github.event.head_commit.message, '[cts')
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       CTS_TAG: opengl-cts-4.6.8.1
+      KNOWN_ONLY: ${{ contains(github.event.head_commit.message, '[cts known]') && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -324,16 +326,26 @@ jobs:
           run() { : > "$1.csv"; for v in 32 33 40; do
             ./deqp-runner run --deqp ./glcts --caselist gl$v.txt --output "$1-$v" --jobs "$(nproc)" --timeout 600 -- $A > "$1-$v.log" 2>&1 || true
             tail -3 "$1-$v.log"; cat "$1-$v/results.csv" >> "$1.csv"; done; }
-          run native
-          GEOM_TEST=40 run geom
+          if [ -z "$KNOWN_ONLY" ]; then
+            run native
+            GEOM_TEST=40 run geom
+          fi
           for v in 32 33 40; do grep "^KHR-GL$v\." ../repo/tests/gl/known-cts.txt > gl$v.txt; done
-          GEOM_TEST=40 MESA_GLSL_VERSION_OVERRIDE=420 run again
-          r=0; python3 ../repo/tests/gl/compare-cts.py native.csv geom.csv --known ../repo/tests/gl/known-cts.txt --again again.csv > ../compare.txt || r=$?
+          # Mesa holds GLSL to the version of the context, so that goes up as well.
+          # The stages are u_geom's as before.
+          GEOM_TEST=40 MESA_GL_VERSION_OVERRIDE=4.2 MESA_GLSL_VERSION_OVERRIDE=420 run again
+          B="native.csv geom.csv"; [ -z "$KNOWN_ONLY" ] || B=
+          r=0; python3 ../repo/tests/gl/compare-cts.py $B --known ../repo/tests/gl/known-cts.txt --again again.csv > ../compare.txt || r=$?
           cat ../compare.txt
-          for t in $(grep -E '^  (Fail|Crash|Timeout|Missing)' ../compare.txt | awk '{print $2}' | head -25); do for g in "" 40; do
-            echo "=== $t, GEOM_TEST=$g"; rm -f t.qpa; GEOM_TEST=$g timeout 120 ./glcts $A --deqp-case="$t" --deqp-log-images=disable --deqp-log-filename=t.qpa 2>&1 | grep -E "Passed:|Failed:|supported:|ssert" || true
-            grep -a "<Text>\|StatusCode" t.qpa | cut -c1-400 | head -12 || true; done; done
-          cp native.csv geom.csv again.csv ..; exit $r
+          show() { rm -f t.qpa; timeout 120 env "${@:2}" ./glcts $A --deqp-case="$1" --deqp-log-images=disable --deqp-log-filename=t.qpa > t.out 2>&1 || true
+            echo "=== $1 $(grep -oE 'Passed: +[01]/' t.out)  ${*:2}"
+            { grep -a -E 'rror[: ]|StatusCode|xpected|ssert' t.qpa t.out || true; } | cut -c1-300 | sort | uniq -c | sort -rn | sed -n 1,8p; }
+          for t in $(grep -E '^  (Fail|Crash|Timeout|Missing)' ../compare.txt | awk '{print $2}' | sort -u | head -25); do
+            show $t GEOM_TEST=; show $t GEOM_TEST=40
+            show $t GEOM_TEST=40 MESA_GL_VERSION_OVERRIDE=4.2 MESA_GLSL_VERSION_OVERRIDE=420; done
+          # One of the known, so that the reason is on record
+          show KHR-GL40.texture_gather.plain-gather-float-2d-rgba GEOM_TEST=40
+          cp $B again.csv ..; exit $r
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -349,7 +361,7 @@ jobs:
     # with its own stages and with u_geom's.
     name: gl40test
     needs: mesa-build
-    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -400,7 +412,7 @@ jobs:
     # and every job is built. No pixel is right, so only crashes count.
     name: Panfrost builds the work, ${{ matrix.gpu }}
     needs: [piglit-build, mesa-build]
-    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
