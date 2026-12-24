@@ -76,6 +76,8 @@ void MwCommandSettings(MW_ADAPTER *A)
     A->PollMs = v < 1 ? 1 : v > MW_POLL_MAX_MS ? MW_POLL_MAX_MS : v;
     /* PreemptAnswer (default 1): see MwPreemptCommand. */
     A->PreemptAnswer = MwSetting(A, L"PreemptAnswer", 1) != 0;
+    /* G52Isolate (default 0): maliwddm.h, MwResetEngine. */
+    A->JmIsolate = !MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"G52Isolate", 0) == 1;
     /* VsyncTimer (default 1): the emulated vsync at the mode's own rate on
      * a high-resolution timer. 0: the 16 ms KTIMER it always was. */
     A->VsyncMode = MwSetting(A, L"VsyncTimer", 1) != 0 ? 1 : 0;
@@ -2969,6 +2971,9 @@ static BOOLEAN SyncReset(PVOID Context)
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
     TdrSnap(a);
+    /* G52Isolate: whose chain was on the GPU (Queue[QHead], maliwddm.h). */
+    a->ResetHadJob = a->Running && a->QCount != 0;
+    a->ResetFence = a->ResetHadJob ? a->Queue[a->QHead].FenceId : 0;
     if (a->Running)
         MkJobHardStop(&a->Gpu, a->RunningSlot);
     a->Running = FALSE;
@@ -2993,6 +2998,35 @@ static BOOLEAN SyncReset(PVOID Context)
             GpuGone(a);
         }
     }
+    return TRUE;
+}
+
+/* G52Isolate, after SyncReset, at device level: the fence
+ * DxgkDdiResetEngine reports as aborted, which becomes the last completed
+ * one, or FALSE when the reset is reported as before (nothing aborted).
+ * The same contract as CsfResetEngine below: one queue, so the chain on
+ * the GPU is the oldest submission not done; it must lie after the last
+ * completed and not after the last submitted fence (else bugcheck 0x119).
+ * A GPU that did not come back is the adapter's reset, not one device's. */
+static BOOLEAN JmAborted(MW_ADAPTER *a, ULONG *Fence)
+{
+    if (!a->JmIsolate || !a->ResetHadJob || a->GpuLost)
+        return FALSE;
+    if (!FenceBefore(a->LastCompletedFence, a->ResetFence) || FenceBefore(a->LastSubmittedFence, a->ResetFence))
+        return FALSE;
+    a->LastCompletedFence = a->ResetFence;
+    a->JmIsolated++;
+    *Fence = a->ResetFence;
+    return TRUE;
+}
+
+static BOOLEAN SyncJmAborted(PVOID Context)
+{
+    MW_SYNC *s = (MW_SYNC *)Context;
+    ULONG f = 0;
+
+    s->Status = JmAborted(s->A, &f) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    ((MW_SUBMISSION *)s->New)->FenceId = f;
     return TRUE;
 }
 
@@ -3283,8 +3317,24 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
     if (c != NULL) {
         CsfReset(a, c);
         MwCsfPut(a, c);
-    } else
+    } else {
+        MW_SUBMISSION one;
+        MW_SYNC sync;
+
         (void)Synchronize(a, SyncReset, a);
+        /* G52Isolate: only the device whose chain was running is in error. */
+        one.FenceId = 0;
+        sync.A = a;
+        sync.New = &one;
+        sync.Status = STATUS_UNSUCCESSFUL;
+        (void)Synchronize(a, SyncJmAborted, &sync);
+        MwLog(a, L"G52Isolated", a->JmIsolated);
+        if (NT_SUCCESS(sync.Status)) {
+            Arg->LastAbortedFenceId = one.FenceId;
+            MwTdrLogQueue(a);
+            return STATUS_SUCCESS;
+        }
+    }
     Arg->LastAbortedFenceId = a->LastCompletedFence;
     MwTdrLogQueue(a);
     return STATUS_SUCCESS;
