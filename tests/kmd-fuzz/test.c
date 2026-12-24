@@ -64,6 +64,18 @@ static void test_commands(void)
     CHECK(MwCsfCommandOk(&c, 5, 2));
     c.Group = 0;
     CHECK(!MwCsfCommandOk(&c, 0, 1));
+    /* The shared group's state stream may be marked; a group of its own has none. */
+    c.Queue = MW_CSF_QUEUE_STATE;
+    CHECK(MwCsfCommandOk(&c, 0, 1));
+    c.Queue = MW_CSF_QUEUE_STATE | 1;
+    CHECK(!MwCsfCommandOk(&c, 0, 1));
+    c.Group = 5;
+    CHECK(!MwCsfCommandOk(&c, 5, 2));
+    c.Queue = MW_CSF_QUEUE_STATE;
+    CHECK(!MwCsfCommandOk(&c, 5, 2));
+    c.Group = 0;
+    c.Queue = MW_CSF_QUEUE_STATE | 0x20000000u;
+    CHECK(!MwCsfCommandOk(&c, 0, 1));
     CHECK(MwJobCommandOk(&j));
     j.Slot = 2;
     CHECK(!MwJobCommandOk(&j));

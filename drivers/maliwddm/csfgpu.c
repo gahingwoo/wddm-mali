@@ -839,6 +839,7 @@ static void Work(MW_CSF *c)
             cmds[i].gen = in->Cmds[i].Gen;
             cmds[i].client = in->Cmds[i].Group;
             cmds[i].after_all = (in->Cmds[i].Queue & MW_CSF_QUEUE_AFTER_ALL) != 0;
+            cmds[i].state = i == 0 && (in->Cmds[i].Queue & MW_CSF_QUEUE_STATE) != 0;
         }
         if ((c->Hooks.FlushMode & 2) && n)
             (void)csf_gpu_flush(&c->Dev);
@@ -1337,6 +1338,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     r = csf_wddm_init(&c->W, &c->Dev, &c->Os, c->Fw, c->FwSize);
     c->W.flush_mode = (c->Hooks.FlushMode & 1) ? CSF_WDDM_FLUSH_NO_SKIP : 0;
     c->W.isolate = c->Hooks.Isolate ? 1 : 0;
+    c->W.skip_state = c->Hooks.SkipState ? 1 : 0;
     /* G610Csg: the high-priority lane's group. Without it (no slot, no
      * memory) everything stays on the one group. */
     if (!r && c->Hooks.Csg >= 1)
@@ -1357,6 +1359,7 @@ NTSTATUS MwCsfBoot(MW_CSF *c)
     c->HoldMaxUs = 0;           /* bringing the firmware up is no hitch */
     Log(c, L"CsfFlushMode", c->Hooks.FlushMode);
     Log(c, L"CsfIsolate", c->W.isolate);
+    Log(c, L"CsfSkipState", c->W.skip_state);
     Log(c, L"G610Csg", c->Hooks.Csg);
     Log(c, L"G610Vulkan", c->W.client_max != 0 ? 1 : 0);        /* in effect */
     if (c->Hooks.ProcessAs) {
@@ -1751,6 +1754,7 @@ NTSTATUS MwCsfEscape(MW_CSF *c, const void *Owner, void *Data, ULONG Size)
     d->State = ((c->W.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
                ((c->W.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
                (c->W.client_max != 0 ? MW_CSF_STATE_GROUPS : 0) |
+               (c->W.skip_state ? MW_CSF_STATE_SKIP : 0) |
                (csf_wddm_client_lost(&c->W, Owner) ? MW_CSF_STATE_LOST : 0);
     switch (d->Op) {
     case MW_CSF_OP_INFO:
@@ -1841,6 +1845,10 @@ static void PublishNow(MW_CSF *c)
     Log(c, L"CsfResetFailures", w->reset_failures);
     Log(c, L"CsfSubmits", w->submits);
     Log(c, L"CsfJobs", w->jobs);
+    if (w->skip_state) {
+        Log(c, L"CsfStateSkipped", w->state_skipped);
+        Log(c, L"CsfStateRun", w->state_run);
+    }
     Log(c, L"CsfCompletions", w->completions);
     Log(c, L"CsfRefused", w->refused);
     Log(c, L"CsfHungSeen", w->hung_seen);

@@ -25,6 +25,7 @@ panthor-shim-host: test.c kmd.c kmd.h mock/windows.h ../../win32-compat/malikm_p
 run: panthor-shim-host
 	./panthor-shim-host $(FW)
 	PROCESS_AS=1 ./panthor-shim-host $(FW)
+	SKIP_STATE=1 ./panthor-shim-host $(FW)
 
 clean:
 	rm -f panthor-shim-host k_*.o

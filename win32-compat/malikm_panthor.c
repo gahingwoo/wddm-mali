@@ -1806,6 +1806,21 @@ ptw_prologue(uint32_t g, MW_CSF_COMMAND *c)
    }
    memset(c, 0, sizeof(*c));
    c->Type = MW_CMD_CSF;
+   /* Written once, and only the queue's state: a KMD that says so leaves it
+    * out when the queue already has it (the setting CsfSkipState, read at
+    * the adapter's start; asked once per process). One that does not say so
+    * refuses a render with the mark. */
+   {
+      static int skip = -1;
+
+      if (skip < 0) {
+         MW_ESCAPE_CSF_DATA info = {0};
+
+         skip = ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info) == 0 && (info.State & MW_CSF_STATE_SKIP) != 0;
+      }
+      if (skip)
+         c->Queue = MW_CSF_QUEUE_STATE;
+   }
    c->StreamAddr = ptw_groups[g].pro_va;
    c->StreamSize = ptw_groups[g].pro_size;
    c->Gen = ptw_groups[g].gen_ok ? ptw_groups[g].gen + 1 : 0;

@@ -67,6 +67,8 @@ int kmd_start(const char *path, int client_groups)
     if (getenv("PROCESS_AS") && (csf_wddm_set_process_as(&w) || csf_wddm_join(&w, &device, &device)))
         return -1;
     w.flush_mode = CSF_WDDM_FLUSH_NO_SKIP;
+    /* SKIP_STATE=1: the setting CsfSkipState (csfgpu.c) */
+    w.skip_state = getenv("SKIP_STATE") != NULL;
     memset(allocs, 0, sizeof(allocs));
     memset(&kmd_seen, 0, sizeof(kmd_seen));
     next_va = 0x2000000ull;
@@ -137,6 +139,7 @@ int kmd_escape(void *data, uint32_t size)
     d->State = ((w.state & CSF_WDDM_UP) ? MW_CSF_STATE_UP : 0) |
                ((w.state & CSF_WDDM_HUNG) ? MW_CSF_STATE_HUNG : 0) |
                (w.client_max != 0 ? MW_CSF_STATE_GROUPS : 0) |
+               (w.skip_state ? MW_CSF_STATE_SKIP : 0) |
                (csf_wddm_client_lost(&w, &device) ? MW_CSF_STATE_LOST : 0);
     if (d->Op == MW_CSF_OP_INFO) {
         d->Result = 0;
@@ -193,6 +196,7 @@ static void work(void)
                 c[i].gen = m->Gen;
                 c[i].client = m->Group;
                 c[i].after_all = (m->Queue & MW_CSF_QUEUE_AFTER_ALL) != 0;
+                c[i].state = i == 0 && (m->Queue & MW_CSF_QUEUE_STATE) != 0;
             }
             if (csf_wddm_submit_full(&w, packets[phead].fence, 0, &device, NULL, c, packets[phead].n)) {
                 fprintf(stderr, "csf_wddm_submit_full refused a render\n");
@@ -207,6 +211,8 @@ static void work(void)
         done_fence = fence;
     }
     kmd_seen.drops = w.client_dropped;
+    kmd_seen.skipped = w.state_skipped;
+    kmd_seen.jobs = w.jobs;
 }
 
 /* command.c MwRender's checks */
@@ -223,8 +229,10 @@ int kmd_render(const void *cmds, uint32_t size)
             queues = csf_wddm_client_queues(&w, &device, group);
         }
         if (c[i].Group != group || (c[i].Queue & MW_CSF_QUEUE_MASK) >= queues ||
-            (c[i].Queue & ~(group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL : 0u)) != 0)
-            return -1;
+            (c[i].Queue & ~(group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL :
+                            w.skip_state ? MW_CSF_QUEUE_STATE : 0u)) != 0)
+            return -1;      /* without CsfSkipState as a KMD from before it: the mark is refused */
+        kmd_seen.state += (c[i].Queue & MW_CSF_QUEUE_STATE) != 0;
         if (c[i].Type != MW_CMD_CSF || c[i].StreamAddr == 0 || (c[i].StreamAddr & 63) != 0 ||
             c[i].StreamSize == 0 || (c[i].StreamSize & 7) != 0)
             return -1;

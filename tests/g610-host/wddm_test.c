@@ -2323,6 +2323,272 @@ static void test_process_busy(void)
     stop(&t);
 }
 
+/* ---------------------------------------------------------------- */
+/* CsfSkipState: a render's state stream left out when the queue has it */
+/* ---------------------------------------------------------------- */
+
+#define VA_STATE        0x2200000ull        /* an allocation of state streams only */
+
+/* The shim's prologue (malikm_panthor.c ptw_prologue): MOVE48 r72, HEAP_SET. */
+static struct csf_wddm_cmd state_stream(struct alloc *a, u32 off, u64 heap)
+{
+    u64 *s = (u64 *)((u8 *)a->mem.kva + off);
+    struct csf_wddm_cmd c = {0};
+
+    s[0] = g610_cs_move48(72, heap);
+    s[1] = op(48) | 72ull << 40;
+    c.stream_addr = a->va + off;
+    c.stream_size = 16;
+    c.state = 1;
+    return c;
+}
+
+/* A render: one HEAP_OPERATION (vt_start) on the heap the queue has, WAIT.
+ * With heap, as a context's first stream: HEAP_SET of its own before it. */
+static struct csf_wddm_cmd render_stream(struct alloc *a, u32 off, u64 heap)
+{
+    u64 *s = (u64 *)((u8 *)a->mem.kva + off);
+    struct csf_wddm_cmd c = {0};
+    u32 n = 0;
+
+    if (heap) {
+        s[n++] = g610_cs_move48(72, heap);
+        s[n++] = op(48) | 72ull << 40;
+    }
+    s[n++] = op(49);
+    s[n++] = g610_cs_wait(1);
+    c.stream_addr = a->va + off;
+    c.stream_size = n * 8;
+    return c;
+}
+
+static u32 heap_ops_on(struct wctx *t, u64 heap)
+{
+    for (u32 i = 0; i < t->h.sim.nheaps; i++)
+        if (t->h.sim.heaps[i].ctx == heap)
+            return t->h.sim.heaps[i].vt_start;
+    return 0;
+}
+
+static struct sim_cs *lane_cs(struct wctx *t, u32 handle)
+{
+    return &t->h.sim.csg[t->w.f.groups[handle - 1]->slot].cs[0];
+}
+
+/* One DMA buffer of dev: its state stream, then its render. Polled. */
+static u32 render(struct wctx *t, u32 fence, const void *dev, u32 prio, struct csf_wddm_cmd st,
+                  struct csf_wddm_cmd r)
+{
+    struct csf_wddm_cmd two[2] = {st, r};
+
+    CHECK_EQ(csf_wddm_submit_full(&t->w, fence, prio, dev, dev, two, 2), 0);
+    return poll_for(t, 4, 100);
+}
+
+static void test_skip_state(void)
+{
+    const u64 HA = 0x7000000100ull, HB = 0x7000000200ull, HC = 0x7000000300ull, HD = 0x7000000400ull;
+    struct wctx t;
+    struct alloc cs, st;
+    struct csf_wddm_cmd sa, sb, sd, r, first;
+    int dev_a, dev_b, dev_d;
+    u32 f = 0, flushes;
+
+    puts("== CsfSkipState 0, the default: every state stream runs, marked or not");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    CHECK_EQ(t.w.skip_state, 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &st, VA_STATE, 0x1000), 0);
+    sa = state_stream(&st, 0x000, HA);
+    sb = state_stream(&st, 0x100, HB);
+    sd = state_stream(&st, 0x200, HD);
+    r = render_stream(&cs, 0x000, 0);
+    first = render_stream(&cs, 0x100, HC);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 4);
+    CHECK_EQ(t.w.state_skipped, 0);
+    CHECK_EQ(t.w.state_run, 0);
+    CHECK_EQ(heap_ops_on(&t, HA), 2);
+    CHECK_EQ(lane_cs(&t, t.w.group)->flushes, 4);       /* a start flush for each job */
+    /* What a queue last ran is kept whatever the setting says; another
+     * context's render here, so that the first one below finds another's. */
+    CHECK_EQ(render(&t, ++f, &dev_b, 0, sb, r), f);
+    CHECK_EQ(heap_ops_on(&t, HB), 1);
+    flushes = lane_cs(&t, t.w.group)->flushes;
+    CHECK_EQ(flushes, 6);
+
+    puts("== CsfSkipState 1: the same context twice in a row: the second state stream is left out");
+    t.w.skip_state = 1;
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);     /* the queue knew of none: run, and remembered */
+    CHECK_EQ(t.w.jobs, 8);
+    CHECK_EQ(t.w.state_run, 1);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 10);                              /* one job a render */
+    CHECK_EQ(t.w.state_skipped, 2);
+    CHECK_EQ(lane_cs(&t, t.w.group)->flushes, flushes + 4);
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HA);
+    CHECK_EQ(heap_ops_on(&t, HA), 5);                   /* every render on its own heap */
+
+    puts("== CsfSkipState 1: another context's render between: both state streams run");
+    CHECK_EQ(render(&t, ++f, &dev_b, 0, sb, r), f);
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HB);
+    CHECK_EQ(heap_ops_on(&t, HB), 2);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 14);
+    CHECK_EQ(t.w.state_skipped, 2);
+    CHECK_EQ(heap_ops_on(&t, HA), 6);
+    CHECK_EQ(heap_ops_on(&t, HB), 2);
+    /* The same stream from another device is another's (an address space
+     * per process could have another stream there). */
+    CHECK_EQ(render(&t, ++f, &dev_b, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 16);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 18);
+    CHECK_EQ(t.w.state_skipped, 2);
+
+    puts("== CsfSkipState 1: a render with no state stream first (a context's first) forgets the queue's");
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, ++f, &dev_a, &first, 1), 0);  /* sets HC itself */
+    CHECK_EQ(poll_for(&t, 4, 100), f);
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HC);
+    CHECK_EQ(heap_ops_on(&t, HC), 1);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);     /* not left out: HA again */
+    CHECK_EQ(t.w.jobs, 21);
+    CHECK_EQ(heap_ops_on(&t, HA), 9);
+    CHECK_EQ(heap_ops_on(&t, HC), 1);
+    /* A mark on a stream that is not the first is not a state stream's. */
+    {
+        struct csf_wddm_cmd two[2] = {r, sb};
+
+        CHECK_EQ(csf_wddm_submit_owned(&t.w, ++f, &dev_a, two, 2), 0);
+        CHECK_EQ(poll_for(&t, 4, 100), f);
+        CHECK_EQ(t.w.jobs, 23);
+        CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HB);
+        CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+        CHECK_EQ(t.w.jobs, 25);
+        CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HA);
+    }
+    CHECK_EQ(t.w.state_skipped, 2);
+
+    puts("== CsfSkipState 1: a state stream alone, when the queue has it: no job, its fence with the one before");
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, ++f, &dev_a, &sa, 1), 0);
+    CHECK_EQ(poll_for(&t, 4, 100), f);
+    CHECK_EQ(t.w.jobs, 25);
+    CHECK_EQ(t.w.state_skipped, 3);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 26);
+    CHECK_EQ(t.w.state_skipped, 4);
+
+    puts("== CsfSkipState 1: the stream's allocation unmapped and mapped again, or its device gone: run again");
+    alloc_free(&t, &st);
+    CHECK_EQ(alloc_map(&t, &st, VA_STATE, 0x1000), 0);
+    sa = state_stream(&st, 0x000, HB);                  /* same address, another heap in it now */
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 28);
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HB);
+    sa = state_stream(&st, 0x000, HA);
+    sb = state_stream(&st, 0x100, HB);
+    sd = state_stream(&st, 0x200, HD);
+    CHECK_EQ(csf_wddm_map(&t.w, VA_STATE, st.mem.pa, 1, 0), 0);    /* VidMm moved it: forgotten too */
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 30);
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HA);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 31);
+    csf_wddm_owner_gone(&t.w, &dev_a);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);     /* a new device at the old one's address */
+    CHECK_EQ(t.w.jobs, 33);
+    CHECK_EQ(t.w.state_skipped, 5);
+
+    puts("== CsfSkipState 1: a reset makes a new group: its queue has no heap, and the state stream runs");
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.state_skipped, 6);
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, 0);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);     /* left out, the sim would say "no HEAP_SET" */
+    CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HA);
+    CHECK_EQ(t.w.state_skipped, 6);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.state_skipped, 7);
+
+    puts("== CsfSkipState 1: two lanes (G610Csg 1): each queue remembers its own");
+    CHECK_EQ(csf_wddm_set_lanes(&t.w, 2), 0);
+    CHECK(t.w.high_group != 0);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);     /* set_lanes made the groups again or not: either way */
+    CHECK_EQ(render(&t, ++f, &dev_d, 1, sd, r), f);     /* dwm's, on the high lane */
+    CHECK_EQ(lane_cs(&t, t.w.high_group)->heap_ctx, HD);
+    {
+        u32 skipped = t.w.state_skipped, jobs = t.w.jobs;
+
+        CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f); /* dwm's render was not on this queue */
+        CHECK_EQ(render(&t, ++f, &dev_d, 1, sd, r), f);
+        CHECK_EQ(t.w.state_skipped, skipped + 2);
+        CHECK_EQ(t.w.jobs, jobs + 2);
+        CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HA);
+        CHECK_EQ(lane_cs(&t, t.w.high_group)->heap_ctx, HD);
+        /* A device of dwm's on the normal lane's queue is another queue's. */
+        CHECK_EQ(render(&t, ++f, &dev_d, 0, sd, r), f);
+        CHECK_EQ(t.w.state_skipped, skipped + 2);
+        CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HD);
+        CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+        CHECK_EQ(t.w.state_skipped, skipped + 2);
+        CHECK_EQ(lane_cs(&t, t.w.group)->heap_ctx, HA);
+    }
+
+    puts("== CsfSkipState 1: not with preemption by suspend (G610Csg 2)");
+    {
+        u32 skipped = t.w.state_skipped, jobs = t.w.jobs;
+
+        t.w.preempt = 1;
+        CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+        CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+        CHECK_EQ(t.w.state_skipped, skipped);
+        CHECK_EQ(t.w.jobs, jobs + 4);
+        t.w.preempt = 0;
+    }
+    CHECK_EQ(t.w.refused, 0);
+    CHECK_EQ(t.h.dev.jobs_failed, 0);
+    CHECK_EQ(t.h.dev.cs_fatals, 0);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &st);
+    stop(&t);
+}
+
+/* The same renders with an address space per process: nothing is left out. */
+static void test_skip_state_process_as(void)
+{
+    const u64 HA = 0x7000000100ull;
+    struct wctx t;
+    struct alloc cs, st;
+    struct csf_wddm_cmd sa, r;
+    int dev_a, proc_a;
+    u32 f = 0;
+
+    puts("== CsfSkipState 1 with G610ProcessAs: every state stream runs");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    t.w.skip_state = 1;
+    CHECK_EQ(csf_wddm_set_process_as(&t.w), 0);
+    CHECK_EQ(csf_wddm_join(&t.w, &dev_a, &proc_a), 0);
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &st, VA_STATE, 0x1000), 0);
+    CHECK_EQ(csf_wddm_open(&t.w, &dev_a, VA_STREAM), 0);
+    CHECK_EQ(csf_wddm_open(&t.w, &dev_a, VA_STATE), 0);
+    sa = state_stream(&st, 0x000, HA);
+    r = render_stream(&cs, 0x000, 0);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
+    CHECK_EQ(t.w.jobs, 4);
+    CHECK_EQ(t.w.state_skipped, 0);
+    CHECK_EQ(heap_ops_on(&t, HA), 2);
+    csf_wddm_close(&t.w, &dev_a, VA_STREAM);
+    csf_wddm_close(&t.w, &dev_a, VA_STATE);
+    csf_wddm_owner_gone(&t.w, &dev_a);
+    alloc_free(&t, &cs);
+    alloc_free(&t, &st);
+    stop(&t);
+}
+
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : getenv("G610_FW");
@@ -2353,6 +2619,8 @@ int main(int argc, char **argv)
     test_priorities();
     test_client_isolate();
     test_after_fini();
+    test_skip_state();
+    test_skip_state_process_as();
     test_process_isolation();
     test_process_slots();
     test_process_fault();

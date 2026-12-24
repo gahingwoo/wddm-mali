@@ -98,10 +98,17 @@ typedef struct _MW_COMMAND {
 #define MW_CMD_CSF              2
 #define MW_CSF_QUEUE_MASK       0xFFu
 #define MW_CSF_QUEUE_AFTER_ALL  0x80000000u
+/* The shared group only, the first command of a render, and only to a KMD
+ * that says MW_CSF_STATE_SKIP (one from before refuses the render): this
+ * stream does nothing but set its queue's state (the tiler heap and the
+ * tiler OOM handler of one Panfrost context), and is the same stream at the
+ * same address every time. The KMD leaves it out when the last render it
+ * put on that queue began with this stream (the setting CsfSkipState). */
+#define MW_CSF_QUEUE_STATE      0x40000000u
 
 typedef struct _MW_CSF_COMMAND {
     mw_u32 Type;                        /* MW_CMD_CSF */
-    mw_u32 Queue;                       /* the group's queue, and MW_CSF_QUEUE_AFTER_ALL */
+    mw_u32 Queue;                       /* the group's queue, MW_CSF_QUEUE_AFTER_ALL, MW_CSF_QUEUE_STATE */
     mw_u64 StreamAddr;                  /* GPU address, 64-byte aligned */
     mw_u32 StreamSize;                  /* bytes, a multiple of 8, not 0 */
     mw_u32 LatestFlush;
@@ -176,6 +183,7 @@ typedef struct _MW_CSF_PROBE_DATA {
 #define MW_CSF_STATE_HUNG       0x2u    /* the group was ended (fault or timeout); a TDR will reset it */
 #define MW_CSF_STATE_GROUPS     0x4u    /* groups with several queues may be made (the setting G610Vulkan) */
 #define MW_CSF_STATE_LOST       0x8u    /* a group of this device ended, or a render for it was dropped */
+#define MW_CSF_STATE_SKIP       0x10u   /* MW_CSF_QUEUE_STATE is taken and used (the setting CsfSkipState) */
 
 /* MW_CSF_OP_GROUP. A render's fence completes whether or not its streams
  * ran, so the UMD counts what it rendered and compares: once the last render

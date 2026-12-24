@@ -59,6 +59,8 @@ struct csf_wddm_cmd {
     u32 client;                 /* 0: the lane's group (queue 0 only), else a client group's handle */
     u32 after_all;              /* client groups: not before every job this WDDM device's client
                                  * groups had when the DMA buffer came is done */
+    u32 state;                  /* the lane's group, the first of a DMA buffer: it only sets the
+                                 * queue's state (MW_CSF_QUEUE_STATE), see skip_state */
 };
 
 /* Lanes (the setting G610Csg, docs/G610-M4.md): with one, every context
@@ -241,6 +243,15 @@ struct csf_wddm {
     u32 recoveries;             /* groups replaced by csf_wddm_recover, without a TDR */
     /* CSF_WDDM_FLUSH_*: set by the caller after csf_wddm_init. */
     u32 flush_mode;
+    /* The setting CsfSkipState, set by the caller after csf_wddm_init. 1: a
+     * DMA buffer's state stream (csf_wddm_cmd.state) is not run when the
+     * queue's state is already its own: the last DMA buffer put on that
+     * queue began with the same stream of the same device. Each one left
+     * out is a job, its start flush of every GPU cache and its interrupt
+     * less. Not with preempt. */
+    u32 skip_state;
+    u32 state_skipped;          /* state streams left out */
+    u32 state_run;              /* state streams run (with skip_state) */
     /* Fault isolation (the setting CsfIsolate, docs/SETTINGS.md): set by
      * the caller after csf_wddm_init. 0: a reset moves reset_gen, and every
      * device's contexts start again. 1: a group reset moves only the

@@ -227,6 +227,11 @@ struct csf_queue {
      * stream's CSG doorbell request) and the firmware has not acknowledged
      * that doorbell request yet: csf_group_suspend_ok() says no. */
     u8 oom_answered;
+    /* csf_wddm.c's (CsfSkipState): whose state stream (heap and tiler OOM
+     * handler) the queue last ran, with nothing else's after it. A queue is
+     * made zeroed with its group, so a new group knows of none. */
+    const void *state_owner;
+    u64 state_addr;
 };
 
 #define CSF_MAX_QUEUES          32      /* MAX_CS_PER_CSG */

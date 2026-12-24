@@ -327,8 +327,27 @@ static int pages_in(struct csf_wddm *w, const struct csf_wddm_map *m)
     return 0;
 }
 
+/* CsfSkipState: no queue's state is a stream of these pages any more (the
+ * allocation goes, or VidMm gives it other pages), or of this device. */
+static void state_forget(struct csf_wddm *w, const void *owner, u64 va, u64 pages)
+{
+    u32 l;
+
+    for (l = 0; l < CSF_WDDM_LANES; l++) {
+        struct csf_queue *q = lqueue(w, l);
+
+        if (!q || !q->state_owner)
+            continue;
+        if (owner ? q->state_owner == owner : (q->state_addr >= va && (q->state_addr - va) / 4096 < pages)) {
+            q->state_owner = NULL;
+            q->state_addr = 0;
+        }
+    }
+}
+
 static void map_drop(struct csf_wddm *w, u32 i)
 {
+    state_forget(w, NULL, w->maps[i].va, w->maps[i].pages);
     pages_out(w, w->maps[i].va, w->maps[i].pages);
     csf_free(w->d, w->maps[i].pa);
     memmove(&w->maps[i], &w->maps[i + 1], (usize)(w->nmaps - i - 1) * sizeof(w->maps[0]));
@@ -581,13 +600,68 @@ static int find_running(struct csf_wddm *w, u32 lane, u64 *done, int *first, int
     return 0;
 }
 
+/*
+ * CsfSkipState. Every context of every process shares a lane's one queue,
+ * and a queue has one tiler heap and one tiler OOM handler: so the shim
+ * begins each render with a short stream that sets its context's again
+ * (malikm_panthor.c's ptw_prologue; docs/G610-M4.md, Submissions). That
+ * stream is a job like any other: a ring entry, a clean and invalidate of
+ * every GPU cache before it (CsfFlushMode bit 0 never lets the GPU skip it),
+ * a SYNC_ADD and its interrupt. When the same context renders twice in a
+ * row, which is what a program does that has the queue to itself, the
+ * second stream sets what the queue already has.
+ *
+ * The queue remembers the state stream of the last DMA buffer put on it,
+ * by device and address, and only if that buffer began with one and all of
+ * it went on the ring. The next buffer's state stream is left out when it is
+ * that one. Anything else forgets it: a buffer that begins with another
+ * stream (a context's first render sets its heap itself, and nothing marks
+ * it), a refused job, the stream's allocation unmapped or mapped again, its
+ * device gone. A new group has a new queue, which remembers nothing, so
+ * every reset, recovery and change of address space starts with the state
+ * stream run. With preemption (G610Csg 2) a handed-back buffer is matched
+ * to the jobs it left in the ring: nothing is left out there, nor with an
+ * address space per process (G610ProcessAs).
+ */
+static u32 state_skip(struct csf_wddm *w, const struct csf_wddm_sub *e, u32 n)
+{
+    const struct csf_queue *q = lqueue(w, e->lane);
+
+    /* An address space per process: each has a queue of its own for the
+     * lane, and state_forget looks at the current one's only. */
+    if (!w->skip_state || w->preempt || w->process_as || !n || !e->cmds[0].state)
+        return 0;
+    if (!q || !q->state_owner || q->state_owner != e->owner || q->state_addr != e->cmds[0].stream_addr) {
+        w->state_run++;
+        return 0;
+    }
+    w->state_skipped++;
+    return 1;
+}
+
+/* What the lane's queue has after e: put says every job of it went on. */
+static void state_ran(struct csf_wddm *w, const struct csf_wddm_sub *e, u32 n, int put)
+{
+    struct csf_queue *q = lqueue(w, e->lane);
+
+    if (!q || !n)
+        return;
+    if (put && e->cmds[0].state && e->owner) {
+        q->state_owner = e->owner;
+        q->state_addr = e->cmds[0].stream_addr;
+    } else {
+        q->state_owner = NULL;
+        q->state_addr = 0;
+    }
+}
+
 /* The jobs of e go on its lane's queue: its seqno (last job), first, and
  * the pin (the hang test's or the probe's job) it waits for too. With no
  * jobs it is done when the one before it is (fences complete in order). */
 static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
 {
     struct csf_wddm_client *cl;
-    u32 i, h, n = e->ncmds, gen = csf_wddm_gen(w, e->owner), lane = e->lane;
+    u32 i, h, n = e->ncmds, gen = csf_wddm_gen(w, e->owner), lane = e->lane, skip;
     u64 seq = 0;
 
     e->first = 0;
@@ -623,7 +697,8 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         return;
     }
     h = *lane_handle(w, lane);
-    for (i = 0; i < n; i++) {
+    skip = state_skip(w, e, n);
+    for (i = skip; i < n; i++) {
         struct {
             struct csf_group_submit_args a;
             struct csf_queue_submit qs;
@@ -659,6 +734,7 @@ static void sub_run(struct csf_wddm *w, struct csf_wddm_sub *e)
         }
     }
     e->seqno = seq;
+    state_ran(w, e, n, seq != ~0ull);
     /* The pin (the TDR test's or the probe's job, on the normal lane) holds
      * node 0's later buffers only: with G610Csg 3 dwm's node has an order
      * of its own, and pinned to a job that never ends its presents waited
@@ -2719,6 +2795,7 @@ static void view_drop(struct csf_wddm *w, struct csf_wddm_space *sp, u32 i)
 
     if (vm && k < w->nmaps && w->maps[k].va == va)
         csf_vm_unmap_pages(w->d, vm, va, w->maps[k].pages);
+    state_forget(w, NULL, va, k < w->nmaps && w->maps[k].va == va ? w->maps[k].pages : 1);
     memmove(&sp->views[i], &sp->views[i + 1], (usize)(sp->nviews - i - 1) * sizeof(sp->views[0]));
     sp->nviews--;
 }
@@ -2861,6 +2938,7 @@ void csf_wddm_owner_gone(struct csf_wddm *w, const void *owner)
     }
     if (w->hang_owner == owner)
         w->hang_owner = NULL;
+    state_forget(w, owner, 0, 0);
     if (w->process_as)
         owner_stop(w, owner);
     for (k = 0; k < CSF_WDDM_CLIENTS; k++)

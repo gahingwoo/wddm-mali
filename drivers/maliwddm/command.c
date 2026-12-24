@@ -2487,6 +2487,7 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
+    H->SkipState = MwSetting(A, L"CsfSkipState", 0) != 0;
     /* CsfIsolate (default 1): csfgpu.h, docs/SETTINGS.md. */
     H->Isolate = MwSetting(A, L"CsfIsolate", 1) != 0;
     /* G610Csg: MwCommandSettings above, docs/G610-M4.md, csfgpu.h. */

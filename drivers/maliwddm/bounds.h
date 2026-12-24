@@ -90,8 +90,10 @@ MW_BND_INLINE int MwJobCommandOk(const MW_COMMAND *C)
  * (Group 0) or for a group of Queues queues. */
 MW_BND_INLINE int MwCsfCommandOk(const MW_CSF_COMMAND *C, mw_u32 Group, mw_u32 Queues)
 {
+    /* The shared group's streams may be marked MW_CSF_QUEUE_STATE; only a
+     * render's first is looked at (csfgpu.c), and only with CsfSkipState. */
     if (C->Group != Group || (C->Queue & MW_CSF_QUEUE_MASK) >= Queues ||
-        (C->Queue & ~(Group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL : 0u)) != 0)
+        (C->Queue & ~(Group != 0 ? MW_CSF_QUEUE_MASK | MW_CSF_QUEUE_AFTER_ALL : MW_CSF_QUEUE_STATE)) != 0)
         return 0;
     return C->Type == MW_CMD_CSF && C->StreamAddr != 0 && (C->StreamAddr & 63) == 0 &&
            C->StreamSize != 0 && (C->StreamSize & 7) == 0 &&

@@ -679,6 +679,47 @@ static void test_panvk(void)
 
 /* llama.cpp with few graph nodes per submit: many submits of one command
  * buffer each, each going on from the one before, then one with a fence. */
+/* The shared group (one queue): Panfrost's renders. The first stream of a
+ * context sets its heap; the shim reads that and starts every render with
+ * its own short stream that sets it again (ptw_prologue). */
+static void test_state(void)
+{
+   const int on = getenv("SKIP_STATE") != NULL;
+   const uint64_t heap = 0x7000000100ull;
+   struct bo mine = bo_new(4096, 0);
+   uint64_t *p = (uint64_t *)mine.cpu;
+   struct drm_panthor_queue_submit q;
+   uint32_t h = 0, state0, jobs0, own0 = kmd_seen.own;
+
+   puts(on ? "== CsfSkipState 1: the shared group's queue state is marked, and left out when the queue has it"
+           : "== CsfSkipState 0: the shared group's queue state is not marked (a KMD from before refuses the mark)");
+   CHECK_EQ(group_new(1, &h), 0);
+   (void)s_idle(1, 0);
+   kmd_run();
+   state0 = kmd_seen.state;
+   jobs0 = kmd_seen.jobs;
+   /* A context's first stream: MOVE48 r72, HEAP_SET, HEAP_OPERATION, WAIT. */
+   p[0] = mv48(72, heap);
+   p[1] = 48ull << 56 | 72ull << 40;
+   p[2] = 49ull << 56;
+   p[3] = CS_WAIT1;
+   /* Every later one: HEAP_OPERATION on the heap the queue has (none: the sim says so). */
+   p[8] = 49ull << 56;
+   p[9] = CS_WAIT1;
+   q = (struct drm_panthor_queue_submit){.queue_index = 0, .stream_size = 32, .stream_addr = mine.va};
+   CHECK_EQ(submit(h, 1, &q), 0);
+   q = (struct drm_panthor_queue_submit){.queue_index = 0, .stream_size = 16, .stream_addr = mine.va + 64};
+   for (int i = 0; i < 3; i++)
+      CHECK_EQ(submit(h, 1, &q), 0);
+   CHECK_EQ(s_idle(1, 0), 0);
+   kmd_run();
+   CHECK_EQ(kmd_seen.own, own0);                        /* the shared group's */
+   CHECK_EQ(kmd_seen.state - state0, on ? 4 : 0);       /* each render began with it */
+   CHECK_EQ(kmd_seen.skipped, on ? 3 : 0);
+   CHECK_EQ(kmd_seen.jobs - jobs0, on ? 5 : 8);
+   CHECK_EQ(hung, 0);
+}
+
 static void test_small(void)
 {
    static const uint32_t depths[] = {1, 2, 3, 8, 60};
@@ -787,6 +828,7 @@ int main(int argc, char **argv)
    test_syncobj();
    test_moved();
    test_panvk();
+   test_state();
    test_small();
    test_lost();
    kmd_stop();

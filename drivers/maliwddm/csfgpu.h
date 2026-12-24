@@ -52,6 +52,10 @@ typedef struct _MW_CSF_HOOKS {
      * bit 1 a full L2 and LSC clean and invalidate before every DMA buffer;
      * bit 2 the same after every aperture map and unmap. */
     ULONG FlushMode;
+    /* The setting CsfSkipState: 1 leaves out a render's state stream (the
+     * shim's heap and tiler OOM handler prologue, MW_CSF_QUEUE_STATE) when
+     * the queue already has it (csf_wddm.c). 0, the default: every one runs. */
+    ULONG SkipState;
     /* The setting G610Vulkan: 1 lets a process make groups of its own with
      * several queues (MW_CSF_STATE_GROUPS, docs/VULKAN.md). Not in effect
      * with Csg 2. */

@@ -34,5 +34,8 @@ uint32_t kmd_waiting(void);
  * attributes of the last uncached allocation. */
 struct kmd_seen {
     uint32_t renders, cmds, after_all, own, most, uncached, drops, group_resets;
+    uint32_t state;             /* commands marked MW_CSF_QUEUE_STATE */
+    uint32_t skipped;           /* of those, left out by the backend (CsfSkipState) */
+    uint32_t jobs;              /* jobs the backend put on its queues */
 };
 extern struct kmd_seen kmd_seen;
