@@ -339,6 +339,9 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
 #define MW_UMD_FLAG_GL_ASYNC    0x10    /* UmdGlPresent (off unless 1): SwapBuffers
                                          * does not wait for the frame (docs/PERF.md, "OpenGL") */
+#define MW_UMD_FLAG_GL_FLIP     0x20    /* UmdGlPresent 2 (off by default): an OpenGL window's
+                                         * frame reaches DWM through a flip-model swap chain,
+                                         * no CPU read (mesa-patches/0184) */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {

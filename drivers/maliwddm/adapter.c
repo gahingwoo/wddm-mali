@@ -2632,6 +2632,9 @@ static ULONG UmdFlags(MW_ADAPTER *A)
     /* Off unless 1, not run on a board. */
     if (MwSetting(A, L"UmdGlPresent", 0) == 1)
         f |= MW_UMD_FLAG_GL_ASYNC;
+    /* 2: through a flip-model swap chain, no CPU read (mesa-patches/0184). */
+    if (MwSetting(A, L"UmdGlPresent", 0) == 2)
+        f |= MW_UMD_FLAG_GL_FLIP;
     return f;
 }
 
