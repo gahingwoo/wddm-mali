@@ -12,7 +12,9 @@ set PAN_MESA_DEBUG=gl40
 `gl33`: geometry shaders and OpenGL 3.3. `gl40`: tessellation and OpenGL 4.0
 as well. No setting of the driver and no reinstall is needed.
 
-**In CI only so far, on no board.** The shader stages run through
+**On the G610** (TaishanPi 4M, 25 December, c7fcd5a): 3.3 passes 11 of 11, 4.0
+passed 21 of 24. The three were one compiler bug, below, fixed since and not yet
+run again there. The G52 has not run it. The shader stages run through
 compute shaders: [GEOMETRY-TESSELLATION.md](GEOMETRY-TESSELLATION.md).
 
 ## What each version asks for
@@ -93,7 +95,16 @@ lists, `[cts]` those of Khronos, `[cts known]` the 78.
 
 On the emulated G52 and G610 the driver builds every shader and every job of
 3600 of these tests, one known crash apart (`known-noop.txt`), and reports the limits that the version
-asks for. Nothing executes them, so **no pixel of a Mali has been seen**.
+asks for. Nothing executes them there, one step apart:
+
+`tests/gl/run-valhall.py` runs the tessellator's machine code for the G610,
+instruction by instruction, on patches of many levels, and checks that the
+triangles cover each patch once. It is there because of the first board run:
+the tessellator is the only step that spills registers, and Mesa 26.2.0 then
+copied 32 of the 64 bits of its index buffer's address
+(`mesa-patches/0165-panfrost-vector-phis-from-spilling.patch`,
+upstream d00b719c). Every tessellated triangle was lost.
+The software renderer could not show it: LLVM compiles the shaders there.
 
 ## What doubles cost
 

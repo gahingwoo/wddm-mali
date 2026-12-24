@@ -205,7 +205,7 @@ new file mode 100644
 index 0000000..ec70524
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/geom_nir.c
-@@ -0,0 +1,1217 @@
+@@ -0,0 +1,1222 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -678,8 +678,13 @@ index 0000000..ec70524
 +                       enum tess_primitive_mode domain,
 +                       enum poly_tess_mode mode, bool flip)
 +{
-+   nir_builder b =
-+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "tessellator");
++   /* tests/gl/run-valhall.py finds them by name */
++   nir_builder b = nir_builder_init_simple_shader(
++      MESA_SHADER_COMPUTE, options, "tessellator %s %s",
++      domain == TESS_PRIMITIVE_ISOLINES    ? "isolines"
++      : domain == TESS_PRIMITIVE_TRIANGLES ? "triangles"
++                                           : "quads",
++      mode == POLY_TESS_MODE_COUNT ? "count" : "write");
 +
 +   geom_tessellate(&b, nir_load_tess_param_buffer_poly(&b),
 +                   nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0),
