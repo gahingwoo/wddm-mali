@@ -118,6 +118,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 | `Dp_VpllK`、`Dp_VpllUsers` | 小数 k（16 位补码，整数设置时为 0）；还有谁在用 VPLL：1 VP0，2 VP2，4 DSI 主机（不为 0 就拒绝） |
 | `Dp_TrainStep`、`Dp_TrainRate`、`Dp_TrainStatus`、`Dp_TrainDrive`、`Dp_Ropll` | 训练：1 配置 2 CR 3 EQ 4 完成；速率（MHz）\| 状态 << 16；DPCD 0x202..0x205；每条 lane 的 vs/pe；失败时 ROPLL 的锁定位 |
 | `Dp_Video5`、`Dp_IfCtrl`、`Dp_GenInt`、`Dp_Status` | VIDEO_CONFIG5；DP0_IF_CTRL；40 ms 后的 GENERAL_INTERRUPT（bit 6 = FIFO 溢出）；结果 |
+| `Dual_HandBack`、`Fb_NotHdmi`、`Dp_LeftOn` | 停止时交出 HDMI 的画面并关掉 DP：0 完成，2 不需要，或只有 DP 接着显示器（RK3588）；启动时 1：交来的画面不是 HDMI 的；1：VP1 还开着，已关掉 |
 | `Dp_Changes`、`Dp_Indicate`、`Dp_ParkHold` | 接收端出现或消失；DxgkCbIndicateChildStatus；停用时 VP1 是否进了 standby |
 
 ## 规模

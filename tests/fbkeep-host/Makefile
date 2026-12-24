@@ -10,7 +10,7 @@ CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanit
 CFLAGS += -std=gnu11 -w -D_KERNEL_MODE -I../../include -I$(FUZZ)/wdk -I../../drivers/g610probe
 
 hpd.inc: $(FUZZ)/cut.py $(KMD)/hpd.c
-	python3 $(FUZZ)/cut.py $(KMD)/hpd.c MwHpdReserve MwHpdDisplayStop > $@.new
+	python3 $(FUZZ)/cut.py $(KMD)/hpd.c InFb ReserveOne MwHpdReserve MwHpdDisplayStop > $@.new
 	mv $@.new $@
 
 fbkeep-host: test.c hpd.inc $(wildcard $(KMD)/*.h ../../drivers/common/*.h $(FUZZ)/wdk/*.h) $(KMD)/fbkeep.c

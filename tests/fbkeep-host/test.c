@@ -219,6 +219,7 @@ BOOLEAN MwFourFbUsed(MW_ADAPTER *A, ULONG Out) { return FALSE; }
 static int unload;              /* Windows unloads the image between two starts */
 static ULONG pixels = 1280 * 720;
 static int with_dp;
+static int tight;               /* no memory for a new buffer */
 
 static void Window(int w, int on, ULONG64 pa)
 {
@@ -282,6 +283,14 @@ static void Fresh(PUCHAR va, PHYSICAL_ADDRESS pa, SIZE_T n)
     BLOCK *b = Find(va);
 
     NEED(b && b->va == va && b->pa == (ULONG64)pa.QuadPart && b->n == n + PAGE_SIZE, "the buffer it returned");
+    /* MwFbKeepScreen: the screen itself, with UsbcDp or with no other
+     * memory. Its picture must still be there. */
+    if (Holds(b, (ULONG64)A.Fb.PhysicAddress.QuadPart)) {
+        NEED(with_dp || tight, "the screen's own buffer, and there was other memory");
+        NEED(((UCHAR *)va)[0] == 0xC3 && ((UCHAR *)va)[n - PAGE_SIZE] == 0xC3, "the picture on the screen was cleared");
+        memset(va, 0x5A, n);
+        return;
+    }
     NEED(!InUse(b), "a mode set would clear what a screen shows");
     memset(va, 0x5A, n);                    /* the picture, all of it */
 }
@@ -326,8 +335,15 @@ static void Screen(ULONG64 pa, int res, int dp)
 
 /* Back: dxgkrnl is told what the screen shows (hand back), and Basic Display
  * draws there; or not (a plain StopDevice). */
+static int parks;               /* hpd.c HandBackHdmi (tests/displays4-host): DP off, HDMI on the screen */
 static void Stop(int back)
 {
+    if (back && parks && with_dp && A.Hdmi.Dp.ModeSets != 0) {
+        Window(DP, 0, 0);
+        Window(PANEL, 1, (ULONG64)A.Hdmi.ResPa.QuadPart);
+        A.Hdmi.X[0].OnDpRes = FALSE;
+        Screen((ULONG64)A.Hdmi.ResPa.QuadPart, 1, 0);
+    }
     if (back)
         post = A.Fb;
     MwHpdDisplayStop(&A);
@@ -425,6 +441,8 @@ static void Restarts(int c, int what, int forget)
     }
     if (what == NOTHING || what == BACK_TO_PANEL)
         NEED(most == 0, "%llu bytes left", (unsigned long long)most);
+    if (with_dp && parks)               /* HDMI's and DP's, and no third */
+        NEED(nmem == 2, "%d buffers", nmem);
     if (what == HDMI_ALONE)
         NEED(reused == 1, "the spare one is used again");
     printf("  %-38s %s%s  %6.1f MB stay\n", names[what], c == 0 ? "RK3566" : c == 1 ? "RK3576" : "RK3588",
@@ -463,6 +481,24 @@ static void BoardSize(void)
     Start();
     NEED(A.Hdmi.ResVa != NULL, "the spare one was not freed for it");
     Stop(1);
+}
+
+/* No memory in one piece after the first start (board, 2026-12-24): every
+ * later one still has what it needs. */
+static void Tight(int c, int what, int n)
+{
+    Boot(c, "no memory left");
+    parks = 1;
+    with_dp = what == DP_TOO || what == DP_ALONE;
+    for (int i = 0; i < 12; i++) {
+        Start();
+        Use(what);
+        Stop(1);
+        mem_limit = 0;
+        tight = 1;
+        NEED(nmem == n, "%d buffers", nmem);
+    }
+    tight = parks = 0;
 }
 
 /* A list that is damaged, edited or old names nothing the driver touches. */
@@ -615,13 +651,19 @@ int main(void)
     for (unload = 0; unload < 2; unload++)
         for (int c = 0; c < 3; c++)
             for (int w = 0; w < SCENARIOS; w++)
-                if (c != MW_KEEP_RK3566 || w < DP_TOO)      /* no DP there */
-                    Restarts(c, w, 0);
+                for (parks = 0; parks < (w < DP_TOO ? 1 : 2); parks++)
+                    if (c != MW_KEEP_RK3566 || w < DP_TOO)  /* no DP there */
+                        Restarts(c, w, 0);
     /* The test itself: without the list it sees the leak. */
     unload = 0;
     for (int c = 0; c < 3; c++)
         Restarts(c, HDMI_ALONE, 1);
     unload = 1;
+    for (int c = 0; c < 3; c++)
+        if (c != MW_KEEP_RK3566) {
+            Tight(c, HDMI_ALONE, 1);
+            Tight(c, DP_TOO, 2);
+        }
     BoardSize();
     BadLists();
     for (unsigned s = 0; s < 200; s++)

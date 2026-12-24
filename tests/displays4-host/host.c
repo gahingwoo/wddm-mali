@@ -22,7 +22,8 @@ static unsigned char *base;
 
 /* ---- registers ---- */
 
-#define VOP(o) ((HwBoot == BOOT_R76_DSI ? 0x27D00000u : 0xFDD90000u) + (o))
+#define R76 (HwBoot >= BOOT_R76_DSI)
+#define VOP(o) ((R76 ? 0x27D00000u : 0xFDD90000u) + (o))
 
 HWW *HwLog;
 unsigned HwLogN;
@@ -54,7 +55,7 @@ static int hiword(ULONG pa)
 static struct { UCHAR ptr; } scdc[2];
 static void ddc(int p, ULONG ctl)
 {
-    ULONG b = HwBoot == BOOT_R76_DSI ? 0x27DA0000u : p ? 0xFDEA0000u : 0xFDE80000u;
+    ULONG b = R76 ? 0x27DA0000u : p ? 0xFDEA0000u : 0xFDE80000u;
     ULONG slave = (ctl & 0xfe0) >> 5, reg = (ctl >> 12) & 0xFF, seg = (HwRd(b + 0xf8) & 0x7f80) >> 7, off;
     if (!Bd.hpd[p]) {
         HwPut(b + 0x3020, 4);
@@ -72,7 +73,7 @@ static void ddc(int p, ULONG ctl)
 }
 
 /* DP0's AUX channel, and the sink behind it */
-#define DP (HwBoot == BOOT_R76_DSI ? 0x27E40000u : 0xFDE50000u)
+#define DP (R76 ? 0x27E40000u : 0xFDE50000u)
 static UCHAR dpcd[0x3000], i2cPtr, i2cSeg;
 static void aux(ULONG cmd)
 {
@@ -169,7 +170,7 @@ static void lit(int vp, int esm, UINT w, UINT h, UINT ht, UINT hs, UINT hst, UIN
     HwPut(e + 0x24, (h - 1) << 16 | (w - 1));
 }
 
-static DXGK_DISPLAY_INFORMATION post;
+DXGK_DISPLAY_INFORMATION post;
 
 void HwReset(int boot)
 {
@@ -183,7 +184,7 @@ void HwReset(int boot)
     memset(dpcd, 0, sizeof(dpcd));
     memcpy(dpcd, caps, 16);
     dpcd[0x200] = 1;
-    if (boot == BOOT_R76_DSI) {
+    if (boot >= BOOT_R76_DSI) {
         /* The TaishanPi 3M with its panel on VP0, Esmart0 (DUAL-DISPLAY.md). */
         HwPut(0x27380570u, 1u << 11 | 1u << 14 | 1u << 15);     /* PD_VOP, PD_VO1, PD_VO0 */
         HwPut(0x27200178u, 1u << 15);                   /* VPLL locks */
@@ -195,9 +196,16 @@ void HwReset(int boot)
         post.PhysicAddress.QuadPart = FBPA;
         post.ColorFormat = D3DDDIFMT_A8R8G8B8;
         post.Width = 800; post.Height = 1280; post.Pitch = 3200;
-        lit(0, 0, 800, 1280, 908, 8, 56, 1317, 6, 22, FBPA);
-        HwPut(VOP(0x604), 0xFFF2u);
-        HwPut(VOP(0x180), 0x80010003u);
+        if (boot == BOOT_R76_HDMI) {
+            post.Width = 1920; post.Height = 1080; post.Pitch = 7680;
+            lit(0, 0, 1920, 1080, 2200, 44, 192, 1125, 5, 41, FBPA);
+            HwPut(VOP(0x604), 0xFFF2u);
+            HwPut(VOP(0x184), 0x80000033u);
+        } else {
+            lit(0, 0, 800, 1280, 908, 8, 56, 1317, 6, 22, FBPA);
+            HwPut(VOP(0x604), 0xFFF2u);
+            HwPut(VOP(0x180), 0x80010003u);
+        }
         HwPut(VOP(0xD00), 0x80000000u);
         HwPut(VOP(0xE00), 0x80000000u);
         return;
@@ -373,6 +381,14 @@ PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T n, PHYSICAL_ADDRESS lo, PHYS
     blk[i].pa = pa; blk[i].n = n; used += n;
     return base + pa;
 }
+/* Is that physical range memory the driver has, or the firmware's screen. */
+int Owned(ULONG64 pa, ULONG64 n)
+{
+    if (pa >= FBPA && pa + n <= FBPA + 0x2000000ull) return 1;
+    for (int i = 0; i < 32; i++)
+        if (blk[i].n && pa >= blk[i].pa && pa + n <= blk[i].pa + blk[i].n) return 1;
+    return 0;
+}
 void MmFreeContiguousMemorySpecifyCache(PVOID p, SIZE_T n, MEMORY_CACHING_TYPE c)
 {
     n = (n + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1);
@@ -380,7 +396,7 @@ void MmFreeContiguousMemorySpecifyCache(PVOID p, SIZE_T n, MEMORY_CACHING_TYPE c
         if (blk[i].n && base + blk[i].pa == p) {
             NEED(blk[i].n == n);
             /* Nothing on the screen may read it. */
-            for (int e = 0; e < 4 && HwBoot != BOOT_R76_DSI && HwRd(0xFDD97E04u) % 2 == 0; e++)
+            for (int e = 0; e < 4 && !R76 && HwRd(0xFDD97E04u) % 2 == 0; e++)
                 if ((HwRd(VOP(0x1810 + e * 0x200)) & 1) && !(HwRd(VOP(0xC00) + ((HwRd(VOP(0x608)) >> (24 + 2 * e)) & 3) * 0x100) >> 31)) {
                     ULONG a = HwRd(VOP(0x1814 + e * 0x200));
                     CHECK(a < blk[i].pa || a >= blk[i].pa + blk[i].n, "freed memory that Esmart%d reads (%x)", e, a);
@@ -694,8 +710,8 @@ int AdapterStart(void)
     ULONG n;
     if (Ad == NULL) {
         Ad = calloc(1, sizeof(*Ad));
-        s.Id = HwBoot == BOOT_R76_DSI ? MK_SOC_RK3576 : MK_SOC_RK3588;
-        s.Caps = HwBoot == BOOT_R76_DSI ? MK_SOC_CAP_RK3576_DISPLAY : MK_SOC_CAP_CSF;
+        s.Id = R76 ? MK_SOC_RK3576 : MK_SOC_RK3588;
+        s.Caps = R76 ? MK_SOC_CAP_RK3576_DISPLAY : MK_SOC_CAP_CSF;
         Ad->Gpu.Soc = &s;
         Ad->Pdo = &pdo;
         Ad->PerfHz = 10000000;

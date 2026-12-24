@@ -28,6 +28,7 @@ extern BOARD Bd;
 #define BOOT_HDMI1      3
 #define BOOT_F_HDMI0    4       /* the four display firmware without a panel: HDMI0 on VP0 */
 #define BOOT_F_HDMI1    5       /* HDMI1 on VP2 through Esmart3 */
+#define BOOT_R76_HDMI   7       /* the RK3576 without a panel, HDMI lit by the firmware */
 #define BOOT_R76_DSI    6       /* the RK3576 with the TaishanPi 3M's panel */
 void HwReset(int boot);         /* what the firmware left */
 void HwScreen(UINT w, UINT h);  /* the size of the firmware's framebuffer, after HwReset */
@@ -45,6 +46,8 @@ extern void (*HwOnWrite)(ULONG pa, ULONG v);
 extern ULONG (*HwOnRead)(ULONG pa, ULONG v);
 extern void (*HwOnDelay)(void);
 unsigned MmLive(void);
+int Owned(ULONG64 pa, ULONG64 n);
+extern DXGK_DISPLAY_INFORMATION post;          /* what dxgkrnl gives the next start */
 void RunVsync(ULONG Ms);
 void ForgetKept(void);
 void UsbC(int in);

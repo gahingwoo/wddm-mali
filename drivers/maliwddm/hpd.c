@@ -238,6 +238,33 @@ void MwHpdSettings(MW_ADAPTER *A)
     MwLog(A, L"Hpd_ExtendSetting", H->ExtendSetting);
 }
 
+/* Is the screen dxgkrnl handed over in that buffer. */
+static BOOLEAN InFb(MW_ADAPTER *A, PHYSICAL_ADDRESS Pa, SIZE_T Bytes)
+{
+    return A->Fb.PhysicAddress.QuadPart >= Pa.QuadPart &&
+           A->Fb.PhysicAddress.QuadPart < Pa.QuadPart + (LONGLONG)Bytes;
+}
+
+/* HDMI's framebuffer. With UsbcDp the one HDMI shows already, if it is ours
+ * and of that size; otherwise that one only when nothing else can be had.
+ * More: a smaller size is tried after this one, so with UsbcDp the spare
+ * buffers, DP's among them, are not given up for it. */
+static PUCHAR ReserveOne(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS Hi, BOOLEAN More)
+{
+    MW_HDMI *H = &A->Hdmi;
+    PUCHAR va = NULL;
+
+    if (H->KeepAll && !H->FbNotHdmi)
+        va = MwFbKeepScreen(A, Bytes, Lo, &H->ResPa);
+    H->KeepTight = H->KeepAll && More;
+    if (va == NULL)
+        va = MwFbKeepAlloc(A, Bytes, Lo, Hi, &H->ResPa);
+    H->KeepTight = FALSE;
+    if (va == NULL && !H->R68)
+        va = MwFbKeepScreen(A, Bytes, Lo, &H->ResPa);
+    return va;
+}
+
 /* Level 3: the framebuffer of the driver's own mode sets, allocated now,
  * while memory is not yet fragmented, or one an earlier start left
  * (fbkeep.c), and entered in the VOP2 IOMMU by MwScanStart at its own
@@ -262,17 +289,20 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
     MwFbKeepStart(A);
     H->ResBytes = 0;
     H->Dp.ResVa = NULL;
-    H->ResVa = MwFbKeepAlloc(A, n, lo, hi, &H->ResPa);
+    H->KeepAll = H->Dp.Setting != 0 && !H->R68;
+    H->ResVa = ReserveOne(A, n, lo, hi, H->ResMaxPixels > 2560 * 1600);
     if (H->ResVa == NULL && H->ResMaxPixels > 2560 * 1600) {
         /* What it always was before 3840x2160 became the default. */
         H->ResMaxPixels = 2560 * 1600;
         n = ((SIZE_T)H->ResMaxPixels * 4 + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
-        H->ResVa = MwFbKeepAlloc(A, n, lo, hi, &H->ResPa);
+        H->ResVa = ReserveOne(A, n, lo, hi, FALSE);
         MwLog(A, L"Hpd_ReserveFellBack", 1);
     }
     if (H->ResVa != NULL) {
         H->ResBytes = n;
-        RtlZeroMemory(H->ResVa, n);
+        /* Not the picture on the screen. */
+        if (!InFb(A, H->ResPa, n))
+            RtlZeroMemory(H->ResVa, n);
     }
     MwLog(A, L"Hpd_Reserve", (ULONG)H->ResBytes);
     MwLog(A, L"Hpd_ReservePa", H->ResPa.LowPart);
@@ -288,9 +318,14 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
             d = (SIZE_T)2560 * 1600 * 4;
             H->Dp.ResVa = MwFbKeepAlloc(A, d, lo, hi, &H->Dp.ResPa);
         }
+        /* The screen handed over was DP's: still DP's (HDMI is not shown
+         * from the firmware's framebuffer then, DualFbOf). */
+        if (H->Dp.ResVa == NULL && H->FbNotHdmi)
+            H->Dp.ResVa = MwFbKeepScreen(A, d, lo, &H->Dp.ResPa);
         if (H->Dp.ResVa != NULL) {
             H->Dp.ResBytes = d;
-            RtlZeroMemory(H->Dp.ResVa, d);
+            if (!InFb(A, H->Dp.ResPa, d))
+                RtlZeroMemory(H->Dp.ResVa, d);
         }
         MwLog(A, L"Dp_Reserve", (ULONG)H->Dp.ResBytes);
         MwLog(A, L"Dp_ReservePa", H->Dp.ResPa.LowPart);
@@ -1161,6 +1196,26 @@ void MwHpdStart(MW_ADAPTER *A)
             H->Children++;
             H->Sources++;
         }
+        /* A driver before this one left VP1 on, scanning a buffer nobody
+         * has any more: off, whether DP came up or not. The firmware never
+         * uses VP1, and WinReg says what the last stop left. Next to the
+         * panel only Esmart3 is surely VP1's. */
+        if (H->Level >= 3 && (H->WinReg[H->Dp.Esmart][0] & 1)) {
+            /* No memory for DP: DP0 mapped all the same, to switch it off. */
+            if (H->Dp.ResVa == NULL)
+                (void)MwDpStart(A);
+            Lock(&H->HwLock);
+            if (H->Dp.Present)
+                MwDpPark(A);
+            else
+                MwDpVp1Off(A, H->Dp.Esmart);
+            Unlock(&H->HwLock);
+            MwLog(A, L"Dp_LeftOn", 1);
+        }
+        /* HDMI runs a timing that is not the one dxgkrnl knows: the first
+         * commit sets a mode. */
+        if (H->FbNotHdmi && !H->Dsi && H->Switch)
+            RtlZeroMemory(&H->Wire, sizeof(H->Wire));
     }
 children:
     MwLog(A, L"Dp_On", H->Dp.On);
@@ -2738,6 +2793,7 @@ static ULONG DualFbOf(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2)
     if (!H->Dp.On || H->Dsi)
         return Target == MW_DUAL_HDMI ? MW_FB_RES : MW_FB_FW;
     if (W == H->FwFb.Width && H2 == H->FwFb.Height && H->WireKind == MW_WIRE_HDMI && H->ModeSets == 0 &&
+        !H->FbNotHdmi &&
         !(Src == 0 ? (H->OnRes || H->Dp.OnRes0) : (MwDualSrc(A, Src)->OnRes || MwDualSrc(A, Src)->OnDpRes)))
         return MW_FB_FW;
     return MW_FB_RES;
@@ -2900,6 +2956,29 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
     }
     MwLog(A, Src == 0 ? L"Dual_Bind0" : Src == 1 ? L"Dual_Bind1" : L"Dual_Bind2",
           Target << 28 | (have ? win.Esmart << 24 | win.Vp << 20 : 0xFu << 20) | (W & 0x3FF) << 10 | (H2 & 0x3FF));
+}
+
+/* Before a commit binds the sources (Map: each one's new target): a source
+ * that leaves its target takes its window off its primary first. DualBind
+ * only knows the new window, and nothing else came back to the old one: with
+ * source 0 gone from HDMI to DP, HDMI's went on reading an IO address, whose
+ * primary was freed later, and after a stop, with the IOMMU off, whatever is
+ * at that address on the bus. */
+static void DualLetGo(MW_ADAPTER *A, const mwh_u8 *Map, ULONG N)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    for (ULONG s = 0; s < N; s++) {
+        MW_SRC2 *x = MwDualSrc(A, s);
+        ULONG now = s == 0 ? (A->PathActive ? H->ActiveTarget : MW_DUAL_NONE) : x->Active ? x->Target : MW_DUAL_NONE;
+
+        if (now == Map[s] && now != MW_DUAL_NONE)
+            continue;
+        if (s == 0)
+            MwScanToFb(A);
+        else
+            MwScanXToFb(A, x);
+    }
 }
 
 /* DP on VP1 at T, on DP's own framebuffer (cleared first). Under HwLock,
@@ -3094,6 +3173,7 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
     {
         mwh_u8 map[MW_DUAL_SOURCES];
         MwDualMap(p, n, map);
+        DualLetGo(A, map, MW_DUAL_SOURCES);
         MwDualBindOrder(map, MW_DUAL_SOURCES, order);
     }
     for (ULONG k = 0; k < MW_DUAL_SOURCES; k++) {
@@ -3377,6 +3457,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     {
         mwh_u8 map[MW_DUAL_SOURCES_MAX];
         MwDualMapN(p, n, map, nsrc);
+        DualLetGo(A, map, nsrc);
         MwDualBindOrder(map, nsrc, order);
     }
     for (ULONG k = 0; k < nsrc; k++) {
@@ -3414,18 +3495,26 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
  * start looked for the panel's window on HDMI's framebuffer, found none of
  * VP2's (R88_Off 4), and left the panel dark with no hot plug.
  * Nobody commits meanwhile. PASSIVE_LEVEL. Trace: Dual_HandBack. */
+static void HandBackHdmi(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D);
+
 void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
 {
     MW_HDMI *H = &A->Hdmi;
+    BOOLEAN panel;
     NTSTATUS st;
 
-    if (H->R68 || H->Four || !H->Dsi || !MwDualOn(A))
+    if (H->R68 || H->Four || !MwDualOn(A))
         return;
+    if (!H->Dsi) {
+        HandBackHdmi(A, D);
+        return;
+    }
     /* The RK3588's panel never leaves VP2, and PanelVp does not say that
      * its window is off. The panel has to be given back when it is, on
      * whichever source the other display is, and when source 0 is on
      * another display's framebuffer. */
-    if (H->R88 ? !H->R88PanelWinOff && !H->OnRes && !H->Dp.OnRes0 : H->PanelVp == MW_PANEL_VP0)
+    panel = !((H->R88 ? !H->R88PanelWinOff : H->PanelVp == MW_PANEL_VP0) && !H->OnRes && !H->Dp.OnRes0);
+    if (!panel && !H->Dp.Live)
         return;
     CloneSet(A, FALSE);
     if (H->CloneWinOn) {
@@ -3434,7 +3523,9 @@ void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
     }
     if (H->Dp.On)
         (void)DualDp(A, NULL);
-    if (H->R88) {
+    if (!panel) {
+        st = STATUS_SUCCESS;                                    /* DP alone had to go */
+    } else if (H->R88) {
         st = DualStep(A, MW_DSTEP_PANEL_VP0, NULL, 0);          /* HDMI off VP0, the panel's window on */
         if (NT_SUCCESS(st))
             st = DualStep(A, MW_DSTEP_BL_ON, NULL, 0);
@@ -3448,6 +3539,35 @@ void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
         DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
     DualBind(A, 0, MW_DUAL_PANEL, H->FwFb.Width, H->FwFb.Height, &H->Panel, 0);
     *D = A->Fb;
+}
+
+/* The same for an HDMI boot with UsbcDp. The next start (and Basic Display)
+ * takes the screen to be HDMI's, so HDMI's framebuffer is handed over,
+ * whichever display source 0 was on, and DP goes off: nobody drives VP1 until
+ * the next start, which may not get DP up. On the RK3588 a start finds DP lit
+ * by itself (hdmi.c R88Extra): with no monitor on HDMI, DP keeps the screen,
+ * whose buffer stays (fbkeep.c). Trace: Dual_HandBack, 2 DP kept. */
+static void HandBackHdmi(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_TIMING t = H->Wire;
+
+    if (!H->Dp.On || H->WireKind != MW_WIRE_HDMI || t.HDisplay == 0 || t.VDisplay == 0 ||
+        (H->R88 && !H->Connected && H->Dp.Live)) {
+        MwLog(A, L"Dual_HandBack", 2);
+        return;
+    }
+    (void)DualDp(A, NULL);
+    for (ULONG s = 1; s < H->Sources; s++)
+        DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
+    if (!A->PathActive || H->ActiveTarget != MW_DPX_HDMI) {
+        MwScanToFb(A);
+        DualBind(A, 0, MW_DPX_HDMI, t.HDisplay, t.VDisplay, &t, 0);
+        if (A->FbVa != NULL && !H->Hold)
+            RtlZeroMemory(A->FbVa, A->FbSize);
+    }
+    *D = A->Fb;
+    MwLog(A, L"Dual_HandBack", 0);
 }
 
 /* ---- source 1's (and 2's) flips, visibility and copies ---- */
