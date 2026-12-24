@@ -625,6 +625,13 @@ int main(void)
     for (unsigned v = 0; v <= 3; v++)
         CHECK(MwHpdLevelFor(v, 0) == v && MwHpdLevelFor(v, 1) == v, "explicit %u", v);
     CHECK(MwHpdLevelFor(7, 0) == 3 && MwHpdLevelFor(7, 1) == 3, "above 3 is 3");
+    /* Rk3576LateHdmi: only with the setting, no monitor at the start, HDMI alone and our own mode sets. */
+    for (unsigned v = 0; v < 16; v++) {
+        int hpd = v & 1, dsi = (v >> 1) & 1, sw = (v >> 2) & 1, set = (v >> 3) & 1;
+        CHECK(MwR76LatePlug(hpd, dsi, sw, set ? 1u : 0u) == (set && !hpd && !dsi && sw), "late plug case %u", v);
+    }
+    CHECK(MwR76LatePlug(0, 0, 1, 0) == 0, "off by default: unchanged");
+    CHECK(MwR76LatePlug(0, 0, 1, 7) == 1, "any value but 0 is on");
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
