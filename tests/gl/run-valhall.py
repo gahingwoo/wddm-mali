@@ -15,12 +15,15 @@ does to them (spilled registers, for one) shows only here. A load or store
 outside of every buffer stops the run, as a page fault does the GPU, and so
 does a register that is read before the wait for its load.
 """
+import copy
 import re
 import struct
 import sys
 
 M32 = 0xffffffff
 TLS = 0x7f_4000_0000
+POSITIONS = 0x7e_0000_0000
+VIEWPORT = {(0, 0): 0x3f800000, (0, 1): 0, (1, 0): 0x3f800000, (1, 1): 0, (2, 0): 0}
 STRIDE = 8192  # POLY_TES_PATCH_ID_STRIDE
 
 
@@ -98,7 +101,11 @@ class Operand:
             self.kind, self.value = 'reg', int(base[1:])
         elif re.fullmatch(r'u\d+', base):
             self.kind = 'const'
-            self.value = constants[(int(base[1:]), int(rest[0][1:]))]
+            word = int(base[1:]), int(rest[0][1:])
+            # The viewport: x and y, each scale and offset, then the depth
+            self.value = constants.get(word, VIEWPORT.get(word))
+            if self.value is None:
+                raise NotImplementedError(f'uniform {text}')
             rest = rest[1:]
         else:
             self.kind, self.value = 'const', int(base, 16)
@@ -125,7 +132,7 @@ FLOW = re.compile(r'slot(\d)|wait(\d*)|end|reconverge|return|force|unsigned')
 
 class Shader:
     def __init__(self, name, lines, constants):
-        self.name, self.code = name, []
+        self.name, self.code, self.patch_outputs = name, [], 0
         for text in lines:
             self.code.append(self.decode(text, constants))
 
@@ -150,7 +157,7 @@ class Shader:
                 staging.append([int(r[1:]) for r in a[1:].split(':')])
             elif a.startswith('#'):
                 imm = int(a[1:], 16)
-            elif re.match(r'(offset|shift):', a):
+            elif re.match(r'(offset|shift|table|index):', a):
                 imm = int(a.split(':')[1], 0)
             elif i == 0 and parts[0] not in ('BRANCHZ', 'NOP'):
                 m = re.fullmatch(r'\[?r(\d+)(?::r\d+\])?', a)
@@ -159,7 +166,7 @@ class Shader:
                 dest = int(m[1])
             else:
                 srcs.append(Operand(a, constants))
-        op = getattr(self, 'op_' + parts[0], None)
+        op = getattr(type(self), 'op_' + parts[0], None)
         if not op:
             raise NotImplementedError(text)
         return op, mods, dest, staging, srcs, imm, slot, wait, end, text.strip()
@@ -404,6 +411,8 @@ class Shader:
     def op_U32_TO_F32(self, mods, d, st, s, imm, slot):
         self.put(d, b32(self.int32(s[0])))
 
+    op_U16_TO_F32 = op_U32_TO_F32
+
     def to_int(self, d, s, low, high):
         v = self.float32(s[0])
         self.put(d, 0 if v != v else int(min(max(v, low), high)))
@@ -469,7 +478,7 @@ class Shader:
     def op_LD_PKA(self, mods, d, st, s, imm, slot):
         offset, handle = self.int32(s[0]), self.int32(s[1])
         n = self.SIZE[mods[0]]
-        if handle != UBO:
+        if handle not in (UBO, UBO + 1):  # one further on in a vertex shader
             raise Fault(f'uniform buffer {handle}')
         self.loaded(st[0], self.ubo[offset:offset + n], slot)
 
@@ -483,13 +492,39 @@ class Shader:
     def op_ATOM1_RETURN(self, mods, d, st, s, imm, slot):
         raise NotImplementedError('ATOM1_RETURN')
 
+    def op_LEA_BUF_IMM(self, mods, d, st, s, imm, slot):
+        """The position of a vertex, by its number in the draw"""
+        a = POSITIONS + 16 * self.int32(s[0])
+        self.loaded(st[0], a.to_bytes(8, 'little'), slot)
+
+    def op_BARRIER(self, *_):
+        pass
+
     def run(self, memory, ubo, x):
+        self.run_group(memory, ubo, (x, 0), 1)
+
+    def run_group(self, memory, ubo, group, size):
+        """A compute workgroup, each thread as far as the next barrier"""
+        threads = []
+        for i in range(size):
+            t = copy.copy(self)
+            threads.append(t.thread(memory, ubo, {55: i, 56: 0, 57: group[0], 58: group[1], 59: 0,
+                                                  60: group[0] * size + i, 61: group[1], 62: 0}))
+        while threads:
+            threads = [t for t in threads if next(t, None)]
+
+    def thread(self, memory, ubo, preloaded):
         self.memory, self.ubo = memory, ubo
         self.r = [0xbad00000 | i for i in range(64)]  # nothing starts as zero on a GPU
-        self.r[60], self.r[61], self.r[62] = x, 0, 0
+        for r, v in preloaded.items():
+            self.r[r] = v
         self.pending = {}
         pc, steps = 0, 0
         while pc < len(self.code):
+            if self.code[pc][0].__name__ == 'op_BARRIER':
+                pc += 1
+                yield True
+                continue
             op, mods, d, st, s, imm, slot, wait, end, text = self.code[pc]
             steps += 1
             if steps > 4000000:
@@ -499,7 +534,7 @@ class Shader:
                     taken = (self.int32(s[0]) == 0) == ('eq' in mods)
                     pc += imm + 1 if taken else 1
                 else:
-                    op(mods, d, st, s, imm, slot)
+                    op(self, mods, d, st, s, imm, slot)
                     pc += 1
             except Fault as e:
                 raise Fault(f'{self.name}, instruction {pc}: {text}: {e}') from None
@@ -507,7 +542,6 @@ class Shader:
                 self.pending = {r: n for r, n in self.pending.items() if n not in wait}
             if end:
                 break
-        return steps
 
     def op_BRANCHZ(self, *_):
         pass
@@ -515,6 +549,58 @@ class Shader:
 
 UBO = 16
 PARTITIONS = {'odd': 0, 'even': 1, 'equal': 2}
+
+
+def pipeline(shaders, name, levels_of, partition):
+    """A patch of the quad program 'name', from gl_VertexID to the positions of
+    its triangles, with the machine code of every stage"""
+    m = Memory()
+    a = {n: 0x61_0000_0000 + (i << 32) for i, n in enumerate(
+        ('vertices', 'vparams', 'tcs', 'counts', 'allocs', 'draw', 'index', 'coords', 'heap', 'params'))}
+    out = m.add(a['vertices'], b'\xa5' * 64)
+    m.add(a['vparams'], struct.pack('<QIII6IIQQ', 0, 0, 0, 4, 4, 1, 1, 4, 1, 1, 0, a['vertices'], 1))
+    patch = m.add(a['tcs'], b'\xa5' * 4096)
+    counts = m.add(a['counts'], 4)
+    m.add(a['allocs'], 4)
+    m.add(a['draw'], 20)
+    index = m.add(a['index'], 4 * 24576)
+    m.add(a['coords'], 8 * 24576)
+    m.add(a['heap'], struct.pack('<QII', a['coords'], 0, M32))
+    text = shaders[f'control {name}']
+    constants = text.patch_outputs
+    stride = 6 + 4 * constants + 16
+    m.add(a['params'], struct.pack('<8QQ6f10I', a['heap'], a['coords'], a['allocs'], a['draw'], a['tcs'],
+                                   a['counts'], a['index'], 0, 1, *[0.0] * 6, 4, 4, constants, 1, stride, 1,
+                                   PARTITIONS[partition], 0, 0, 0))
+    m.add(TLS, b'\xa5' * 4096)
+    ubo = bytearray(4096)
+    ubo[0:8], ubo[16:24] = struct.pack('<Q', a['vparams']), struct.pack('<Q', a['params'])
+    for i in range(4):
+        shaders[f'vertex {name}'].run(m, ubo, i)
+    points = struct.unpack('<16f', out)
+    points = [points[4 * i:4 * i + 2] for i in range(4)]
+    if points != [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)]:
+        raise Fault(f'the vertex shader made {points}')
+    text.run_group(m, ubo, (0, 0), 4)
+    levels = struct.unpack('<6f', patch[:24])
+    if any(abs(x - y) > 1e-6 for x, y in zip(levels, levels_of)):
+        raise Fault(f'the control shader made the levels {levels}')
+    held = struct.unpack('<16f', patch[4 * (stride - 16):4 * stride])
+    held = [held[4 * i:4 * i + 2] for i in range(4)]
+    if held != points:
+        raise Fault(f'the control shader made {held} of {points}')
+    shaders['tessellator quads count'].run(m, ubo, 0)
+    shaders['tess sum'].run(m, ubo, 0)
+    shaders['tessellator quads write'].run(m, ubo, 0)
+    n = struct.unpack('<I', counts)[0]
+    made = m.add(POSITIONS, 16 * 8192)
+    corners = []
+    for k in struct.unpack(f'<{n}I', index[:4 * n]):
+        t = copy.copy(shaders[f'evaluation {name}']).thread(m, ubo, {59: k, 60: k, 61: 0, 62: 0})
+        for _ in t:
+            pass
+        corners.append(struct.unpack('<2f', made[16 * k:16 * k + 8]))
+    return corners
 
 
 def tessellate(shaders, domain, partition, levels):
@@ -583,20 +669,43 @@ def parse(path):
     text = open(path, errors='replace').read()
     shaders = {}
     for part in re.split(r'\n(?=shader: MESA_SHADER)', text):
-        m = re.search(r'^name: (tess.*)$', part, re.M)
-        if not m or m[1] in shaders:
+        m = re.search(r'^name: (\S.*)$', part, re.M)
+        if not m:
+            continue
+        name = m[1]
+        if not name.startswith('tess'):
+            # A program with an evaluation shader: its stages, the first of each
+            stage = re.match(r'(?:.*\n)?shader: MESA_SHADER_(\w+)', part)
+            before = re.search(r'^prev_stage: MESA_SHADER_(\w+)', part, re.M)
+            after = re.search(r'^next_stage: MESA_SHADER_(\w+)', part, re.M)
+            stage, before, after = (x[1] if x else '' for x in (stage, before, after))
+            which = {('COMPUTE', '', 'TESS_CTRL'): 'vertex', ('COMPUTE', 'VERTEX', 'TESS_EVAL'): 'control',
+                     ('VERTEX', 'TESS_CTRL', 'FRAGMENT'): 'evaluation'}.get((stage, before, after))
+            if not which:
+                continue
+            name = f'{which} {name}'
+        if name in shaders:
             continue
         lines = part.split('\n')
         last = max(i for i, l in enumerate(lines) if l.startswith('}'))
         code = [l for l in lines[last:] if re.match(r'   [A-Z]', l)]
         constants = {(int(u), int(w)): int(v, 16) for u, w, v in
                      re.findall(r'^constant u(\d+)\.w(\d) = 0x(\w+)$', part, re.M)}
-        shaders[m[1]] = Shader(m[1], code, constants)
+        if not code:
+            continue
+        try:
+            shaders[name] = Shader(name, code, constants)
+        except (NotImplementedError, KeyError) as e:
+            if name.startswith('tess'):
+                raise
+            shaders[name] = e  # a shader of a test that is not run here
     return shaders
 
 
 QUADS = [(4, 4, 4, 4, 4, 4), (1, 1, 1, 1, 1, 1), (2.3, 5.7, 3.1, 7.9, 4.2, 6.6), (5, 3, 4, 7, 6, 2),
          (1, 1, 1, 1, 9, 3), (3, 1, 2, 1, 2, 9), (0, 1, 1, 1, 1, 1), (17.5, 64, 33, 1, 11, 12), (64,) * 6]
+# gl40test.cpp: t_tess_cover() with a patch output, dump_all() without
+PROGRAMS = [('uneven', (2.3, 5.7, 3.1, 7.9, 4.2, 6.6)), ('even', (4.0,) * 6)]
 TRIANGLES = [(3, 3, 3, 0, 3, 0), (1, 1, 1, 0, 1, 0), (5, 5, 5, 0, 5, 0), (2.3, 5.7, 7.9, 0, 4.2, 0),
              (1, 1, 1, 0, 8, 0), (0, 1, 1, 0, 1, 0), (23.5, 23.5, 23.5, 0, 23.5, 0), (64, 64, 64, 0, 64, 0)]
 
@@ -622,6 +731,33 @@ def main():
             for e in errors:
                 print('  ', e)
             bad += bool(errors)
+
+    # Vertex to evaluation shader, for the programs of quads whose levels are known
+    ran = 0
+    for name, levels in PROGRAMS:
+        wanted = [n for n in shaders if n.startswith('evaluation ')]
+        for w in wanted:
+            program = w.split(' ', 1)[1]
+            stages = [shaders.get(f'{x} {program}') for x in ('vertex', 'control', 'evaluation')]
+            if not all(isinstance(x, Shader) for x in stages):
+                continue
+            stages[1].patch_outputs = name == 'uneven'
+            try:
+                corners = pipeline(shaders, program, levels, 'equal')
+            except Fault as e:
+                if 'the levels' in str(e):
+                    continue  # another program
+                corners, error = [], str(e)
+            else:
+                error = check(corners, 1.0, 'the triangles')
+            print(f'{"FAIL" if error else "PASS"} whole pipeline, {name} levels, {program}: {len(corners) // 3} triangles')
+            if error:
+                print('  ', error)
+            bad += bool(error)
+            ran += 1
+            break
+    if not ran:
+        sys.exit('no program of quads was found in the dump')
     sys.exit(bad != 0)
 
 
