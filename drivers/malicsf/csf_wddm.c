@@ -327,22 +327,35 @@ static int pages_in(struct csf_wddm *w, const struct csf_wddm_map *m)
     return 0;
 }
 
+/* CsfSkipState: the queue of the group with this handle forgets its state
+ * stream if it is one of these pages, or of this device. */
+static void state_forget_one(struct csf_wddm *w, u32 handle, const void *owner, u64 va, u64 pages)
+{
+    struct csf_group *g = w->file_open && handle ? w->f.groups[handle - 1] : NULL;
+    struct csf_queue *q = g ? g->queues[0] : NULL;
+
+    if (!q || !q->state_owner)
+        return;
+    if (owner ? q->state_owner == owner : (q->state_addr >= va && (q->state_addr - va) / 4096 < pages)) {
+        q->state_owner = NULL;
+        q->state_addr = 0;
+    }
+}
+
 /* CsfSkipState: no queue's state is a stream of these pages any more (the
- * allocation goes, or VidMm gives it other pages), or of this device. */
+ * allocation goes, or VidMm gives it other pages), or of this device. Every
+ * lane's queue: the shared VM's, and with an address space per process each
+ * process's own, on a slot or suspended. */
 static void state_forget(struct csf_wddm *w, const void *owner, u64 va, u64 pages)
 {
+    struct csf_wddm_space *sp;
     u32 l;
 
-    for (l = 0; l < CSF_WDDM_LANES; l++) {
-        struct csf_queue *q = lqueue(w, l);
-
-        if (!q || !q->state_owner)
-            continue;
-        if (owner ? q->state_owner == owner : (q->state_addr >= va && (q->state_addr - va) / 4096 < pages)) {
-            q->state_owner = NULL;
-            q->state_addr = 0;
-        }
-    }
+    state_forget_one(w, w->group, owner, va, pages);
+    state_forget_one(w, w->high_group, owner, va, pages);
+    for (sp = w->spaces; sp; sp = sp->next)
+        for (l = 0; l < CSF_WDDM_LANES; l++)
+            state_forget_one(w, sp->group[l], owner, va, pages);
 }
 
 static void map_drop(struct csf_wddm *w, u32 i)
@@ -620,16 +633,20 @@ static int find_running(struct csf_wddm *w, u32 lane, u64 *done, int *first, int
  * device gone. A new group has a new queue, which remembers nothing, so
  * every reset, recovery and change of address space starts with the state
  * stream run. With preemption (G610Csg 2) a handed-back buffer is matched
- * to the jobs it left in the ring: nothing is left out there, nor with an
- * address space per process (G610ProcessAs).
+ * to the jobs it left in the ring: nothing is left out there.
+ *
+ * With an address space per process (G610ProcessAs) each process has a
+ * group, and so a queue, of its own for the lane. A group that gives its
+ * slot to another process's is suspended, and the firmware keeps a
+ * suspended stream's state with the rest of it (as panthor relies on: Mesa
+ * sets a queue's heap once); one that is ended is made again, with a new
+ * queue. So what a queue remembers stays true while other processes run.
  */
 static u32 state_skip(struct csf_wddm *w, const struct csf_wddm_sub *e, u32 n)
 {
     const struct csf_queue *q = lqueue(w, e->lane);
 
-    /* An address space per process: each has a queue of its own for the
-     * lane, and state_forget looks at the current one's only. */
-    if (!w->skip_state || w->preempt || w->process_as || !n || !e->cmds[0].state)
+    if (!w->skip_state || w->preempt || !n || !e->cmds[0].state)
         return 0;
     if (!q || !q->state_owner || q->state_owner != e->owner || q->state_addr != e->cmds[0].stream_addr) {
         w->state_run++;

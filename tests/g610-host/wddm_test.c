@@ -2555,37 +2555,81 @@ static void test_skip_state(void)
     stop(&t);
 }
 
-/* The same renders with an address space per process: nothing is left out. */
-static void test_skip_state_process_as(void)
-{
-    const u64 HA = 0x7000000100ull;
-    struct wctx t;
-    struct alloc cs, st;
-    struct csf_wddm_cmd sa, r;
-    int dev_a, proc_a;
-    u32 f = 0;
+/* With an address space per process each process has its own queue for the
+ * lane: what it remembers must hold while other processes have the lane,
+ * through a suspend and a resume, and go with a group that is ended. */
+#define SKIP_PROCS 12
+#define SKIP_HEAP(i) (0x7000000000ull + ((u64)(i) + 1) * 0x100)
 
-    puts("== CsfSkipState 1 with G610ProcessAs: every state stream runs");
-    CHECK_EQ(start(&t, good_cfg()), 0);
+static void test_skip_state_processes(void)
+{
+    static struct wctx t;
+    static struct proc p[SKIP_PROCS];
+    struct csf_wddm_cmd st[SKIP_PROCS], r[SKIP_PROCS];
+    const u64 HX = 0x7100000000ull;
+    u32 f = 0, i, round, k;
+
+    puts("== CsfSkipState 1 with G610ProcessAs: 12 processes take turns; every render lands on its own heap");
+    CHECK_EQ(proc_start(&t, good_cfg(), 2), 0);
     t.w.skip_state = 1;
-    CHECK_EQ(csf_wddm_set_process_as(&t.w), 0);
-    CHECK_EQ(csf_wddm_join(&t.w, &dev_a, &proc_a), 0);
-    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
-    CHECK_EQ(alloc_map(&t, &st, VA_STATE, 0x1000), 0);
-    CHECK_EQ(csf_wddm_open(&t.w, &dev_a, VA_STREAM), 0);
-    CHECK_EQ(csf_wddm_open(&t.w, &dev_a, VA_STATE), 0);
-    sa = state_stream(&st, 0x000, HA);
-    r = render_stream(&cs, 0x000, 0);
-    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
-    CHECK_EQ(render(&t, ++f, &dev_a, 0, sa, r), f);
-    CHECK_EQ(t.w.jobs, 4);
-    CHECK_EQ(t.w.state_skipped, 0);
-    CHECK_EQ(heap_ops_on(&t, HA), 2);
-    csf_wddm_close(&t.w, &dev_a, VA_STREAM);
-    csf_wddm_close(&t.w, &dev_a, VA_STATE);
-    csf_wddm_owner_gone(&t.w, &dev_a);
-    alloc_free(&t, &cs);
-    alloc_free(&t, &st);
+    for (i = 0; i < SKIP_PROCS; i++) {
+        proc_make(&t, &p[i], i);
+        st[i] = state_stream(&p[i].cs, 0x000, SKIP_HEAP(i));
+        r[i] = render_stream(&p[i].cs, 0x100, 0);
+    }
+    for (round = 0; round < 4; round++)
+        for (i = 0; i < SKIP_PROCS; i++)
+            for (k = 0; k < 3; k++) {
+                struct csf_wddm_cmd two[2] = {st[i], r[i]};
+
+                CHECK_EQ(csf_wddm_submit_full(&t.w, ++f, 0, &p[i].dev, &p[i].dev, two, 2), 0);
+                CHECK_EQ(work_for(&t, 8), f);
+            }
+    for (i = 0; i < SKIP_PROCS; i++)
+        CHECK_EQ(heap_ops_on(&t, SKIP_HEAP(i)), 12);
+    /* At least the second and third of every visit; the first too where the
+     * process's group came back by a resume. */
+    CHECK(t.w.state_skipped >= SKIP_PROCS * 4 * 2);
+    CHECK_EQ(t.w.state_skipped + t.w.state_run, SKIP_PROCS * 12);
+    CHECK_EQ(t.w.jobs, SKIP_PROCS * 12 + t.w.state_run);
+    CHECK(t.w.space_switches >= SKIP_PROCS * 4 - 1);
+    printf("   %u left out, %u run, %u groups suspended for another process\n", t.w.state_skipped, t.w.state_run,
+           t.w.space_evicts);
+
+    puts("== CsfSkipState 1 with G610ProcessAs: a state stream's pages change while another process has the lane");
+    {
+        struct csf_wddm_cmd a[2] = {st[0], r[0]}, b[2] = {st[1], r[1]};
+        u32 run = t.w.state_run;
+
+        CHECK_EQ(csf_wddm_submit_full(&t.w, ++f, 0, &p[0].dev, &p[0].dev, a, 2), 0);
+        CHECK_EQ(work_for(&t, 8), f);
+        CHECK_EQ(csf_wddm_submit_full(&t.w, ++f, 0, &p[1].dev, &p[1].dev, b, 2), 0);
+        CHECK_EQ(work_for(&t, 8), f);
+        /* VidMm gives process 0's stream page other pages; another heap in it now. */
+        CHECK_EQ(csf_wddm_map(&t.w, p[0].cs.va, p[0].cs.mem.pa, 1, 0), 0);
+        a[0] = state_stream(&p[0].cs, 0x000, HX);
+        run = t.w.state_run;
+        CHECK_EQ(csf_wddm_submit_full(&t.w, ++f, 0, &p[0].dev, &p[0].dev, a, 2), 0);
+        CHECK_EQ(work_for(&t, 8), f);
+        CHECK_EQ(t.w.state_run, run + 1);
+        CHECK_EQ(heap_ops_on(&t, HX), 1);
+        CHECK_EQ(heap_ops_on(&t, SKIP_HEAP(0)), 13);
+        /* Its device goes and one comes at the same address: run again. */
+        csf_wddm_owner_gone(&t.w, &p[1].dev);
+        CHECK_EQ(csf_wddm_join(&t.w, &p[1].dev, &p[1]), 0);
+        CHECK_EQ(csf_wddm_open(&t.w, &p[1].dev, p[1].cs.va), 0);
+        CHECK_EQ(csf_wddm_open(&t.w, &p[1].dev, p[1].data.va), 0);
+        run = t.w.state_run;
+        CHECK_EQ(csf_wddm_submit_full(&t.w, ++f, 0, &p[1].dev, &p[1].dev, b, 2), 0);
+        CHECK_EQ(work_for(&t, 8), f);
+        CHECK_EQ(t.w.state_run, run + 1);
+        CHECK_EQ(heap_ops_on(&t, SKIP_HEAP(1)), 14);
+    }
+    CHECK_EQ(t.w.refused, 0);
+    CHECK_EQ(t.h.dev.jobs_failed, 0);
+    CHECK_EQ(t.h.dev.cs_fatals, 0);
+    for (i = 0; i < SKIP_PROCS; i++)
+        proc_free(&t, &p[i]);
     stop(&t);
 }
 
@@ -2620,7 +2664,6 @@ int main(int argc, char **argv)
     test_client_isolate();
     test_after_fini();
     test_skip_state();
-    test_skip_state_process_as();
     test_process_isolation();
     test_process_slots();
     test_process_fault();
@@ -2634,6 +2677,7 @@ int main(int argc, char **argv)
     test_process_resets(1);
     test_process_resets(2);
     test_process_busy();
+    test_skip_state_processes();
     free(fw);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
