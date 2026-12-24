@@ -82,6 +82,7 @@ typedef struct _MW_ALLOCATION {
     ULONG Flags;                /* MW_ALLOC_* */
     ULONG64 GpuVa;              /* reserved at creation, fixed for life */
     BOOLEAN Mapped;             /* resident: pages mapped at GpuVa */
+    ULONG Maps;                 /* how often VidMm made it resident (CsfFaultLog) */
     /* Standard allocations (primary, shadow, staging) the runtime creates. */
     UINT Width, Height, Pitch;
     D3DDDIFORMAT Format;
@@ -1016,6 +1017,9 @@ struct _MW_ADAPTER {
      * second at a higher priority for dwm's contexts, 2 that and
      * preemption by CSG suspend. */
     ULONG CsfCsg;
+    /* The setting AllocListSize: the entries of a context's allocation
+     * list (256, the default, to 4096). */
+    ULONG ListSize;
     /* G610Csg 3: dxgkrnl was given the desktop node (MW_DESKTOP_NODE),
      * and its fences, at interrupt level: the newest submitted and
      * reported done, DMA_COMPLETEDs, and a preemption request on it. */

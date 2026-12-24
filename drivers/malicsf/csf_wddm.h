@@ -151,6 +151,37 @@ struct csf_wddm_map {
     u64 va, pages;
     u32 flags;
     u64 *pa;
+    u64 at_us;                  /* fault_log: when it was mapped */
+};
+
+/* The fault log (the setting CsfFaultLog, docs/dev/G610-FAULTS.md): what
+ * each MMU fault's address is to the allocations mapped here. Nothing is
+ * kept and nothing is looked up without it. */
+#define CSF_WDDM_FAULT_RECS     16      /* the first ones, each in full */
+#define CSF_WDDM_FAULT_GONE     256     /* the last unmaps remembered */
+#define CSF_WDDM_FAULT_NEAR     16      /* pages past an allocation's end that count as "past the end" */
+#define CSF_FAULT_RESIDENT      0       /* inside an allocation that is mapped now */
+#define CSF_FAULT_GONE          1       /* inside one that was unmapped (evicted or destroyed) */
+#define CSF_FAULT_UNKNOWN       2       /* in the allocations' range, in nothing mapped or remembered */
+#define CSF_FAULT_OUTSIDE       3       /* not an allocation's address: a heap, the kernel range, wild */
+#define CSF_FAULT_WHERES        4
+struct csf_wddm_fault {
+    u64 addr, at_us;
+    u32 status;                 /* AS_FAULTSTATUS */
+    u32 where;                  /* CSF_FAULT_* */
+    u64 va, pages;              /* the allocation (RESIDENT, GONE); 0 none */
+    u64 age_us;                 /* since it was mapped (RESIDENT) or unmapped (GONE) */
+    u64 pte;                    /* what the page tables hold for addr now (0: nothing; shared VM only) */
+    u64 past;                   /* bytes past the end of the mapped allocation below, if within
+                                 * CSF_WDDM_FAULT_NEAR pages and in none itself; else 0 */
+    u32 lanes;                  /* bit l: lane l's group had ended when it was noted */
+    u32 lane;                   /* the lane owner and stream are of */
+    const void *owner;          /* the WDDM device of the job that was running; NULL: not known */
+    u64 stream;                 /* that DMA buffer's first stream, 0 none */
+    u32 in_stream;              /* addr is inside one of that buffer's streams */
+};
+struct csf_wddm_gone {
+    u64 va, pages, at_us;
 };
 
 /* One process's view of the GPU (process_as, docs/GPU-PROCESS-AS.md): page
@@ -232,6 +263,16 @@ struct csf_wddm {
     struct csf_wddm_owner *owners;
     struct csf_wddm_space *lane_space[CSF_WDDM_LANES];
     u64 use_clock;
+
+    /* The fault log: set fault_log after csf_wddm_init. fault_n counts
+     * every fault noted; the first CSF_WDDM_FAULT_RECS are kept, and the
+     * last one. */
+    u32 fault_log;
+    u32 fault_n, fault_where[CSF_FAULT_WHERES], fault_access[4], fault_past;
+    struct csf_wddm_fault faults[CSF_WDDM_FAULT_RECS], fault_last;
+    struct csf_wddm_gone gone[CSF_WDDM_FAULT_GONE];
+    u32 gone_next, gone_n;
+    u32 fault_noted;            /* d->mmu_faults when the last one was noted */
 
     /* Counters. */
     u32 reset_gen, resets_group, resets_full, reset_failures;

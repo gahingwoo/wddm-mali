@@ -190,6 +190,8 @@ jobs:
         run: make -C tests/jobqueue-host run
       - name: maliwddm's hitch recorder (maliwddm_hitch.h)
         run: make -C tests/hitch-host run
+      - name: maliwddm's fault log, what a faulting address was (csffault_calc.h)
+        run: make -C tests/fault-host run
       - name: maliwddm's GPU clock switch, one field at a time (gpuclk_calc.h)
         run: make -C tests/gpuclk-host run
       - name: maliwddm's temperature and clock for Task Manager (perfdata_calc.h)
