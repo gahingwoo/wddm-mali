@@ -451,7 +451,7 @@ jobs:
       - name: The tessellator's machine code for the G610, run without a GPU
         if: always()
         run: |
-          PAN_GPU_ID=a867 PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaders,internal LD_PRELOAD=$SHIM ./gl40test --no-speed > code.txt 2>&1 || true
+          PAN_GPU_ID=a867 PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaders,internal MESA_SHADER_CACHE_DISABLE=true LD_PRELOAD=$SHIM ./gl40test --no-speed > code.txt 2>&1 || true
           python3 repo/tests/gl/run-valhall.py code.txt
 
   noop-gpu:
