@@ -1232,6 +1232,9 @@ jobs:
             if (-not (Select-String -Path "xaml-$g-keyboard.txt", "xaml-$g-keyboard.err" -Pattern 'malikm-fake: submit' -Quiet)) { $bad += "${g}: nothing was submitted" }
           }
           if ($bad) { throw "xamlcalls: $($bad -join ', ')" }
+          # The last program lost its device on purpose; its exit code is not
+          # the step's, which pwsh would hand on.
+          exit 0
 
       - uses: actions/upload-artifact@v4
         if: always()
