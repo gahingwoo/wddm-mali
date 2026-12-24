@@ -37,6 +37,8 @@ lint:
 	@grep -q 'level = FindLevel(Mw2Wanted(in.Want, in.Default));' $(SRC)/version.c || { echo "FAIL: the level is not the wanted version's"; exit 1; }
 	@grep -q 'ParamWrite(L"WddmProbeFellBackBuild", (ULONG)MW_BUILD);' $(SRC)/version.c || { echo "FAIL: a fallback does not record its build (no sticky fallback)"; exit 1; }
 	@grep -q 'in.FellBackBuild = ParamRead(L"WddmProbeFellBackBuild"' $(SRC)/version.c || { echo "FAIL: the sticky fallback is not read"; exit 1; }
+	@grep -q 'in.Reload = LoadedBefore();' $(SRC)/version.c || { echo "FAIL: a second load in one boot is judged as a boot"; exit 1; }
+	@grep -q 'ParamWrite(L"WddmProbeArmedBuild", (ULONG)MW_BUILD);' $(SRC)/version.c || { echo "FAIL: the arming does not record its build"; exit 1; }
 	@grep -q 'Mw2JournalMax(in.Want' $(SRC)/version.c || { echo "FAIL: the journal is not capped by Mw2JournalMax"; exit 1; }
 	@grep -q 'define MW_BC_SLOTS         MW2_JOURNAL_BOOTS' $(SRC)/probe.c || { echo "FAIL: journal boots not MW2_JOURNAL_BOOTS"; exit 1; }
 	@grep -q '<TimeStamp>$$(MwVersion)</TimeStamp>' $(SRC)/maliwddm.vcxproj || { echo "FAIL: DriverVer is not MwVersion"; exit 1; }

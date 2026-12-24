@@ -89,6 +89,8 @@ typedef struct {
     unsigned Stage;
     unsigned HardMisses, SoftMisses;
     unsigned NoBack;        /* Mw2NoFallback: the default never goes to 1.3 */
+    unsigned ArmedBuild;    /* Parameters\WddmProbeArmedBuild: the build that armed, and whose misses these are */
+    unsigned Reload;        /* the driver was loaded before in this boot of Windows (version.c) */
 } MW2_BOOT_IN;
 
 typedef struct {
@@ -182,7 +184,18 @@ static __inline unsigned Mw2Wanted(unsigned Want, unsigned Default)
  * MW2_MISS_LIMIT unconfirmed boots of any kind in a row; a confirmed boot
  * clears both counts. The fallback is sticky per build as before: a new
  * package (another MW_BUILD) tries it once more; `wddm-probe set` and
- * `wddm-probe default` clear it. */
+ * `wddm-probe default` clear it.
+ *
+ * Boots are counted, not loads (2026-12-24): an installer loads the driver
+ * into a running Windows, sometimes twice, and restarts seconds later. Each
+ * of those loads was one without a frame, and two took a good package to
+ * 1.3 at its first restart. So with the default
+ *   - a load that is not the first of its boot (Reload) neither judges nor
+ *     arms: what the boot's first load left stays for the next boot. If it
+ *     hangs, the boot after it is armed as always;
+ *   - what another build left (ArmedBuild) says nothing about this one: no
+ *     miss, and the counts start at 0.
+ * An update from a driver without either is one miss at the most. */
 static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
 {
     unsigned want = Mw2Wanted(In->Want, In->Default);
@@ -207,7 +220,13 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
         Out->Result = MW2_RESULT_STAYED_BACK;
         return;
     }
-    if (In->Armed == want && !In->Keep) {
+    if (In->Want == 0 && In->Reload) {
+        Out->Result = MW2_RESULT_ACTIVE;
+        return;
+    }
+    if (In->Want == 0 && In->ArmedBuild != In->Build) {
+        Out->HardMisses = Out->SoftMisses = 0;
+    } else if (In->Armed == want && !In->Keep) {
         Out->Class = Mw2ClassOf(In->Stage);
         if (In->Want != 0) {
             Out->Result = MW2_RESULT_FELL_BACK;

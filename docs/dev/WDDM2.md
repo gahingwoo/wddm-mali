@@ -103,6 +103,11 @@ Decided in `Mw2BootDecide` (`wddm2plan.h`), run in DriverEntry:
 - **The default** falls back after two failures in a row, or three
   unconfirmed boots of any kind in a row. A confirmed boot clears both
   counts.
+- **Boots are counted, not loads.** Installing a package or restarting the
+  device loads the driver again in the same boot (the volatile key
+  `Parameters\LoadedThisBoot`): such a load is neither judged nor armed.
+  Misses of another build do not count (`WddmProbeArmedBuild`). An update
+  from an older driver, which leaves neither, costs one miss at the most.
 - **On the RK3588 the default never falls back:** WDDM 1.3 gives no working
   desktop there. The misses are still counted, an earlier fallback is
   removed (`WddmProbeFellBackIgnored` keeps its build). `WddmProbe` 0x1300
