@@ -142,7 +142,7 @@ a failing start; leave them at their defaults.
 
 The driver writes these itself; do not set them: `WddmProbeArmed`,
 `WddmProbeConfirmed`, `WddmProbeFellBack`, `WddmProbeFellBackBuild`,
-`WddmProbeFellBackBoot`, `WddmProbeFellBackReason`, `WddmProbeStage`,
+`WddmProbeFellBackBoot`, `WddmProbeFellBackReason`, `WddmProbeStage`, `WddmProbeArmedBuild`,
 `WddmProbeHardMisses`, `WddmProbeSoftMisses`, `WddmProbeLastMiss`,
 `WddmProbeArmFailed`, `WddmProbeUnknown`, `ProbeBoots`, and the journal
 under `Services\maliwddm\Probe\Boot<n>`.

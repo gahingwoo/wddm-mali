@@ -54,6 +54,9 @@
  *     (MW_PROBE_STAYED_BACK) without arming: no alternating 2.0 and 1.3
  *     boots. A new package tries 2.0 once more; wddm-probe set/default
  *     clear it.
+ *   - Boots are counted, not loads: a second load in the same boot (an
+ *     installer, a device restart) neither judges nor arms, and another
+ *     build's misses do not count (WddmProbeArmedBuild).
  *   - Not on the RK3588 (Mw2NoFallback): its default never falls back, as
  *     1.3 is no working desktop there. The misses are counted, nothing
  *     more, and a boot whose arming does not read back is 2.0 too. A driver
@@ -119,6 +122,7 @@ ULONG MwWddm2AcquireHandle = 1;
 
 static volatile LONG ProbeRenders;
 static volatile LONG ProbeConfirmed;
+static ULONG ProbeStage = MW2_STAGE_ARMED;      /* the last WddmProbeStage written */
 
 /* "<service key>\Parameters", kept from DriverEntry for the confirm. */
 static WCHAR ParamsBuf[512];
@@ -194,6 +198,27 @@ static BOOLEAN Rk3588Enumerated(void)
     return TRUE;
 }
 
+/* Was the driver loaded before in this boot of Windows? A volatile key is
+ * gone with the boot, and only with it. FALSE when it cannot be made: the
+ * load is then judged and armed. */
+static BOOLEAN LoadedBefore(void)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"LoadedThisBoot");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE params, key;
+    ULONG how = REG_CREATED_NEW_KEY;
+    NTSTATUS st;
+
+    if (!NT_SUCCESS(OpenParams(KEY_READ | KEY_CREATE_SUB_KEY, &params)))
+        return FALSE;
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, params, NULL);
+    st = ZwCreateKey(&key, KEY_READ, &oa, 0, NULL, REG_OPTION_VOLATILE, &how);
+    if (NT_SUCCESS(st))
+        ZwClose(key);
+    ZwClose(params);
+    return NT_SUCCESS(st) && how == REG_OPENED_EXISTING_KEY;
+}
+
 static const MW_WDDM_LEVEL *FindLevel(ULONG Caps)
 {
     for (ULONG i = 0; i < RTL_NUMBER_OF(Levels); i++)
@@ -246,6 +271,8 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     in.HardMisses = ParamRead(L"WddmProbeHardMisses", 0);
     in.SoftMisses = ParamRead(L"WddmProbeSoftMisses", 0);
     in.NoBack = Mw2NoFallback(Rk3588Enumerated(), in.Default);
+    in.ArmedBuild = ParamRead(L"WddmProbeArmedBuild", 0xFFFFFFFF);
+    in.Reload = LoadedBefore();
     Mw2BootDecide(&in, &out);
     /* How the last armed boot ended, when it never confirmed, and the
      * misses in a row (wddm2plan.h): kept whatever is decided. */
@@ -287,11 +314,15 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     }
     if (out.Arm) {
         ParamWrite(L"WddmProbeStage", MW2_STAGE_ARMED);
+        ParamWrite(L"WddmProbeArmedBuild", (ULONG)MW_BUILD);
         ParamWrite(L"WddmProbeArmed", out.Wanted);
         out.Result = Mw2BootArmed(out.Result, out.Arm && out.ArmMust, ParamRead(L"WddmProbeArmed", 0), out.Wanted);
         if (ParamRead(L"WddmProbeArmed", 0) != out.Wanted)     /* the RK3588's default runs all the same */
             ParamWrite(L"WddmProbeArmFailed", out.Wanted);
     }
+    /* A second load in one boot goes on from the first one's stage. */
+    if (in.Want == 0 && in.Reload && in.Armed != 0 && in.Stage != 0)
+        ProbeStage = in.Stage;
     MwWddmProbeResult = out.Result;
     if (out.Result != MW_PROBE_ACTIVE)
         return;
@@ -322,8 +353,8 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     boots = ParamRead(L"ProbeBoots", 0) + 1;
     ParamWrite(L"ProbeBoots", boots);
     MwBcInit(RegistryPath, boots, Mw2JournalMax(in.Want, ParamRead(L"ProbeJournalMax", 0xFFFFFFFF)));
-    MwBc("DriverEntry: WddmProbe 0x%x%hs armed (keep %u), interface 0x%x, shape %u, budget %u, local budget %u, build %u",
-         MwWddmProbe, MwWddmDefault ? " (the default)" : "", in.Keep, MwDdiInterface, MwWddm2Shape, MwWddm2Budget, MwWddm2LocalBudget, (ULONG)MW_BUILD);
+    MwBc("DriverEntry: WddmProbe 0x%x%hs%hs (keep %u), interface 0x%x, shape %u, budget %u, local budget %u, build %u",
+         MwWddmProbe, MwWddmDefault ? " (the default)" : "", out.Arm ? " armed" : " not armed", in.Keep, MwDdiInterface, MwWddm2Shape, MwWddm2Budget, MwWddm2LocalBudget, (ULONG)MW_BUILD);
     MwBc("plan: nodes %u, paging node %u (engine %u), VPR paging node %u, GpuMmu %u, VA %u, "
          "TDR %u, segment aperture %u cpuvisible %u apptarget %u nonlocal %u local %u (flags 0x%x), "
          "CalibrateGpuClock+SetStablePowerState %u (interface needs them: %u), "
@@ -353,17 +384,16 @@ void MwVersionRendered(void)
  * WddmProbeArmed stays set. */
 void MwVersionConfirmCheck(ULONG Renders, ULONG Presents, ULONG Seconds, BOOLEAN Stuck, ULONG Tdrs)
 {
-    static ULONG stage = MW2_STAGE_ARMED;
     ULONG next;
 
     UNREFERENCED_PARAMETER(Renders);
     if (MwWddmProbe == 0 || ProbeConfirmed || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    next = Mw2StageNow(stage, Presents, Tdrs);
+    next = Mw2StageNow(ProbeStage, Presents, Tdrs);
     if (next != 0) {
-        stage = next;
-        ParamWrite(L"WddmProbeStage", stage);
-        MwBc("stage %u at %u s: %u renders, %u presents, %u TDRs", stage, Seconds, (ULONG)ProbeRenders,
+        ProbeStage = next;
+        ParamWrite(L"WddmProbeStage", next);
+        MwBc("stage %u at %u s: %u renders, %u presents, %u TDRs", next, Seconds, (ULONG)ProbeRenders,
              Presents, Tdrs);
     }
     if (!Mw2Confirm((unsigned)ProbeRenders, Presents, (unsigned)Seconds, Stuck ? 1u : 0u, Tdrs))

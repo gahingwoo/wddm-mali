@@ -163,6 +163,8 @@ typedef struct {
     unsigned Default;           /* MW2_WDDM_DEFAULT */
     unsigned LastFallbackReason;
     unsigned NoBack;            /* Mw2NoFallback of the chip */
+    unsigned ArmedBuild;
+    unsigned OldDriver;         /* the package is from before ArmedBuild and Reload */
 } REG;
 
 static unsigned known(unsigned v)
@@ -172,9 +174,10 @@ static unsigned known(unsigned v)
 
 /* The watchdog over one boot, second by second (probe.c and version.c):
  * the stage written as it goes, the confirm when it comes. */
-static void run(REG *r, int how)
+static void run(REG *r, int how, unsigned reload)
 {
-    unsigned renders = 0, presents = 0, tdrs = 0, stage = MW2_STAGE_ARMED, confirmed = 0;
+    unsigned renders = 0, presents = 0, tdrs = 0, confirmed = 0;
+    unsigned stage = reload && r->Armed && r->Stage ? r->Stage : MW2_STAGE_ARMED;
 
     for (unsigned t = 1; t <= 300 && !confirmed; t++) {
         unsigned next;
@@ -215,10 +218,11 @@ static void run(REG *r, int how)
 
 /* One boot as DriverEntry (version.c) sees it, then the boot itself.
  * Returns the version it ran. */
-static unsigned boot(REG *r, int how)
+static unsigned load(REG *r, int how, unsigned reload)
 {
     MW2_BOOT_IN in = { r->Want, r->Default, known(Mw2Wanted(r->Want, r->Default)), r->Armed, r->Keep,
-                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft, r->NoBack };
+                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft, r->NoBack,
+                       r->OldDriver ? r->Build : r->ArmedBuild, r->OldDriver ? 0 : reload };
     MW2_BOOT_OUT out;
     unsigned result;
 
@@ -243,12 +247,19 @@ static unsigned boot(REG *r, int how)
     if (out.Arm && !r->RegistryBroken) {
         r->Stage = MW2_STAGE_ARMED;
         r->Armed = out.Wanted;
+        if (!r->OldDriver)
+            r->ArmedBuild = r->Build;
     }
     result = Mw2BootArmed(out.Result, out.Arm && out.ArmMust, r->Armed, out.Wanted);
     if (result != MW2_RESULT_ACTIVE)
         return MW2_WDDM_1_3;
-    run(r, how);
+    run(r, how, in.Reload);
     return out.Wanted;
+}
+
+static unsigned boot(REG *r, int how)
+{
+    return load(r, how, 0);
 }
 
 static void reg_init(REG *r, unsigned want)
@@ -258,6 +269,7 @@ static void reg_init(REG *r, unsigned want)
     r->Default = MW2_WDDM_DEFAULT;
     r->Build = 371;
     r->FellBackBuild = 0xFFFFFFFFu;     /* version.c's default when the value is absent */
+    r->ArmedBuild = 0xFFFFFFFFu;
 }
 
 /* `wddm-probe set` and `wddm-probe default` delete these. */
@@ -384,7 +396,7 @@ static void check_fallback(void)
     for (int i = 0; i < 3; i++)
         CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_1_3 && r.Armed == 0 && r.FellBack == 0, "0x1300: 1.3, untouched");
     {
-        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
         MW2_BOOT_OUT out;
         Mw2BootDecide(&in, &out);
         CHECK(out.Result == MW2_RESULT_NONE && !out.Arm && !out.FallBack, "0x1300: result NONE, no arming");
@@ -469,6 +481,65 @@ static void check_rk3588_stays(void)
     CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "RK3588: and the boots after it are 2.0");
 }
 
+/* A package installed into a running Windows: one or more loads, no frame in
+ * any, and a restart seconds later (0.8.2 on the 4M, 2026-12-24). */
+static void check_install(void)
+{
+    static const int ends[] = { B_NOFRAME, B_NODISPLAY, B_QUICK, B_CUT, B_OK };
+    REG r;
+
+    /* What 0.8.2 did: pnputil, then a forced install, then the restart. */
+    reg_init(&r, 0);
+    r.OldDriver = 1;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "the driver before");
+    r.Build++;
+    CHECK(load(&r, B_QUICK, 1) == MW2_WDDM_2_0 && load(&r, B_QUICK, 1) == MW2_WDDM_2_0, "two loads");
+    CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Reason == MW2_REASON_NO_PRESENT, "0.8.2: 1.3 at the first restart");
+
+    for (int old = 0; old <= 1; old++)
+        for (unsigned before = 0; before < 5; before++)
+            for (unsigned loads = 1; loads <= 4; loads++)
+                for (unsigned e = 0; e < 5; e++) {
+                    reg_init(&r, 0);
+                    r.OldDriver = old;
+                    /* The boot it is installed in, itself good or not. */
+                    (void)boot(&r, ends[before]);
+                    r.OldDriver = 0;
+                    r.Build++;
+                    for (unsigned i = 0; i < loads; i++)
+                        /* An old driver left no mark: the first load looks like a boot's. */
+                        CHECK(load(&r, ends[e], !old || i > 0) == MW2_WDDM_2_0, "install, load %u: 2.0", i);
+                    CHECK(boot(&r, B_QUICK) == MW2_WDDM_2_0, "the first restart: 2.0 (old %d, before %d, %u loads, %d)",
+                          old, ends[before], loads, ends[e]);
+                    CHECK(r.Hard + r.Soft <= (unsigned)old, "%u misses from the install", r.Hard + r.Soft);
+                    CHECK(old || boot(&r, B_OK) == MW2_WDDM_2_0, "and the second, after a quick one");
+                }
+
+    /* The protection stays: a build that shows no frame is at 1.3 after two
+     * boots, also when the device is loaded again in each boot. */
+    for (unsigned loads = 0; loads <= 3; loads++)
+        for (int again = B_NOFRAME; again <= B_NODISPLAY; again += B_NODISPLAY - B_NOFRAME) {
+            reg_init(&r, 0);
+            for (int b = 0; b < 2; b++) {
+                CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0, "failed boot %d: 2.0", b);
+                for (unsigned i = 0; i < loads; i++)
+                    (void)load(&r, again, 1);
+            }
+            CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Reason == MW2_REASON_NO_PRESENT, "then 1.3, %u loads more a boot", loads);
+            CHECK(load(&r, B_OK, 1) == MW2_WDDM_1_3, "a device restart does not end the fallback");
+        }
+
+    /* A second load that works confirms the boot. */
+    reg_init(&r, 0);
+    CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0 && load(&r, B_OK, 1) == MW2_WDDM_2_0 && r.Armed == 0 && r.Hard == 0,
+          "a good second load confirms");
+
+    /* An explicit probe is one-shot by loads, as before. */
+    reg_init(&r, 0x2100u);
+    CHECK(boot(&r, B_CUT) == 0x2100u, "a probe");
+    CHECK(load(&r, B_OK, 1) == MW2_WDDM_1_3 && r.Want == 0, "loaded again unconfirmed: refused");
+}
+
 static void check_default_plans(void)
 {
     MW2_PLAN p13, forced, def, g;
@@ -549,6 +620,7 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    check_install();
     check_rk3588_stays();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
