@@ -63,44 +63,44 @@ $script:PS = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 # adapter is restarted, none = programs read it when they start.
 # own: an existing test sets and restores the values itself. test: what runs.
 # needs: hdmi, panel, dp, mon<N>, build<N>. person: what somebody has to
-# look at, English and Chinese. info: only reports something (see
-# docs/dev/FEATURE-SWEEP.md).
+# look at, English and Chinese. info: only reports something. eff: the trace
+# value that says the driver took it (0: it did not, the item is not judged).
 $script:Items = @(
     @{ name = 'GpuTimestamps'; chips = 'RK3566', 'RK3576'; set = @{ GpuTimestamps = 1 }; apply = 'device'; test = 'quick'; info = $true }
-    @{ name = 'WddmProbe 0x2400'; chips = , 'RK3588'; set = @{ WddmProbe = 0x2400 }; svc = $true; apply = 'device'; test = 'quick'; needs = , 'build26100'; wddm = 0x2400; info = $true
+    @{ name = 'WddmProbe 0x2400'; chips = , 'RK3588'; set = @{ WddmProbe = 0x2400 }; svc = $true; apply = 'device'; test = 'quick'; needs = , 'build26100'; wddm = 0x2400
        person = 'Task Manager shows a GPU temperature', '任务管理器里有 GPU 温度' }
     @{ name = 'UmdVideoProcessor'; chips = 'RK3566', 'RK3576', 'RK3588'; set = @{ UmdVideoProcessor = 1 }; own = $true; test = 'vp' }
     @{ name = 'UmdVideo10Bit'; chips = 'RK3576', 'RK3588'; set = @{ UmdVideo10Bit = 1 }; own = $true; test = 'bt:tenbit' }
     @{ name = 'UmdGlPresent'; chips = 'RK3566', 'RK3576', 'RK3588'; set = @{ UmdGlPresent = 1 }; apply = 'none'; test = 'gltri', 'quick' }
     @{ name = 'G52ProcessAs'; chips = 'RK3566', 'RK3576'; set = @{ G52ProcessAs = 1 }; own = $true; test = 'bt:isolation' }
     @{ name = 'G610ProcessAs'; chips = , 'RK3588'; set = @{ G610ProcessAs = 1 }; own = $true; test = 'bt:isolation' }
-    @{ name = 'GpuDvfs'; chips = , 'RK3576'; set = @{ GpuDvfs = 1 }; apply = 'device'; test = 'quick' }
+    @{ name = 'GpuDvfs'; chips = , 'RK3576'; set = @{ GpuDvfs = 1 }; eff = 'GpuDvfs'; apply = 'device'; test = 'quick' }
     @{ name = 'G610Csg 3'; chips = , 'RK3588'; set = @{ G610Csg = 3 }; apply = 'device'; test = 'quick' }
-    @{ name = 'G610Vulkan'; chips = , 'RK3588'; set = @{ G610Vulkan = 1 }; apply = 'device'; test = 'vk' }
+    @{ name = 'G610Vulkan'; chips = , 'RK3588'; set = @{ G610Vulkan = 1 }; eff = 'G610Vulkan'; apply = 'device'; test = 'vk' }
     @{ name = 'MALI_VK_PRESENT=flip'; chips = 'RK3576', 'RK3588'; set = @{}; set3588 = @{ G610Vulkan = 1 }; apply = 'device'; test = 'vkflip' }
-    @{ name = 'AfbcScanOut 2'; chips = , 'RK3588'; set = @{ AfbcScanOut = 2 }; apply = 'device'; test = 'quick' }
-    @{ name = 'HwCursor'; chips = 'RK3576', 'RK3588'; set = @{ HwCursor = 1 }; apply = 'device'; test = 'quick'
+    @{ name = 'AfbcScanOut'; chips = , 'RK3588'; set = @{ AfbcScanOut = 1 }; eff = 'Afbc_Setting'; apply = 'device'; test = 'quick' }
+    @{ name = 'HwCursor'; chips = 'RK3576', 'RK3588'; set = @{ HwCursor = 1 }; eff = 'Vx_Cursor'; apply = 'device'; test = 'quick'
        person = 'move the pointer over text, a link and a window edge: shape right, no trail, no second pointer', '鼠标移到文字、链接、窗口边缘：形状对，没有拖影，没有第二个指针' }
-    @{ name = 'VopGamma'; chips = 'RK3576', 'RK3588'; set = @{ VopGamma = 1 }; apply = 'device'; test = 'quick'
+    @{ name = 'VopGamma'; chips = 'RK3576', 'RK3588'; set = @{ VopGamma = 1 }; eff = 'Vx_Gamma'; apply = 'device'; test = 'quick'
        person = 'Settings, Display, Night light on and off: the screen turns warm and back, no flash, no wrong colours', '设置、显示、夜间模式开和关：屏幕变暖再变回，不闪，颜色不乱' }
     @{ name = 'Hdmi10Bit'; chips = 'RK3576', 'RK3588'; set = @{ Hdmi10Bit = 1 }; apply = 'device'; test = 'quick'; needs = , 'hdmi'; deep = 1
        person = 'a 10-bit monitor: its menu says 10 bit (or 30 bit colour), a grey ramp has no bands', '10 位显示器：菜单里显示 10 位（或 30 位色），灰阶没有色带' }
-    @{ name = 'DdcCi'; chips = 'RK3576', 'RK3588'; set = @{ DdcCi = 1 }; apply = 'device'; test = 'quick'; needs = , 'hdmi'
+    @{ name = 'DdcCi'; chips = 'RK3576', 'RK3588'; set = @{ DdcCi = 1 }; info = $true; apply = 'device'; test = 'quick'; needs = , 'hdmi'
        person = 'a monitor with DDC/CI: the brightness slider of Windows (or Twinkle Tray) changes the monitor', '支持 DDC/CI 的显示器：Windows 的亮度条（或 Twinkle Tray）能调显示器亮度' }
-    @{ name = 'DisplayOffSignal'; chips = 'RK3576', 'RK3588'; set = @{ DisplayOffSignal = 1 }; apply = 'device'; test = 'quick'; needs = , 'hdmi'
+    @{ name = 'DisplayOffSignal'; chips = 'RK3576', 'RK3588'; set = @{ DisplayOffSignal = 1 }; eff = 'Sig_Setting'; apply = 'device'; test = 'quick'; needs = , 'hdmi'
        person = 'let the screen turn off (1 minute): the monitor says no signal and sleeps; move the mouse: picture back', '让屏幕关闭（1 分钟）：显示器提示无信号并休眠；动鼠标：画面回来' }
-    @{ name = 'HdmiDuplicate'; chips = , 'RK3588'; set = @{ HdmiDuplicate = 1 }; apply = 'device'; test = 'quick'; needs = , 'mon2'
+    @{ name = 'HdmiDuplicate'; chips = , 'RK3588'; set = @{ HdmiDuplicate = 1 }; eff = 'Dup_Setting'; apply = 'device'; test = 'quick'; needs = , 'mon2'
        person = 'Win+P, Duplicate: both screens show the same; known: rotation has no effect while duplicated', 'Win+P 选复制：两个屏一样；已知：复制时旋转不生效' }
-    @{ name = 'HdmiDuplicate (RK3576)'; chips = , 'RK3576'; set = @{ HdmiDuplicate = 1; HdmiExtend = 1; HdmiHpd = 3 }; apply = 'device'; test = 'quick'; needs = 'hdmi', 'panel'
+    @{ name = 'HdmiDuplicate (RK3576)'; chips = , 'RK3576'; set = @{ HdmiDuplicate = 1; HdmiExtend = 1; HdmiHpd = 3 }; eff = 'Dup_Setting'; apply = 'device'; test = 'quick'; needs = 'hdmi', 'panel'
        person = 'Win+P, Duplicate: panel and HDMI show the same', 'Win+P 选复制：小屏和 HDMI 一样' }
-    @{ name = 'UsbcDp'; chips = , 'RK3588'; set = @{ UsbcDp = 1 }; apply = 'device'; test = 'quick'; needs = , 'dpmon'
+    @{ name = 'UsbcDp'; chips = , 'RK3588'; set = @{ UsbcDp = 1 }; eff = 'Dp_Setting'; apply = 'device'; test = 'quick'; needs = , 'dpmon'
        person = 'the USB-C monitor has a picture; with three different monitors all three do', 'USB-C 显示器有画面；三台不同的显示器时三台都有' }
-    @{ name = 'UsbcDp (RK3576)'; chips = , 'RK3576'; set = @{ UsbcDp = 1; HdmiExtend = 1 }; apply = 'device'; test = 'quick'; needs = 'dpmon', 'hdmi', 'panel'
+    @{ name = 'UsbcDp (RK3576)'; chips = , 'RK3576'; set = @{ UsbcDp = 1; HdmiExtend = 1 }; eff = 'Dp_Setting'; apply = 'device'; test = 'quick'; needs = 'dpmon', 'hdmi', 'panel'
        person = 'panel, HDMI and USB-C monitor all have a picture', '小屏、HDMI、USB-C 显示器都有画面' }
-    @{ name = 'Displays4'; chips = , 'RK3588'; set = @{ Displays4 = 1 }; apply = 'device'; test = 'quick'; needs = , 'mon4'
+    @{ name = 'Displays4'; chips = , 'RK3588'; set = @{ Displays4 = 1 }; eff = 'D4_Setting'; apply = 'device'; test = 'quick'; needs = , 'mon4'
        person = 'four screens have a picture (needs the four-display firmware)', '四个屏都有画面（要四屏固件）' }
     @{ name = 'Rk356xVopIrq'; chips = , 'RK3566'; set = @{ Rk356xVopIrq = 1 }; apply = 'device'; test = 'quick' }
-    @{ name = 'Rk356xIommu'; chips = , 'RK3566'; set = @{ Rk356xIommu = 1 }; apply = 'device'; test = 'quick'; soak = 120 }
+    @{ name = 'Rk356xIommu'; chips = , 'RK3566'; set = @{ Rk356xIommu = 1 }; eff = 'R68_Iommu'; apply = 'device'; test = 'quick'; soak = 120 }
     @{ name = 'HdmiAudioJack'; chips = 'RK3576', 'RK3588'; set = @{ HdmiAudioJack = 1 }; never = 'the sheet says not yet: the audio driver''s callback has a blue-screen bug', '表里写先别测：声音驱动的回调有蓝屏错误' }
 )
 
@@ -421,6 +421,7 @@ function Invoke-Item($s, $o) {
             foreach ($n in $set.Keys) { if ($t.ContainsKey($n)) { $eff[$n] = $t[$n] } }
             if ($it.wddm) { $eff['WddmVersion'] = $t['WddmVersion'] }
             if ($it.deep) { $eff['Deep_Setting'] = $t['Deep_Setting'] }
+            if ($it.eff) { $eff[$it.eff] = $t[$it.eff] }
             $o.effective = $eff
         } else {
             foreach ($e in $saved) { [void](New-ItemProperty -LiteralPath $e.path -Name $e.name -Value ([int]$e.new) -PropertyType DWord -Force) }
@@ -444,6 +445,7 @@ function Invoke-Item($s, $o) {
     if ($it.deep -and (([int]$o.effective['Deep_Setting']) -band 15) -ne [int]$it.deep) { $fails += "Deep_Setting $($o.effective['Deep_Setting']): the driver did not take it (monitor without 10 bit?)" }
     if ($bad.Count) { $fails += "NOT PUT BACK: $($bad -join ', ')" }
     if ($fails.Count) { Close-Item $s $o 'FAIL' ($fails -join '; ') }
+    elseif ($it.eff -and $o.effective -and $o.effective.ContainsKey($it.eff) -and -not [long]$o.effective[$it.eff]) { $o.detail_zh = "驱动没有采用它（$($it.eff) 是 0）：别的设置、固件或接的屏不允许"; Close-Item $s $o 'SKIP' "the driver did not take it ($($it.eff) is 0): another setting, the firmware or the screens rule it out" }
     elseif (-not $r.ran) { $o.detail_zh = '测试没跑起来'; Close-Item $s $o 'SKIP' "no test ran: $($r.skips -join '; ')" }
     elseif ($it.person) { Close-Item $s $o 'PERSON' "no fault in the automatic part$(if ($r.skips.Count) { '; not run: ' + ($r.skips -join '; ') })" }
     else { Close-Item $s $o 'PASS' "$(@($it.test) -join ', ')$(if ($r.skips.Count) { '; not run: ' + ($r.skips -join '; ') })" }
