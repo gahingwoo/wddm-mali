@@ -1617,15 +1617,46 @@ ptw_reset_since(void)
    return old != 0;
 }
 
-/* Up to MW_MAX_CSF_COMMANDS streams in one render; every live buffer in the
- * allocation list but the runtime's resources, as Panfrost's submissions on
- * maliwddm (wsubmit): a stream names no buffers, and at WDDM 1.3 VidMm pages
- * in only what the list names. */
+/* C:\\mali\\csf-no-shared-list: the list of ptw_render as it was until
+ * 2026-12-24, without the runtime's resources, to compare. Read once a
+ * process. */
+static int
+ptw_list_shared(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      on = GetFileAttributesA("C:\\mali\\csf-no-shared-list") == INVALID_FILE_ATTRIBUTES;
+      if (!on)
+         DebugPrintf("switch C:\\mali\\csf-no-shared-list: present, runtime resources and primaries are"
+                     " not listed (at WDDM 1.3 they are then resident only after a present)\n");
+   }
+   return on;
+}
+
+/* Up to MW_MAX_CSF_COMMANDS streams in one render. A stream names no
+ * buffers, and at WDDM 1.3 VidMm pages in only what the list names, so the
+ * list is every live buffer of the process.
+ *
+ * The runtime's resources and the primaries too, as reads. Panfrost's
+ * submissions on a job manager Mali leave them to the jobs that name them
+ * (wsubmit); here no job names anything, and left out they were resident
+ * only once a present or a flip had named them. The board (TaishanPi 4M,
+ * 2026-12-24, WDDM 1.3 after the probe's fallback): 20 MMU faults a second
+ * on an idle desktop, shader cores' texture units reading and a tile
+ * buffer writing pages that were not mapped, 21 MiB of 76 allocated and not
+ * resident in six processes, none of them near 256 buffers; the same
+ * driver at WDDM 2.0, where every allocation is made resident when it is
+ * created (w_make_resident), 0 faults. As reads: a read reference pages in
+ * as well (open_read), dxgkrnl refuses a write to a flip model buffer
+ * opened from another process, and a write reference on a primary waits
+ * for its flip. They come first, so that a full list drops none of them.
+ * At WDDM 2.x the list is as it was. */
 static int
 ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
 {
    static uint64_t mark;
-   uint32_t nalloc = 0;
+   static int said_full;
+   uint32_t nalloc = 0, left_out = 0;
    NTSTATUS st;
 
    if (!w_have_buffers())
@@ -1633,15 +1664,36 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
    if ((size_t)n * sizeof(MW_CSF_COMMAND) > wcmd_size)
       return -MK_E2BIG;
    mark++;
-   for (uint32_t i = 0; i < wbo_cap && nalloc < walloc_size; i++) {
+   if (wneeds_residency != 1 && ptw_list_shared()) {
+      for (uint32_t i = 0; i < wbo_cap && nalloc < walloc_size; i++) {
+         struct wbo *bo = &wbo[i];
+         if (!bo->h || bo->released || !(bo->primary || bo->rt_resource) || bo->listed == mark)
+            continue;
+         bo->listed = mark;
+         memset(&walloc[nalloc], 0, sizeof(walloc[nalloc]));
+         walloc[nalloc].hAllocation = bo->h;
+         nalloc++;
+      }
+   }
+   for (uint32_t i = 0; i < wbo_cap; i++) {
       struct wbo *bo = &wbo[i];
       if (!bo->h || bo->released || bo->primary || bo->rt_resource || bo->listed == mark)
          continue;
+      if (nalloc == walloc_size) {
+         left_out++;
+         continue;
+      }
       bo->listed = mark;
       memset(&walloc[nalloc], 0, sizeof(walloc[nalloc]));
       walloc[nalloc].hAllocation = bo->h;
       walloc[nalloc].WriteOperation = 1;
       nalloc++;
+   }
+   /* Not named, not paged in: its first use on the GPU is an MMU fault. */
+   if (left_out && !said_full) {
+      said_full = 1;
+      DebugPrintf("panthor-wddm: the allocation list is full (%u): %u buffers of this process are not"
+                  " named (the setting AllocListSize)\n", (unsigned)walloc_size, (unsigned)left_out);
    }
    memcpy(wcmd, cmds, n * sizeof(MW_CSF_COMMAND));
    st = w_render((UINT)(n * sizeof(MW_CSF_COMMAND)), nalloc);
@@ -1651,8 +1703,11 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
       return -MK_EIO;
    }
    wseq++;
+   /* Busy until this is done: the process's own buffers, as before. A
+    * runtime resource's waits go by its device's submissions (the dma-buf
+    * sync files below). */
    for (uint32_t i = 0; i < wbo_cap; i++)
-      if (wbo[i].h && wbo[i].listed == mark)
+      if (wbo[i].h && wbo[i].listed == mark && !wbo[i].primary && !wbo[i].rt_resource)
          wbo[i].used = wseq;
    if (ddi.last_event && !ddi.last_unsignalled)
       wring_push(wseq, ddi.last_event);

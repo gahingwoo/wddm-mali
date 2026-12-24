@@ -235,6 +235,7 @@ variables are not read.
 | `C:\mali\dealloc-one` | Closed allocations are freed one `pfnDeallocateCb` each instead of all in one call. Slow; to compare. |
 | `C:\mali\present-readback` | A window's blt present reads the frame back on the CPU instead of copying it on the GPU ([EDGE-PRESENT.md](EDGE-PRESENT.md)). Slow; to compare. |
 | `C:\mali\open-write` | Surfaces opened from another process are listed as written. Freezes the session at the first flip model present; to compare. |
+| `C:\mali\csf-no-shared-list` | RK3588 at WDDM 1.3: window surfaces and primaries are left out of a render's allocation list, as before 2026-12-24. GPU memory faults on the desktop; to compare ([G610-FAULTS.md](G610-FAULTS.md)). |
 | `MALI_WGL_PRESENT` | Per-process override of `UmdGlPresent`: `async` or `map` (the old way). |
 | `C:\mali\glstats` | A directory: each OpenGL program writes a line of present times into it every 5 s ([PERF.md](PERF.md#opengl)). |
 | `MALI_VK_PRESENT=flip` | A Vulkan program's frames go to the window through Direct3D 11 instead of GDI ([VULKAN.md](VULKAN.md), "Getting a frame to the window"). Off by default, not run on a board yet. |
