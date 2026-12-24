@@ -1583,6 +1583,7 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc);
 void MwScanStart(MW_ADAPTER *A);
 void MwScanStop(MW_ADAPTER *A);
 void MwScanToFb(MW_ADAPTER *A);
+BOOLEAN MwScanCanScale(MW_ADAPTER *A);
 BOOLEAN MwScanScale(MW_ADAPTER *A, UINT Width, UINT Height, UINT How);
 void MwScanNativeWindow(MW_ADAPTER *A);
 BOOLEAN MwScanUsable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);

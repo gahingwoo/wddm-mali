@@ -577,6 +577,34 @@ static void test_scrambling(void)
     }
 }
 
+/* What hpd.c offers is what its commit sets (MwHdmiCommits). */
+static void test_commits(void)
+{
+    MW_TIMING fw = { 0 }, m[48], known;
+    unsigned long long res = 3840ull * 2160 * 4;
+    unsigned n = MwHdmiModes(0, 0, 3840 * 2160, m, 48);
+
+    CHECK(n >= 2, "the safe set");
+    for (unsigned i = 0; i < n; i++)
+        CHECK(MwHdmiCommits(&m[i], 0, res, 0), "offered %ux%u commits", m[i].HDisplay, m[i].VDisplay);
+    /* The firmware's own timing, not a known one: while it is on the wire. */
+    fw.Clock = 253044;
+    fw.HDisplay = 2560;
+    fw.HTotal = 2840;
+    fw.VDisplay = 1440;
+    fw.VTotal = 1485;
+    fw.Fw = 1;
+    CHECK(!MwKnownTiming(&fw, &known), "an unknown timing");
+    CHECK(MwHdmiCommits(&fw, &fw, res, 0), "on the wire: stays");
+    CHECK(!MwHdmiCommits(&fw, &m[0], res, 0) && !MwHdmiCommits(&fw, 0, res, 0), "another there: gone");
+    CHECK(MwHdmiCommits(&m[0], &fw, res, 0), "and away from it");
+    CHECK(!MwHdmiCommits(&m[0], 0, 1280 * 720 * 4 - 1, 0) && !MwHdmiCommits(&m[0], 0, 0, 0), "larger than the framebuffer");
+    CHECK(!MwHdmiCommits(&m[0], 0, 0, 1), "the RK3566 too");
+    known = m[0];
+    known.HDisplay = 1366;
+    CHECK(!MwHdmiCommits(&known, 0, res, 0), "a width the mode set refuses");
+}
+
 int main(void)
 {
     test_scrambling();
@@ -586,6 +614,7 @@ int main(void)
     test_edid();
     test_modes();
     test_default60();
+    test_commits();
     /* The HdmiHpd level: an explicit value wins, none is 3 on HDMI, 0 on the panel. */
     CHECK(MwHpdLevelFor(MW_HPD_UNSET, 0) == 3 && MwHpdLevelFor(MW_HPD_UNSET, 1) == 0, "defaults");
     for (unsigned v = 0; v <= 3; v++)

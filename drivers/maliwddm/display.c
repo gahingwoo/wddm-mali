@@ -400,8 +400,8 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     A->ScrW = A->Fb.Width;
     A->ScrH = A->Fb.Height;
     A->ScrHow = MW_SCL_IDENTITY;
-    /* Not on the RK3566: scale.h's window values are the RK3576 Esmart's. */
-    A->ScaledModes = MwSetting(A, L"ScaledModes", 1) != 0 && A->ScanReady && A->Hdmi.Level < 3 && !A->Hdmi.R68;
+    /* The RK3576's window only (MwScanCanScale): no other can commit them. */
+    A->ScaledModes = MwSetting(A, L"ScaledModes", 1) != 0 && A->Hdmi.Level < 3 && MwScanCanScale(A);
     A->ModeCount = MwSclModes(A->Fb.Width, A->Fb.Height, A->EdidSize ? A->Edid : NULL, A->EdidSize,
                               A->ScaledModes, A->Modes, MW_SCL_MAX_MODES);
     MwLog(A, L"ScaledModes", A->ScaledModes);
@@ -642,18 +642,18 @@ NTSTATUS APIENTRY MwIsSupportedVidPn(IN_CONST_HANDLE hAdapter, DXGKARG_ISSUPPORT
     if (!NT_SUCCESS(st))
         return st;
     st = setIf->pfnAcquirePinnedModeInfo(set, &pinned);
-    /* Supported if nothing is pinned yet, or what is pinned is one of ours.
-     * A smaller source mode cannot have identity scaling. */
+    /* Supported if nothing is pinned yet, or what is pinned is one of ours
+     * and MwCommitVidPn would set it (scale.h MwSclCommitHow). */
     if (NT_SUCCESS(st)) {
         UINT w = 0, h = 0;
         if (pinned != NULL && pinned->Type == D3DKMDT_RMT_GRAPHICS) {
             w = pinned->Format.Graphics.PrimSurfSize.cx;
             h = pinned->Format.Graphics.PrimSurfSize.cy;
         }
-        Arg->IsVidPnSupported = pinned == NULL || IsSourceModeSize(dev, w, h);
-        if (Arg->IsVidPnSupported && pinned != NULL && !IsNative(dev, w, h) &&
-            VidPnScaling(vidpn, Arg->hDesiredVidPn, 0) == MW_SCL_IDENTITY)
-            Arg->IsVidPnSupported = FALSE;
+        Arg->IsVidPnSupported = pinned == NULL ||
+            (IsSourceModeSize(dev, w, h) &&
+             MwSclCommitHow(MwScanCanScale(dev), w, h, dev->Fb.Width, dev->Fb.Height,
+                            VidPnScaling(vidpn, Arg->hDesiredVidPn, 0)) != MW_SCL_REFUSED);
         if (pinned != NULL)
             setIf->pfnReleaseModeInfo(set, pinned);
     }
@@ -986,10 +986,11 @@ static NTSTATUS CommitVidPn(MW_ADAPTER *dev, const DXGKARG_COMMITVIDPN *Arg)
          * it. The scaling is the path's, or the mode's own default when it
          * is not one the window does. */
         if (ours) {
-            UINT how = IsNative(dev, w, h) ? MW_SCL_IDENTITY : VidPnScaling(vidpn, Arg->hFunctionalVidPn, 0);
-            if (how == ~0u || how == MW_SCL_DEFAULT_ || (how == MW_SCL_IDENTITY && !IsNative(dev, w, h)))
-                how = MwSclDefault(w, h, dev->Fb.Width, dev->Fb.Height);
-            if (!MwScanScale(dev, w, h, how)) {
+            UINT how = VidPnScaling(vidpn, Arg->hFunctionalVidPn, 0);
+            if (how == MW_SCL_IDENTITY)
+                how = MW_SCL_DEFAULT_;      /* a smaller mode: its own scaling all the same */
+            how = MwSclCommitHow(MwScanCanScale(dev), w, h, dev->Fb.Width, dev->Fb.Height, how);
+            if (how == MW_SCL_REFUSED || !MwScanScale(dev, w, h, how)) {
                 ours = FALSE;
                 st = STATUS_GRAPHICS_INVALID_VIDPN;
                 dev->PathActive = FALSE;

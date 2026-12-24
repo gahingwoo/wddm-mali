@@ -40,6 +40,8 @@ lint:
 	@grep -q 'in.Reload = LoadedBefore();' $(SRC)/version.c || { echo "FAIL: a second load in one boot is judged as a boot"; exit 1; }
 	@grep -q 'ParamWrite(L"WddmProbeArmedBuild", (ULONG)MW_BUILD);' $(SRC)/version.c || { echo "FAIL: the arming does not record its build"; exit 1; }
 	@grep -q 'Mw2JournalMax(in.Want' $(SRC)/version.c || { echo "FAIL: the journal is not capped by Mw2JournalMax"; exit 1; }
+	@grep -c 'MwSclCommitHow(MwScanCanScale(dev)' $(SRC)/display.c | grep -qx 2 || { echo "FAIL: IsSupportedVidPn and CommitVidPn do not ask the same"; exit 1; }
+	@grep -c 'MwHdmiCommits(' $(SRC)/hpd.c | grep -qx 2 || { echo "FAIL: HDMI offers what its commit refuses"; exit 1; }
 	@grep -q 'define MW_BC_SLOTS         MW2_JOURNAL_BOOTS' $(SRC)/probe.c || { echo "FAIL: journal boots not MW2_JOURNAL_BOOTS"; exit 1; }
 	@grep -q '<TimeStamp>$$(MwVersion)</TimeStamp>' $(SRC)/maliwddm.vcxproj || { echo "FAIL: DriverVer is not MwVersion"; exit 1; }
 	@grep -q 'MW_VER1=$$(MwVer1);MW_VER2=$$(MwVer2);MW_VER3=$$(MwVer3);MW_VER4=$$(MwVer4)' $(SRC)/maliwddm.vcxproj || { echo "FAIL: the rc does not get MwVersion"; exit 1; }

@@ -1395,8 +1395,11 @@ ULONG MwHpdTargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
     if (MwOutOfChild(A, Target) != MW_OUT_HDMI0)
         return 0;
     Lock(&H->StateLock);
-    n = H->ModeCount;
-    RtlCopyMemory(Out, H->Modes, n * sizeof(MW_TIMING));
+    /* Only what a commit can set now: the firmware's own timing, when it is
+     * no known one, is gone once another was on the wire. */
+    for (ULONG i = 0; i < H->ModeCount; i++)
+        if (MwHdmiCommits(&H->Modes[i], H->WireKind == MW_WIRE_HDMI ? &H->Wire : NULL, H->ResBytes, H->R68))
+            Out[n++] = H->Modes[i];
     Unlock(&H->StateLock);
     if (n == 0) {
         n = MwHdmiModes(NULL, 0, H->ResMaxPixels, Out, MW_HDMI_MODES);
@@ -2135,14 +2138,14 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
             (void)SigOn(A, MW_SIG_HDMI);
         return STATUS_SUCCESS;
     }
-    if (T->Fw)                  /* the firmware's timing cannot be set again: its syncs are unknown */
+    /* The firmware's timing cannot be set again (its syncs are unknown),
+     * nor one larger than the reserved framebuffer. */
+    if (!MwHdmiCommits(T, NULL, H->ResVa != NULL ? H->ResBytes : 0, H->R68))
         return STATUS_GRAPHICS_INVALID_VIDPN;
     /* What is on the wire now, for a restore if this mode set fails. */
     prevKind = H->WireKind;
     prev = H->Wire;
     prevRes = Src == MW_CLONE_SRC ? TRUE : Src != 0 ? MwDualSrc(A, Src)->OnRes : H->OnRes;
-    if (H->ResVa == NULL || (SIZE_T)T->HDisplay * 4 * T->VDisplay > H->ResBytes)
-        return STATUS_GRAPHICS_INVALID_VIDPN;
     if (H->Dsi && !KeepPanel)
         MwBacklightPower(A, FALSE);
     RtlZeroMemory(H->ResVa, (SIZE_T)T->HDisplay * 4 * T->VDisplay);

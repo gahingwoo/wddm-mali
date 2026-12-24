@@ -363,7 +363,12 @@ static MW_TIMING mode(ULONG w, ULONG h, ULONG khz)
     t.Clock = khz;
     t.HDisplay = w;
     t.VDisplay = h;
+    /* Whole, syncs too: the mode set takes no other (MwTimingUsable). */
+    t.HSyncStart = w + 60;
+    t.HSyncEnd = w + 100;
     t.HTotal = w + 200;
+    t.VSyncStart = h + 4;
+    t.VSyncEnd = h + 9;
     t.VTotal = h + 45;
     return t;
 }
