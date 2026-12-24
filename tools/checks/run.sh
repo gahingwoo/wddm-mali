@@ -45,7 +45,7 @@ K="--known tools/checks/known.txt"
 run inf-files   both tools/checks/inf.py $K drivers
 run scripts     both tools/checks/scripts.py $K tools drivers
 run interrupts  both tools/checks/isr.py $K --root MwInterruptRoutine drivers
-run cert-dates  both tools/checks/cert.py
+run cert-dates  python3 tools/checks/cert.py
 }
 # Every host test there is. A new one is found by itself: tests/<name>-host
 # with a Makefile that has a "run" target. Four need files from elsewhere,
