@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include "../../drivers/maliwddm/maliwddm.h"
 #include "../../drivers/maliwddm/wddm2.h"
+#include "../../drivers/maliwddm/umdfix_calc.h"
 #include "../../video/vdpu383/vdpu383_ioctl.h"
 #include "../../video/vdec_kmd.h"
 #include "../../video/vdpu383/vdpu383_import.h"

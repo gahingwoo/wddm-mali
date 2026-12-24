@@ -41,6 +41,7 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdReportFL11` | 1 | 0: off. 1: feature level 11_0 and the D3D11.1 interface for Chromium's GPU process only (`--type=gpu-process`). See [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md). |
 | `UmdCompute` | not set: 1 on the RK3588 while `UmdD3D11Fixes` needs it, else 0 | 1: Direct3D 11 compute shaders in the processes that have feature level 11_0 (Chromium's GPU process), and 11_0 for the test program `cstest.exe`. Applies to processes started afterwards. See [D3D11-FL11.md](D3D11-FL11.md). |
 | `UmdD3D11Fixes` | RK3588: 111. Else 0 | A mask of Direct3D 11 corrections. **0 goes back to how it was, `UmdCompute` included.** 1: queries. 2: format answers and `ClearView`. 4: shader instructions. 8: buffers and unordered access views in draws. 16: feature level 11_0 for applications, not in the default. 32: compute shaders through SPIR-V. 64: vertex and pixel shaders through SPIR-V and what else feature level 11_0 requires. 128: geometry, hull and domain shaders, in a build that has them, needs 64. 8 and up need `UmdCompute`. Applies to processes started afterwards; never to the desktop's own (dwm.exe, explorer.exe and others). See [D3D11-FL11.md](D3D11-FL11.md). |
+| `UmdGlVersion` | not set: 40 on the RK3588, else 31 | 31, 33 or 40: the highest OpenGL version. Programs that ask for no version keep 3.1. Applies to programs started afterwards. See [OPENGL-4.md](OPENGL-4.md). |
 | `UmdCopyOnGpu` | 1 | Texture copies on the GPU. 0: on the CPU. |
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
@@ -235,6 +236,7 @@ variables are not read.
 | `C:\mali\dealloc-one` | Closed allocations are freed one `pfnDeallocateCb` each instead of all in one call. Slow; to compare. |
 | `C:\mali\present-readback` | A window's blt present reads the frame back on the CPU instead of copying it on the GPU ([EDGE-PRESENT.md](EDGE-PRESENT.md)). Slow; to compare. |
 | `C:\mali\open-write` | Surfaces opened from another process are listed as written. Freezes the session at the first flip model present; to compare. |
+| `PAN_MESA_DEBUG=gl31`, `gl33`, `gl40` | Per-process override of `UmdGlVersion`. `glcompat`: the same version for a program that asks for none ([OPENGL-4.md](OPENGL-4.md)). |
 | `MALI_WGL_PRESENT` | Per-process override of `UmdGlPresent`: `async` or `map` (the old way). |
 | `C:\mali\glstats` | A directory: each OpenGL program writes a line of present times into it every 5 s ([PERF.md](PERF.md#opengl)). |
 | `MALI_VK_PRESENT=flip` | A Vulkan program's frames go to the window through Direct3D 11 instead of GDI ([VULKAN.md](VULKAN.md), "Getting a frame to the window"). Off by default, not run on a board yet. |

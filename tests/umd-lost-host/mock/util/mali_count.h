@@ -9,6 +9,10 @@
 #define MALI_COUNT_FLAG_MERGE_SUBMIT 0x4u
 #define MALI_COUNT_FLAG_GL_ASYNC 0x10u
 #define MALI_COUNT_FLAG_COPY_BATCH 0x8u
+#define MALI_COUNT_FLAG_GL_31      0x100u
+#define MALI_COUNT_FLAG_GL_33      0x200u
+#define MALI_COUNT_FLAG_GL_40      0x300u
+#define MALI_COUNT_FLAG_GL_MASK    0x300u
 #define MALI_COUNT_FLAG_VALID      0x80000000u
 enum { MALI_COUNT_GPU_WAIT = 8 };
 struct mali_count { uint64_t calls, bytes, ticks; };

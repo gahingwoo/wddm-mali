@@ -12,6 +12,7 @@ to change them.
 | `UsbcDp` | 1 or 2 | `RKCP7410` | TaishanPi 4M: a monitor on USB-C; 1 plugged in before power-on, 2 at any time (needs firmware newer than v1.1-tspi4m.1) |
 | `UmdVideo10Bit` | 1 | `RKCP7402`, `RKCP7410` | 10-bit HEVC, VP9 and AV1 video on the chip. Tested on the TaishanPi 4M, not on the RK3576 boards |
 | `UmdVideoProcessor` | 1 | `RKCP7402`, `RKCP7410` | More exact colours where a browser or player lets the driver convert the video, and mpv's `d3d11vpp` filter. Not tested on a board |
+| `UmdGlVersion` | 31 | `RKCP7410` | TaishanPi 4M: OpenGL 3.1 again for all programs, if one has trouble with 4.0 ([OpenGL](OPENGL.md)) |
 | `GpuDvfsPreset` | 3 | `RKCP7410` | TaishanPi 4M: a cooler, slower GPU (594 MHz at most). Not tested on a board |
 
 Set one in a Command Prompt opened as administrator, then restart:

@@ -11,7 +11,8 @@ boards see [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md).
 
 | Feature | Status | Doc |
 |---|---|---|
-| Desktop, Direct3D 10_1 and OpenGL 3.1 on the GPU, 750 MHz | board-tested | [G610-M4.md](G610-M4.md), [G610-M6.md](G610-M6.md) |
+| Desktop and Direct3D 10_1 on the GPU, 750 MHz | board-tested | [G610-M4.md](G610-M4.md), [G610-M6.md](G610-M6.md) |
+| OpenGL 4.0 (core, and compatibility when asked for by number; 3.1 for programs that ask for no version) | board-tested with `gl40test`; `UmdGlVersion` 31 goes back | [OPENGL.md](../OPENGL.md), [OPENGL-4.md](OPENGL-4.md) |
 | HDMI hot-plug, both ports | board-tested | [HDMI-HPD.md](HDMI-HPD.md) |
 | GPU clock by load, 198 to 750 MHz (`GpuDvfs`) | on by default; board-tested with `GpuDvfsPreset` 0, the default preset not yet | [G610-M4.md](G610-M4.md) |
 | DSI screen and HDMI as an extended desktop, touch on the screen | board-tested | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
@@ -36,7 +37,8 @@ milestones ran on the ArmSoM CM5-IO. ACPI `RKCP7402`.
 | Desktop composed on the GPU (DWM), VOP2 scan-out | board-tested | [PERF.md](PERF.md) |
 | WDDM 2.0 (falls back to 1.3 on a failed boot) | board-tested | [WDDM2.md](WDDM2.md) |
 | Direct3D feature level 10_1 | board-tested | [D3D11-UMD.md](D3D11-UMD.md) |
-| OpenGL 3.1 | board-tested | |
+| OpenGL 3.1 | board-tested | [OPENGL.md](../OPENGL.md) |
+| OpenGL 3.3 and 4.0 (`UmdGlVersion` 33, 40) | off by default, not run on the RK3576 | [OPENGL-4.md](OPENGL-4.md) |
 | ARM64, x64 and x86 programs | board-tested | |
 | HDMI hot-plug, EDID modes and refresh rates, HDMI audio | board-tested | [HDMI-HPD.md](HDMI-HPD.md), [DISPLAY-MODES.md](DISPLAY-MODES.md) |
 | Smaller modes scaled by the VOP2 | board-tested | [DISPLAY-MODES.md](DISPLAY-MODES.md) |

@@ -1,0 +1,174 @@
+Subject: panfrost, wgl: OpenGL 4.0 by default on the Mali-G610
+
+The Mali-G610 passed gl40test on a board. Core contexts of 3.2 to 4.0, and
+compatibility ones asked for by that number. A program that asks for no
+version keeps the 3.1 compatibility context it had. The Mali-G52 stays at 3.1.
+
+UmdGlVersion 31, 33 or 40 in maliwddm's settings, or PAN_MESA_DEBUG=gl31,
+gl33 or gl40 for one program, choose another.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index f96c755..2b06845 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -66,6 +66,8 @@ struct panfrost_precomp_cache;
+ #define PAN_DBG_GL33 0x100000
+ #define PAN_DBG_GL40 0x200000
+ #define PAN_DBG_GEOMFLUSH 0x400000
++#define PAN_DBG_GL31 0x800000
++#define PAN_DBG_GLCOMPAT 0x1000000
+ 
+ struct panfrost_device {
+    /* For ralloc */
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index ab162cd..56e7559 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -43,6 +43,7 @@
+ 
+ #ifdef PANFROST_GEOMETRY
+ #include "geom/u_geom.h"
++#include "util/mali_count.h"
+ #include "util/simple_mtx.h"
+ #endif
+ 
+@@ -69,8 +70,10 @@ static const struct debug_named_value panfrost_debug_options[] = {
+    {"forcepack",  PAN_DBG_FORCE_PACK, "Pack AFBC textures progressively in the background"},
+    {"cs",         PAN_DBG_CS,         "Enable extra checks in command stream"},
+ #ifdef PANFROST_GEOMETRY
++   {"gl31",       PAN_DBG_GL31,       "OpenGL 3.1, the default but on the Mali-G610"},
+    {"gl33",       PAN_DBG_GL33,       "OpenGL 3.3, geometry shaders by compute"},
+-   {"gl40",       PAN_DBG_GL40,       "OpenGL 4.0, tessellation by compute too"},
++   {"gl40",       PAN_DBG_GL40,       "OpenGL 4.0, tessellation by compute too, the default on the Mali-G610"},
++   {"glcompat",   PAN_DBG_GLCOMPAT,   "The same version for programs that ask for none"},
+    {"geomflush",  PAN_DBG_GEOMFLUSH,  "With gl33 or gl40 on Bifrost: a cache flush job after each grid"},
+ #endif
+    DEBUG_NAMED_VALUE_END
+@@ -939,19 +942,56 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ }
+ 
+ #ifdef PANFROST_GEOMETRY
++#ifdef _WIN32
++void malikm_ask_switches(void); /* malikm_drm.c */
++#endif
++
++/*
++ * 31, 33 or 40: PAN_MESA_DEBUG, else UmdGlVersion in maliwddm's settings,
++ * else by the GPU. The G610 (v10) has passed gl40test, the others are not
++ * there yet.
++ */
++static unsigned
++panfrost_gl_version(const struct panfrost_device *dev)
++{
++   if (dev->arch < 7 || (dev->debug & PAN_DBG_GL31))
++      return 31;
++   if (dev->debug & PAN_DBG_GL40)
++      return 40;
++   if (dev->debug & PAN_DBG_GL33)
++      return 33;
++
++#ifdef _WIN32
++   malikm_ask_switches();
++   const uint32_t flags = mali_count_flags();
++   if (flags != ~0u && (flags & MALI_COUNT_FLAG_VALID)) {
++      switch (flags & MALI_COUNT_FLAG_GL_MASK) {
++      case MALI_COUNT_FLAG_GL_31: return 31;
++      case MALI_COUNT_FLAG_GL_33: return 33;
++      case MALI_COUNT_FLAG_GL_40: return 40;
++      }
++   }
++#endif
++   return dev->arch >= 10 ? 40 : 31;
++}
++
+ /*
+- * What PAN_MESA_DEBUG=gl33 and gl40 change. Mesa works the version out of
+- * the extensions and the GLSL level. Without them nothing here runs.
++ * What OpenGL 3.3 and 4.0 change. Mesa works the version out of the
++ * extensions and the GLSL level. For 3.1 nothing here runs.
+  */
+ static void
+ panfrost_init_geometry(struct panfrost_screen *screen)
+ {
+    struct panfrost_device *dev = &screen->dev;
+    struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
+-   const bool gl40 = dev->debug & PAN_DBG_GL40;
++   const unsigned version = panfrost_gl_version(dev);
++   const bool gl40 = version == 40;
+ 
+-   if (dev->arch < 7 || !(dev->debug & (PAN_DBG_GL33 | PAN_DBG_GL40)))
++   /* panfrost_create_context() goes by these */
++   dev->debug &= ~(PAN_DBG_GL33 | PAN_DBG_GL40);
++   if (version == 31)
+       return;
++   dev->debug |= gl40 ? PAN_DBG_GL40 : PAN_DBG_GL33;
+ 
+    /* OpenGL 3.2 has 128 components between the last stage and the fragment
+     * shader. 16 vectors was the limit of Midgard, Bifrost takes the rest by
+@@ -970,7 +1010,12 @@ panfrost_init_geometry(struct panfrost_screen *screen)
+    }
+ 
+    caps->glsl_feature_level = gl40 ? 400 : 330;
+-   caps->glsl_feature_level_compatibility = caps->glsl_feature_level;
++
++   /* A program that asks for no version gets a compatibility context, and
++    * keeps the 3.1 it had. One that asks for the compatibility profile of a
++    * later version gets that (stw_create_context_attribs). */
++   if (dev->debug & PAN_DBG_GLCOMPAT)
++      caps->glsl_feature_level_compatibility = caps->glsl_feature_level;
+    if (!gl40)
+       return;
+ 
+diff --git a/src/gallium/frontends/wgl/stw_context.c b/src/gallium/frontends/wgl/stw_context.c
+index f0f543c..6fa5a50 100644
+--- a/src/gallium/frontends/wgl/stw_context.c
++++ b/src/gallium/frontends/wgl/stw_context.c
+@@ -245,6 +245,12 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
+ 
+    attribs.options = stw_dev->st_options;
+ 
++   /* Mesa holds compatibility contexts to the version it gives a program
++    * that asks for none. This one asks for a later version by its number. */
++   if (attribs.profile == API_OPENGL_COMPAT &&
++       (majorVersion > 3 || (majorVersion == 3 && minorVersion >= 2)))
++      attribs.options.allow_higher_compat_version = true;
++
+    ctx->st = st_api_create_context(
+          fscreen, &attribs, &ctx_err, shareCtx ? shareCtx->st : NULL);
+    if (ctx->st == NULL)
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index 93771c6..36aa7b6 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -46,6 +46,11 @@ enum mali_count_kind {
+ #define MALI_COUNT_FLAG_MERGE_SUBMIT 0x4u
+ #define MALI_COUNT_FLAG_COPY_BATCH 0x8u  /* UmdCopyBatch: GPU copies inside the open batches */
+ #define MALI_COUNT_FLAG_GL_ASYNC   0x10u /* UmdGlPresent: SwapBuffers does not wait for the frame */
++/* UmdGlVersion: 31, 33 or 40; none of them, the driver's own choice */
++#define MALI_COUNT_FLAG_GL_31      0x100u
++#define MALI_COUNT_FLAG_GL_33      0x200u
++#define MALI_COUNT_FLAG_GL_40      0x300u
++#define MALI_COUNT_FLAG_GL_MASK    0x300u
+ #define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
+ struct mali_count {
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 7bd832d..6b590fa 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1203,8 +1203,12 @@ void st_init_extensions(struct pipe_screen *screen,
+ 
+    /* Figure out GLSL support and set GLSLVersion to it. */
+    consts->GLSLVersion = screen->caps.glsl_feature_level;
++   /* Tessellation and ARB_gpu_shader5 below go by this too, not only the
++    * version. */
+    consts->GLSLVersionCompat =
+-      screen->caps.glsl_feature_level_compatibility;
++      options->allow_higher_compat_version
++         ? screen->caps.glsl_feature_level
++         : screen->caps.glsl_feature_level_compatibility;
+ 
+    const unsigned ESSLVersion =
+       screen->caps.essl_feature_level;

@@ -2143,7 +2143,7 @@ jobs:
           if ($kerr -notmatch 'malikm-fake: submit') { throw 'Panfrost submitted no job' }
           if ($kout -notmatch '(?m)^presents: ') { throw 'gltri on Panfrost did not get through its presents' }
 
-      - name: OpenGL 3.1 by default, 3.3 and 4.0 behind PAN_MESA_DEBUG
+      - name: The OpenGL version, by GPU and by PAN_MESA_DEBUG, and the contexts
         timeout-minutes: 20
         shell: pwsh
         run: |
@@ -2153,7 +2153,8 @@ jobs:
           $env:MALIKM_FAKE = '1'
           foreach ($g in 'g52', 'g610') {
             $env:MALIKM_FAKE_GPU = $g
-            foreach ($d in @('', '3.1'), @('gl33', '3.3'), @('gl40', '4.0')) {
+            $own = if ($g -eq 'g610') { '4.0' } else { '3.1' }
+            foreach ($d in @('', $own), @('gl31', '3.1'), @('gl33', '3.3'), @('gl40', '4.0')) {
               $env:PAN_MESA_DEBUG = $d[0]
               $t = & .\out\gl40test.exe (Resolve-Path out\opengl32.dll).Path --no-speed 2>gl40.err
               $code = $LASTEXITCODE
@@ -2161,6 +2162,8 @@ jobs:
               $t | Out-Host
               if ($code -lt 0 -or $code -gt 24) { Get-Content gl40.err -Tail 40 | Out-Host; throw 'gl40test did not finish' }
               if (-not ($t -match "OpenGL $([regex]::Escape($d[1]))$")) { throw "expected OpenGL $($d[1])" }
+              & .\out\gl40test.exe (Resolve-Path out\opengl32.dll).Path --contexts ($d[1] -replace '\.') --no-pixels 2>$null | Out-Host
+              if ($LASTEXITCODE) { throw 'a context is not what it should be' }
             }
           }
           $global:LASTEXITCODE = 0

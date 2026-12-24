@@ -1,20 +1,23 @@
 # OpenGL 3.2 to 4.0
 
-The driver reports **OpenGL 3.1**, and that does not change until a board has
-passed the test ([Chinese, 10 minutes](OPENGL-4-TEST.zh.md)). For one program
-a variable in its environment asks for more:
+Core contexts are **4.0 on the Mali-G610** and 3.1 on the Mali-G52. Which program
+gets what, and the way back, for users: [OPENGL.md](../OPENGL.md). How it is
+decided, in order (`panfrost_gl_version` in
+`mesa-patches/0181-panfrost-wgl-OpenGL-4.0-by-default-on-the-Mali-G610.patch`):
 
-```
-set PAN_MESA_DEBUG=gl33
-set PAN_MESA_DEBUG=gl40
-```
+1. `PAN_MESA_DEBUG=gl31`, `gl33` or `gl40`, for one process.
+2. `UmdGlVersion` 31, 33 or 40 in maliwddm's settings, read when a process
+   makes its first context.
+3. The GPU: 4.0 on v10, else 3.1.
 
-`gl33`: geometry shaders and OpenGL 3.3. `gl40`: tessellation and OpenGL 4.0
-as well. No setting of the driver and no reinstall is needed.
+Compatibility contexts: Mesa holds them to `glsl_feature_level_compatibility`,
+which stays at GLSL 1.40, so 3.1. `stw_create_context_attribs` lifts that for a
+context asked for as 3.2 or later, extensions included. `glcompat` lifts it for all.
+`gl40test --contexts 40` checks every way to ask.
 
-**On the G610** (TaishanPi 4M, 25 December, c7fcd5a): 3.3 passes 11 of 11, 4.0
-passed 21 of 24. The three were one compiler bug, below, fixed since and not yet
-run again there. The G52 has not run it. The shader stages run through
+**On the G610** (TaishanPi 4M, 25 December, f73dca2): `gl40test` passes 11 of 11
+for 3.3 and 24 of 24 for 4.0, twice, and all 91 steps of `--dump-tess` agree with
+the software renderer. The G52 has not run it. The shader stages run through
 compute shaders: [GEOMETRY-TESSELLATION.md](GEOMETRY-TESSELLATION.md).
 
 ## What each version asks for

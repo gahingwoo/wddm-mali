@@ -2225,6 +2225,8 @@ typedef char wumd_flag_readback[(MALI_COUNT_FLAG_READBACK_1 == MW_UMD_FLAG_READB
 typedef char wumd_flag_merge[(MALI_COUNT_FLAG_MERGE_SUBMIT == MW_UMD_FLAG_MERGE_SUBMIT) ? 1 : -1];
 typedef char wumd_flag_copy_batch[(MALI_COUNT_FLAG_COPY_BATCH == MW_UMD_FLAG_COPY_BATCH) ? 1 : -1];
 typedef char wumd_flag_gl_async[(MALI_COUNT_FLAG_GL_ASYNC == MW_UMD_FLAG_GL_ASYNC) ? 1 : -1];
+typedef char wumd_flag_gl_version[(MALI_COUNT_FLAG_GL_31 == MW_UMD_FLAG_GL_31 && MALI_COUNT_FLAG_GL_33 == MW_UMD_FLAG_GL_33 &&
+                                   MALI_COUNT_FLAG_GL_40 == MW_UMD_FLAG_GL_40 && MALI_COUNT_FLAG_GL_MASK == MW_UMD_FLAG_GL_MASK) ? 1 : -1];
 typedef char wumd_flag_valid[(MALI_COUNT_FLAG_VALID == MW_UMD_FLAG_VALID) ? 1 : -1];
 
 /* The UMD's counters (util/mali_count.h) to maliwddm, at most once a
@@ -2263,6 +2265,20 @@ wumd_report(int force)
    }
    if (d.Flags & MW_UMD_FLAG_VALID)
       mali_count_set_flags(d.Flags);
+}
+
+/* The switches now, not after the first submission: for a screen that is
+ * being made (Mesa patch 0181). For a process with a device of its own, as
+ * OpenGL has. */
+void
+malikm_ask_switches(void)
+{
+   if (!wddm_on())
+      return;
+   wlock("malikm_ask_switches");
+   if (!ddi.on && wdev0 == 1 && wdevice)
+      wumd_report(1);
+   wunlock();
 }
 
 /* The buffers the next render is written into. The runtime answers S_OK to

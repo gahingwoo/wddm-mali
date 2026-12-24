@@ -42,5 +42,13 @@ int main(void)
         puts("WRONG feature level 11_0 for applications is in the default");
         bad++;
     }
+    static const struct { unsigned long set, want; } gl[] = {
+        { 0, 0 }, { 31, 0x100 }, { 33, 0x200 }, { 40, 0x300 }, { 32, 0 }, { 46, 0 }, { 0x300, 0 },
+    };
+    for (unsigned i = 0; i < sizeof gl / sizeof gl[0]; i++) {
+        unsigned long got = MwUmdGlFlags(gl[i].set);
+        printf("%s UmdGlVersion %lu: 0x%lx\n", got == gl[i].want ? "ok   " : "WRONG", gl[i].set, got);
+        bad += got != gl[i].want || (got & ~(unsigned long)MW_UMD_FLAG_GL_MASK) != 0;
+    }
     return bad != 0;
 }

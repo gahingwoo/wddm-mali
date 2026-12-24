@@ -6,6 +6,9 @@
 //   Windows: gl40test.exe [system | <path to an opengl32.dll>] [--no-speed]
 //            gl40test.exe [...] --info           version, limits, extensions
 //            gl40test.exe [...] --demo [seconds] a tessellated ball in a window
+//            gl40test.exe [...] --contexts 31|33|40 [--no-pixels]
+//            What each way to ask for a context gets, when the driver's version
+//            is that one. --no-pixels: nothing draws (CI's emulated GPU)
 //            gl40test.exe [...] --dump-tess expected.txt
 //            Each step of the tessellation with GEOM_DUMP=file set (u_geom.c),
 //            then every step compared with the file another driver wrote.
@@ -1368,8 +1371,96 @@ static anyproc glproc(const char *name)
     return (anyproc)p;
 }
 
+typedef HGLRC(WINAPI *CreateContext_t)(HDC);
+typedef BOOL(WINAPI *MakeCurrent_t)(HDC, HGLRC);
+typedef BOOL(WINAPI *DeleteContext_t)(HGLRC);
+typedef HGLRC(WINAPI *CreateAttribs_t)(HDC, HGLRC, const int *);
+
+// The versions that a program gets for each way of asking. "top" is the
+// highest the driver has for core contexts.
+static int contexts(HDC dc, CreateContext_t create, MakeCurrent_t current, CreateAttribs_t attribs, int top, bool pixels)
+{
+    enum { CORE = 1, COMPAT = 2 };
+    static const struct {
+        const char *what;
+        int version, profile; // asked for; 0: not said
+    } ways[] = {
+        {"wglCreateContext", 0, 0},
+        {"attributes without a version", 1, 0},
+        {"2.1", 21, 0}, {"3.0", 30, 0}, {"3.1", 31, 0},
+        {"3.1 core", 31, CORE}, // there are no profiles before 3.2
+        {"3.2", 32, 0}, {"3.2 core", 32, CORE}, {"3.2 compatibility", 32, COMPAT},
+        {"3.3", 33, 0}, {"3.3 core", 33, CORE}, {"3.3 compatibility", 33, COMPAT},
+        {"4.0", 40, 0}, {"4.0 core", 40, CORE}, {"4.0 compatibility", 40, COMPAT},
+        {"4.1 core", 41, CORE}, {"4.6 compatibility", 46, COMPAT},
+    };
+    DeleteContext_t destroy = (DeleteContext_t)(void *)GetProcAddress(gl, "wglDeleteContext");
+    typedef void(WINAPI * Begin)(GLenum);
+    typedef void(WINAPI * End)();
+    typedef void(WINAPI * Vertex)(GLfloat, GLfloat);
+    typedef void(WINAPI * Color)(GLfloat, GLfloat, GLfloat);
+    Begin begin = (Begin)(void *)GetProcAddress(gl, "glBegin");
+    End end = (End)(void *)GetProcAddress(gl, "glEnd");
+    Vertex vertex = (Vertex)(void *)GetProcAddress(gl, "glVertex2f");
+    Color color = (Color)(void *)GetProcAddress(gl, "glColor3f");
+    int wrong = 0;
+
+    if (!attribs || !destroy || !begin || !end || !vertex || !color) {
+        printf("FAIL an entry point is missing\n");
+        return 100;
+    }
+    for (const auto &w : ways) {
+        const bool later = w.version >= 32;
+        const int a[] = {0x2091, w.version / 10, 0x2092, w.version % 10, w.profile ? 0x9126 : 0, w.profile, 0};
+        static const int none[] = {0};
+        HGLRC c = w.version == 0 ? create(dc) : attribs(dc, NULL, w.version == 1 ? none : a);
+        const bool wanted = !later || w.version <= top;
+        char got[300] = "none";
+        bool ok = (c != NULL) == wanted;
+        if (c && current(dc, c)) {
+            LOADALL
+            GLint major = 0, minor = 0, view[4];
+            glGetIntegerv(GL_MAJOR_VERSION, &major);
+            glGetIntegerv(GL_MINOR_VERSION, &minor);
+            while (glGetError() != GL_NO_ERROR)
+                ;
+            // The old way to draw: compatibility contexts have it, core ones refuse
+            glGetIntegerv(GL_VIEWPORT, view);
+            glClearColor(0, 0, 1, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            begin(GL_TRIANGLES);
+            color(1, 0, 0);
+            vertex(-1, -1);
+            vertex(3, -1);
+            vertex(-1, 3);
+            end();
+            const bool old = glGetError() == GL_NO_ERROR;
+            uint8_t p[4] = {};
+            glReadPixels(view[2] / 2, view[3] / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+            const bool red = p[0] > 250 && p[2] < 5;
+            const bool core = later && w.profile != COMPAT;
+            const int version = major * 10 + minor;
+            snprintf(got, sizeof got, "%.60s, glBegin %s%s", (const char *)glGetString(GL_VERSION), old ? "works" : "refused",
+                     !old || !pixels ? "" : red ? " and draws" : " but draws nothing");
+            ok = ok && version == (later ? top : 31) && old == !core && (!old || !pixels || red);
+        } else if (c) {
+            ok = false;
+            snprintf(got, sizeof got, "a context that does not become current");
+        }
+        printf("%s %-30s %s\n", ok ? "PASS" : "FAIL", w.what, got);
+        wrong += !ok;
+        current(NULL, NULL);
+        if (c)
+            destroy(c);
+    }
+    printf("contexts for OpenGL %d.%d: %d wrong\n", top / 10, top % 10, wrong);
+    return wrong;
+}
+
 int main(int argc, char **argv)
 {
+    int top = 0;
+    bool pixels = true;
     const char *which = "system";
     int demo = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1378,6 +1469,10 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "--no-speed") == 0)
             speed = false;
+        else if (strcmp(argv[i], "--contexts") == 0 && i + 1 < argc)
+            top = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--no-pixels") == 0)
+            pixels = false;
         else if (strcmp(argv[i], "--info") == 0)
             only_info = true;
         else if (strcmp(argv[i], "--dump-tess") == 0)
@@ -1432,6 +1527,10 @@ int main(int argc, char **argv)
         return 100;
     }
     Attribs attribs = (Attribs)glproc("wglCreateContextAttribsARB");
+    if (top) {
+        printf("GL_RENDERER: %s\n", (const char *)((const GLubyte *(WINAPI *)(GLenum))(void *)GetProcAddress(gl, "glGetString"))(GL_RENDERER));
+        return contexts(dc, create, current, attribs, top, pixels);
+    }
     for (const auto &v : versions) {
         const int a[] = {0x2091, v[0], 0x2092, v[1], v[0] * 10 + v[1] >= 32 ? 0x9126 : 0, 1, 0};
         HGLRC n = attribs ? attribs(dc, NULL, a) : NULL;

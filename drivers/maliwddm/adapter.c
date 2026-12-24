@@ -2632,7 +2632,7 @@ static ULONG UmdFlags(MW_ADAPTER *A)
     /* Off unless 1, not run on a board. */
     if (MwSetting(A, L"UmdGlPresent", 0) == 1)
         f |= MW_UMD_FLAG_GL_ASYNC;
-    return f;
+    return f | MwUmdGlFlags(MwSetting(A, L"UmdGlVersion", 0));
 }
 
 static NTSTATUS UmdReport(MW_ADAPTER *A, MW_ESCAPE_UMD_DATA *D)
