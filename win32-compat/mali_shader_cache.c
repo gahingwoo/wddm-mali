@@ -116,13 +116,40 @@ msc_allowed(void)
    return 1;
 }
 
+/* 1 when the process runs below medium integrity (a browser's sandboxed processes, for one). */
+static int
+msc_low_integrity(void)
+{
+   HANDLE tok;
+   union { TOKEN_MANDATORY_LABEL l; BYTE b[128]; } ml;
+   DWORD n = 0, rid = SECURITY_MANDATORY_MEDIUM_RID;
+   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+      return 1;
+   if (GetTokenInformation(tok, TokenIntegrityLevel, &ml, sizeof(ml), &n)) {
+      PUCHAR count = GetSidSubAuthorityCount(ml.l.Label.Sid);
+      if (count && *count)
+         rid = *GetSidSubAuthority(ml.l.Label.Sid, (DWORD)*count - 1);
+   }
+   CloseHandle(tok);
+   return rid < SECURITY_MANDATORY_MEDIUM_RID;
+}
+
 /* %LOCALAPPDATA% is the package's own folder inside an AppContainer and the user's elsewhere. A
- * low integrity process cannot write there: its folder creation fails and there is no cache. */
+ * low integrity process cannot write there, and what it can write must never be read by a
+ * process above it (an entry is trusted once its checksum fits), so it gets a folder of its own
+ * below LocalLow, which the others never open. */
 static int
 msc_default_base(char *out, size_t n)
 {
    char la[MSC_PATH];
-   DWORD r = GetEnvironmentVariableA("LOCALAPPDATA", la, sizeof(la));
+   DWORD r;
+   if (msc_low_integrity()) {
+      r = GetEnvironmentVariableA("USERPROFILE", la, sizeof(la));
+      if (!r || r >= sizeof(la))
+         return 0;
+      return snprintf(out, n, "%s\\AppData\\LocalLow\\maliwddm\\shader-cache", la) < (int)n;
+   }
+   r = GetEnvironmentVariableA("LOCALAPPDATA", la, sizeof(la));
    if (!r || r >= sizeof(la))
       return 0;
    return snprintf(out, n, "%s\\maliwddm\\shader-cache", la) < (int)n;
