@@ -21,6 +21,20 @@
  * Nobody answering (an older maliwddm, HdmiHpd 0, HdmiAudioJack 0) means
  * "unknown": the audio driver keeps the endpoint connected, as before.
  *
+ * Rules for both sides:
+ *  - ExNotifyCallback calls at the notifier's IRQL, up to DISPATCH_LEVEL,
+ *    in the notifier's thread. A callback routine and what it touches are
+ *    not paged; it copies under a spin lock and leaves the rest to a work
+ *    item at PASSIVE_LEVEL, held by rundown protection until the close.
+ *  - Close: ExUnregisterCallback first (it waits for a call in progress),
+ *    then wait for the work item, then free.
+ *  - Versions: a later version only adds fields at the end and raises
+ *    Size. A receiver takes anything of RK_HDMI_SINK_SIZE_V1 bytes or more
+ *    and copies no more than it knows (RkHdmiSinkTake); what is shorter is
+ *    not for it. Version 0 is "nobody", never a format.
+ *  - An answer to QUERY can arrive after a later CHANGED: the older
+ *    Generation loses (RkHdmiSinkNewer).
+ *
  * Connected is the display driver's debounced HPD (what Windows was told
  * of the HDMI child). Audio: the sink can take audio, an HDMI VSDB and
  * basic audio or a short audio descriptor in the EDID's CEA blocks; TRUE
@@ -36,6 +50,7 @@
 
 #define RK_HDMI_SINK_CALLBACK_NAME  L"\\Callback\\RkHdmiSink0"
 #define RK_HDMI_SINK_VERSION        1
+#define RK_HDMI_SINK_SIZE_V1        196u    /* sizeof(RK_HDMI_SINK_STATE) of version 1 */
 #define RK_HDMI_SINK_OBJ_ATTRIBUTES (OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT)
 
 #define RK_HDMI_SINK_CHANGED        ((PVOID)(ULONG_PTR)1)
@@ -67,3 +82,60 @@ typedef struct _RK_HDMI_SINK_STATE {
     UCHAR Eld[RK_HDMI_SINK_ELD_MAX];
     CHAR  Name[RK_HDMI_SINK_NAME_MAX];  /* ASCII, NUL-terminated, "" none */
 } RK_HDMI_SINK_STATE;
+
+/* What a receiver does with an Arg2: FALSE, not for it (too short, another
+ * port). Out is a full, bounded copy. Any IRQL; In belongs to the other
+ * driver, its Size is read once. */
+static __inline int RkHdmiSinkTake(const RK_HDMI_SINK_STATE *In, ULONG Port, RK_HDMI_SINK_STATE *Out)
+{
+    const UCHAR *s = (const UCHAR *)In;
+    UCHAR *d = (UCHAR *)Out;
+    ULONG size, n, i;
+
+    if (In == 0)
+        return 0;
+    size = In->Size;
+    if (size < RK_HDMI_SINK_SIZE_V1 || In->Port != Port)
+        return 0;
+    n = size < (ULONG)sizeof(*Out) ? size : (ULONG)sizeof(*Out);
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+    for (; i < (ULONG)sizeof(*Out); i++)
+        d[i] = 0;
+    Out->Size = (ULONG)sizeof(*Out);
+    Out->Port = Port;
+    if (Out->EldSize > RK_HDMI_SINK_ELD_MAX)
+        Out->EldSize = RK_HDMI_SINK_ELD_MAX;
+    Out->Name[RK_HDMI_SINK_NAME_MAX - 1] = 0;
+    return 1;
+}
+
+/* TRUE: New replaces Cur. "Nobody" (Version 0) on either side always
+ * does: the display driver stopped, or this is the first report of its
+ * next start, which counts from 1 again. */
+static __inline int RkHdmiSinkNewer(const RK_HDMI_SINK_STATE *Cur, const RK_HDMI_SINK_STATE *New)
+{
+    if (New->Version == 0 || Cur->Version == 0)
+        return 1;
+    return (LONG)(New->Generation - Cur->Generation) >= 0;
+}
+
+/* The jack: plugged while nothing is known, and while a monitor that
+ * takes audio is there. */
+static __inline int RkHdmiSinkPlugged(const RK_HDMI_SINK_STATE *S)
+{
+    return S->Version == 0 || (S->Connected != 0 && S->Audio != 0);
+}
+
+/* Another monitor or another name: the endpoint is read again. */
+static __inline int RkHdmiSinkOther(const RK_HDMI_SINK_STATE *A, const RK_HDMI_SINK_STATE *B)
+{
+    ULONG i;
+
+    if (A->ManufacturerId != B->ManufacturerId || A->ProductId != B->ProductId || A->Serial != B->Serial)
+        return 1;
+    for (i = 0; i < RK_HDMI_SINK_NAME_MAX; i++)
+        if (A->Name[i] != B->Name[i])
+            return 1;
+    return 0;
+}

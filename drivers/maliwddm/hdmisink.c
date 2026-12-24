@@ -24,19 +24,31 @@ static VOID SinkCallback(_In_opt_ PVOID Context, _In_opt_ PVOID Code, _In_opt_ P
 {
     MW_ADAPTER *A = (MW_ADAPTER *)Context;
     RK_HDMI_SINK_STATE *q = (RK_HDMI_SINK_STATE *)Arg;
+    RK_HDMI_SINK_STATE s;
     MW_HDMI *H;
+    ULONG port, size;
     KIRQL irql;
 
-    if (A == NULL)
+    /* Up to DISPATCH_LEVEL, in the caller's thread (Microsoft Learn,
+     * ExNotifyCallback): a spin lock and a copy, nothing else. CHANGED is
+     * our own. q is the other driver's memory: Port and Size are read
+     * once, and an asker of a later version (a longer struct) gets the
+     * part this version knows. */
+    if (A == NULL || Code != RK_HDMI_SINK_QUERY || q == NULL)
         return;
     H = &A->Hdmi;
-    /* CHANGED is our own. */
-    if (Code != RK_HDMI_SINK_QUERY || q == NULL || q->Size < sizeof(*q) || q->Port >= ARRAYSIZE(H->SinkPub))
+    size = q->Size;
+    port = q->Port;
+    if (size < RK_HDMI_SINK_SIZE_V1 || port >= ARRAYSIZE(H->SinkPub))
         return;
     KeAcquireSpinLock(&H->SinkLock, &irql);
-    if (H->SinkPub[q->Port].Version != 0)
-        *q = H->SinkPub[q->Port];
+    s = H->SinkPub[port];
     KeReleaseSpinLock(&H->SinkLock, irql);
+    if (s.Version != 0) {
+        s.Size = sizeof(s);
+        s.Port = port;
+        RtlCopyMemory(q, &s, sizeof(s));
+    }
     InterlockedIncrement((volatile LONG *)&H->SinkQueries);
 }
 
@@ -50,6 +62,10 @@ void MwSinkOpen(MW_ADAPTER *A)
     UNICODE_STRING name;
     NTSTATUS st;
 
+    /* A second start without a stop: the registration of the first
+     * stays, a second one would never be taken back. */
+    if (H->SinkObj != NULL)
+        return;
     H->SinkOn = FALSE;
     if (H->R68 || MwSetting(A, L"HdmiAudioJack", 0) == 0) {
         MwLog(A, L"Sink_On", 0);
@@ -69,6 +85,8 @@ void MwSinkOpen(MW_ADAPTER *A)
         return;
     }
     H->SinkReg = ExRegisterCallback(H->SinkObj, SinkCallback, A);
+    if (H->SinkReg == NULL)
+        MwLog(A, L"Sink_Open", (ULONG)STATUS_INSUFFICIENT_RESOURCES);   /* CHANGED still goes out, QUERY has no answer */
     H->SinkOn = TRUE;
     MwLog(A, L"Sink_On", 1);
 }
