@@ -58,7 +58,7 @@ Mesa or the CPU does it; **missing**.
 | *`ARB_shader_subroutine`*, *`ARB_texture_gather`* | have, in Mesa's compiler | same |
 
 From 4.1 there is `ARB_viewport_array` with 16 viewports (one draw for each).
-4.1 itself is not reported: `ARB_vertex_attrib_64bit` is missing.
+4.1 itself is not reported: GLSL 4.10 and `ARB_shader_precision` are missing.
 
 Not as the specification has it:
 
