@@ -7,10 +7,13 @@ power and the firmware has run again: every register of the GPU and of the
 display is the firmware's, or reset.
 
 Without the setting the driver does at D0 what it did before: scan-out and
-the IOMMU on again, cursor and gamma. The GPU is not brought up, so the
-first submission times out and a TDR follows, and an output the driver had
-set itself keeps the firmware's mode. That is why hibernation and Fast
-Startup stay off in the install script.
+the IOMMU on again, cursor and gamma. Read from the code, not seen on a
+board: the GPU is not brought up, so the first work after it is lost (on
+the G52 its job times out and the driver resets the GPU, on the G610
+nothing completes until a TDR reboots the MCU); an output the driver had
+set itself keeps the firmware's mode, with two displays the panel is on
+another port than the driver thinks, and the backlight has the firmware's
+level. Hibernation and Fast Startup are off in the install script.
 
 `PowerResume` (Device Parameters, default 0, read at adapter start):
 
