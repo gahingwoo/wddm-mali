@@ -40,7 +40,7 @@ Mesa or the CPU does it; **missing**.
 | GLSL 3.30 | new | new |
 | `ARB_blend_func_extended`, `ARB_explicit_attrib_location`, `ARB_instanced_arrays`, `ARB_shader_bit_encoding`, `ARB_texture_rgb10_a2ui`, `ARB_vertex_type_2_10_10_10_rev`, `EXT_texture_swizzle` | have | have |
 | *`ARB_sampler_objects`, `ARB_occlusion_query2`* | have | have |
-| `ARB_timer_query` | new, **software**: the driver has no GPU timestamps, so it waits for the GPU and takes the CPU's time | have |
+| `ARB_timer_query` | new. With `GpuTimestamps` 1 the GPU's own clock; without it **software**: it waits for the GPU and takes the CPU's time | have |
 
 ### 4.0
 
@@ -87,8 +87,9 @@ list runs twice: with the renderer's own stages, then with ours.
 | Khronos' tests for 4.0 | 10499 | 10401, 23 not offered | 75, below |
 
 What passes with its own and not with ours, and why, is in `tests/gl/known-*.txt`.
-The 78 of Khronos have `#version 420` in a shader, which a 4.0 context refuses.
-`[wide]` in a commit message runs the last five lists, `[cts]` those of Khronos.
+The 78 of Khronos have `#version 420` in a shader, which a 4.0 context refuses;
+with 4.20 allowed all 78 pass. `[wide]` in a commit message runs the last five
+lists, `[cts]` those of Khronos, `[cts known]` the 78.
 
 On the emulated G52 and G610 the driver builds every shader and every job of
 3600 of these tests, one known crash apart (`known-noop.txt`), and reports the limits that the version
