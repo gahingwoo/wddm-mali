@@ -466,6 +466,7 @@ void UsbC(int in)
 /* ---- the parts of the driver that are not here ---- */
 ULONG MwDdiInterface = 0x5023, MwStepNow, MwWddm2RotOffset = 1;
 void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R) { R->Offset0 = 1; }
+void Mw2xTargetMode(D3DKMDT_VIDPN_TARGET_MODE *M, D3DKMDT_MODE_PREFERENCE P, BOOLEAN Ten) { M->Preference = P; }
 void MwDcCleanInvalidate(PVOID v, SIZE_T n) { }
 void MwDcClean(PVOID v, SIZE_T n) { }
 PUCHAR MwAllocKva(MW_ALLOCATION *a, PMDL m) { return base + a->GpuVa; }
