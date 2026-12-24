@@ -21,7 +21,9 @@
  */
 #pragma once
 
-#ifndef MW_FW_INLINE
+#ifdef _MSC_VER
+#define MW_FW_INLINE static __inline
+#else
 #define MW_FW_INLINE static inline
 #endif
 

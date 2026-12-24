@@ -27,6 +27,7 @@
 #include "gpuclk_calc.h"
 #include "r88dvfs_calc.h"
 #include "gpugov_calc.h"
+#include "gpufw_calc.h"
 #include "rk_usbc_port.h"
 #include "rk_hdmi_sink.h"
 #include "sink_calc.h"
@@ -1155,6 +1156,9 @@ struct _MW_ADAPTER {
     ULONG RailSource;           /* 1 firmware, 2 setting, 3 both (the lower) */
     ULONG RailOtpMv, RailOtpMinMhz, RailOtpMaxMhz;
     BOOLEAN RailNotPlain;       /* the firmware read a J, M or S variant */
+    /* The firmware's GPU clock limit from the _DSD of GPU0 (gpufw_calc.h),
+     * MW_FW_GPU_ABSENT when it says none. */
+    ULONG FwGpuMaxMhz, FwGpuRailUv;
     BOOLEAN GpuClkHighDefault;  /* GpuClkHigh not set: chosen from the firmware's rail */
     volatile BOOLEAN GpuClkIsHigh;
     PUCHAR CruClkVa;
