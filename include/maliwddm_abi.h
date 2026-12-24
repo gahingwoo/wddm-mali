@@ -339,6 +339,10 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
 #define MW_UMD_FLAG_GL_ASYNC    0x10    /* UmdGlPresent (off unless 1): SwapBuffers
                                          * does not wait for the frame (docs/PERF.md, "OpenGL") */
+#define MW_UMD_FLAG_GL_31       0x100   /* UmdGlVersion 31, 33 or 40: the OpenGL version; anything */
+#define MW_UMD_FLAG_GL_33       0x200   /* else is none of them, and the UMD goes by the GPU */
+#define MW_UMD_FLAG_GL_40       0x300   /* (docs/dev/OPENGL-4.md) */
+#define MW_UMD_FLAG_GL_MASK     0x300
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {

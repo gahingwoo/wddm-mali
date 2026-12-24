@@ -17,7 +17,7 @@ Rockchip 开发板的 Windows 显卡驱动：支持 RK3576 和 RK3566 的 Mali-G
 - [3D，以及哪些程序能跑](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.zh-CN.md)
 - [出问题了](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/troubleshooting.zh-CN.md)
 
-本仓库里有：[值得改的设置](docs/user-settings.zh-CN.md)，以及[其他 RK3588 板子](docs/RK3588-OTHER-BOARDS.zh-CN.md)（如 Orange Pi 5、ROCK 5B）。我们只在 TaishanPi 4M 上测试；有贡献者报告驱动在 Orange Pi 5 Pro 的 Windows 11 25H2 上能用。
+本仓库里有：[值得改的设置](docs/user-settings.zh-CN.md)、[OpenGL 版本](docs/OPENGL.zh-CN.md)，以及[其他 RK3588 板子](docs/RK3588-OTHER-BOARDS.zh-CN.md)（如 Orange Pi 5、ROCK 5B）。我们只在 TaishanPi 4M 上测试；有贡献者报告驱动在 Orange Pi 5 Pro 的 Windows 11 25H2 上能用。
 
 ## 开发
 

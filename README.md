@@ -20,7 +20,8 @@ in one package with all other drivers of your board. Its pages are for you:
 - [3D and which programs run](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.md)
 - [Something is wrong](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/troubleshooting.md)
 
-Here: [settings you may want to change](docs/user-settings.md), and
+Here: [settings you may want to change](docs/user-settings.md),
+[OpenGL versions](docs/OPENGL.md), and
 [another RK3588 board](docs/RK3588-OTHER-BOARDS.md) such as the Orange Pi 5
 or ROCK 5B. We test only on the TaishanPi 4M; a contributor reports the
 driver working on the Orange Pi 5 Pro with Windows 11 25H2.

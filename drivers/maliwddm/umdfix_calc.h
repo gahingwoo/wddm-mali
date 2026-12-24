@@ -1,6 +1,7 @@
 /*
  * umdfix_calc.h - which Direct3D 11 corrections the UMD gets
- * (docs/dev/D3D11-FL11.md). No kernel headers: tests/umdfix-host.
+ * (docs/dev/D3D11-FL11.md), and which OpenGL version (docs/dev/OPENGL-4.md).
+ * No kernel headers: tests/umdfix-host.
  *
  * On the RK3588 UmdD3D11Fixes is 111 where it is not set, and UmdCompute
  * follows it: one value, UmdD3D11Fixes 0, takes both back. 16, feature level
@@ -33,4 +34,13 @@ static __inline unsigned long MwUmdFixes(unsigned long Fixes, unsigned long Comp
 {
     Fixes &= MW_UMD_FIX_ALL;
     return Compute == 1 ? Fixes : Fixes & ~(unsigned long)MW_UMD_FIX_NEED_COMPUTE;
+}
+
+/* UmdGlVersion, as the UMD is told it. Not set, or a version there is not:
+ * no flag, and the UMD goes by the GPU. */
+static __inline unsigned long MwUmdGlFlags(unsigned long Version)
+{
+    return Version == 31 ? MW_UMD_FLAG_GL_31 :
+           Version == 33 ? MW_UMD_FLAG_GL_33 :
+           Version == 40 ? MW_UMD_FLAG_GL_40 : 0;
 }
