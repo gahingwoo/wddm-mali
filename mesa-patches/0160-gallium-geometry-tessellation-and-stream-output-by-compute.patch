@@ -1620,7 +1620,7 @@ new file mode 100644
 index 0000000..0b52bec
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2740 @@
+@@ -0,0 +1,2937 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1650,6 +1650,8 @@ index 0000000..0b52bec
 +#include "poly/prim.h"
 +#include "util/format/u_format.h"
 +#include "util/hash_table.h"
++#include "util/os_time.h"
++#include "util/u_debug.h"
 +#include "util/set.h"
 +#include "util/simple_mtx.h"
 +#include "util/u_blitter.h"
@@ -2686,6 +2688,151 @@ index 0000000..0b52bec
 +   return indices * sizeof(struct poly_tess_point) + patches * 16;
 +}
 +
++/* ------------------------------------------------------------- diagnosis */
++
++/*
++ * GEOM_DUMP=file: every tessellated draw waits for the GPU after each of its
++ * steps and appends what the step left in memory, addresses apart, so that two
++ * drivers can be compared line by line (gl40test --dump-tess).
++ *
++ * GEOM_CPU=patch,coords: the CPU puts the control points, or the domain points
++ * and the indices, in place of what the GPU computed. Control points are those
++ * of a control shader that passes gl_Position on.
++ */
++static const char *
++dump_file(void)
++{
++   return debug_get_option("GEOM_DUMP", NULL);
++}
++
++static bool
++from_cpu(const char *what)
++{
++   const char *option = debug_get_option("GEOM_CPU", "");
++   return option && strstr(option, what);
++}
++
++static void
++wait_for_gpu(struct u_geom *g)
++{
++   struct pipe_screen *screen = g->pipe->screen;
++   struct pipe_fence_handle *fence = NULL;
++
++   g->base.flush(g->pipe, &fence, 0);
++   if (fence) {
++      screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
++      screen->fence_reference(screen, &fence, NULL);
++   }
++}
++
++/* size bytes at a GPU address of this draw, copied out, or in from data */
++static void *
++peek(struct draw *d, uint64_t address, size_t size, const void *data)
++{
++   struct u_geom *g = d->g;
++
++   util_dynarray_foreach(&d->buffers, struct u_geom_buffer, b) {
++      const uint64_t base = g->drv.address(g->pipe, b->resource);
++      if (address < base || address + size > base + b->resource->width0)
++         continue;
++
++      struct pipe_transfer *transfer = NULL;
++      void *map = pipe_buffer_map_range(
++         g->pipe, b->resource, address - base, size,
++         (data ? PIPE_MAP_WRITE : PIPE_MAP_READ) | PIPE_MAP_UNSYNCHRONIZED,
++         &transfer);
++      void *copy = NULL;
++      if (map && data) {
++         memcpy(map, data, size);
++      } else if (map) {
++         copy = malloc(size);
++         if (copy)
++            memcpy(copy, map, size);
++      }
++      if (transfer)
++         pipe_buffer_unmap(g->pipe, transfer);
++      return copy;
++   }
++   return NULL;
++}
++
++static void
++dump(struct draw *d, const char *name, uint64_t address, unsigned words,
++     unsigned columns, bool floats)
++{
++   if (!dump_file() || d->failed)
++      return;
++
++   FILE *f = fopen(dump_file(), "a");
++   if (!f)
++      return;
++
++   uint32_t *w = peek(d, address, (size_t)words * 4, NULL);
++   fprintf(f, "== %s\n", name);
++   for (unsigned i = 0; w && i < words; ++i) {
++      if (i % columns == 0)
++         fprintf(f, "%s%5u:", i ? "\n" : "", i / columns);
++      if (floats)
++         fprintf(f, " %.6g", uif(w[i]));
++      else
++         fprintf(f, " %u", w[i]);
++   }
++   fprintf(f, w ? "\n" : "not mapped\n");
++   free(w);
++   fclose(f);
++}
++
++static void
++cpu_control_points(struct draw *d, const struct poly_tess_params *tp,
++                   const struct poly_vertex_params *vp, uint64_t patches)
++{
++   const unsigned slots = util_bitcount64(vp->outputs);
++   const unsigned n = tp->output_patch_size;
++
++   for (unsigned p = 0; p < patches; ++p) {
++      for (unsigned i = 0; i < n; ++i) {
++         float *pos = peek(d, vp->output_buffer +
++                                 (p * tp->input_patch_size + i) * slots * 16,
++                           16, NULL);
++         if (pos) {
++            free(peek(d, tp->tcs_buffer +
++                            (p * tp->tcs_stride_el + 6 +
++                             tp->tcs_patch_constants * 4 +
++                             i * util_bitcount64(tp->tcs_per_vertex_outputs) *
++                                4) * 4,
++                      16, pos));
++         }
++         free(pos);
++      }
++   }
++}
++
++/* Any points will do: a grid of 5 x 5, and triangles that go through it */
++static void
++cpu_domain_points(struct draw *d, const struct poly_tess_params *tp,
++                  uint64_t patches)
++{
++   uint32_t *ends = peek(d, tp->counts, patches * 4, NULL);
++
++   for (unsigned p = 0, first = 0; ends && p < patches; first = ends[p++]) {
++      const unsigned count = ends[p] - first, n = MIN2(count, 25);
++      const uint32_t start = first;
++      if (!count)
++         continue;
++
++      free(peek(d, tp->coord_allocs + p * 4, 4, &start));
++      for (unsigned i = 0; i < n; ++i) {
++         const uint32_t point[2] = {(i % 5) << 14, (i / 5) << 14};
++         free(peek(d, tp->patch_coord_buffer + (start + i) * 8, 8, point));
++      }
++      for (unsigned i = 0; i < count; ++i) {
++         const uint32_t index = p * POLY_TES_PATCH_ID_STRIDE + (i * 7) % n;
++         free(peek(d, tp->index_buffer + (first + i) * 4, 4, &index));
++      }
++   }
++   free(ends);
++}
++
 +static void
 +draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
 +             unsigned instances)
@@ -2799,6 +2946,18 @@ index 0000000..0b52bec
 +   d->ubo.tess_params = upload(d, &tp, sizeof(tp));
 +   d->ubo.first_index = indices.offset / 4;
 +
++   if (dump_file()) {
++      FILE *f = fopen(dump_file(), "a");
++      if (f) {
++         fprintf(f, "== draw: %u patches of %u, %u control points, stride %u, "
++                    "%u patch outputs, outputs 0x%" PRIx64 " 0x%" PRIx64 "\n",
++                 (unsigned)patches, tp.input_patch_size, tp.output_patch_size,
++                 tp.tcs_stride_el, tp.tcs_patch_constants, vp->outputs,
++                 tp.tcs_per_vertex_outputs);
++         fclose(f);
++      }
++   }
++
 +   if (!g->tess_sum)
 +      g->tess_sum = create_compute(g, geom_build_tess_sum(options, g->drv.ubo));
 +
@@ -2817,8 +2976,20 @@ index 0000000..0b52bec
 +                                   POLY_TESS_MODE_WITH_COUNTS, flip));
 +   }
 +
++   const bool watched = dump_file() || from_cpu("patch") || from_cpu("coords");
++
 +   dispatch(d, tcs->cs, tcs_from, tcs->tcs.vertices_out, patches_per_instance,
 +            instances);
++   if (watched && !d->failed) {
++      wait_for_gpu(g);
++      const unsigned slots = util_bitcount64(vp->outputs);
++      dump(d, "vertex shader: outputs", vp->output_buffer,
++           count * instances * slots * 4, 4, true);
++      dump(d, "control shader: 4 outer and 2 inner levels, patch outputs, points",
++           tp.tcs_buffer, patches * tp.tcs_stride_el, tp.tcs_stride_el, true);
++      if (from_cpu("patch"))
++         cpu_control_points(d, &tp, vp, patches);
++   }
 +   dispatch(d, *kernels[0], OURS, 1, patches, 1);
 +   dispatch(d, g->tess_sum, OURS, 1, 1, 1);
 +   if (d->failed)
@@ -2850,6 +3021,26 @@ index 0000000..0b52bec
 +
 +   dispatch(d, *kernels[1], OURS, 1, patches, 1);
 +
++   if (watched && !d->failed) {
++      wait_for_gpu(g);
++      dump(d, "sum of the index counts", tp.counts, patches, 1, false);
++      uint32_t *ends = peek(d, tp.counts, patches * 4, NULL);
++      const unsigned made = ends ? ends[patches - 1] : 0;
++      free(ends);
++      uint32_t *h = peek(d, tp.heap, sizeof(heap), NULL);
++      const unsigned words = h ? MIN2(h[2] / 4, made * 2 + patches * 4) : 0;
++      free(h);
++      if (made) {
++         dump(d, "tessellator: first point of each patch", tp.coord_allocs,
++              patches, 1, false);
++         dump(d, "tessellator: points in 1/65536", tp.patch_coord_buffer, words,
++              2, false);
++         dump(d, "tessellator: indices", tp.index_buffer, made, 3, false);
++         if (from_cpu("coords"))
++            cpu_domain_points(d, &tp, patches);
++      }
++   }
++
 +   if (pass_on)
 +      g->block->cpu_primitives += total / mesa_vertices_per_prim(prim);
 +
@@ -2868,6 +3059,12 @@ index 0000000..0b52bec
 +         alloc(d, poly_tcs_in_size(total, tes->tes_outputs), 16, false).gpu;
 +      d->ubo.vertex_params = upload(d, &evp, sizeof(evp));
 +      dispatch(d, tes->tes_cs, MESA_SHADER_TESS_EVAL, 1, total, 1);
++      if (watched && !d->failed) {
++         wait_for_gpu(g);
++         dump(d, "evaluation shader: outputs", evp.output_buffer,
++              total * util_bitcount64(tes->tes_outputs) * 4,
++              util_bitcount64(tes->tes_outputs) * 4, true);
++      }
 +
 +      draw_gs(d, gs ? gs : get_passthrough_gs(g, tes, prim), &evp, prim, total,
 +              1, gs || unfill, true);

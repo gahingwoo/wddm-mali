@@ -1,0 +1,35 @@
+Subject: panfrost: a switch for denormal half floats among the constants
+
+A diagnosis for gl40: the evaluation shader multiplies by 2^-16, which the
+compiler takes from the table of immediates as a denormal half.
+PAN_DENORM_HALF=0 makes it a constant of 32 bits. Without it nothing changes.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c b/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
+index 086ba04..af2a760 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "util/half_float.h"
++#include "util/u_debug.h"
+ #include "bi_builder.h"
+ #include "va_compiler.h"
+ #include "valhall.h"
+@@ -62,6 +64,13 @@ va_demote_constant_fp16(uint32_t value)
+ {
+    uint16_t fp16 = _mesa_float_to_half(uif(value));
+ 
++   /* 2^-16 fits in a half, as a denormal: 0x0100, half of 0x01000000 in the
++    * table. PAN_DENORM_HALF=0 keeps such constants whole, to find out if the
++    * GPU reads them as zero. */
++   if ((fp16 & 0x7c00) == 0 && (fp16 & 0x3ff) &&
++       !debug_get_bool_option("PAN_DENORM_HALF", true))
++      return bi_null();
++
+    /* Only convert if it is exact */
+    if (fui(_mesa_half_to_float(fp16)) == value)
+       return va_lut_index_16(fp16);

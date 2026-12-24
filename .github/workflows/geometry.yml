@@ -432,6 +432,18 @@ jobs:
       - name: u_geom, OpenGL 4.0
         if: always()
         run: GEOM_TEST=40 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test
+      - name: Every step of the tessellation, for a board to be compared with
+        if: always()
+        run: |
+          export GEOM_TEST=40 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1
+          for m in gpu patch coords; do GEOM_CPU=$m GEOM_DUMP=expected-$m.txt ./gl40test --dump-tess ""; done
+          wc -l expected-*.txt; head -c 6000 expected-gpu.txt
+          GEOM_CPU=gpu GEOM_DUMP=again.txt ./gl40test --dump-tess expected-gpu.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tess-expected
+          path: expected-*.txt
       - name: Panfrost without a GPU, where only the version and crashes count
         if: always()
         run: |
