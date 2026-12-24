@@ -6,8 +6,8 @@
 #
 # Never `pnputil /add-driver ... /install`, /restart-device or
 # /disable-device for a display driver that is running: Windows then swaps it
-# under dwm.exe, which can get stuck, and the next shutdown never ends
-# (TaishanPi 3M, 2026-11-13; suspected again on 2026-12-25). Instead:
+# under dwm.exe, and the next shutdown can hang (TaishanPi 3M, 2026-11-13;
+# suspected again on 2026-12-25; not every time). Instead:
 #
 # 1. The certificates next to this script (*.cer) into Root and
 #    TrustedPublisher.
