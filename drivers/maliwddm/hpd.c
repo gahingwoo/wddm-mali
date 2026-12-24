@@ -2198,7 +2198,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     }
     /* The firmware's timing cannot be set again (its syncs are unknown),
      * nor one larger than the reserved framebuffer. */
-    if (!MwHdmiCommits(T, NULL, H->ResVa != NULL ? H->ResBytes : 0, H->R68))
+    if (H->ResVa == NULL || !MwHdmiCommits(T, NULL, H->ResBytes, H->R68))
         return STATUS_GRAPHICS_INVALID_VIDPN;
     /* What is on the wire now, for a restore if this mode set fails. */
     prevKind = H->WireKind;
