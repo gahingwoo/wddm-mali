@@ -1159,11 +1159,20 @@ wring_push(uint64_t seq, HANDLE ev)
                                DUPLICATE_SAME_ACCESS))
       return;
    if (wring.n == WRING) {
-      /* Full: forget the oldest. Its submission is found done when a newer
-       * one is. */
-      CloseHandle(wring.ev[0]);
-      memmove(&wring.seq[0], &wring.seq[1], (WRING - 1) * sizeof(wring.seq[0]));
-      memmove(&wring.ev[0], &wring.ev[1], (WRING - 1) * sizeof(wring.ev[0]));
+      /* Full: one in the middle goes, where that leaves the smallest gap;
+       * never the oldest or the newest. A submission whose event is gone is
+       * found done with the next one kept. The oldest went here until
+       * 2026-12-25: with more than WRING submissions on the GPU and new ones
+       * coming, every event was dropped before it was signalled. Nothing was
+       * seen done any more, every buffer in Panfrost's cache stayed busy and
+       * each batch made new ones. */
+      uint32_t at = 1;
+      for (uint32_t i = 2; i < WRING - 1; i++)
+         if (wring.seq[i + 1] - wring.seq[i - 1] < wring.seq[at + 1] - wring.seq[at - 1])
+            at = i;
+      CloseHandle(wring.ev[at]);
+      memmove(&wring.seq[at], &wring.seq[at + 1], (WRING - 1 - at) * sizeof(wring.seq[0]));
+      memmove(&wring.ev[at], &wring.ev[at + 1], (WRING - 1 - at) * sizeof(wring.ev[0]));
       wring.n--;
    }
    wring.seq[wring.n] = seq;

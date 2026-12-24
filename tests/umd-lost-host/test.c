@@ -126,7 +126,7 @@ enum { NONE, LOST, GENERIC, SILENT, ONE };
 static const char *const mode_name[] = {"none", "lost", "generic", "silent", "one"};
 
 #define KALLOCS 4096
-#define KQUEUE 256
+#define KQUEUE 1024
 static struct {
    int g610, wddm2;
    int mode;
@@ -1394,6 +1394,49 @@ t_shared_wait(void)
    memset(k_res, 0, sizeof(k_res));
 }
 
+/* More submissions on the GPU than the shim keeps events for (WRING), and
+ * new ones all the time: what the GPU has done is seen done meanwhile. It
+ * was not until everything had stopped, so no buffer in Panfrost's cache was
+ * ever free and each batch made new ones. */
+static void
+t_deep_queue(void)
+{
+   void *rt = RT_DEVICE(1);
+   struct dev d = {.fd = -1, .i = 1};
+   uint64_t base;
+
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   k_run();
+   k_each_ms = 10;
+   base = wseq;
+   for (int i = 0; i < 600; i++)
+      CHECK(draw(&d) == 0);
+   CHECK(k.nq >= 600);
+   /* One done, one more submitted: always as many on the GPU. */
+   for (int i = 0; i < 2000; i++) {
+      unsigned out;
+      now_ms += 10;
+      k_run();
+      CHECK(draw(&d) == 0);
+      out = k.nq;
+      if (i < 700)
+         continue;
+      CHECK(!s_done(1, wseq - out + 1));                  /* on the GPU: never early */
+      CHECK(s_done(1, base + 1));
+      CHECK(s_done(1, wseq - out - out / 16));           /* and not much too late */
+   }
+   CHECK(wring.n <= WRING);
+   k_each_ms = 0;
+   k_run();
+   CHECK(s_done(1, wseq));
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+}
+
 /* The G52: a batch's vertex/tiler chain is kept for its fragment chain
  * (wmerge). Between the two another thread comes in with another device: the
  * kept chain stays with its own. It was rendered at once, through the first
@@ -1743,7 +1786,7 @@ main(int argc, char **argv)
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
-      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0},
+      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},
