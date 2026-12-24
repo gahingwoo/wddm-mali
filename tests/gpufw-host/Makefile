@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
 # The firmware's "GPU clock limit" as the driver takes it
 # (drivers/maliwddm/gpufw_calc.h) on the host. `make run`.
 CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
