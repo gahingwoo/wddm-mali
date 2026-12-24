@@ -22,10 +22,10 @@ reg query "$k\maliwddm" | findstr /i "PowerResume Pw_ CsfPower TdrCount GpuUp"
 
 任何一步不对：停下，导出整个 `$k\maliwddm` 键和串口日志，然后撤销。
 
-撤销（SSH 里执行，屏幕黑着也可以）：
+撤销（SSH 里执行，屏幕黑着也可以；cmd 和 PowerShell 都能用，3M、1M 把 RKCP7410 换成自己的）：
 
 ```
-reg delete $k /v PowerResume /f
+reg delete "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v PowerResume /f
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f
 powercfg /h off
 shutdown /r /t 0
