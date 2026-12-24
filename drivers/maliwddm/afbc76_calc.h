@@ -3,7 +3,7 @@
  * Compressed scan-out on the RK3576, the first step: which Cluster window
  * can take the primary of the video port in use. The RK3576 counterpart of
  * MwAfbcPlace (afbc_calc.h). No register is touched here. Plain C with no
- * WDK header, for tests/afbc76-host. Not used by afbc.c yet.
+ * WDK header, for tests/afbc76-host. afbc.c only reads with it (Afbc76Probe).
  *
  * Every offset and field is from mainline Linux (linux-next), read only:
  *   rockchip_drm_vop2.h:460   RK3576_OVL_LAYER_SEL(vp) 0x604 + vp * 0x100,
