@@ -34,7 +34,7 @@ if ($Package) {
     $dev = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0'
     $was = @(Get-ChildItem "$env:SystemRoot\INF" -Filter oem*.inf | ForEach-Object Name)
     AsSystem "New-Item -Force '$dev' | Out-Null; New-ItemProperty '$dev' -Name ConfigFlags -Value 0 -PropertyType DWord | Out-Null"
-    & cmd /c "`"$Package\install.cmd`" -NoRestart -SkipSigning" | Out-Host
+    & "$Package\install.cmd" -NoRestart -SkipSigning | Out-Host
     Check ($LASTEXITCODE -eq 0) "exit $LASTEXITCODE"
     Check ((Get-ItemProperty $dev).ConfigFlags -eq 0x20) 'the device is marked'
     $oem = @(Get-ChildItem "$env:SystemRoot\INF" -Filter oem*.inf | Where-Object { $was -notcontains $_.Name })
@@ -48,7 +48,9 @@ if ($Package) {
 }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) "install-driver-$PID"
-$reg = "HKLM:\SOFTWARE\mw-install-test"
+# A key for each world: what only SYSTEM may write, only SYSTEM can remove.
+$root = "HKLM:\SOFTWARE\mw-install-test"
+$worlds = 0
 New-Item -ItemType Directory -Force "$work\bin", "$work\pkg\driver" | Out-Null
 foreach ($n in 'pnputil', 'certutil', 'shutdown') {
     "@echo off`r`necho $n %*>>`"$work\calls.txt`"`r`nif exist `"$work\$n.fails`" exit /b 5`r`nexit /b 0" | Set-Content -Encoding ascii "$work\bin\$n.cmd"
@@ -65,7 +67,8 @@ DriverVer = 12/20/2026,5.0.0.0 ; not ACPI\RKCP9999
 
 # Devices: <id>\<instance> = driver version, '' for none.
 function World([hashtable]$Devices, [string]$Options = ' TESTSIGNING  NOEXECUTE=OPTIN') {
-    Remove-Item $reg -Recurse -Force -ErrorAction SilentlyContinue
+    $script:worlds++
+    $script:reg = "$root\$worlds"
     Remove-Item "$work\calls.txt", "$work\*.fails" -ErrorAction SilentlyContinue
     New-Item -Force "$reg\Control", "$reg\Enum\ACPI" | Out-Null
     New-ItemProperty "$reg\Control" -Name SystemStartOptions -Value $Options | Out-Null
@@ -139,7 +142,7 @@ try {
     Run
     Check ($code -eq 1 -and (Flags 'RKCP7402\0') -eq 0x400 -and "$calls" -notmatch 'shutdown') "exit $code, not marked, no restart"
 } finally {
-    Remove-Item $reg -Recurse -Force -ErrorAction SilentlyContinue
+    AsSystem "Remove-Item '$root' -Recurse -Force"
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host $(if ($wrong) { "$wrong WRONG" } else { 'all as expected' })

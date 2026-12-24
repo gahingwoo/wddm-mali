@@ -232,5 +232,9 @@ restart:
 install.cmd /uninstall rk3588
 ```
 
+Save your work first and restart at once. The driver goes away under the
+running desktop, so this shutdown can hang: if "Restarting" stays for more than
+ten minutes, press RESET or switch the power off and on.
+
 If there is no picture before Windows starts either, the firmware is the
 problem: flash your old image back.
