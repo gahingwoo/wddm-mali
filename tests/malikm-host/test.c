@@ -630,10 +630,34 @@ static void timestamps(void)
     }
 }
 
+/* A bring-up that fails after the reset leaves no interrupt unmasked: MkIsr
+ * claims nothing while the GPU is not ready, so a fault would never be
+ * acknowledged. */
+static void bringup_fails(void)
+{
+    printf("== a bring-up that fails\n");
+    memset(&dev, 0, sizeof(dev));
+    sim_reset_soc(MK_SOC_RK3576);
+    mock_log_reset();
+    dev.Gpu.Soc = MkSocById(MK_SOC_RK3576);
+    dev.Gpu.Regs = sim_regs;
+    dev.Gpu.RegsLength = sizeof(sim_regs);
+    CHECK(MkMmuInit(&dev.Gpu) == STATUS_SUCCESS, "mmu");
+    CHECK(MkGpuInit(&dev.Gpu) == STATUS_SUCCESS, "init");
+    sim_l2_dead = 1;
+    CHECK(!MkGpuBringup(&dev.Gpu), "power-on times out");
+    CHECK(sim_regs[GPU_INT_MASK / 4] == 0, "GPU_INT_MASK 0x%x",
+          (unsigned)sim_regs[GPU_INT_MASK / 4]);
+    sim_l2_dead = 0;
+    CHECK(MkGpuBringup(&dev.Gpu), "and comes back");
+    MkMmuFree(&dev.Gpu);
+}
+
 int main(void)
 {
     socs();
     timestamps();
+    bringup_fails();
     map_fails();
     /* More than once: a restart leaves nothing and starts from nothing. */
     for (int i = 0; i < 3; i++)

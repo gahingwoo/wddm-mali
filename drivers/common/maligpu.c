@@ -159,8 +159,13 @@ BOOLEAN MkGpuBringup(MK_GPU *Gpu)
 {
     if (!SoftReset(Gpu))
         return FALSE;
-    if (!GpuPowerOn(Gpu))
+    if (!GpuPowerOn(Gpu)) {
+        /* SoftReset unmasked the fault interrupts, and MkIsr claims nothing
+         * while the GPU is not ready: a fault now would never be
+         * acknowledged. */
+        MK_WR(Gpu, GPU_INT_MASK, 0);
         return FALSE;
+    }
     AsEnable(Gpu);
     MK_WR(Gpu, JOB_INT_CLEAR, 0xffffffff);
     MK_WR(Gpu, JOB_INT_MASK, 0x00070007);   /* done and error, slots 0-2 */

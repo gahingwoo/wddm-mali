@@ -13,6 +13,8 @@ extern ULONG sim_regs[0x20000 / 4];
 extern unsigned sim_delay_us;
 extern ULONG64 sim_timestamp;
 extern int sim_timestamp_on;
+/* 1: the L2 cache never reports ready, so a power-on times out. */
+extern int sim_l2_dead;
 /* Tiles a fragment job may run per start (0: all); sim_run gives more. */
 extern ULONG sim_tile_budget;
 void sim_run(unsigned slot, ULONG tiles);
