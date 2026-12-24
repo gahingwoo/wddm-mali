@@ -2556,6 +2556,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
     H->R88 = FALSE;
     H->R88Lit = H->R88AnyWin = H->R88Assumed = H->R88Keep = H->R88Late = FALSE;
     H->R88TakeAll = TRUE;
+    H->R88PanelWinOff = FALSE;
     H->R88Extra = 0;
     if (A->Gpu.Soc == NULL || A->Gpu.Soc->Id != MK_SOC_RK3588 || Level == 0)
         return FALSE;
@@ -2742,6 +2743,7 @@ void MwR88PanelWindow(MW_ADAPTER *A, BOOLEAN On)
     MwAfbcOff(A);
     VopW(H, R88H_ESMART(H->R88Win) + R88H_WIN_REGION0_CTRL, On ? H->R88Snap.WinCtrl | 1u : H->R88Snap.WinCtrl & ~1u);
     R88CfgDone(H);
+    H->R88PanelWinOff = !On;
     MwLog(A, L"R88_PanelWin", On);
 }
 

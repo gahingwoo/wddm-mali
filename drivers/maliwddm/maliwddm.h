@@ -684,6 +684,7 @@ typedef struct _MW_HDMI {
      * R88DualWhy MW_R88_DUAL_* (0xFF: not a DSI boot). */
     ULONG R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
     BOOLEAN R88MixOn;
+    BOOLEAN R88PanelWinOff;     /* the panel's window is off, MwR88PanelWindow */
     BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
     /* PanelAny (the RK3588, and the RK3576 with HdmiDuplicate), with the
      * panel: the VidPN source the panel is on, swapped with source 0 inside

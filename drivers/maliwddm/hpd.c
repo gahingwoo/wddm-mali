@@ -3422,9 +3422,10 @@ void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
     if (H->R68 || H->Four || !H->Dsi || !MwDualOn(A))
         return;
     /* The RK3588's panel never leaves VP2, and PanelVp does not say that
-     * its window is off; only a desktop on HDMI or DisplayPort alone, which
-     * is source 0's then, has to come back to it. */
-    if (H->R88 ? !H->OnRes && !H->Dp.OnRes0 : H->PanelVp == MW_PANEL_VP0)
+     * its window is off. The panel has to be given back when it is, on
+     * whichever source the other display is, and when source 0 is on
+     * another display's framebuffer. */
+    if (H->R88 ? !H->R88PanelWinOff && !H->OnRes && !H->Dp.OnRes0 : H->PanelVp == MW_PANEL_VP0)
         return;
     CloneSet(A, FALSE);
     if (H->CloneWinOn) {

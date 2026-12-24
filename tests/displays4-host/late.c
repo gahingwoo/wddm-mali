@@ -233,14 +233,19 @@ static void odd(void)
  * is given back, and the next start knows it. */
 static void restart(void)
 {
+    /* HDMI alone from the panel, next to the panel, and alone on source 1
+     * from the panel and from Extend. */
     for (int hdmi = 0; hdmi < 2; hdmi++)
-        for (int both = 0; both < 2; both++) {
-            TOPO t = { 1, { { 0, 1 } } };
+        for (int k = 0; k < 4; k++) {
+            const int both = k == 1, src = k >= 2;
+            TOPO t = { 1, { { src, 1 } } }, e = { 2, { { 0, 0 }, { 1, 1 } } };
             VM_PICTURE p;
-            snprintf(what, sizeof(what), "DSI, HDMI%d %s, restart", hdmi, both ? "next to it" : "alone");
+            snprintf(what, sizeof(what), "DSI, HDMI%d %s on source %d%s, restart", hdmi, both ? "next to it" : "alone", src,
+                     k == 3 ? " from Extend" : "");
             if (both) { t.n = 2; t.p[1].src = 1; t.p[1].tgt = 0; }
             CHECK(boot(F_DSI, 1 << hdmi, 800, 1280, 1), "%s: no start", what);
             Pump(14);
+            CHECK(k != 3 || Set(&e) == 0, "%s: no Extend", what);
             CHECK(Set(&t) == 0, "%s: no commit", what);
             for (int n = 0; n < 2; n++) {
                 AdapterStop(1);
@@ -259,10 +264,11 @@ static void restart(void)
 /* The same with DisplayPort alone, from the panel and from Extend. */
 static void restartDp(void)
 {
-    for (int from = 0; from < 2; from++) {
-        TOPO a = { 1, { { 0, 0 } } }, t = { 1, { { 0, 2 } } };
+    for (int k = 0; k < 4; k++) {
+        const int from = k & 1, src = k >> 1;
+        TOPO a = { 1, { { 0, 0 } } }, t = { 1, { { src, 2 } } };
         VM_PICTURE p;
-        snprintf(what, sizeof(what), "DSI, DP alone from %s, restart", from ? "Extend" : "the panel");
+        snprintf(what, sizeof(what), "DSI, DP alone on source %d from %s, restart", src, from ? "Extend" : "the panel");
         if (from) { a.n = 2; a.p[1].src = 1; a.p[1].tgt = 1; }
         ClearSettings();
         SetSetting("UsbcDp", 1);
