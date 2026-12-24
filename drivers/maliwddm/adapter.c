@@ -1634,6 +1634,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwLog(a, L"AdapterLuidHigh", (ULONG)StartInfo->AdapterLuid.HighPart);
     MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
     MwTraceFlush = MwSetting(a, L"TraceFlush", 1);
+    a->PatchEvery = Mw2PatchEvery(MwWddmVersion, MwSocHas(a, MK_SOC_CAP_CSF), MwSetting(a, L"PatchList", 1)) != 0;
+    MwLog(a, L"PatchList", a->PatchEvery);
     TraceClearStale(a);
     /* HitchMs (default 0, off): the hitch recorder's threshold (hitch.h). */
     {

@@ -347,7 +347,8 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     RtlZeroMemory(&priv->Present, sizeof(priv->Present));
     priv->Tick = MwTick();
 
-    PatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
+    if (ctx->Device->Adapter->PatchEvery)
+        PatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
     MarkDmaBuffer(&Arg->pDmaBuffer);
     {
         MW_ADAPTER *a = ctx->Device->Adapter;

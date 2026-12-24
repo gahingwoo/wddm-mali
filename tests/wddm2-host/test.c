@@ -678,6 +678,25 @@ static void check_desktop_node(void)
     }
 }
 
+/* PatchList: the patch locations of a render are left out only at 2.x, on
+ * a CSF Mali, and when the setting says 0. */
+static void check_patch_list(void)
+{
+    static const unsigned v[] = {MW2_WDDM_1_3, MW2_WDDM_2_0, 0x2100u, 0x2400u};
+
+    for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+        for (int csf = 0; csf <= 1; csf++)
+            for (unsigned set = 0; set <= 2; set++) {
+                int want = !(v[i] >= MW2_WDDM_2_0 && csf && set == 0);
+
+                CHECK(Mw2PatchEvery(v[i], csf, set) == want, "PatchList %u at 0x%x, CSF %d: %d", set, v[i], csf, want);
+            }
+    CHECK(Mw2PatchEvery(MW2_WDDM_DEFAULT_RK3588, 1, 1), "the default: every allocation patched, as before");
+    CHECK(Mw2PatchEvery(MW2_WDDM_1_3, 1, 0), "1.3: VidMm maps from the patches, always written");
+    CHECK(Mw2PatchEvery(MW2_WDDM_2_0, 0, 0), "a job-manager Mali: its jobs are patched, always written");
+    CHECK(!Mw2PatchEvery(MW2_WDDM_2_0, 1, 0), "2.0, CSF, PatchList 0: none");
+}
+
 /* ---- the node of the UMD's contexts (MW_ESCAPE_GPU_INFO) ---- */
 
 static void check_node(void)
@@ -783,6 +802,7 @@ int main(void)
     check_stop_loop();
     check_stage_marker();
     check_desktop_node();
+    check_patch_list();
     for (unsigned shape = 0; shape <= 1; shape++)
         for (unsigned budget = MW2_BUDGET_NONE; budget <= MW2_BUDGET_LOCAL; budget++) {
             check_plan(MW2_WDDM_1_3, shape, budget);

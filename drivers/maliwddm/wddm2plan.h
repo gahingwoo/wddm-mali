@@ -596,3 +596,17 @@ static __inline unsigned Mw2PerNodeEntries(unsigned long long OutputSize, unsign
 {
     return EntrySize == 0 ? 0u : (unsigned)(OutputSize / EntrySize);
 }
+
+/* ---- the patch locations of a render (the setting PatchList) ----
+ * MwRender writes one patch location for every allocation of the list. At
+ * 1.3 VidMm maps an allocation into the aperture only when a patch names it
+ * (a job's buffer with none faulted in WinPE), so there they are always
+ * written. A CSF Mali's addresses are fixed when the allocation is made and
+ * nothing is ever patched; at 2.x the UMD makes its buffers resident itself
+ * (MW_WDDM_NEEDS_RESIDENCY), and the entries, about 250 a render, only cost
+ * dxgkrnl and DxgkDdiPatch their time. PatchList 0 leaves them out there
+ * and nowhere else. The patches of a present stay. */
+static __inline int Mw2PatchEvery(unsigned Version, int Csf, unsigned Setting)
+{
+    return !(Version >= MW2_WDDM_2_0 && Csf && Setting == 0);
+}

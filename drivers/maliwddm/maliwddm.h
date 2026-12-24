@@ -960,6 +960,7 @@ struct _MW_ADAPTER {
      * the driver too, for the case that DWM turns out not to do it. */
     volatile ULONG RotDeg;
     BOOLEAN RotateFlips;
+    BOOLEAN PatchEvery;                 /* wddm2plan.h Mw2PatchEvery: a patch location per allocation of a render */
     ULONG RotFlipCopies, RotPresents;
 
     /* The backlight of a MIPI DSI panel (backlight.c): its PWM channel,
