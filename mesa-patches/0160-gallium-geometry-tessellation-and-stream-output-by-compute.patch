@@ -1612,10 +1612,10 @@ index 0000000..c75969a
 +)
 diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
 new file mode 100644
-index 0000000..a5355ac
+index 0000000..0b52bec
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2701 @@
+@@ -0,0 +1,2740 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -1830,6 +1830,12 @@ index 0000000..a5355ac
 +
 +   /* The one in geom_rasterizer::filled for the draw at the end */
 +   unsigned side;
++
++   /* Quads whose last vertex is the provoking one in either convention */
++   bool quads_last;
++
++   /* Those that u_geom made. A driver binds and deletes some of its own. */
++   struct set *rasterizers; /* struct geom_rasterizer * */
 +
 +   /* Quads as LINES_ADJACENCY, for their outline */
 +   bool quad_outline;
@@ -3064,7 +3070,8 @@ index 0000000..a5355ac
 +   d.ubo.base_vertex = info.index_size ? draw.index_bias : 0;
 +   d.ubo.base_instance = info.start_instance;
 +   d.ubo.draw_id = drawid;
-+   d.ubo.provoking_last = !g->rasterizer->state.flatshade_first;
++   d.ubo.provoking_last =
++      !g->rasterizer->state.flatshade_first || g->quads_last;
 +   d.ubo.layer = ~0;
 +   d.ubo.viewport = ~0;
 +   const struct geom_shader *fs = g->shaders[MESA_SHADER_FRAGMENT];
@@ -3179,6 +3186,8 @@ index 0000000..a5355ac
 +   }
 +   util_primconvert_save_rasterizer_state(g->primconvert,
 +                                          &g->rasterizer->state);
++   if (g->quads_last)
++      util_primconvert_save_flatshade_first(g->primconvert, false);
 +   util_primconvert_draw_vbo(g->primconvert, info, drawid, NULL, draw, 1);
 +}
 +
@@ -3207,16 +3216,35 @@ index 0000000..a5355ac
 +      g->queries_enabled = false;
 +   }
 +
-+   struct pipe_draw_info pieces = *info;
++   const struct geom_rasterizer *r = g->rasterizer;
 +   if (!unfills(g)) {
 +      forward(g, info, drawid, NULL, draw, 1);
-+   } else if (info->mode != MESA_PRIM_QUADS || two_modes(&g->rasterizer->state)) {
++   } else if (info->mode != MESA_PRIM_QUADS) {
++      g->quads_last =
++         info->mode != MESA_PRIM_POLYGON &&
++         !g->pipe->screen->caps.quads_follow_provoking_vertex_convention;
 +      convert_quads(g, info, drawid, draw);
++      g->quads_last = false;
 +   } else {
-+      pieces.mode = MESA_PRIM_LINES_ADJACENCY;
-+      g->quad_outline = true;
-+      draw_one(g, &pieces, drawid, draw);
-+      g->quad_outline = false;
++      const bool two = two_modes(&r->state);
++
++      for (g->side = two; g->side <= 2 * two; ++g->side) {
++         if (!unfill_mode(g)) {
++            g->base.bind_rasterizer_state(g->pipe, r->filled[g->side]);
++            forward(g, info, drawid, NULL, draw, 1);
++            g->base.bind_rasterizer_state(g->pipe, r->cso);
++            continue;
++         }
++
++         struct pipe_draw_info pieces = *info;
++         pieces.mode = MESA_PRIM_LINES_ADJACENCY;
++         g->quad_outline = true;
++         g->quads_last =
++            !g->pipe->screen->caps.quads_follow_provoking_vertex_convention;
++         draw_one(g, &pieces, drawid, draw);
++         g->quad_outline = g->quads_last = false;
++      }
++      g->side = 0;
 +   }
 +
 +   g->nr_so = nr_so;
@@ -3559,6 +3587,7 @@ index 0000000..a5355ac
 +   if (!r)
 +      return NULL;
 +
++   _mesa_set_add(g->rasterizers, r);
 +   r->state = *state;
 +   r->cso = g->base.create_rasterizer_state(pipe, state);
 +   if (state->fill_front != PIPE_POLYGON_MODE_FILL ||
@@ -3580,7 +3609,10 @@ index 0000000..a5355ac
 +geom_bind_rasterizer(struct pipe_context *pipe, void *cso)
 +{
 +   struct u_geom *g = find_geom(pipe);
-+   if (g->inside) {
++   if (g->inside || (cso && !_mesa_set_search(g->rasterizers, cso))) {
++      struct geom_rasterizer *r = cso;
++      if (cso && _mesa_set_search(g->rasterizers, cso))
++         cso = r->cso;
 +      g->base.bind_rasterizer_state(pipe, cso);
 +      return;
 +   }
@@ -3592,9 +3624,14 @@ index 0000000..a5355ac
 +static void
 +geom_delete_rasterizer(struct pipe_context *pipe, void *cso)
 +{
++   struct u_geom *g = find_geom(pipe);
 +   struct geom_rasterizer *r = cso;
++   if (r && !_mesa_set_search(g->rasterizers, r)) {
++      g->base.delete_rasterizer_state(pipe, cso);
++      return;
++   }
 +   if (r) {
-+      struct u_geom *g = find_geom(pipe);
++      _mesa_set_remove_key(g->rasterizers, r);
 +      g->base.delete_rasterizer_state(pipe, r->cso);
 +      for (unsigned i = 0; i < ARRAY_SIZE(r->filled); ++i) {
 +         if (r->filled[i])
@@ -4091,6 +4128,7 @@ index 0000000..a5355ac
 +   g->queries_enabled = true;
 +   util_dynarray_init(&g->queries, NULL);
 +   g->our_queries = _mesa_pointer_set_create(NULL);
++   g->rasterizers = _mesa_pointer_set_create(NULL);
 +
 +   simple_mtx_lock(&table_lock);
 +   if (!table)
@@ -4221,6 +4259,7 @@ index 0000000..a5355ac
 +   block_unref(g, g->block);
 +   util_dynarray_fini(&g->queries);
 +   _mesa_set_destroy(g->our_queries, NULL);
++   _mesa_set_destroy(g->rasterizers, NULL);
 +   pipe_resource_reference(&g->fixed, NULL);
 +   if (g->upload)
 +      u_upload_destroy(g->upload);

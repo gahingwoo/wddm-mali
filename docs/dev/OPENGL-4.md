@@ -71,8 +71,31 @@ Not as the specification has it:
 
 ## Test numbers
 
-@@NUMBERS@@
+CI, no board. The same code sits in Mesa's software renderer there, and each
+list runs twice: with the renderer's own stages, then with ours.
+
+| | Pass with its own | Pass with ours | Fail with ours only |
+|---|---|---|---|
+| `gl40test` (`tools/windows/gl40test.cpp`) | 24 | 24 | 0 |
+| piglit for 3.2 and 3.3 | 2456 | 2421, 36 need 4.0 | 0 |
+| piglit for 4.0 | 4363 | 4352, 12 need more than 4.0 | 0 |
+| piglit for doubles, in software | 1632 | 1632 | 0 |
+| Khronos' tests, all of piglit | `[wide]` in a commit message runs them | | |
+
+What passes with its own and not with ours, and why, is in `tests/gl/known-*.txt`.
+
+On the emulated G52 and G610 the driver builds every shader and every job of
+3600 of these tests, one known crash apart (`known-noop.txt`), and reports the limits that the version
+asks for. Nothing executes them, so **no pixel of a Mali has been seen**.
 
 ## What doubles cost
 
-@@FP64@@
+The hardware has none. The same pixel shader, 16 steps of `z = z * z + c`:
+
+| | `float` | `double` |
+|---|---|---|
+| G52 | 71 instructions, 2.2 cycles | 2647 instructions, 81.8 cycles, half the threads |
+| G610 | 73 instructions, 1.1 cycles | 2619 instructions, 52 cycles, half the threads |
+
+So 75 to 95 times slower. Shaders that use matrices of doubles also take
+seconds to minutes to compile.
