@@ -93,6 +93,82 @@ MW_FW_INLINE int MwFwGpuLimit(const MW_FW_GPU_SOC *S, unsigned long FwMaxMhz, un
     return 1;
 }
 
+/* The two properties out of an evaluated _DSD, as Windows returns it: a
+ * row of ACPI_METHOD_ARGUMENTs (acpiioct.h: USHORT Type, USHORT DataLength,
+ * then the data, never less than four bytes of it), the UUID's buffer
+ * first, then the package of { name, integer } packages. Args is the first
+ * argument, Len the bytes from there to the end of the output. What is
+ * missing or does not fit stays MW_FW_GPU_ABSENT; nothing is read past
+ * Len. */
+#define MW_FW_ARG_INTEGER   0u
+#define MW_FW_ARG_STRING    1u
+#define MW_FW_ARG_BUFFER    2u
+#define MW_FW_ARG_PACKAGE   3u
+
+MW_FW_INLINE unsigned MwFwU16(const unsigned char *P)
+{
+    return (unsigned)P[0] | ((unsigned)P[1] << 8);
+}
+
+/* The argument at Off: its type and data, 0 when it does not fit in Len. */
+MW_FW_INLINE int MwFwArg(const unsigned char *B, unsigned long Len, unsigned long Off, unsigned *Type,
+                         unsigned long *Data, unsigned long *DataLen, unsigned long *Next)
+{
+    unsigned long n;
+
+    if (Off > Len || Len - Off < 8)
+        return 0;
+    *Type = MwFwU16(B + Off);
+    n = MwFwU16(B + Off + 2);
+    if (n > Len - Off - 4)
+        return 0;
+    *Data = Off + 4;
+    *DataLen = n;
+    *Next = Off + 4 + (n < 4 ? 4 : n);
+    return 1;
+}
+
+MW_FW_INLINE int MwFwKeyIs(const unsigned char *K, unsigned long KLen, const char *Name)
+{
+    unsigned long i;
+
+    for (i = 0; Name[i] != 0; i++)
+        if (i >= KLen || K[i] != (unsigned char)Name[i])
+            return 0;
+    return i == KLen || K[i] == 0;
+}
+
+MW_FW_INLINE void MwFwGpuParse(const unsigned char *Args, unsigned long Len, unsigned long *MaxMhz,
+                               unsigned long *RailUv)
+{
+    unsigned type, kt, vt;
+    unsigned long data, dlen, next, off, end, kd, kl, kn, vd, vl, vn, val;
+
+    *MaxMhz = MW_FW_GPU_ABSENT;
+    *RailUv = MW_FW_GPU_ABSENT;
+    if (!MwFwArg(Args, Len, 0, &type, &data, &dlen, &next) || type != MW_FW_ARG_BUFFER)
+        return;
+    if (!MwFwArg(Args, Len, next, &type, &data, &dlen, &next) || type != MW_FW_ARG_PACKAGE)
+        return;
+    end = data + dlen;
+    for (off = data; MwFwArg(Args, end, off, &type, &data, &dlen, &next); off = next) {
+        if (type != MW_FW_ARG_PACKAGE)
+            continue;
+        if (!MwFwArg(Args, data + dlen, data, &kt, &kd, &kl, &kn) || kt != MW_FW_ARG_STRING)
+            continue;
+        if (!MwFwArg(Args, data + dlen, kn, &vt, &vd, &vl, &vn) || vt != MW_FW_ARG_INTEGER || vl < 4)
+            continue;
+        val = (unsigned long)Args[vd] | ((unsigned long)Args[vd + 1] << 8) | ((unsigned long)Args[vd + 2] << 16) |
+              ((unsigned long)Args[vd + 3] << 24);
+        if (vl >= 8 && (Args[vd + 4] | Args[vd + 5] | Args[vd + 6] | Args[vd + 7]) != 0)
+            continue;                   /* more than 32 bits: not a value of ours */
+        if (MwFwKeyIs(Args + kd, kl, MW_FW_GPU_PROP_LIMIT))
+            *MaxMhz = val;
+        else if (MwFwKeyIs(Args + kd, kl, MW_FW_GPU_PROP_RAIL))
+            *RailUv = val;
+    }
+}
+
 /* ---- RK3576, Mali-G52 ----
  * Mainline rk3576.dtsi gpu_opp_table (opp-300000000 to opp-950000000) and
  * vdd_gpu_s0 (RK806 dcdc-reg5, 550 to 900 mV on the TaishanPi 3M, CM5 and

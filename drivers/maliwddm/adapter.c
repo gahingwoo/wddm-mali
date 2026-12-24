@@ -1044,24 +1044,15 @@ static BOOLEAN SyncThermDrop(PVOID Context)
  * properties. One reader for every SoC; what the values are worth is the
  * SoC's table to say (MwFwGpuLimit). Registry trace: FwGpuDsd (the status
  * of the evaluation), FwGpuMaxMhz, FwGpuRailUv. */
-static BOOLEAN FwGpuKeyIs(const ACPI_METHOD_ARGUMENT *K, const char *Name, ULONG Len)
-{
-    return K->Type == ACPI_METHOD_ARGUMENT_STRING && K->DataLength >= Len &&
-           RtlCompareMemory(K->Data, Name, Len) == Len && (K->DataLength == Len || K->Data[Len] == 0);
-}
-
 static void MwFwGpuRead(MW_ADAPTER *A)
 {
-    const ULONG hdr = (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
     UCHAR buf[512];
     PACPI_EVAL_OUTPUT_BUFFER out = (PACPI_EVAL_OUTPUT_BUFFER)buf;
     ACPI_EVAL_INPUT_BUFFER in;
-    const UCHAR *end, *p, *pkgEnd;
-    const ACPI_METHOD_ARGUMENT *arg;
+    unsigned long mhz = MW_FW_GPU_ABSENT, uv = MW_FW_GPU_ABSENT;
     NTSTATUS st;
 
-    A->FwGpuMaxMhz = MW_FW_GPU_ABSENT;
-    A->FwGpuRailUv = MW_FW_GPU_ABSENT;
     RtlZeroMemory(&in, sizeof(in));
     in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
     in.MethodNameAsUlong = (ULONG)'DSD_';       /* "_DSD" */
@@ -1069,42 +1060,11 @@ static void MwFwGpuRead(MW_ADAPTER *A)
     st = A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID,
                                       (PACPI_EVAL_INPUT_BUFFER_COMPLEX)&in, sizeof(in), out, sizeof(buf));
     MwLog(A, L"FwGpuDsd", (ULONG)st);
-    if (!NT_SUCCESS(st) || out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count < 2 ||
-        out->Length > sizeof(buf) || out->Length < (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument))
-        goto done;
-    end = buf + out->Length;
-    /* The UUID, then the package of properties. */
-    arg = &out->Argument[0];
-    if ((const UCHAR *)arg + hdr > end || arg->Type != ACPI_METHOD_ARGUMENT_BUFFER)
-        goto done;
-    arg = (const ACPI_METHOD_ARGUMENT *)(arg->Data + max(arg->DataLength, (USHORT)sizeof(ULONG)));
-    if ((const UCHAR *)arg + hdr > end || arg->Type != ACPI_METHOD_ARGUMENT_PACKAGE ||
-        arg->Data + arg->DataLength > end)
-        goto done;
-    pkgEnd = arg->Data + arg->DataLength;
-    for (p = arg->Data; p + hdr <= pkgEnd;) {
-        const ACPI_METHOD_ARGUMENT *prop = (const ACPI_METHOD_ARGUMENT *)p;
-        const UCHAR *propEnd = prop->Data + prop->DataLength;
-        const ACPI_METHOD_ARGUMENT *k = (const ACPI_METHOD_ARGUMENT *)prop->Data;
-
-        if (propEnd > pkgEnd)
-            break;
-        if (prop->Type == ACPI_METHOD_ARGUMENT_PACKAGE && prop->Data + hdr <= propEnd &&
-            k->Data + k->DataLength <= propEnd) {
-            const ACPI_METHOD_ARGUMENT *v =
-                (const ACPI_METHOD_ARGUMENT *)(k->Data + max(k->DataLength, (USHORT)sizeof(ULONG)));
-
-            if ((const UCHAR *)v + hdr + sizeof(ULONG) <= propEnd && v->Type == ACPI_METHOD_ARGUMENT_INTEGER &&
-                v->DataLength >= sizeof(ULONG)) {
-                if (FwGpuKeyIs(k, MW_FW_GPU_PROP_LIMIT, sizeof(MW_FW_GPU_PROP_LIMIT) - 1))
-                    A->FwGpuMaxMhz = v->Argument;
-                else if (FwGpuKeyIs(k, MW_FW_GPU_PROP_RAIL, sizeof(MW_FW_GPU_PROP_RAIL) - 1))
-                    A->FwGpuRailUv = v->Argument;
-            }
-        }
-        p = prop->Data + max(prop->DataLength, (USHORT)sizeof(ULONG));
-    }
-done:
+    if (NT_SUCCESS(st) && out->Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE && out->Count >= 2 &&
+        out->Length <= sizeof(buf) && out->Length > head)
+        MwFwGpuParse(buf + head, out->Length - head, &mhz, &uv);
+    A->FwGpuMaxMhz = (ULONG)mhz;
+    A->FwGpuRailUv = (ULONG)uv;
     MwLog(A, L"FwGpuMaxMhz", A->FwGpuMaxMhz);
     MwLog(A, L"FwGpuRailUv", A->FwGpuRailUv);
 }

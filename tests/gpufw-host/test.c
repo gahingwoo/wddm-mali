@@ -3,6 +3,8 @@
  * together, and nothing comes out above the operating points, the
  * regulator's range or what the CRU gives. */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "../../drivers/maliwddm/gpufw_calc.h"
 
@@ -62,6 +64,52 @@ int main(void)
                 CHECK(!taken || (uv <= 850000ul && mhz <= 950 && MwFwGpuRequiredUv(s, mhz * 1000000ul) <= uv),
                       "%lu MHz %lu uV taken", mhz, uv);
             }
+    /* The _DSD as Windows hands it over. */
+    {
+        unsigned char b[256], *q = b;
+        unsigned long m, u;
+        unsigned char *pkg, *p1, *p2;
+#define ARG(type, len) (q[0] = (type), q[1] = 0, q[2] = (unsigned char)(len), q[3] = 0, q += 4)
+        memset(b, 0xA5, sizeof(b));
+        ARG(MW_FW_ARG_BUFFER, 16), memset(q, 0x11, 16), q += 16;
+        pkg = q, ARG(MW_FW_ARG_PACKAGE, 0);
+        p1 = q, ARG(MW_FW_ARG_PACKAGE, 0);
+        ARG(MW_FW_ARG_STRING, sizeof(MW_FW_GPU_PROP_LIMIT)), memcpy(q, MW_FW_GPU_PROP_LIMIT, sizeof(MW_FW_GPU_PROP_LIMIT));
+        q += sizeof(MW_FW_GPU_PROP_LIMIT);
+        ARG(MW_FW_ARG_INTEGER, 4), q[0] = 0x20, q[1] = 0x03, q[2] = q[3] = 0, q += 4;     /* 800 */
+        p1[2] = (unsigned char)(q - p1 - 4);
+        p2 = q, ARG(MW_FW_ARG_PACKAGE, 0);
+        ARG(MW_FW_ARG_STRING, sizeof(MW_FW_GPU_PROP_RAIL)), memcpy(q, MW_FW_GPU_PROP_RAIL, sizeof(MW_FW_GPU_PROP_RAIL));
+        q += sizeof(MW_FW_GPU_PROP_RAIL);
+        ARG(MW_FW_ARG_INTEGER, 8), memset(q, 0, 8), q[0] = 0x58, q[1] = 0xD3, q[2] = 0x0B, q += 8;   /* 775000 */
+        p2[2] = (unsigned char)(q - p2 - 4);
+        pkg[2] = (unsigned char)(q - pkg - 4);
+        MwFwGpuParse(b, (unsigned long)(q - b), &m, &u);
+        CHECK(m == 800 && u == 775000, "_DSD parsed: %lu MHz %lu uV", m, u);
+        CHECK(MwFwG52TopHz(m, u, 0) == 702000000ul, "and gives 702 MHz");
+        /* Cut anywhere: no read past the end (the sanitizer watches), and
+         * never a value that was not whole. */
+        for (unsigned long len = 0; len < (unsigned long)(q - b); len++) {
+            unsigned char *c = malloc(len ? len : 1);
+
+            memcpy(c, b, len);
+            MwFwGpuParse(c, len, &m, &u);
+            CHECK(m == MW_FW_GPU_ABSENT || m == 800, "cut at %lu: %lu MHz", len, m);
+            CHECK(u == MW_FW_GPU_ABSENT, "cut at %lu: %lu uV", len, u);
+            free(c);
+        }
+        /* Garbage of every byte value: only no crash is asked. */
+        for (unsigned v = 0; v < 256; v++) {
+            unsigned char *c = malloc(64);
+
+            memset(c, (int)v, 64);
+            MwFwGpuParse(c, 64, &m, &u);
+            free(c);
+        }
+        b[0] = MW_FW_ARG_STRING;
+        MwFwGpuParse(b, (unsigned long)(q - b), &m, &u);
+        CHECK(m == MW_FW_GPU_ABSENT && u == MW_FW_GPU_ABSENT, "no UUID buffer first: nothing taken");
+    }
     printf(fails ? "gpufw-host: %d FAILED\n" : "gpufw-host: ok\n", fails);
     return fails != 0;
 }
