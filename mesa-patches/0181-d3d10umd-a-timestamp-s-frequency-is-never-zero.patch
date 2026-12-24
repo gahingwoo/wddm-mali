@@ -1,0 +1,40 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: a timestamp's frequency is never zero
+
+Where the corrections do not apply (the desktop's own processes, and every
+process on a chip whose UmdD3D11Fixes is 0) a timestamp disjoint query
+answered with the frequency of the GPU's timer and "not disjoint". maliwddm
+has no such timer, so the frequency was 0, for values that Gallium gives in
+nanoseconds whatever the timer counts in. Direct3D says of it: "How frequently
+the GPU counter increments in Hz". Whoever divides by it divides by zero;
+ANGLE's Query11::testQuery does, twice.
+
+A timestamp and its disjoint query now take the way D3D11_FIX_QUERIES has for
+them in every process, as an event query does since 0178: done when a fence
+after the End is, the frequency that of the values, and disjoint where there
+is no timer, so that the values are thrown away and not believed.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -472,8 +472,17 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+     * each time, for ever: in every process without the corrections, which
+     * is the whole shell (IsShellProcess, the touch keyboard among it), and
+     * a program that looks at the BOOL waited without end.
++    *
++    * So do a timestamp and its disjoint query. The other way gave the
++    * frequency of the GPU's timer, which is 0 where the kernel driver has
++    * none (maliwddm), for values that are nanoseconds anyway, and said
++    * they were not disjoint: whoever divides by the frequency divides by
++    * zero (ANGLE's Query11::testQuery does). This way the frequency is
++    * that of the values, and with no timer they are disjoint.
+     */
+-   if ((pDevice->fixes & D3D11_FIX_QUERIES) || pQuery->pipe_type == PIPE_QUERY_GPU_FINISHED) {
++   if ((pDevice->fixes & D3D11_FIX_QUERIES) || pQuery->pipe_type == PIPE_QUERY_GPU_FINISHED ||
++       pQuery->pipe_type == PIPE_QUERY_TIMESTAMP ||
++       pQuery->pipe_type == PIPE_QUERY_TIMESTAMP_DISJOINT) {
+       union pipe_query_result r;
+ 
+       if (!QueryFinished(pDevice, pQuery, !(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH))) {
