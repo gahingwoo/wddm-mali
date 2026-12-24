@@ -1812,6 +1812,24 @@ static void reset_done(struct sim *s)
     s->gpu_raw |= GPU_IRQ_RESET_COMPLETED;
 }
 
+/* The GPU was without power (a hibernation): what a reset leaves, without
+ * a reset having been asked for or completed. No interrupt is raised, every
+ * mask is 0, the MCU is disabled, no address space has tables. Memory (the
+ * page tables, the firmware image the driver keeps) stays. */
+void sim_power_cycle(struct sim *s)
+{
+    u32 resets = s->resets;
+    int never = s->cfg.reset_never, stuck = s->cfg.reset_stuck_after_boot;
+
+    s->cfg.reset_never = s->cfg.reset_stuck_after_boot = 0;
+    reset_done(s);
+    s->cfg.reset_never = never;
+    s->cfg.reset_stuck_after_boot = stuck;
+    s->resets = resets;
+    s->gpu_raw = s->job_raw = s->mmu_raw = 0;
+    s->power_cycles++;
+}
+
 static u32 as_rd(struct sim *s, u32 as, u32 r)
 {
     struct sim_as *a = &s->as[as];

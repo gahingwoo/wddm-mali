@@ -1372,12 +1372,13 @@ int csf_wddm_probe_done(struct csf_wddm *w, struct csf_wddm_probe *out)
  * (a group whose TERMINATE was never acknowledged among them) can go with
  * nothing running; then the firmware is booted from scratch and the VM
  * rebuilt from the mappings. The UMDs' heaps were in the old VM. */
-static int full_reset(struct csf_wddm *w)
+/* Its two halves, which csf_wddm_power_down and csf_wddm_power_up take one
+ * at a time: between them there is no VM, and what is mapped or unmapped
+ * is only recorded, as after a full reset that failed. */
+static void full_stop(struct csf_wddm *w)
 {
     struct csf_dev *d = w->d;
-    int r;
 
-    w->resets_full++;
     memset(w->heaps, 0, sizeof(w->heaps));
     memset(w->clients, 0, sizeof(w->clients));  /* with the kernel file, below */
     w->full_next = 0;
@@ -1391,6 +1392,13 @@ static int full_reset(struct csf_wddm *w)
     probe_free(w, NULL);
     spaces_reset(w);
     w->group = w->high_group = w->vm_id = 0;
+}
+
+static int full_start(struct csf_wddm *w)
+{
+    struct csf_dev *d = w->d;
+    int r;
+
     r = csf_init(d, w->os, w->fw, w->fw_size);
     if (!r)
         r = start(w);
@@ -1403,8 +1411,19 @@ static int full_reset(struct csf_wddm *w)
         return r;
     }
     w->state = CSF_WDDM_UP;
-    csf_log(d, "CsfWddmResetsFull", w->resets_full);
     return 0;
+}
+
+static int full_reset(struct csf_wddm *w)
+{
+    int r;
+
+    w->resets_full++;
+    full_stop(w);
+    r = full_start(w);
+    if (!r)
+        csf_log(w->d, "CsfWddmResetsFull", w->resets_full);
+    return r;
 }
 
 int csf_wddm_reset(struct csf_wddm *w)
@@ -1417,6 +1436,9 @@ int csf_wddm_reset(struct csf_wddm *w)
     /* A TDR that waited for the lock while StopDevice ended the core: no
      * full reset, which would boot the MCU with nobody left to stop it. */
     if (w->ended)
+        return -MK_ENODEV;
+    /* Out of D0, or a GPU without power: csf_wddm_power_up's to bring back. */
+    if (w->power_down || w->no_power)
         return -MK_ENODEV;
     w->count = 0;
     w->head = 0;
@@ -1464,6 +1486,67 @@ int csf_wddm_reset(struct csf_wddm *w)
     w->state = CSF_WDDM_UP;
     csf_log(d, "CsfWddmResetsGroup", w->resets_group);
     return 0;
+}
+
+int csf_wddm_power_down(struct csf_wddm *w)
+{
+    struct csf_dev *d = w->d;
+
+    if (w->ended || !d)
+        return -MK_ENODEV;
+    if (w->power_down || w->no_power)
+        return 0;
+    w->power_down = 1;
+    w->power_downs++;
+    if (w->count != w->nreported)
+        w->power_busy++;
+    /* A full reset's first half: the MCU halted, nothing of the core left
+     * running, the kernel file's objects gone with it. The mappings and
+     * the processes' views stay for power_up. */
+    full_stop(w);
+    w->state = 0;
+    csf_log(d, "CsfWddmPowerDown", w->power_downs);
+    return 0;
+}
+
+int csf_wddm_power_up(struct csf_wddm *w, int powered)
+{
+    struct csf_dev *d = w->d;
+    u32 i;
+    int r;
+
+    if (w->ended || !d)
+        return -MK_ENODEV;
+    if (!w->power_down)
+        return w->no_power ? -MK_ENODEV : 0;
+    w->power_down = 0;
+    w->power_ups++;
+    if (!powered) {
+        w->no_power = 1;
+        w->state = CSF_WDDM_DEAD;
+        w->reset_failures++;
+        return -MK_ENODEV;
+    }
+    /* What waited is not run: its groups and their queues' seqnos are
+     * gone. Reported done, each in its place. */
+    for (i = 0; i < w->count; i++) {
+        struct csf_wddm_sub *e = &w->q[(w->head + i) % CSF_WDDM_DEPTH];
+
+        if (e->reported)
+            continue;
+        if (e->lane == CSF_WDDM_LANE_CLIENT)
+            e->lane = CSF_WDDM_LANE_NORMAL;
+        e->client = 0;
+        e->waiting = 0;
+        e->seqno = e->first = e->pin = 0;
+        w->power_kept++;
+    }
+    w->pin = 0;
+    w->npre = 0;
+    w->reset_gen++;
+    r = full_start(w);
+    csf_log(d, "CsfWddmPowerUp", r ? (u32)r : w->power_ups);
+    return r;
 }
 
 /* A lane's group ended and made again in the same VM, the firmware kept:

@@ -1380,6 +1380,152 @@ static u8 *slurp(const char *path, usize *size)
  * dxgkrnl's TDR (reset), VidMm (map, unmap), an escape. What they do once
  * they have it must find nothing to do: a reset there booted the MCU again,
  * with nobody left to stop it before the driver's memory went. */
+/* PowerResume (maliwddm power.c): the adapter's D3 and D0 on the G610, a
+ * hibernation between them. */
+static void test_power(int process_as)
+{
+    struct wctx t;
+    struct alloc cs, data;
+    struct csf_wddm_cmd c = {0};
+    u32 fence = 0, live, boots;
+    int owner;
+
+    printf("== csf_wddm: D3, a hibernation and D0%s\n", process_as ? ", an address space per process" : "");
+    CHECK_EQ(start(&t, good_cfg()), 0);
+    if (process_as) {
+        CHECK_EQ(csf_wddm_set_process_as(&t.w), 0);
+        CHECK_EQ(csf_wddm_join(&t.w, &owner, (const void *)(uintptr_t)100), 0);
+    }
+    CHECK_EQ(alloc_map(&t, &cs, VA_STREAM, 0x10000), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    if (process_as) {
+        CHECK_EQ(csf_wddm_open(&t.w, &owner, VA_STREAM), 0);
+        CHECK_EQ(csf_wddm_open(&t.w, &owner, VA_DATA), 0);
+    }
+    c.stream_addr = VA_STREAM;
+    c.queue = 0;
+    c.stream_size = stream_store(&cs, VA_DATA, 7);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 10, &owner, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 20, 1000), 10);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 7);
+
+    /* Down: the MCU is off, and a TDR that comes meanwhile boots nothing. */
+    CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+    CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+    CHECK_EQ(t.w.power_downs, 1);
+    CHECK_EQ(t.w.power_busy, 0);
+    CHECK_EQ(t.w.state, 0);
+    CHECK_EQ(t.h.sim.mcu_booted, 0);
+    CHECK_EQ(csf_wddm_reset(&t.w), -MK_ENODEV);
+    CHECK_EQ(t.h.sim.mcu_booted, 0);
+    CHECK_EQ(csf_wddm_poll(&t.w, &fence), 0);
+    sim_power_cycle(&t.h.sim);
+    CHECK_EQ(csf_wddm_power_up(&t.w, 1), 0);
+    CHECK_EQ(csf_wddm_power_up(&t.w, 1), 0);
+    CHECK_EQ(t.w.power_ups, 1);
+    CHECK_EQ(t.w.state, CSF_WDDM_UP);
+    CHECK_EQ(t.h.sim.mcu_booted, 1);
+    CHECK_EQ(t.w.resets_full, 0);
+    CHECK_EQ(t.w.reset_gen, 1);
+    /* What was mapped is mapped again in the new VM: the next job runs. */
+    c.stream_size = stream_store(&cs, VA_DATA, 8);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 11, &owner, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 20, 1000), 11);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 8);
+
+    /* Evicted for the hibernation and paged in again after it. */
+    if (process_as)
+        csf_wddm_close(&t.w, &owner, VA_DATA);
+    alloc_free(&t, &data);
+    CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+    sim_power_cycle(&t.h.sim);
+    CHECK_EQ(csf_wddm_power_up(&t.w, 1), 0);
+    CHECK_EQ(alloc_map(&t, &data, VA_DATA, 0x1000), 0);
+    if (process_as)
+        CHECK_EQ(csf_wddm_open(&t.w, &owner, VA_DATA), 0);
+    c.stream_size = stream_store(&cs, VA_DATA, 9);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 12, &owner, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 20, 1000), 12);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 9);
+
+    /* Mapped while down (dxgkrnl does not, but nothing forbids it): there
+     * after. A DMA buffer that waited over it: its fence is not lost. */
+    CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+    {
+        struct alloc late;
+
+        memset(&late, 0, sizeof(late));
+        CHECK_EQ(t.h.os.mem_alloc(&t.h, 0x1000, 0, &late.mem), 0);
+        late.va = VA_DATA + 0x10000;
+        CHECK_EQ(csf_wddm_map(&t.w, late.va, late.mem.pa, 1, 0), 0);
+        c.stream_size = stream_store(&cs, VA_DATA, 55);
+        CHECK_EQ(csf_wddm_submit_owned(&t.w, 13, &owner, &c, 1), 0);
+        CHECK_EQ(poll_for(&t, 4, 1000), 0);
+        sim_power_cycle(&t.h.sim);
+        CHECK_EQ(csf_wddm_power_up(&t.w, 1), 0);
+        CHECK_EQ(poll_for(&t, 20, 1000), 13);
+        CHECK_EQ(csf_wddm_busy(&t.w), 0);
+        if (process_as)
+            CHECK_EQ(csf_wddm_open(&t.w, &owner, late.va), 0);
+        c.stream_size = stream_store(&cs, late.va, 10);
+        CHECK_EQ(csf_wddm_submit_owned(&t.w, 14, &owner, &c, 1), 0);
+        CHECK_EQ(poll_for(&t, 20, 1000), 14);
+        CHECK_EQ(((u32 *)late.mem.kva)[0], 10);
+        if (process_as)
+            csf_wddm_close(&t.w, &owner, late.va);
+        alloc_free(&t, &late);
+    }
+
+    /* 50 of them: nothing is left behind, a job runs after each. */
+    live = sim_live_allocs(&t.h.sim);
+    boots = t.w.power_ups;
+    for (u32 i = 0; i < 50; i++) {
+        CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+        sim_power_cycle(&t.h.sim);
+        CHECK_EQ(csf_wddm_power_up(&t.w, 1), 0);
+        c.stream_size = stream_store(&cs, VA_DATA, 100 + i);
+        CHECK_EQ(csf_wddm_submit_owned(&t.w, 20 + i, &owner, &c, 1), 0);
+        CHECK_EQ(poll_for(&t, 20, 1000), 20 + i);
+        CHECK_EQ(((u32 *)data.mem.kva)[0], 100 + i);
+        if (i == 0)
+            live = sim_live_allocs(&t.h.sim);
+    }
+    CHECK_EQ(sim_live_allocs(&t.h.sim), live);
+    CHECK_EQ(t.w.power_ups, boots + 50);
+    CHECK_EQ(t.w.reset_failures, 0);
+    CHECK_EQ(t.w.resets_full, 0);
+    CHECK_EQ(t.h.sim.power_cycles, 53);
+
+    /* A TDR after one is a TDR as always. */
+    CHECK_EQ(csf_wddm_reset(&t.w), 0);
+    c.stream_size = stream_store(&cs, VA_DATA, 77);
+    CHECK_EQ(csf_wddm_submit_owned(&t.w, 80, &owner, &c, 1), 0);
+    CHECK_EQ(poll_for(&t, 20, 1000), 80);
+    CHECK_EQ(((u32 *)data.mem.kva)[0], 77);
+
+    /* PD_GPU is off after one: nothing boots, now or at a TDR. */
+    CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+    sim_power_cycle(&t.h.sim);
+    CHECK_EQ(csf_wddm_power_up(&t.w, 0), -MK_ENODEV);
+    CHECK_EQ(t.w.state, CSF_WDDM_DEAD);
+    CHECK_EQ(t.w.no_power, 1);
+    CHECK_EQ(t.h.sim.mcu_booted, 0);
+    CHECK_EQ(csf_wddm_reset(&t.w), -MK_ENODEV);
+    CHECK_EQ(csf_wddm_power_down(&t.w), 0);
+    CHECK_EQ(csf_wddm_power_up(&t.w, 1), -MK_ENODEV);
+    CHECK_EQ(t.h.sim.mcu_booted, 0);
+
+    if (process_as) {
+        csf_wddm_close(&t.w, &owner, VA_DATA);
+        csf_wddm_close(&t.w, &owner, VA_STREAM);
+    }
+    alloc_free(&t, &data);
+    alloc_free(&t, &cs);
+    if (process_as)
+        csf_wddm_owner_gone(&t.w, &owner);
+    stop(&t);
+}
+
 static void test_after_fini(void)
 {
     struct wctx t;
@@ -2353,6 +2499,8 @@ int main(int argc, char **argv)
     test_priorities();
     test_client_isolate();
     test_after_fini();
+    test_power(0);
+    test_power(1);
     test_process_isolation();
     test_process_slots();
     test_process_fault();

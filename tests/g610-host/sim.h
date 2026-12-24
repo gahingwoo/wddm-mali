@@ -223,6 +223,7 @@ struct sim {
     u32 mcu_status;
     int mcu_booted, mcu_ever_ran;
     u32 resets;
+    u32 power_cycles;           /* sim_power_cycle */
     u32 doorbells, pings_acked;
     u64 seen_core_en_mask;
     u32 seen_poweroff_timer, seen_idle_timer, seen_progress_timer, seen_ack_irq_mask;
@@ -247,6 +248,8 @@ struct sim {
 void sim_init(struct sim *s, const struct sim_cfg *cfg);
 void sim_plat(struct sim *s, struct g610_plat *p);
 void sim_free_all(struct sim *s);
+/* A hibernation: every register as after a reset, none asked for; memory kept. */
+void sim_power_cycle(struct sim *s);
 u32 sim_live_allocs(struct sim *s);
 
 /* Memory for the KMD's BOs and kernel objects: like the plat's, but

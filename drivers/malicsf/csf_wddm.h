@@ -279,6 +279,12 @@ struct csf_wddm {
     u32 space_reboots;          /* full resets asked for by a failed AS command or group start */
     u32 nspaces;
     u64 resume_busy_since[CSF_WDDM_LANES];  /* a resume found no free slot since then */
+    /* csf_wddm_power_down and csf_wddm_power_up (maliwddm's PowerResume). */
+    int power_down;             /* between the two: nothing boots the MCU */
+    int no_power;               /* the GPU had no power at power_up: no register is touched again */
+    u32 power_downs, power_ups;
+    u32 power_busy;             /* power_down found work that was not done */
+    u32 power_kept;             /* DMA buffers that waited over it: reported done, not run */
 };
 
 /* Every job's start flush is made: LATEST_FLUSH_ID is not passed, so the
@@ -398,6 +404,20 @@ int csf_wddm_submit_node(struct csf_wddm *w, u32 fence, u32 node, u32 prio, cons
  * the MCU rebooted). 0, or a negative errno if the GPU could not be brought
  * back (CSF_WDDM_DEAD). */
 int csf_wddm_reset(struct csf_wddm *w);
+
+/* The adapter leaves D0 and comes back (maliwddm power.c; Microsoft Learn,
+ * DxgkDdiSetPowerState). power_down: the MCU is stopped as before a full
+ * reset, so nothing runs when the power goes; the mappings, the processes'
+ * views and the queue stay. Nothing boots the MCU until power_up, a TDR
+ * included. power_up: the firmware is loaded and booted from scratch, the
+ * VM rebuilt from the mappings and the groups made again, as a full reset
+ * does it (the GPU may have been without power: none of its state is
+ * trusted). powered 0: PD_GPU is off, nothing is touched, CSF_WDDM_DEAD
+ * for good. What waited in the queue is reported done in its order, not
+ * run, and its device's contexts start again (reset_gen). 0 or a negative
+ * errno. */
+int csf_wddm_power_down(struct csf_wddm *w);
+int csf_wddm_power_up(struct csf_wddm *w, int powered);
 
 /* DxgkDdiResetEngine with isolate (Microsoft Learn: DxgkDdiResetEngine,
  * "TDR changes in Windows 8"): the group is ended and made again, the
