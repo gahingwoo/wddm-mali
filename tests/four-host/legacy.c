@@ -3,7 +3,8 @@
  * hdmi.c with one HDMI output (Displays4 0): every register read and
  * write, delay and trace value of its entry points, in order, against
  * golden.txt, which is the same program over hdmi.c as it was before the
- * two ports got their own state (ed9929c). `legacy-host -v` prints the
+ * two ports got their own state (ed9929c), but for the RK3588's start, whose
+ * reads and trace are newer (MwR88FwTake); it writes nothing. `legacy-host -v` prints the
  * whole log, to compare two trees with diff.
  */
 #include "world.h"

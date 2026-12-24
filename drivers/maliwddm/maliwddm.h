@@ -657,6 +657,15 @@ typedef struct _MW_HDMI {
      * what the firmware left on VP2, written back for the panel. */
     BOOLEAN R88, R88Dsi, R88Fixed;
     ULONG R88FwKind, R88FwPort, R88Win, R88Switches;
+    /* What else the firmware left (MwR88FwTake). R88Lit: it lit the HDMI
+     * port in use. R88Extra: its other outputs on VP2, still on. R88AnyWin:
+     * R88Win was not on its framebuffer. R88Assumed: HDMI counts as
+     * connected since the start and no monitor has been seen yet; R88Keep:
+     * until one is, only the firmware's timing is offered, as another
+     * output may show it. R88Late: the firmware's timing is not from this
+     * monitor's EDID. */
+    BOOLEAN R88Lit, R88AnyWin, R88Assumed, R88Keep, R88Late;
+    ULONG R88Extra;
     /* Hdmi10Bit (deep_calc.h, docs/HDR10.md). Deep the setting (MW_DEEP_*),
      * TenPrimaries 10-bit primaries are taken (RK3576), DeepMaxKhz this
      * sink's TMDS limit at 10 bits (0: 8 bits only), Bpc the depth of the
@@ -1751,6 +1760,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level);
 ULONG MwR88PortWanted(MW_ADAPTER *A);
 void MwR88UsePort(MW_ADAPTER *A, ULONG Port);
 BOOLEAN MwR88PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
+void MwR88PanelAlone(MW_ADAPTER *A);
 /* HdmiExtend on the RK3588 (hdmi.c): the panel's window on VP2 on or
  * off, and a target's window (MwR88DualWin). */
 void MwR88PanelWindow(MW_ADAPTER *A, BOOLEAN On);

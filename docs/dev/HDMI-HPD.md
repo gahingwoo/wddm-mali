@@ -102,16 +102,41 @@ it off and the driver then does exactly what it did before. Device key `ACPI\RKC
 At start (`MwR88Settings`) the driver reads `DSP_IF_EN` to see what the
 firmware lit on VP2 (`R88_FwKind`: 1 HDMI0, 2 HDMI1, 3 DSI), finds its
 window (`R88_Win`) and keeps VP2's registers. HDMI port in use
-(`R88_Port`): the firmware's on an HDMI boot; on a DSI boot the one with a
-monitor (HDMI1 if both or neither). While nothing is connected the driver
+(`R88_Port`): on an HDMI boot the one with a monitor, the firmware's if both
+or neither; on a DSI boot the one with a monitor (HDMI1 if both or
+neither). While nothing is connected the driver
 moves to the other port as soon as that one has a monitor
 (`R88_Switches`); `Rk3588HdmiPort` 0 or 1 pins it. On a DSI boot panel
 and HDMI take turns (`HdmiExclusive`); unplugging writes back what the
 firmware left on VP2. No `HdmiExtend` or `UsbcDp`. Audio: the controller
 is set up, the I2S clock is the firmware's (`Aud_Status 4`).
 
-Extra trace: `R88_Off` (start refused: 1 map, 2 power, 3 the firmware's
-output, 4 its window; `Hpd_LevelFrom 5`), `R88_IfEn`, `R88_IfCtrl`,
+### What the firmware may leave
+
+The firmware lights one output when it finds a monitor or a panel. When it
+finds none it lights every output at once (`Force Output`, its default), and
+`Duplicate Output` does the same. All of them are on VP2 and show one
+picture. `MwR88FwTake` (`rk3588_hdmi_calc.h`) decides:
+
+| Lit on VP2 | What happens |
+|---|---|
+| One HDMI port, a monitor on it | Taken over as it is. No mode is set until Windows asks for another one |
+| Several outputs, a monitor on HDMI | The first commit sets the monitor's mode on its port, the other outputs go off |
+| One HDMI port, the monitor on the other | The same, on the other port |
+| HDMI without a monitor | The output counts as connected, for monitors without HPD. The first monitor that appears is reported as an unplug and a plug, with its EDID, and the next commit sets a mode (`R88_LatePlug`) |
+| Several outputs, no HDMI monitor | The firmware's picture stays until an HDMI monitor appears (`R88_Keep`), unless it is smaller than 800x600 |
+| The panel and HDMI | The panel gets VP2 for itself at start (`R88_Alone`), HDMI is set up like after a panel boot |
+| Nothing | The first commit sets a mode |
+| DisplayPort or eDP alone, or outputs on other ports only | Left alone, no HDMI hot plug (`R88_Off 3`) |
+
+Trace: `R88_FwLit`, `R88_FwExtra` (the other outputs, `DSP_IF_EN` bits),
+`R88_FwHpd` (bit 0 HDMI0, bit 1 HDMI1), `R88_AnyWin` (no window was on the
+firmware's framebuffer, one of VP2's is used), `R88_Shut` (PHYs turned off).
+`R88_*` and `Hpd_*` are deleted at every start. Before that change they
+could be left over from an earlier one. Test: `tests/displays4-host/late.c`.
+
+Extra trace: `R88_Off` (0 it runs; start refused: 1 map, 2 power, 3 the
+firmware's output, 4 the panel's window; `Hpd_LevelFrom 5`), `R88_IfEn`, `R88_IfCtrl`,
 `R88_DspCtrl`, `R88_Clksel112`, `R88_Panel`, `R88_MsetPort`,
 `R88_W_IfEn`, `R88_W_IfCtrl`, `R88_W_SyncPol`. `Hpd_Raw`: HDMI0's five
 status bits in 4:0 (bit 0 LEVEL_INT, 2 IHPD, 3 PORT_LEVEL), HDMI1's in

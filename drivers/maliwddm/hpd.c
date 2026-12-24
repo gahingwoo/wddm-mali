@@ -370,7 +370,9 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
     } else {
         H->Sink.IsHdmi = 1;                     /* the firmware's fallback marks the sink HDMI too */
     }
-    if (!H->HaveBootEdid && !H->Dsi && H->EdidSize >= 128) {
+    /* R88Late: the firmware had not seen this monitor, its timing is none
+     * of the monitor's. */
+    if (!H->HaveBootEdid && !H->Dsi && !H->R88Late && H->EdidSize >= 128) {
         RtlCopyMemory(H->BootEdid, H->Edid, 128);
         H->HaveBootEdid = TRUE;
     }
@@ -909,13 +911,17 @@ static void R88Select(MW_ADAPTER *A)
     MW_HDMI *H = &A->Hdmi;
     ULONG want;
 
-    if (H->Connected || H->Busy)
+    if ((H->Connected && !H->R88Assumed) || H->Busy)
         return;
     want = MwR88PortWanted(A);
     if (want == H->R88Port)
         return;
     Lock(&H->HwLock);
     if (!H->Busy) {
+        /* Lit without a monitor, by the firmware or by a commit since: off
+         * with the next mode set (hdmi.c R88Shut). */
+        if (H->R88Assumed)
+            H->R88Extra |= R88H_IF_HDMI_EN(H->R88Port);
         MwR88UsePort(A, want);
         if (H->WireKind == MW_WIRE_HDMI)
             RtlZeroMemory(&H->Wire, sizeof(H->Wire));
@@ -923,6 +929,33 @@ static void R88Select(MW_ADAPTER *A)
         MwLog(A, L"R88_Switches", H->R88Switches);
     }
     Unlock(&H->HwLock);
+}
+
+/* RK3588, the first monitor since the start, on an output that counted as
+ * connected without one (R88Assumed): the firmware, or a commit since, set
+ * a timing nobody asked this monitor about. Unplugged for Windows, and the
+ * next poll plugs it in with its EDID; the timing on the wire is forgotten,
+ * so that the commit that follows sets a mode. FALSE: a mode set runs, the
+ * next poll again. Trace: R88_LatePlug. */
+static BOOLEAN R88FirstPlug(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    BOOLEAN ok;
+
+    Lock(&H->HwLock);
+    ok = !H->Busy;
+    if (ok && H->WireKind == MW_WIRE_HDMI)
+        RtlZeroMemory(&H->Wire, sizeof(H->Wire));
+    Unlock(&H->HwLock);
+    if (!ok)
+        return FALSE;
+    H->R88Assumed = H->R88Keep = FALSE;
+    H->R88Late = TRUE;
+    H->SeenHigh = TRUE;
+    H->Connected = FALSE;
+    MwLog(A, L"R88_LatePlug", 1);
+    Indicate(A, FALSE);
+    return TRUE;
 }
 
 /* Displays4: a port's monitor came or went, or was changed for another
@@ -988,6 +1021,10 @@ static VOID HpdThread(PVOID Context)
         }
         if (KeQueryInterruptTime() - H->LastEdge < (ULONG64)H->DebounceMs * 10000)
             continue;
+        if (hpd && H->R88Assumed) {
+            (void)R88FirstPlug(a);
+            continue;
+        }
         if (hpd)
             H->SeenHigh = TRUE;
         if (SigKeep(a, hpd))
@@ -1166,6 +1203,26 @@ children:
     H->Connected = H->Dsi ? hpd : TRUE;
     MwLog(A, L"Hpd_Raw", raw);
     MwLog(A, L"Hpd_State", hpd);
+    if (H->R88 && H->Switch && !H->Dsi) {
+        /* More than one output lit, or not this one: a commit has to set a
+         * mode here. Without a monitor the picture the firmware has on its
+         * outputs stays, for a DisplayPort monitor or one without HPD; not
+         * at a size Windows does not take (640x480). A DisplayPort output
+         * next to HDMI's stays too, until the first mode set. */
+        BOOLEAN odd = (H->R88Extra & ~R88H_IF_DP) != 0 || !H->R88Lit || H->R88AnyWin;
+        H->R88Assumed = !hpd;
+        H->R88Keep = !hpd && H->R88Extra != 0 && H->R88Lit && !H->R88AnyWin && A->Fb.Width >= 800 &&
+                     A->Fb.Height >= 600;
+        H->R88Late = odd || !hpd;
+        if (odd && !H->R88Keep)
+            RtlZeroMemory(&H->Wire, sizeof(H->Wire));
+        MwLog(A, L"R88_Keep", H->R88Keep);
+        MwLog(A, L"R88_Late", H->R88Late);
+    } else if (H->R88 && H->Switch && H->Dsi && H->R88Extra != 0) {
+        Lock(&H->HwLock);
+        MwR88PanelAlone(A);
+        Unlock(&H->HwLock);
+    }
     if (hpd)
         ReadEdid(A);
     else
@@ -1398,7 +1455,8 @@ ULONG MwHpdTargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
     /* Only what a commit can set now: the firmware's own timing, when it is
      * no known one, is gone once another was on the wire. */
     for (ULONG i = 0; i < H->ModeCount; i++)
-        if (MwHdmiCommits(&H->Modes[i], H->WireKind == MW_WIRE_HDMI ? &H->Wire : NULL, H->ResBytes, H->R68))
+        if ((!H->R88Keep || MwTimingEqual(&H->Modes[i], &H->Wire)) &&
+            MwHdmiCommits(&H->Modes[i], H->WireKind == MW_WIRE_HDMI ? &H->Wire : NULL, H->ResBytes, H->R68))
             Out[n++] = H->Modes[i];
     Unlock(&H->StateLock);
     if (n == 0) {

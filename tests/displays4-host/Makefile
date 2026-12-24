@@ -22,17 +22,20 @@ $(OUT)/cmd.inc: $(KMD)/command.c $(KMD)/memory.c
 	mv $@.new $@
 $(OUT)/cmd.o: cmd.c $(OUT)/cmd.inc $(HDR)
 	$(CC) $(CFLAGS) -I$(OUT) -c -o $@ $<
-$(OUT)/host.o $(OUT)/legacy.o $(OUT)/test.o: $(OUT)/%.o: %.c $(HDR)
+$(OUT)/host.o $(OUT)/legacy.o $(OUT)/late.o $(OUT)/test.o: $(OUT)/%.o: %.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(OUT)/legacy: $(OUT)/legacy.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 $(OUT)/displays4-host: $(OUT)/test.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
+$(OUT)/late: $(OUT)/late.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 
 # The pretend adapter is thrown away between two scenarios.
 run golden: export ASAN_OPTIONS = detect_leaks=0
-run: $(OUT)/legacy $(OUT)/displays4-host
+run: $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host
 	$(OUT)/legacy | diff legacy.txt - && echo "Displays4 0: every register write as before"
+	$(OUT)/late
 	$(OUT)/displays4-host
 
 # legacy.txt again, from a tree of the driver before Displays4 and
@@ -44,6 +47,6 @@ golden: $(OUT)/legacy
 	$(OUT)/legacy > legacy.txt
 
 clean:
-	rm -f *.o *.inc *.inc.new legacy displays4-host
+	rm -f *.o *.inc *.inc.new legacy late displays4-host
 
 .PHONY: run golden clean

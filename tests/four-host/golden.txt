@@ -24,7 +24,7 @@ panel to VP2                     81     58 11a88f45c2fd39b1
 1080p60 next to it              391    316 e59be6371afe4e37
 VP2 parked                       25     22 42b3e5f3d33df2fe
 EDID, no answer               10067     27 2b0b51700f574e77
-RK3588 boot 0, extend 1          63      0 6792764d681e8bee
+RK3588 boot 0, extend 1          69      0 f426a20de3a13c14
 EDID                           3376   1046 23c9e44ca7e815c9
 1080p60                         464    349 68095eb490e1296d
 720p60                          455    344 84bcb58f263cc192
@@ -50,7 +50,7 @@ EDID                           3359   1035 451a04fa650702ba
 1080p60                         399    321 e4e2b0e92b1a216f
 720p60                          399    321 16e715375b75c050
 1080p60, no hold               1398    321 20d0ee48f7a93555
-RK3588 boot 0, extend 0          63      0 6792764d681e8bee
+RK3588 boot 0, extend 0          69      0 f426a20de3a13c14
 EDID                           3375   1045 f7f7c4f859fa871d
 1080p60                         442    333 d62e42d981a42ba4
 720p60                          442    333 bb5022f805d6cfe6
@@ -76,7 +76,7 @@ EDID                           3359   1035 451a04fa650702ba
 1080p60                         386    310 532d108cfe3b034c
 720p60                          386    310 eaf4e381b902ab0b
 1080p60, no hold               1385    310 bc148abbc5ec006a
-RK3588 boot 1, extend 0          58      0 fbb461a8308d387e
+RK3588 boot 1, extend 0          64      0 a15ad635a144ba1d
 EDID                           3378   1046 31729ef3e71ad67d
 1080p60                         442    333 71b93d7dc2cd8032
 720p60                          442    333 c66a4a0a221c1aa8
@@ -100,7 +100,7 @@ EDID                           3358   1035 3233510b99bf9200
 1080p60                         386    310 283194fe160fb7da
 720p60                          386    310 d94a5930f72caf15
 1080p60, no hold               1385    310 145d837641128aa8
-RK3588 boot 2, extend 0          58      0 5161ff98ed36cf6f
+RK3588 boot 2, extend 0          64      0 4543e25caf619509
 EDID                           3375   1045 f7f7c4f859fa871d
 1080p60                         442    333 d62e42d981a42ba4
 720p60                          442    333 bb5022f805d6cfe6

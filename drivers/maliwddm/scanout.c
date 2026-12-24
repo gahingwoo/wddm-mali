@@ -212,6 +212,9 @@ static BOOLEAN R88Window(MW_ADAPTER *A)
         if ((ctrl & 1) && mst == fbLo)
             win = n;
     }
+    /* None: the window hdmi.c took for its mode sets (R88_AnyWin). */
+    if (win == 4 && A->Hdmi.R88 && A->Hdmi.R88AnyWin)
+        win = A->Hdmi.R88Win;
     sel = READ_REGISTER_ULONG((PULONG)(v + R88_OVL_PORT_SEL));
     MmUnmapIoSpace(v, R88_VOP_SIZE);
     MwLog(A, L"ScanR88Window", win);

@@ -8,5 +8,5 @@ hdmi0-dp1                    b4f9f32fd7dcedfe
 dsi-dp2-late                 ce3d6c76e14575bf
 dsi-both-dp2                 baa2757a3d9dfe1f
 dsi-hdmi1-dp2-dup            44f6acd631407c8f
-dsi-hdmi0-exclusive          586121676d253433
+dsi-hdmi0-exclusive          1fc04e07b8400b4c
 dsi-hdmi0-cursor-afbc        5ab26e5ac41ff493

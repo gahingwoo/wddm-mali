@@ -25,10 +25,10 @@
  *   pm-domains.c             rk3588 PD_VOP / PD_VO1: repair status 0x290
  *                            bits 16 and 18
  *   rk3588-base.dtsi, rk3588-extra.dtsi   addresses
- *   edk2-rk3588 LcdGraphicsOutputDxe SetupDisplay: the firmware drives one
- *                            output, always on VP2 (CrtcID 2); Vop2Dxe
- *                            switches DCLK_VOP2 to the HDMI PHY's pixel
- *                            clock for HDMI.
+ *   edk2-rk3588 LcdGraphicsOutputDxe SetupDisplay: every output the
+ *                            firmware lights is on VP2 (CrtcID 2), one or
+ *                            all of them; Vop2Dxe switches DCLK_VOP2 to the
+ *                            pixel clock of the first HDMI PHY it lights.
  */
 #pragma once
 #include "dual_calc.h"      /* MwCfgDone, and hdmi_calc.h */
@@ -209,38 +209,123 @@ MW_HC_INLINE unsigned MwR88PhyResets(unsigned Port, unsigned Which, MW_R88_RST *
 /* DSP_IF_CTRL: HDMI0 DCLK_DIV 17:16, PCLK_DIV 18; HDMI1 21:20, 22. */
 #define R88H_IF_HDMI_DIV_SHIFT(p) ((p) ? 20u : 16u)
 
-/* What the firmware left on VP2, from DSP_IF_EN. */
-#define MW_R88_FW_NONE          0u      /* nothing this path knows on VP2 (DP, eDP, or more than one) */
+/* What the firmware left on VP2. */
+#define MW_R88_FW_NONE          0u      /* nothing for this path: DP or eDP alone, or outputs on other ports only */
 #define MW_R88_FW_HDMI0         1u
 #define MW_R88_FW_HDMI1         2u
 #define MW_R88_FW_DSI           3u
 
-MW_HC_INLINE unsigned MwR88FwOutput(mwh_u32 IfEn, unsigned *Port)
-{
-    unsigned n = 0, kind = MW_R88_FW_NONE;
+/* DP and eDP in DSP_IF_EN: DP0 bit 0, mux 13:12; DP1 bit 1, mux 15:14;
+ * eDP0 bit 2 and eDP1 bit 4 with the mux of the HDMI output they share a
+ * PHY with (RK3588_SYS_DSP_INFACE_EN_*). */
+#define R88H_IF_EDP(p)           ((p) ? (1u << 4) : (1u << 2))
+#define R88H_IF_ANY              0xFFu
+#define R88H_IF_DP               3u
 
-    *Port = 0;
-    if ((IfEn & R88H_IF_HDMI0) && ((IfEn >> 16) & 3) == R88H_FW_VP) {
-        kind = MW_R88_FW_HDMI0;
-        n++;
-    }
-    if ((IfEn & R88H_IF_HDMI1) && ((IfEn >> 18) & 3) == R88H_FW_VP) {
-        kind = MW_R88_FW_HDMI1;
-        *Port = 1;
-        n++;
+/* The DSP_IF_EN bits of the outputs that are on and on VP2. */
+MW_HC_INLINE mwh_u32 MwR88OnVp2(mwh_u32 IfEn)
+{
+    mwh_u32 v = 0;
+
+    for (unsigned p = 0; p < 2; p++) {
+        if (((IfEn >> R88H_IF_HDMI_MUX_SHIFT(p)) & 3) == R88H_FW_VP)
+            v |= IfEn & (R88H_IF_HDMI_EN(p) | R88H_IF_EDP(p));
+        if (((IfEn >> (12 + 2 * p)) & 3) == R88H_FW_VP)
+            v |= IfEn & (1u << p);
     }
     /* rk3588_get_mipi_port_mux: VP2 is mux 0 for both. */
-    if ((IfEn & R88H_IF_MIPI0) && ((IfEn >> 20) & 1) == 0) {
-        kind = MW_R88_FW_DSI;
-        *Port = 0;
-        n++;
+    if (((IfEn >> 20) & 1) == 0)
+        v |= IfEn & R88H_IF_MIPI0;
+    if (((IfEn >> 21) & 3) == 0)
+        v |= IfEn & R88H_IF_MIPI1;
+    return v;
+}
+
+/*
+ * What this path takes over. The firmware lights one output when it finds a
+ * monitor or a panel. With none ("Force Output", its default) it lights
+ * every output it has, and with "Duplicate Output" all of them as well: all
+ * on VP2, one picture. Hpd: bit p for a monitor on HDMI p now. PanelOk: VP2
+ * runs the panel's timing (MwR88PanelClock), asked only with HDMI next to
+ * the panel.
+ *
+ *   Kind   MW_R88_FW_*, NONE when this path must stay away
+ *   Port   HDMI: the port to use, the one with a monitor; DSI: the host
+ *   Lit    HDMI: Port is one the firmware lit. 0: the first commit sets a
+ *          mode whatever its timing is
+ *   Extra  the other outputs on VP2 (DSP_IF_EN bits). They go off with the
+ *          first mode set, or at start next to a panel
+ */
+typedef struct _MW_R88_TAKE {
+    unsigned Kind, Port, Lit;
+    mwh_u32 Extra;
+} MW_R88_TAKE;
+
+MW_HC_INLINE void MwR88FwTake(mwh_u32 IfEn, unsigned Hpd, int PanelOk, MW_R88_TAKE *T)
+{
+    mwh_u32 on = MwR88OnVp2(IfEn), hdmi = on & (R88H_IF_HDMI0 | R88H_IF_HDMI1);
+    mwh_u32 mipi = on & (R88H_IF_MIPI0 | R88H_IF_MIPI1);
+    unsigned p;
+
+    T->Kind = MW_R88_FW_NONE;
+    T->Port = T->Lit = 0;
+    T->Extra = 0;
+    if (mipi != 0 && (hdmi == 0 || PanelOk)) {
+        T->Kind = MW_R88_FW_DSI;
+        T->Port = (mipi & R88H_IF_MIPI0) == 0;
+        T->Lit = 1;
+        T->Extra = hdmi;                /* DP next to a panel keeps its picture */
+        return;
     }
-    if ((IfEn & R88H_IF_MIPI1) && ((IfEn >> 21) & 3) == 0) {
-        kind = MW_R88_FW_DSI;
-        *Port = 1;
-        n++;
+    if (hdmi == 0 && (IfEn & R88H_IF_ANY) != 0)
+        return;
+    /* A lit port with a monitor, else any port with one, else a lit one. */
+    p = (hdmi & R88H_IF_HDMI0) ? 0 : hdmi ? 1 : 0;
+    if (!(Hpd & (1u << p)) && (Hpd & (1u << (p ^ 1))))
+        p ^= 1;
+    T->Kind = p ? MW_R88_FW_HDMI1 : MW_R88_FW_HDMI0;
+    T->Port = p;
+    T->Lit = (hdmi & R88H_IF_HDMI_EN(p)) != 0;
+    T->Extra = on & ~R88H_IF_HDMI_EN(p);
+}
+
+/* Is Hz dclk_vop2_src at the panel's rate, for a port that runs HTotal x
+ * VTotal (45 to 75 frames a second)? The firmware sets that clock for a
+ * panel it lights first; HDMI lit after it only moves VP2 off it. With HDMI
+ * first VP2 runs the monitor's timing and the clock was never set. Hz 0:
+ * not known, taken for right. */
+MW_HC_INLINE int MwR88PanelClock(mwh_u32 Hz, mwh_u32 HTotal, mwh_u32 VTotal)
+{
+    unsigned long long f = (unsigned long long)HTotal * VTotal;
+
+    return Hz == 0 || (f != 0 && Hz >= f * 45 && Hz <= f * 75);
+}
+
+/* VP2 for the panel alone, after HDMI was lit next to it: CLK_CTRL with
+ * dclk_out = dclk / 4 (Vop2CalcCruConfig's DSI branch, 0xA) and DSP_CTRL
+ * with OUT_MODE P888 and the 8 bit pre-dither, both as a panel boot of the
+ * TaishanPi 4M has them (R88_ClkCtrl 0xA, R88_DspCtrl 0x10000). */
+#define R88H_PANEL_CLK_CTRL      0xAu
+MW_HC_INLINE mwh_u32 MwR88PanelDspCtrl(mwh_u32 DspCtrl)
+{
+    return (DspCtrl & ~(R88H_DSP_STANDBY | R88H_DSP_OUT_MODE)) | (1u << 16);
+}
+
+/* The window to use when none reads the firmware's framebuffer: one that is
+ * on and on VP2, else one of VP2's. On: bit n for Esmart n. 4 none. */
+MW_HC_INLINE unsigned MwR88AnyWin(mwh_u32 PortSel, unsigned On)
+{
+    unsigned win = 4;
+
+    for (unsigned n = 0; n < 4; n++) {
+        if (((PortSel >> (24 + 2 * n)) & 3) != R88H_FW_VP)
+            continue;
+        if (On & (1u << n))
+            return n;
+        if (win == 4)
+            win = n;
     }
-    return n == 1 ? kind : MW_R88_FW_NONE;
+    return win;
 }
 
 /* Displays4: output Kind (MW_R88_FW_HDMI0, _HDMI1, or _DSI with Dsi the
@@ -261,21 +346,13 @@ MW_HC_INLINE int MwR88OutVp(mwh_u32 IfEn, unsigned Kind, unsigned Dsi, unsigned 
     return (IfEn & (Dsi ? R88H_IF_MIPI1 : R88H_IF_MIPI0)) != 0 && m != 2;
 }
 
-/* DSP_IF_EN with HDMI Port alone on VP2: every HDMI and MIPI output that
- * was on VP2 off (one output at a time, as the firmware has it), HDMI
- * Port on with its mux at VP2. Outputs on other ports are left alone. */
+/* DSP_IF_EN with HDMI Port alone on VP2: every output that was on VP2 off,
+ * and the eDP output that shares Port's PHY and mux; HDMI Port on with its
+ * mux at VP2. Outputs on other ports are left alone. */
 MW_HC_INLINE mwh_u32 MwR88IfEnHdmi(mwh_u32 IfEn, unsigned Port)
 {
-    mwh_u32 v = IfEn;
+    mwh_u32 v = IfEn & ~MwR88OnVp2(IfEn) & ~R88H_IF_EDP(Port);
 
-    if (((v >> 16) & 3) == R88H_FW_VP)
-        v &= ~R88H_IF_HDMI0;
-    if (((v >> 18) & 3) == R88H_FW_VP)
-        v &= ~R88H_IF_HDMI1;
-    if (((v >> 20) & 1) == 0)
-        v &= ~R88H_IF_MIPI0;
-    if (((v >> 21) & 3) == 0)
-        v &= ~R88H_IF_MIPI1;
     v &= ~(3u << R88H_IF_HDMI_MUX_SHIFT(Port));
     v |= R88H_IF_HDMI_EN(Port) | (R88H_FW_VP << R88H_IF_HDMI_MUX_SHIFT(Port));
     return v;
