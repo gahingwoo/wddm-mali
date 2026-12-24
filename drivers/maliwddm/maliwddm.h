@@ -13,7 +13,7 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include <ntstrsafe.h>
-#include "../common/maligpu.h"
+#include "../common/malispace.h"
 #include "maliwddm_abi.h"
 #include "bounds.h"
 #include "csfgpu.h"
@@ -120,6 +120,9 @@ typedef struct _MW_ALLOCATION {
     /* dxgkrnl's shared primary: the refresh rate it was created with
      * (memory.c, DescribeAllocation reports it); 0/0 for any other. */
     ULONG RefNum, RefDen;
+    /* G52ProcessAs: its pages and the processes that have it open
+     * (malispace.h), under MmuLock. */
+    MK_RANGE Range;
 } MW_ALLOCATION;
 
 /* One process's GPU memory (memory.c). Pid 0 is a free entry. */
@@ -253,6 +256,7 @@ typedef struct _MW_DP {
     PUCHAR Ctl, Pma, Grf;
     mwh_u8 Pad[4];              /* the PHY pads of DP lanes 0..3 (the RK3576 uses 0 and 1) */
     ULONG Lanes;                /* lanes trained: MW_DP_LANES on the RK3576; RK3588 2 or 4 (rk3588_dp_calc.h) */
+    ULONG Esmart;               /* RK3576: its window on VP1, MW_DP_ESMART or MW_DP_ESMART_PANEL */
     /* RK3588 (rk3588_dp_calc.h): this path, the firmware's lanes, GPLL and
      * CPLL as read at start, the overlay with Esmart1 on VP1, the dclk. */
     BOOLEAN R88;
@@ -681,11 +685,13 @@ typedef struct _MW_HDMI {
     ULONG R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
     BOOLEAN R88MixOn;
     BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
-    /* RK3588 with the panel: the VidPN source the panel is on, swapped
-     * with source 0 inside the driver (MwSrcIn), so that the panel always
-     * has source 0's rotation, copies and presents. 0: no swap. */
+    /* PanelAny (the RK3588, and the RK3576 with HdmiDuplicate), with the
+     * panel: the VidPN source the panel is on, swapped with source 0 inside
+     * the driver (MwSrcIn), so that the panel always has source 0's
+     * rotation, copies and presents. 0: no swap. */
+    BOOLEAN PanelAny;
     ULONG SrcSwap, SrcSwapNext;
-    /* HdmiDuplicate (RK3588 with the panel, default 0): Duplicate, the
+    /* HdmiDuplicate (with the panel, default 0): Duplicate, the
      * panel and HDMI or DP on one source. Clone while it runs: CloneTgt
      * shows the panel's desktop upright (CloneW x CloneH, copied by
      * MwHpdCloneCopy into CloneVa, CloneFbPitch bytes a line) scaled by
@@ -729,6 +735,10 @@ typedef struct _MW_DEVICE {
      * Vdec981: the RK3588 AV1 decoder's (VDEC_KMD_VERSION_VPU981). */
     struct _MW_VDEC_SESSION *Vdec;
     struct _MW_VDEC_SESSION *Vdec981;
+    /* G52ProcessAs: the address space of its process, as long as SpaceGen
+     * is the adapter's (MwDeviceSpace). */
+    MK_SPACE *Space;
+    ULONG SpaceGen;
 } MW_DEVICE;
 
 typedef struct _MW_CONTEXT {
@@ -790,6 +800,7 @@ typedef struct _MW_SUBMISSION {
     ULONG64 SubmitTick;
     BOOLEAN Started, BehindOther;
     ULONG Info;                 /* MW_SUB_*, for the TDR snapshot */
+    MK_SPACE *Space;            /* G52ProcessAs: whose addresses it uses; NULL: do not run it */
 } MW_SUBMISSION;
 
 /* One TDR as the job layer saw it (command.c, TdrSnap). Times in ms
@@ -982,6 +993,11 @@ struct _MW_ADAPTER {
     /* GPU. MmuLock serialises the address allocator and the page tables. */
     MK_GPU Gpu;
     FAST_MUTEX MmuLock;
+    /* G52ProcessAs (docs/dev/GPU-PROCESS-AS.md): under MmuLock, but for what
+     * malispace.h says of the interrupt's level. SpaceGen counts the
+     * starts: a device from before one has no space any more. */
+    MK_SPACES Spaces;
+    ULONG SpaceGen, SpaceNoOwner, SpaceLeaks, SpaceFaults, SpaceFaultPid;
     BOOLEAN GpuUp;
     /* A job-manager Mali that did not come up after a reset (command.c
      * GpuGone); its tables and addresses are as good as with GpuUp alone.
@@ -1662,6 +1678,13 @@ SIZE_T MwAllocKvaBytes(const struct _MW_ALLOCATION *Alloc);
 /* A pointer dxgkrnl gave for a handle, pinned if it is still a live
  * allocation: destroying it waits for MwAllocUnpin. */
 BOOLEAN MwAllocPinLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
+
+/* G52ProcessAs (command.c): after MkGpuInit; under MmuLock, after the GPU
+ * stopped. */
+void MwSpacesStart(MW_ADAPTER *A);
+void MwSpacesStop(MW_ADAPTER *A);
+/* The device's space, NULL without the setting. */
+MK_SPACE *MwDeviceSpace(const MW_DEVICE *Dev);
 void MwAllocUnpin(struct _MW_ALLOCATION *Alloc);
 void MwAllocKvaRelease(struct _MW_ALLOCATION *Alloc);
 void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */
@@ -1867,6 +1890,7 @@ static __inline void MwWinNote(MW_HDMI *H, ULONG Off, ULONG V)
     if (o < 0x800u && (o & 0x1FBu) == 0)
         H->WinReg[o >> 9][(o >> 2) & 1] = V;
 }
+void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D);     /* hpd.c, RK3576 HdmiExtend */
 /* A mode set holds flips to the window whose config done is Cfg. */
 static __inline BOOLEAN MwFlipHeld(const MW_ADAPTER *A, ULONG Cfg)
 {

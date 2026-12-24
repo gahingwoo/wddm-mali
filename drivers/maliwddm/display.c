@@ -513,6 +513,8 @@ NTSTATUS APIENTRY MwStopDeviceAndReleasePostDisplayOwnership(IN_CONST_PVOID Mini
     *DisplayInfo = dev->Fb;
     if (dev->Hdmi.Four)
         MwFourHandBack(dev, DisplayInfo);
+    else
+        MwDualHandBack(dev, DisplayInfo);
     MwAdapterStop(dev);
     return STATUS_SUCCESS;
 }

@@ -1656,10 +1656,13 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     st = MapGpu(a);
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
+    /* GpuTimestamps (the G52; the G610's come from its own interface). */
+    a->Gpu.Timestamps = !MwSocHas(a, MK_SOC_CAP_CSF) && MwSetting(a, L"GpuTimestamps", 0) == 1;
     if (NT_SUCCESS(st))
         st = MwSocHas(a, MK_SOC_CAP_CSF) ? StartCsf(a) : MkGpuInit(&a->Gpu);
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
+    MwSpacesStart(a);
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */
@@ -1734,6 +1737,21 @@ static BOOLEAN SyncGpuStop(_In_opt_ PVOID Context)
     return TRUE;
 }
 
+/* G52ProcessAs (docs/dev/GPU-PROCESS-AS.md). */
+static void SpaceTrace(MW_ADAPTER *A)
+{
+    if (A->Spaces.On) {
+        MwLog(A, L"JmSpaces", A->Spaces.Count);
+        MwLog(A, L"JmSpacesMade", A->Spaces.Made);
+        MwLog(A, L"JmSpaceBinds", A->Spaces.Binds);
+        MwLog(A, L"JmSpaceEvicts", A->Spaces.Evicts);
+        MwLog(A, L"JmSpaceNoOwner", A->SpaceNoOwner);
+        MwLog(A, L"JmSpaceLeaks", A->SpaceLeaks);
+        MwLog(A, L"JmSpaceFaults", A->SpaceFaults);
+        MwLog(A, L"JmSpaceFaultPid", A->SpaceFaultPid);
+    }
+}
+
 static void StopGpu(MW_ADAPTER *A)
 {
     /* The RK3576's governor first: nothing may ask for a clock after this. */
@@ -1753,6 +1771,7 @@ static void StopGpu(MW_ADAPTER *A)
         if (!done)
             GpuStopNow(A);              /* it never ran, or there is no interrupt any more */
     }
+    MwSpacesStop(A);
     MkMmuFree(&A->Gpu);
     if (A->Gpu.Regs != NULL) {
         MmUnmapIoSpace((PVOID)A->Gpu.Regs, A->Gpu.RegsLength);
@@ -1835,6 +1854,7 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwLog(A, L"Submits", A->Submits);
     MwLog(A, L"JobsDone", A->JobsDone);
     MwLog(A, L"JobsFailed", A->JobsFailed);
+    SpaceTrace(A);
     MwLog(A, L"Vsyncs", A->Vsyncs);
     MwLog(A, L"Flips", A->Flips);
     MwLog(A, L"FlipCopies", A->FlipCopies);
@@ -2163,6 +2183,13 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D, HANDLE hDevice)
     D->Count = MW_GPU_PARAMS;
     D->Valid = (1ULL << 41) - 1;                 /* 0..40 */
     D->Valid |= 1ULL << 44;
+    /* GpuTimestamps: SYSTEM_TIMESTAMP, as it is now, and its frequency, the
+     * 24 MHz of the SoC's system counter (mainline: the arch timer's). */
+    if (A->Gpu.Timestamps && A->GpuUp) {
+        D->Value[41] = MkGpuTimestamp(&A->Gpu);
+        D->Value[42] = 24000000;
+        D->Valid |= 3ULL << 41;
+    }
     if (!A->GpuUp)
         D->Valid = 0;
 }
@@ -2234,10 +2261,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                    (MwUmdVideoZeroCopy(A) ? 0 : MW_UMD_VIDEO_NO_ZERO_COPY) |
                    (MwSetting(A, L"UmdVideoAsync", MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ?
                     MW_UMD_VIDEO_ASYNC : 0) |
-                   /* 10 bit: the VDPU381's NV15 and the AV1 decoder's P010;
-                    * the RK3576's VDPU383 writes another layout the UMD
-                    * does not unpack */
-                   (MwSocHas(A, MK_SOC_CAP_VDPU381) && MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
+                   /* 10 bit: the VDPU383's and the VDPU381's NV15, unpacked
+                    * by the UMD, and the RK3588 AV1 decoder's P010 */
+                   (MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
                     MW_UMD_VIDEO_10BIT : 0) |
                    (MwSetting(A, L"UmdVideoProcessor", 0) == 1 ? MW_UMD_VIDEO_PROCESSOR : 0);
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */
@@ -2603,9 +2629,8 @@ static ULONG UmdFlags(MW_ADAPTER *A)
      * no stale or ghost rectangles were seen. */
     if (MwSetting(A, L"UmdCopyBatch", 1) != 0)
         f |= MW_UMD_FLAG_COPY_BATCH;
-    /* Off unless 1, not run on a board. Only where the shim can wait for
-     * one submission of an OpenGL program (Panthor's path). */
-    if (MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"UmdGlPresent", 0) == 1)
+    /* Off unless 1, not run on a board. */
+    if (MwSetting(A, L"UmdGlPresent", 0) == 1)
         f |= MW_UMD_FLAG_GL_ASYNC;
     return f;
 }
@@ -3085,6 +3110,7 @@ static void StatsTrace(MW_ADAPTER *a)
     MwLog(a, L"T_FlipCopyUsMax", TicksToUs(a, a->FlipCopyMaxTicks));
     MwLog(a, L"T_FlipWaitUsAvg", TicksEachUs(a, a->FlipWaitTicks, a->FlipCopies));
     MwLog(a, L"T_FlipWaitUsMax", TicksToUs(a, a->FlipWaitMaxTicks));
+    SpaceTrace(a);
     MwLog(a, L"T_JobUsAvg", TicksEachUs(a, a->JobTicks, a->JobsDone + a->JobsFailed));
     MwLog(a, L"T_JobUsMax", TicksToUs(a, a->JobMaxTicks));
     MwLog(a, L"T_VsyncGapUsAvg", TicksEachUs(a, a->VsyncTicks, a->Vsyncs));

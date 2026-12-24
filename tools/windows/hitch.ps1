@@ -37,7 +37,9 @@ if (-not $NoLoad -and -not $GpuTest) {
 function Say($Text) { $Text | Tee-Object -FilePath $Out -Append }
 function M5 { & $M5Test @args | Where-Object { "$_" -notmatch '^adapter ' } | ForEach-Object { "$_" } }
 
-$key = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters'
+$key = 'RKCP7410', 'RKCP7402', 'RKCP6402' | ForEach-Object { "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\$_\0\Device Parameters" } |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $key) { throw 'no Mali display adapter' }
 $was = [bool]((M5 hitch sum) -match 'recorder: on')
 Say "hitch.ps1 $(Get-Date -f 'yyyy-MM-dd HH:mm:ss'), $Runs run(s), $Ms ms, driver build $((Get-ItemProperty "$key\maliwddm" -ErrorAction SilentlyContinue).Build)"
 if (Test-Path $key) {

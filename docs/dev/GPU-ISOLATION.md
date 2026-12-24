@@ -1,14 +1,15 @@
 # Can one program reach another's GPU memory?
 
-Yes, today, on every chip, with one exception that is off by default.
+Yes, today, on every chip, unless a setting that is off by default is on.
 
 | Chip | GPU | Setting | Address spaces | Another program's memory |
 |---|---|---|---|---|
-| RK3566, RK3576 | Mali-G52, job manager | none | one (AS 0) for everybody | readable and writable by address |
+| RK3566, RK3576 | Mali-G52, job manager | `G52ProcessAs` 0 (default) | one (AS 0) for everybody | readable and writable by address |
+| RK3566, RK3576 | Mali-G52, job manager | `G52ProcessAs` 1 | page tables per process | out of reach; a try is an MMU fault that ends the work of the one who tried |
 | RK3588 | Mali-G610, CSF | `G610ProcessAs` 0 (default) | one VM for everybody, Vulkan groups too | readable and writable by address |
 | RK3588 | Mali-G610, CSF | `G610ProcessAs` 1 | one VM per process | out of reach; a try is an MMU fault that ends the work of the one who tried |
 
-How the setting works: [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md).
+How the settings work: [GPU-PROCESS-AS.md](GPU-PROCESS-AS.md).
 
 What this means:
 
@@ -33,6 +34,6 @@ What this means:
 - `board-test.ps1 -Mode isolation`: both of the above, and programs that check
   their pictures while another one faults, hangs or takes all memory
   ([BOARD-TEST.md](BOARD-TEST.md)).
-- In CI: `tests/g610-host`, on a simulated G610, with and without the setting.
-- Also in CI: `tests/malikm-host`, a simulated G52, where the second program's
-  job writes into the first one's buffer. It says so when that changes.
+- In CI: `tests/g610-host`, on a simulated G610, with and without the setting;
+  `tests/jm-host` and `tests/malikm-host`, the same on a simulated G52.
+  `malikm` itself, the driver of the first months, has one address space.

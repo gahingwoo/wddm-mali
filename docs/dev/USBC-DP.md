@@ -22,7 +22,7 @@ in the VOP2 IOMMU). Firmware: edk2-rk3576 `docs/usbc-dp.md`.
   adapter unplugged and replugged, is seen again within about two seconds
   (the driver asks the sink over AUX, see "HPD" below).
 - Not yet: plugging the USB-C cable in after boot, a monitor that charges
-  the board through the port, a DSI boot (JLCLab (LCKFB) TaishanPi 3M panel) with DP, DP
+  the board through the port, DP
   audio, DP in the firmware's boot screen.
 
 ## Boards
@@ -146,7 +146,7 @@ edk2 doc for why D is preferred and C works the same way.
 | `UsbcDp` | What it does |
 |---|---|
 | 0 or missing | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
-| 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. Ignored on a DSI boot and with `HdmiExtend` 1. |
+| 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. On a DSI boot with `HdmiExtend` 1 it is the third display, next to the panel (VP2, Esmart1) and HDMI (VP0, Esmart0), through Esmart3 on VP1; without `HdmiExtend` it is ignored there. |
 
 The firmware's half is the setup option "USB-C DisplayPort (experimental)"
 (Device Manager, RK3576 settings). Both are needed.
@@ -285,8 +285,9 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
   reset the alt mode under Windows (phase 1 has no port driver).
 - `MwHdmiModes` builds the DP mode list, so a mode the HDMI PHY could not
   make is left out of DP's list too (few in practice).
-- Esmart1 is the panel's window in HdmiExtend; the two features exclude
-  each other.
+- Three displays (the panel, HDMI and DP) are an arrangement of ours: no
+  Linux ran it on this board. On the RK3588 the same three left HDMI and DP
+  dark; the cause is not known.
 - A primary's refresh rate is looked up by its size (`MwDualSourceOf`, as
   HdmiExtend does): with HDMI and DP at the same resolution, source 1's
   primaries report source 0's rate.

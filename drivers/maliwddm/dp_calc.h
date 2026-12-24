@@ -117,6 +117,7 @@
 #define MW_VOP_VP1_INT_CLR      0x0B4u
 #define MW_VOP_VP1_INT_RAW      0x0BCu
 #define MW_DP_ESMART            1u              /* Esmart1: AXI bus 0, on VP1 as layer 2 */
+#define MW_DP_ESMART_PANEL      3u              /* next to the panel, whose window on VP2 is Esmart1: bus 1, layer 3 */
 
 /* VP1's limits (mainline rk3576 vp1 max_output, the vendor's 300 MHz dclk_max) */
 #define MW_VP1_MAX_W            2560u
@@ -582,11 +583,12 @@ MW_HC_INLINE mwh_u32 MwDp0IfStaged(mwh_u32 IfCtrl)
 }
 
 /* What hpd.c shows each DP-extend target through: HDMI (target 0) Esmart0
- * on VP0 as always, DP (target 1) Esmart1 on VP1. */
+ * on VP0 as always, DP (target 1) DpEsmart on VP1 (MW_DP_ESMART; with the
+ * panel on VP2 MW_DP_ESMART_PANEL). */
 #define MW_DPX_HDMI             0u
 #define MW_DPX_DP               1u
 
-MW_HC_INLINE int MwDpDualWin(unsigned Target, MW_DUAL_WIN *W)
+MW_HC_INLINE int MwDpDualWin(unsigned Target, unsigned DpEsmart, MW_DUAL_WIN *W)
 {
     unsigned esmart, vp;
 
@@ -594,7 +596,7 @@ MW_HC_INLINE int MwDpDualWin(unsigned Target, MW_DUAL_WIN *W)
         esmart = 0;
         vp = 0;
     } else if (Target == MW_DPX_DP) {
-        esmart = MW_DP_ESMART;
+        esmart = DpEsmart;
         vp = 1;
     } else {
         return 0;

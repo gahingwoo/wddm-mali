@@ -152,9 +152,13 @@ void MwHpdSettings(MW_ADAPTER *A)
     H->ExtendSetting = MwSetting(A, L"HdmiExtend", (H->R68 || H->R88) ? 1 : 0) != 0;
     if (H->ExtendSetting)
         H->Exclusive = FALSE;
-    /* HdmiDuplicate (RK3588, off until board-tested): Duplicate with the
-     * panel, the second display scaled (the end of this file). */
-    H->DupSetting = H->R88 && MwSetting(A, L"HdmiDuplicate", 0) != 0;
+    /* HdmiDuplicate (off by default): Duplicate with the panel, the second
+     * display scaled (the end of this file). The RK3576 with it treats the
+     * panel as the RK3588 does: on any VidPN source, which becomes the
+     * driver's 0 (PanelAny), so that the clone and the panel's rotation
+     * work wherever Windows puts them. */
+    H->DupSetting = !H->R68 && MwSetting(A, L"HdmiDuplicate", 0) != 0;
+    H->PanelAny = H->R88 || H->DupSetting;
     MwLog(A, L"Dup_Setting", H->DupSetting);
     H->LastSup = H->LastEnum = 0xFFFFFFFFu;
     /* DisplayOffSignal (docs/HDMI-HPD.md), off until board-tested, and
@@ -1121,10 +1125,12 @@ void MwHpdStart(MW_ADAPTER *A)
         H->R88HdmiVp = MwDualOn(A) ? R88H_EXT_VP : R88H_FW_VP;
         MwLog(A, L"R88_HdmiVp", H->R88HdmiVp);
     }
-    /* UsbcDp: on an HDMI boot (not next to HdmiExtend, which has Esmart1
-     * on VP2 for the panel), DP as child 1 and VP1 as source 1, when the
+    /* UsbcDp: on an HDMI boot DP as child 1 and VP1 as source 1, when the
      * firmware entered the alt mode and the sink's DPCD answers. Two
-     * sources then, with the dual-source machinery HdmiExtend uses. */
+     * sources then, with the dual-source machinery HdmiExtend uses. On a
+     * DSI boot with HdmiExtend child 2 and a third source, the VOP2's three
+     * ports all in use; the panel has Esmart1 on VP2 then, so DP's window is
+     * Esmart3. */
     H->Dp.On = FALSE;
     H->Out[MW_OUT_DP].Child = MW_DPX_DP;
     if (H->R88) {
@@ -1145,17 +1151,21 @@ void MwHpdStart(MW_ADAPTER *A)
         MwLog(A, L"Dp_Sources3", H->Sources > 2);
         if (H->Dp.On && H->Dp.HotPlug)
             MwUsbcPortOpen(A);
-    } else if (H->Dp.Setting && !H->Dsi && H->Switch && !MwDualOn(A) && H->Dp.ResVa != NULL && MwDpStart(A)) {
-        H->Dp.On = TRUE;
-        H->Dp.Connected = MwDpSinkThere(A);
-        H->Out[MW_OUT_DP].Present = TRUE;
-        H->Children = 2;
-        H->Sources = 2;
+    } else {
+        H->Dp.Esmart = H->Dsi ? MW_DP_ESMART_PANEL : MW_DP_ESMART;
+        if (H->Dp.Setting && H->Switch && !H->Dsi == !MwDualOn(A) && H->Dp.ResVa != NULL && MwDpStart(A)) {
+            H->Dp.On = TRUE;
+            H->Dp.Connected = MwDpSinkThere(A);
+            H->Out[MW_OUT_DP].Present = TRUE;
+            H->Out[MW_OUT_DP].Child = H->Children;
+            H->Children++;
+            H->Sources++;
+        }
     }
 children:
     MwLog(A, L"Dp_On", H->Dp.On);
     MwLog(A, L"Dp_Connected", H->Dp.Connected);
-    /* PanelEdid (RK3588 default 1, else 0): with a second display the
+    /* PanelEdid (default 1 on the RK3588 and with HdmiDuplicate, else 0): with a second display the
      * panel child reports an EDID of its own timing, so that dxgkrnl's
      * anchor target, which "PC screen only" lights alone, is the panel
      * and not HDMI (dual_calc.h MwPanelEdid). PanelSizeMm (width << 16 |
@@ -1163,7 +1173,7 @@ children:
      * kit panel) give its size. Panel_Edid: width << 16 | height in mm, 0
      * none. */
     H->PanelEdidSize = 0;
-    if (H->Dsi && H->Expose && H->Children >= 2 && MwSetting(A, L"PanelEdid", H->R88 ? 1 : 0) != 0) {
+    if (H->Dsi && H->Expose && H->Children >= 2 && MwSetting(A, L"PanelEdid", H->PanelAny ? 1 : 0) != 0) {
         const MW_TIMING *pt = H->HavePanel ? &H->Panel : &H->FwTiming;
         mwh_u32 wmm, hmm;
         MwPanelSizeMm(MwSetting(A, L"PanelSizeMm", 0), MwSetting(A, L"PanelDiagonal", 101), pt->HDisplay,
@@ -1879,19 +1889,19 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                 /* The clone's second display shows the desktop upright
                  * whatever its path says (the copy turns it); offering every
                  * rotation lets Windows rotate the duplicated desktop. */
-                if (scaled || A->Hdmi.Four || (A->Hdmi.R88 && A->Hdmi.Dsi && MwDualOn(A)
-                        ? path->VidPnTargetId == MW_DUAL_PANEL  /* RK3588: the panel, on any source */
+                if (scaled || A->Hdmi.Four || (A->Hdmi.PanelAny && A->Hdmi.Dsi && MwDualOn(A)
+                        ? path->VidPnTargetId == MW_DUAL_PANEL  /* the panel, on any source */
                         : !(MwDualOn(A) && path->VidPnSourceId != 0) && !tenPinned)) {
                     upd.ContentTransformation.RotationSupport.Rotate90 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate180 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate270 = 1;
                 }
-                if (A->Hdmi.R88 && !A->Hdmi.Four && MwDualOn(A))
+                if (A->Hdmi.PanelAny && !A->Hdmi.Four && MwDualOn(A))
                     RotOffer(A, path, upd.ContentTransformation.RotationSupport.Rotate90 != 0, scaled, pivotKind);
                 Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport);
             }
             r = ti->pfnUpdatePathSupportInfo(topo, &upd);
-        } else if (NT_SUCCESS(r) && A->Hdmi.R88 && !A->Hdmi.Four && MwDualOn(A)) {
+        } else if (NT_SUCCESS(r) && A->Hdmi.PanelAny && !A->Hdmi.Four && MwDualOn(A)) {
             RotOffer(A, path, FALSE, scaled, pivotKind);  /* nothing offered: pinned, or the pivot */
         }
         if (!NT_SUCCESS(r)) {
@@ -2402,7 +2412,7 @@ NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITO
  * Hdmi.X[0]. */
 
 /* The VidPN source the panel is on in Vp, with a source mode pinned (in
- * use); 0 when it is on none, or not the RK3588 with the panel. */
+ * use); 0 when it is on none, or without the panel (or PanelAny). */
 static ULONG PanelSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp)
 {
     D3DKMDT_HVIDPNTOPOLOGY topo;
@@ -2412,7 +2422,7 @@ static ULONG PanelSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_H
     UINT w, h;
     NTSTATUS st;
 
-    if (!A->Hdmi.R88 || !A->Hdmi.Dsi || A->Hdmi.Four || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
+    if (!A->Hdmi.PanelAny || !A->Hdmi.Dsi || A->Hdmi.Four || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
         return 0;
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {
@@ -2563,7 +2573,7 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
              * upright whatever rotation Windows gives its path (the copy
              * turns it), so any is accepted there. */
             p[paths].RotIdentity = (MwDualRotAccepted(path->VidPnTargetId, RotIdentity(path->ContentTransformation.Rotation),
-                                                      A->Hdmi.R88 && A->Hdmi.Dsi) || H->Four ||
+                                                      H->PanelAny && H->Dsi) || H->Four ||
                                     (cs != MW_CLONE_NONE && path->VidPnSourceId == cs &&
                                      path->VidPnTargetId != MW_DUAL_PANEL)) ? 1 : 0;
         }
@@ -2635,6 +2645,12 @@ static NTSTATUS DualStep(MW_ADAPTER *A, ULONG Step, const MW_TIMING *Hdmi, ULONG
         MwR68PanelWindow(A, FALSE);
         MwR88PanelWindow(A, FALSE);
         Unlock(&H->HwLock);
+        /* RK3576: VP0 is HDMI's from here on (from VP2 the next step parks
+         * it). Left at VP0, the panel was taken to be there still, and
+         * nothing was done to bring it back: not when only the panel was
+         * asked for next, and not when the HDMI mode set failed. */
+        if (!H->R88 && !H->R68 && H->PanelVp == MW_PANEL_VP0)
+            H->PanelVp = MW_PANEL_OFF;
         break;
     case MW_DSTEP_BL_ON:
         Lock(&H->HwLock);
@@ -2795,7 +2811,8 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
             have = MwR88Win(A, Target, &win) != 0;
         }
     } else {
-        have = (H->Dp.On ? MwDpDualWin(Target, &win)
+        have = (MwOutOfChild(A, Target) == MW_OUT_DP ? MwDpDualWin(MW_DPX_DP, H->Dp.Esmart, &win)
+                : H->Dp.On && !H->Dsi ? MwDpDualWin(Target, H->Dp.Esmart, &win)
                 : H->R68 ? MwR68Win(A, Target, &win)
                 : H->R88 ? MwR88Win(A, Target, &win)
                          : MwDualWin(Target, H->PanelVp, &win)) != 0;
@@ -3135,8 +3152,8 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     MW_DUAL_SUPPATH tp[4] = { 0 };
     NTSTATUS st;
 
-    /* UsbcDp on an HDMI boot; next to a panel (RK3588) DP is the third
-     * target here. */
+    /* UsbcDp on an HDMI boot; next to a panel DP is the third target
+     * here. */
     if (H->Dp.On && !H->Dsi)
         return DpDualCommit(A, V, Arg);
     MwLog(A, L"Dual_Commits", ++H->DualCommits);
@@ -3246,12 +3263,16 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             hdmiT = &use[i].T;
             hdmiSrc = use[i].Clone ? MW_CLONE_SRC : use[i].Src;
         }
-        /* RK3588 UsbcDp: the third target, DP on VP1 (the panel's steps
+        /* UsbcDp: the third target, DP on VP1 (the panel's steps
          * do not touch it). */
         if (H->Dp.On && use[i].Tgt == H->Out[MW_OUT_DP].Child)
             dpT = &use[i].T;
     }
     after = MwDualPanelVpFor(panelOn, hdmiOn, before);
+    /* RK3576: DP alone. HDMI's port keeps its signal, black; the panel's
+     * backlight goes off, and VP2 if it was there. */
+    if (!H->R88 && !H->R68 && !panelOn && !hdmiOn && dpT != NULL)
+        after = MW_PANEL_OFF;
     {
         mwh_u8 map[MW_DUAL_SOURCES_MAX];
         MwDualMapN(p, n, map, nsrc);
@@ -3276,7 +3297,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         MwHpdComEnd(A, MW_DCOM_NOPATH, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
-    /* RK3588 UsbcDp: DP on VP1 at its timing, or parked without a path,
+    /* UsbcDp: DP on VP1 at its timing, or parked without a path,
      * before the panel's steps and HDMI (DualDp): a DP failure then
      * returns with those as the old VidPN has them. */
     if (H->Dp.On) {
@@ -3289,6 +3310,12 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             return st;
         }
     }
+    /* RK3576: the clone's window is VP0's, and the panel's own once it goes
+     * back there. The panel's restore sets no scaling (nothing else ever
+     * scales that window), so it is unscaled first, black, while HDMI still
+     * has it. */
+    if (!H->R88 && prevClone != MW_DUAL_NONE && after == MW_PANEL_VP0)
+        CloneBlack(A, prevClone, &H->CloneT);
     st = DualSteps(A, after, hdmiOn, hdmiT, hdmiSrc);
     if (!NT_SUCCESS(st)) {
         /* Windows keeps the VidPN it had. If the panel was on VP0 and is not
@@ -3333,7 +3360,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
          * else sets its window, which would go on scaling the clone's
          * buffer at the clone's pitch. Black, unscaled, at the timing it
          * still runs. Trace: Dup_Parked. */
-        if (!inUse) {
+        if (!inUse && (H->R88 || after != MW_PANEL_VP0)) {
             CloneBlack(A, prevClone, &H->CloneT);
             MwLog(A, L"Dup_Parked", prevClone);
         }
@@ -3375,6 +3402,36 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     MwLog(A, L"CommitStatus", 0);
     MwHpdComEnd(A, MW_DCOM_OK, STATUS_SUCCESS);
     return STATUS_SUCCESS;
+}
+
+/* RK3576 with HdmiExtend: the screen goes to another driver, or to the next
+ * start of this one. Both take the panel to be where the firmware had it,
+ * on VP0 through Esmart0: a start that found it on VP2 drove HDMI's window
+ * for the panel's, and an HDMI desktop handed over was not known for a panel
+ * boot at all. So it goes back there, HDMI dark, and D is its framebuffer.
+ * Nobody commits meanwhile. PASSIVE_LEVEL. Trace: Dual_HandBack. */
+void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
+{
+    MW_HDMI *H = &A->Hdmi;
+    NTSTATUS st;
+
+    if (H->R88 || H->R68 || H->Four || !H->Dsi || !MwDualOn(A) || H->PanelVp == MW_PANEL_VP0)
+        return;
+    CloneSet(A, FALSE);
+    if (H->CloneWinOn) {
+        CloneBlack(A, H->CloneTgt, &H->CloneT);
+        H->CloneWinOn = FALSE;
+    }
+    if (H->Dp.On)
+        (void)DualDp(A, NULL);
+    st = DualSteps(A, MW_PANEL_VP0, FALSE, NULL, 0);
+    MwLog(A, L"Dual_HandBack", (ULONG)st);
+    if (!NT_SUCCESS(st))
+        return;
+    for (ULONG s = 1; s < H->Sources; s++)
+        DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
+    DualBind(A, 0, MW_DUAL_PANEL, H->FwFb.Width, H->FwFb.Height, &H->Panel, 0);
+    *D = A->Fb;
 }
 
 /* ---- source 1's (and 2's) flips, visibility and copies ---- */
@@ -3655,7 +3712,7 @@ static void DualSnapshot(MW_ADAPTER *A)
         MwLog(A, L"Per_SrcOf3", (ULONG)H->DescBySrc[3]);
 }
 
-/* ---- HdmiDuplicate: Duplicate with the panel (RK3588) ----
+/* ---- HdmiDuplicate: Duplicate with the panel ----
  *
  * With HdmiDuplicate 1 a clone of the panel and one more display (HDMI or
  * DP) on one VidPN source is accepted. The source is the panel's: its
@@ -3685,7 +3742,7 @@ static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_H
     ULONG src[4] = { 0 }, tgt[4] = { 0 }, n = 0, ps = MW_CLONE_NONE;
     NTSTATUS st;
 
-    if (!H->DupSetting || !H->R88 || !H->Dsi || !MwDualOn(A) || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
+    if (!H->DupSetting || !H->Dsi || !MwDualOn(A) || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
         return MW_CLONE_NONE;
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {

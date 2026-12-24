@@ -58,7 +58,7 @@ GPU0 Device Parameters, see [SETTINGS.md](SETTINGS.md): `UmdVideo`
 mpv, ffmpeg, ffplay, ffprobe, vlc, vdectest and d3dprobe; 2 the same with
 the decoder's profiles; 3 as 2 in every process except dwm, LogonUI and
 consent), `UmdVideoCodecs`, `UmdAv1Synth`, `UmdVp9Mpp`,
-`UmdVideoZeroCopy`, `UmdVideo10Bit` (RK3588 only). All need a full restart.
+`UmdVideoZeroCopy`, `UmdVideo10Bit`. All need a full restart.
 
 vdpu383.sys (`ACPI\RKCP0383\0\Device Parameters`): `UserAccess` 0, 1 or
 2 as above; 0 with the maliwddm path.
@@ -128,7 +128,7 @@ UMD environment variables, for tests:
 | HEVC Main 10 (RK3588, `UmdVideo10Bit` 1) | `107af0e0-ef1a-4d19-aba8-67a163073d13` | 1 | P010 out; board 2026-12-21: FFmpeg d3d11va 1080p bit exact vs software, about 100 fps; Edge lists it, playback not checked |
 | VP9 profile 2 (RK3588, `UmdVideo10Bit` 1) | `a4c749ef-6ecf-48aa-8448-50a7a1165ff7` | 1 | P010 out; Edge lists it as hardware decode, playback not checked |
 | AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, no zero copy; board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
-| 10 bit on the RK3576 | | | not offered |
+| HEVC Main 10, VP9 profile 2, AV1 Main 10 bit (RK3576, `UmdVideo10Bit` 1) | as above | 1 | P010 out; not run through D3D11 on a board. The decoder's own test, `vdpu383test`, was bit exact with one VP9 and two AV1 10-bit streams on the TaishanPi 3M (2026-11-25); HEVC Main 10 has run nowhere, its registers are mainline's |
 | V4 video processor and plane views | | | CI on softpipe only; Edge 2026-11-26 showed wrong chroma through the plane views (CHROMIUM-VIDEO.md, C3) |
 
 The board results are from FFmpeg on the JLCLab (LCKFB) TaishanPi 3M, 2026-11-25.
@@ -141,15 +141,17 @@ Slice and tile offsets are relative to the bitstream buffer of the same
 (Chromium does this) works. AV1 texture indices must be below 32; a
 higher index fails that frame.
 
-10 bit (RK3588, `UmdVideo10Bit` 1): the VDPU381 writes NV15 (4 samples
-in 5 bytes). video/vdec.c decodes into NV15 surfaces of its own at MPP's
-row pitch (`v381_nv15_hor_stride`), and each picture is unpacked into the
-application's P010 texture on the CPU (`vdec_picture_to_p010`, Mesa patch
-0108). No zero copy. P010 textures have R16/R16G16 plane views and are
-video processor input. Elsewhere `CheckVideoDecoderFormat` refuses P010,
-so players decode 10-bit streams in software. Default stays 0. AV1 on the
-RK3588's AV1 decoder needs no unpack: that decoder writes P010 into the
-decoder's own surfaces and each picture is copied (Mesa patch 0109).
+10 bit (`UmdVideo10Bit` 1): the VDPU383 and the VDPU381 write NV15 (4
+samples in 5 bytes), mainline's only 10-bit 4:2:0 format for both.
+video/vdec.c decodes into NV15 surfaces of its own (`nv15_pitch`: MPP's row
+pitch on the VDPU381, the row's bytes rounded up to 64 on the VDPU383), and
+each picture is unpacked into the application's P010 texture on the CPU
+(`vdec_picture_to_p010`, Mesa patch 0108). No zero copy. P010 textures have
+R16/R16G16 plane views and are video processor input. With the setting off
+`CheckVideoDecoderFormat` refuses P010, so players decode 10-bit streams in
+software. Default stays 0. AV1 on the RK3588's AV1 decoder needs no unpack:
+that decoder writes P010 into the decoder's own surfaces and each picture is
+copied (Mesa patch 0109).
 
 ## 4. Tests and CI
 

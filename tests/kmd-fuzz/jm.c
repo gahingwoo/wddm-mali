@@ -185,8 +185,8 @@ static int gpu_has(PMDL m)
 
     for (g = 0; g < 4; g++)
         for (i = 0; i < 512; i++)
-            for (k = 0; dev.Gpu.L3[g][i] && k < 512; k++) {
-                ULONG64 e = dev.Gpu.L3[g][i][k];
+            for (k = 0; dev.Gpu.T.L3[g][i] && k < 512; k++) {
+                ULONG64 e = dev.Gpu.T.L3[g][i][k];
 
                 if ((e & 3) == 1 && (e & 0xfffffffff000ull) >= lo && (e & 0xfffffffff000ull) < hi)
                     return 1;
@@ -477,7 +477,7 @@ static void test_shared(void)
     CHECK(a.offset != b.offset);        /* no address is given out twice */
     CHECK(a.handle == 1 && b.handle == 1);      /* handles are each program's own */
     CHECK(files[0].Bos[0] != files[1].Bos[0]);
-    e = dev.Gpu.L3[(a.offset >> 30) & 3][(a.offset >> 21) & 511][(a.offset >> 12) & 511];
+    e = dev.Gpu.T.L3[(a.offset >> 30) & 3][(a.offset >> 21) & 511][(a.offset >> 12) & 511];
     CHECK((e & 0xfffffffff000ull) == files[0].Bos[0]->Mdl->Pfn[0] << PAGE_SHIFT);
     down();
 }

@@ -1,0 +1,35 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: 10-bit video on the RK3576, in the comments
+
+vdec_ten_bit_possible is true on the VDPU383 too (video/vdec.c): HEVC
+Main 10, VP9 profile 2 and AV1 10 bit, all written as NV15. The code
+follows it already; only the comments said otherwise.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index dbf4475..0a8959b 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -102,7 +102,7 @@ ProcessIs(const char *const *names, unsigned count)
+  *   bit 22      UmdVideo10Bit: HEVC Main 10 and VP9 profile 2 with P010
+  *               output, when the decoder is the RK3588's VDPU381
+  *               (vdec_ten_bit_possible), and AV1 Main with P010 output
+- *               where its AV1 decoder is; the KMD sets it on the RK3588 only.
++ *               or, on the RK3576, HEVC, VP9 and AV1 on its VDPU383.
+  *   bit 23      UmdVideoProcessor: the video processor of VideoBlit.cpp,
+  *               with NV12 and P010 as its output.
+  * A UMD from before these bits sees a value above 3 and offers nothing.
+@@ -198,9 +198,9 @@ static const GUID NoEncrypt =
+  * pictures as NV15 (4 samples in 5 bytes): video/vdec.c decodes them into
+  * surfaces of its own and each picture is unpacked into the application's
+  * P010 texture on the CPU (CopyToTarget; no zero copy). The RK3576's
+- * VDPU383 writes another 10-bit layout, so nothing 10-bit is listed there,
+- * and its AV1 takes NV12 only (a player asks for P010 for a 10-bit stream,
+- * is told no, and decodes it in software). The RK3588's AV1 decoder
++ * VDPU383 writes NV15 as well, for AV1 too: all three there, the same way.
++ * Without UmdVideo10Bit a player asks for P010 for a 10-bit stream, is
++ * told no, and decodes it in software. The RK3588's AV1 decoder
+  * (vdec_codec_available) writes P010 itself: AV1 Main takes P010 there
+  * too, with UmdVideo10Bit, each picture copied into the texture as an
+  * NV12 one is. One GUID, two entries: the profile is listed once, the

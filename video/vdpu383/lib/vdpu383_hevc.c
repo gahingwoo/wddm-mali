@@ -1276,8 +1276,10 @@ int v383_hevc_build(const V383_HevcInput *in, V383_RegFile *rf)
 
     if (!pp || !in->aux_cpu || !in->surfaces || !rf || !in->stream_cpu)
         return V383_E_INVALID;
-    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) ||
-        V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) || V383_HEVC_SEPARATE_COLOUR_PLANE(pp))
+    /* 8 or 10 bit, luma as chroma (mainline rkvdec_hevc_validate_sps) */
+    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_SEPARATE_COLOUR_PLANE(pp) ||
+        V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) ||
+        (V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 0 && V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 2))
         return V383_E_UNSUPPORTED;
     if (v383_hevc_check_params(pp))
         return V383_E_INVALID;

@@ -11,7 +11,7 @@
  * write, and its pages are always readable and writable together).
  *
  * What should happen depends on the chip and the setting: reachable, except
- * on the RK3588 with G610ProcessAs 1 in effect.
+ * with G610ProcessAs 1 (RK3588) or G52ProcessAs 1 (the others) in effect.
  *
  * isotest --many N SECONDS [BAD]: N programs at once (more than the GPU has
  * address spaces, say 12), each with jobs on its own memory only, checked one
@@ -570,12 +570,20 @@ static DWORD reg(const char *path, const char *name)
 }
 
 /* Asked for, and the driver says it took it at this start. */
-static int process_as(void)
+static int process_as(int csf)
 {
-    static const char dev[] = "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\RKCP7410\\0\\Device Parameters";
-    static const char trace[] = "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\RKCP7410\\0\\Device Parameters\\maliwddm";
+    static const char *const ids[] = { "RKCP7410", "RKCP7402", "RKCP6402" };
+    const char *name = csf ? "G610ProcessAs" : "G52ProcessAs";
 
-    return reg(dev, "G610ProcessAs") != 0 && reg(trace, "G610ProcessAs") != 0;
+    for (int i = csf ? 0 : 1; i < (csf ? 1 : 3); i++) {
+        char dev[160], trace[176];
+
+        sprintf_s(dev, sizeof(dev), "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\%s\\0\\Device Parameters", ids[i]);
+        sprintf_s(trace, sizeof(trace), "%s\\maliwddm", dev);
+        if (reg(dev, name) != 0 && reg(trace, name) != 0)
+            return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -616,9 +624,9 @@ int main(int argc, char **argv)
         return argc == 2 && argv[1][2] == 's' ? state(adapter) : 2;
     }
 
-    apart = csf && process_as();
-    printf("isotest: Mali-%s, %s: another program's memory should be %s\n", csf ? "G610" : "G52",
-           csf ? (apart ? "G610ProcessAs in effect" : "G610ProcessAs not in effect") : "one address space for all",
+    apart = process_as(csf);
+    printf("isotest: Mali-%s, %sProcessAs %s: another program's memory should be %s\n", csf ? "G610" : "G52",
+           csf ? "G610" : "G52", apart ? "in effect" : "not in effect",
            apart ? "OUT OF REACH" : "REACHABLE");
     if (!side_open(&s, adapter))
         return 2;

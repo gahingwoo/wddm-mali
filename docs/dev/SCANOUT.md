@@ -57,7 +57,8 @@ Two things to know before the RK3576 or the RK3566:
 
 - A comment in Mesa patch 0099 says the G52's Panfrost does not use
   AFBC here. By the code it would, if `GPU_AFBC_FEATURES` (0x4C) reads 0.
-  Nobody has written the value down. If it is not 0, there is no AFBC.
+  Nobody has written the value down. If it is not 0, there is no AFBC. The
+  driver's trace has it as `AfbcFeatures`.
 - The RK3566 copies every frame by default (`Rk356xIommu` 0).
 
 ## What else touches a primary

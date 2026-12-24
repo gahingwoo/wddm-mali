@@ -79,14 +79,14 @@ typedef struct vdec_options {
     unsigned vp9_options;
     /* 1: never decode into the application's texture (UmdVideoZeroCopy 0) */
     unsigned no_zero_copy;
-    /* 1: a 10-bit decoder, HEVC Main 10 or VP9 profile 2, on the VDPU381
-     * only (vdec_ten_bit_possible). The decoder writes NV15 (four samples
-     * in five bytes, vdpu383/lib/v38x_nv15.h) into surfaces of its own at
-     * MPP's row pitch (v381_nv15_hor_stride); never zero copy. Pictures
-     * come out as VDEC_FMT_NV15, for vdec_picture_to_p010. AV1 10 bit on
-     * the RK3588's AV1 decoder (vdec_codec_available): that decoder writes
-     * P010 itself, pictures come out as VDEC_FMT_P010 (in surfaces of the
-     * decoder's own, as its 8-bit ones are). */
+    /* 1: a 10-bit decoder: HEVC Main 10, VP9 profile 2, AV1 Main 10 bit
+     * (vdec_ten_bit_possible). The VDPU383 and the VDPU381 write NV15 (four
+     * samples in five bytes, vdpu383/lib/v38x_nv15.h) into surfaces of the
+     * decoder's own; never zero copy. Pictures come out as VDEC_FMT_NV15,
+     * for vdec_picture_to_p010. AV1 on the RK3588's AV1 decoder
+     * (vdec_codec_available): that decoder writes P010 itself, pictures
+     * come out as VDEC_FMT_P010 (in surfaces of the decoder's own, as its
+     * 8-bit ones are). */
     unsigned ten_bit;
 } vdec_options;
 
@@ -158,10 +158,9 @@ typedef struct vdec_target {
  * cached after the first call. */
 int vdec_available(void);
 
-/* 1 when 10-bit decoders (vdec_options.ten_bit) can be made: the decoder
- * is the RK3588's VDPU381 (HEVC, VP9; AV1 when vdec_codec_available says
- * its AV1 decoder is there too). The RK3576's VDPU383 writes 10 bit in
- * another layout, which this backend does not handle: 0 there. */
+/* 1 when 10-bit decoders (vdec_options.ten_bit) can be made: HEVC, VP9 and
+ * AV1 on the RK3576's VDPU383; HEVC and VP9 on the RK3588's VDPU381, and
+ * AV1 when vdec_codec_available says its AV1 decoder is there too. */
 int vdec_ten_bit_possible(void);
 
 /*

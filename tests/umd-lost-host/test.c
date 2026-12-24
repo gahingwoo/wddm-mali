@@ -299,6 +299,10 @@ k_lock(uint32_t h, void **p)
    return 0;
 }
 
+/* GpuTimestamps: the G52's clock at each question, or no such parameters. */
+static uint64_t k_stamp;
+static int k_no_stamps;
+
 static int32_t
 k_escape(void *data, UINT size)
 {
@@ -321,7 +325,10 @@ k_escape(void *data, UINT size)
          for (int i = 0; i < MW_GPU_PARAMS; i++)
             g->Value[i] = 1;
          g->Value[0] = g52[0];
+         g->Value[41] = 1000 + ++k_stamp;       /* SYSTEM_TIMESTAMP */
          g->Valid = (1ull << MW_GPU_PARAMS) - 1;
+         if (k_no_stamps)
+            g->Valid &= ~(3ull << 41);
       }
       return 0;
    }
@@ -1093,10 +1100,10 @@ gl_overlap(int exact)
 {
    struct dev d = {.fd = -1};
    uint32_t first, second;
-   ULONGLONG t0;
+   struct buf old = {0};
+   ULONGLONG t0, one, both;             /* when the first frame is done, and the second */
+   unsigned r0;
 
-   if (!k.g610)
-      return;                           /* the G52's path has no wait for one */
    if (exact)
       malikm_wait_exact();
    CHECK(screen_up(&d) == 0 && context_up(&d) == 0);
@@ -1106,21 +1113,37 @@ gl_overlap(int exact)
    waited_locked = 0;
    k_each_ms = 5000;
    t0 = now_ms;
+   r0 = k.renders;
    CHECK(draw(&d) == 0);
+   one = 5000 * (k.renders - r0);       /* the G52's two chains may be two renders */
    d.sync = second;
+   if (!k.g610) {                       /* buffers of its own, for WAIT_BO */
+      old = d.b[1];
+      CHECK(buf_new(&d, &d.b[1], 8192) == 0);
+   }
    CHECK(draw(&d) == 0);
+   both = 5000 * (k.renders - r0);
+   CHECK(one >= 5000 && both > one);
    CHECK(drmSyncobjWait(d.fd, &first, 1, INT64_MAX, 0, NULL) == 0);
    if (exact) {
-      CHECK(now_ms - t0 >= 5000 && now_ms - t0 < 6000);
+      CHECK(now_ms - t0 >= one && now_ms - t0 < one + 1000);
+      if (!k.g610) {
+         /* the first frame's buffer is free, the second's is not */
+         CHECK(wait_buf(&d, &old, 0) == 0);
+         CHECK(wait_buf(&d, &d.b[1], 0) == ETIMEDOUT);
+         CHECK(now_ms - t0 < one + 1000);
+      }
       CHECK(drmSyncobjWait(d.fd, &second, 1, 0, 0, NULL) != 0);
       CHECK(!waited_locked);
    } else {
-      CHECK(now_ms - t0 >= 10000);
+      CHECK(now_ms - t0 >= both);
       CHECK(waited_locked);
    }
    CHECK(drmSyncobjWait(d.fd, &second, 1, INT64_MAX, 0, NULL) == 0);
-   CHECK(now_ms - t0 >= 10000 && now_ms - t0 < 11000);
+   CHECK(now_ms - t0 >= both && now_ms - t0 < both + 1000);
    k_each_ms = 0;
+   if (old.h)
+      buf_free(&d, &old);
    CHECK(drmSyncobjDestroy(d.fd, first) == 0);
    screen_down(&d);
 }
@@ -1616,6 +1639,35 @@ t_gl_no_adapter(void)
    screen_down(&d);
 }
 
+/* GpuTimestamps: the uAPI version that has them, and the time as it is at
+ * each question; without the setting the version and the answers of before. */
+static void
+gl_stamps(int on)
+{
+   struct dev d = {.fd = -1};
+   uint64_t t[3] = {0};
+   drmVersionPtr v;
+
+   if (k.g610)
+      return;
+   k_no_stamps = !on;
+   CHECK(screen_up(&d) == 0);
+   v = drmGetVersion(d.fd);
+   CHECK(v && v->version_major == 1 && v->version_minor == (on ? 3 : 1));
+   drmFreeVersion(v);
+   for (int i = 0; i < 3; i++) {
+      struct drm_panfrost_get_param g = {.param = DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP};
+      int r = io(&d, DRM_IOCTL_PANFROST_GET_PARAM, &g);
+      CHECK(on ? r == 0 : r == EINVAL);
+      t[i] = g.value;
+   }
+   CHECK(!on || (t[0] > 1000 && t[1] > t[0] && t[2] > t[1]));
+   screen_down(&d);
+}
+
+static void t_gl_stamps(void) { gl_stamps(1); }
+static void t_gl_no_stamps(void) { gl_stamps(0); }
+
 /* More adapters than the first list had room for: every start of the
  * display driver may leave one more. */
 static void
@@ -1694,7 +1746,7 @@ main(int argc, char **argv)
       {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
-      {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"no-d3dkmt", t_no_kmt, 0},
+      {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},
    };
    const char *only = argc > 1 ? argv[1] : NULL;
    unsigned bad = 0, runs = 0;

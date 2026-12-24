@@ -297,6 +297,7 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
         return STATUS_GRAPHICS_NO_VIDEO_MEMORY;
     }
 
+    alloc->Range.Va = alloc->GpuVa;
     MwAllocLive(A, alloc);
     MemCreated(A, alloc);
     A->Allocations++;
@@ -350,9 +351,11 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
             if (c != NULL)
                 MwCsfUnmap(c, Alloc->GpuVa);
             MwCsfPut(A, c);
-        } else
+        } else if (!A->Spaces.On)
             MkMmuUnmapPages(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
     }
+    /* G52ProcessAs: out of every process that has it open. */
+    MkRangeForget(&A->Spaces, &Alloc->Range);
     /* G610ProcessAs: no process has it open any more, whatever dxgkrnl
      * closed, before the address is another allocation's. */
     if (Alloc->GpuVa != 0) {
@@ -616,15 +619,33 @@ MW_ALLOCATION *MwAllocPinHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
     return FromHandle(A, H, TRUE);
 }
 
-/* G610ProcessAs: the allocation is open in the device's process, or not any
- * more. Without the setting nothing happens. */
+/* G610ProcessAs, G52ProcessAs: the allocation is open in the device's
+ * process, or not any more. Without the setting nothing happens. */
 static NTSTATUS SpaceOpen(MW_DEVICE *Dev, MW_ALLOCATION *Alloc, BOOLEAN Open)
 {
+    MW_ADAPTER *a = Dev->Adapter;
     MW_CSF *c;
     NTSTATUS st = STATUS_SUCCESS;
 
     if (Alloc == NULL)
         return STATUS_SUCCESS;
+    if (a->Spaces.On) {
+        if (!MwAllocPinLive(a, Alloc))
+            return STATUS_SUCCESS;
+        ExAcquireFastMutex(&a->MmuLock);
+        {
+            MK_SPACE *sp = MwDeviceSpace(Dev);      /* NULL: the adapter has stopped since */
+            if (sp != NULL && Alloc->GpuVa != 0) {
+                if (Open)
+                    st = MkSpaceOpen(&a->Spaces, sp, &Alloc->Range);
+                else
+                    MkSpaceClose(&a->Spaces, sp, &Alloc->Range);
+            }
+        }
+        ExReleaseFastMutex(&a->MmuLock);
+        MwAllocUnpin(Alloc);
+        return NT_SUCCESS(st) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+    }
     c = MwCsfGet(Dev->Adapter);
     if (c != NULL && MwCsfProcessAs(c) && MwAllocPinLive(Dev->Adapter, Alloc)) {
         if (Alloc->GpuVa != 0) {
@@ -689,9 +710,10 @@ static void PagesGone(MW_ADAPTER *a, MW_ALLOCATION *alloc)
             if (c != NULL)
                 MwCsfUnmap(c, alloc->GpuVa);
             MwCsfPut(a, c);
-        } else
+        } else if (!a->Spaces.On)
             MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
     }
+    MkRangeUnmap(&a->Spaces, &alloc->Range);
     alloc->Mapped = FALSE;
     alloc->MdlPages = 0;
     MemResident(a, alloc, FALSE);
@@ -740,7 +762,9 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
             if (c != NULL)
                 st = MwCsfMap(c, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_GPU_UNCACHED) != 0);
             MwCsfPut(a, c);
-        } else if (a->GpuUp)            /* the GPU stopped since: its tables are gone */
+        } else if (a->Spaces.On)
+            st = MkRangeMap(&a->Spaces, &alloc->Range, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
+        else if (a->GpuUp)              /* the GPU stopped since: its tables are gone */
             st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
         alloc->Mapped = NT_SUCCESS(st);
         MemResident(a, alloc, alloc->Mapped);

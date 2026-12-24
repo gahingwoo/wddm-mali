@@ -24,9 +24,14 @@ delete the value and reboot to turn it off. Settings: see
 | HDMI alone | off (backlight off, MIPI0 on no port) | VP0, Esmart0 |
 | Both | VP2, Esmart1 | VP0, Esmart0 |
 
+With `UsbcDp` 1 a monitor on USB-C is a third display, on VP1 through
+Esmart3 ([USBC-DP.md](USBC-DP.md)): the chip's three ports are then all in
+use. Not run on a board.
+
 The panel moves to VP2 only while both are in use and goes back to VP0
 through the panel restore when HDMI is unplugged or "PC screen only" is
-chosen. With HDMI unplugged the hardware is as it is without `HdmiExtend`.
+chosen, and when the driver stops (`Dual_HandBack`), so that the next one
+finds it where the firmware had it. With HDMI unplugged the hardware is as it is without `HdmiExtend`.
 
 | From | To | Steps (`MwDualSteps`) |
 |---|---|---|
@@ -48,7 +53,7 @@ VOP2 IOMMU setup covers it.
 What Windows sees: two sources and two children (panel internal and
 always connected, HDMI hot-plug aware); Extend by default. Any source may
 drive any target, one path per source and per target. Clone (Duplicate)
-is refused. Rotation on source 0 only; source 1 is identity. Modes are
+is refused without `HdmiDuplicate`. Rotation on source 0 only; source 1 is identity. Modes are
 independent: the panel's one mode, and on HDMI everything `HdmiHpd` 3
 offers. Each source has its own framebuffer and window; the emulated
 vsync notifies each active target. A UMD-created primary's source is
@@ -106,9 +111,16 @@ Trace: `R88_HdmiVp` (0 with HdmiExtend), `R88_LayerSel`, `R88_DualWin`,
 free Esmart), `R88_Mix`, `R88_MixWait`, `R88_ParkHold`, `R88_PanelWin`,
 with the `Dual_*` values below.
 
-## Duplicate with the panel (RK3588, HdmiDuplicate)
+## Duplicate with the panel (HdmiDuplicate)
 
-`HdmiDuplicate` 1 (default 0, board-tested 2026-12-21) lets Win+P
+On the RK3588 board-tested 2026-12-21; on the RK3576 (with `HdmiExtend` 1,
+HDMI only) not run on a board. This section describes the RK3588. On the
+RK3576 HDMI's window is Esmart0 on VP0 and the panel is on VP2 meanwhile, as
+in Extend. With the setting the RK3576 also treats the panel as the RK3588
+does: on any VidPN source, which becomes the driver's source 0, and with an
+EDID of its own (`PanelEdid` 1).
+
+`HdmiDuplicate` 1 (default 0) lets Win+P
 "Duplicate" put the panel and HDMI or DP on one source. The source is the
 panel's (its mode and rotation); the second display keeps its own timing
 and shows the desktop upright and letterboxed, black around. Its window

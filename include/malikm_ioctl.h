@@ -45,7 +45,8 @@ typedef signed __int64   mk_s64;
 #define IOCTL_MALIKM_VERSION    CTL_CODE(FILE_DEVICE_MALIKM, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* The uAPI version reported to Mesa. 1.1 is the oldest it accepts and keeps
- * it off the later extensions (timestamps, JM contexts, BO sync and labels). */
+ * it off the later extensions (timestamps, JM contexts, BO sync and labels).
+ * maliwddm with GpuTimestamps reports 1.3, which has the timestamps. */
 #define MALIKM_DRM_MAJOR        1
 #define MALIKM_DRM_MINOR        1
 

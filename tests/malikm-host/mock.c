@@ -65,11 +65,13 @@ NTSTATUS KeWaitForSingleObject(PVOID obj, int reason, int mode, BOOLEAN alertabl
     return st;
 }
 
+ULONG64 mock_later;             /* 100 ns the clock is ahead */
+
 ULONG64 KeQueryInterruptTime(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (ULONG64)t.tv_sec * 10000000ull + (ULONG64)t.tv_nsec / 100;
+    return (ULONG64)t.tv_sec * 10000000ull + (ULONG64)t.tv_nsec / 100 + mock_later;
 }
 
 /* A thread is an object that becomes signalled when its routine returns. */

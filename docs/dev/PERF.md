@@ -85,12 +85,18 @@ copy it into a linear buffer, waits for the GPU, copies that buffer into the
 window with GDI, and returns. The GPU has nothing of the program to do from
 the end of one frame until the program has drawn the next.
 
-`UmdGlPresent` 1 (RK3588, off by default, not run on a board) submits the
+`UmdGlPresent` 1 (off by default, not run on a board) submits the
 frame and returns; a thread does the waiting and the copy. The program waits
 only when two frames are on their way. A frame can reach the window one frame
 later, and what a program draws with GDI after `SwapBuffers` can be painted
-over. Without `G610Csg` 3 dwm's fences are reported after the program's older
-buffers, now up to two frames of them: measure the desktop too.
+over. Without `G610Csg` 3, and always on the G52, whose queue is one for
+everybody, dwm's fences are reported after the program's older buffers, now
+up to two frames of them: measure the desktop too.
+
+On the G52 it also ends a wait that has nothing to do with the present:
+Panfrost asks before it reuses a buffer whether the GPU is done with it, and
+in an OpenGL program that question waited until the whole queue was empty.
+With the setting the answer is for the one buffer, at once.
 
 To compare, `mkdir C:\mali\glstats` and run the program with 0 and 1. Its
 file there gets a line every 5 s:

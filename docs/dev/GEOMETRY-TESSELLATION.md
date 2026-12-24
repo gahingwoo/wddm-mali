@@ -131,7 +131,7 @@ a chain of five features plus tessellation, not one.
 | 3.2 | Multisample textures, seamless cube maps, depth clamp, provoking vertex, base vertex, fences | present | present |
 | 3.2 | Wireframe (`glPolygonMode`, older than 3.2) | missing in the driver; a geometry shader can emulate it | same |
 | 3.3 | Dual source blending, sampler objects, instanced arrays, 10-bit formats, swizzle | present | present |
-| 3.3 | Timer queries | missing: our shim answers no timestamp request | present in the shim |
+| 3.3 | Timer queries | with `GpuTimestamps` 1, not run on a board | present in the shim |
 | 4.0 | Tessellation | missing: this document | missing |
 | 4.0 | Doubles | emulated by Mesa (`nir_lower_fp64_full_software`), to be switched on; large, slow shaders | same |
 | 4.0 | Sample shading, interpolation at a sample | present | present |

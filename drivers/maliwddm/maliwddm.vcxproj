@@ -113,6 +113,7 @@
     <ClCompile Include="vdecexport.c" />
     <ClCompile Include="vdecproxy.c" />
     <ClCompile Include="..\common\maligpu.c" />
+    <ClCompile Include="..\common\malispace.c" />
     <ClCompile Include="..\common\malisoc.c" />
     <!-- The Mali-G610 (CSF, docs/G610-M4.md): csfgpu.c over malicsf's core. -->
     <ClCompile Include="csfgpu.c" />

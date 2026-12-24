@@ -11,6 +11,8 @@ struct sim_stats {
 
 extern ULONG sim_regs[0x20000 / 4];
 extern unsigned sim_delay_us;
+extern ULONG64 sim_timestamp;
+extern int sim_timestamp_on;
 /* Tiles a fragment job may run per start (0: all); sim_run gives more. */
 extern ULONG sim_tile_budget;
 void sim_run(unsigned slot, ULONG tiles);
@@ -19,4 +21,7 @@ void sim_reset(void);
 /* The GPU of a SoC (MK_SOC_RK3576, MK_SOC_RK3566): sim_reset with its
  * feature registers. */
 void sim_reset_soc(ULONG soc);
-void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);
+void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);     /* AS 0 */
+void *sim_walk(unsigned as, ULONG64 va, int write, ULONG64 *leaf);
+/* 1: jobs may run in other address spaces than AS 0. */
+extern int sim_spaces;

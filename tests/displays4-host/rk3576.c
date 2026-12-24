@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Two displays on the RK3576 (HdmiExtend, HdmiDuplicate), and three with
+ * DisplayPort over USB-C (UsbcDp): the driver's
+ * display files whole on a pretend TaishanPi 3M, its panel on VP0 as the
+ * firmware leaves it, HDMI plugged in. What each video port shows is read
+ * from the registers and compared with what the arrangement asks for; the
+ * second display's picture in Duplicate is read back pixel by pixel.
+ */
+#include "host.h"
+#include "edid.h"
+
+#define VOP(o) (0x27D00000u + (o))
+static UCHAR e1080[256], e1440[256];
+static const char *what = "";
+
+static TOPO T(int n, ULONG s0, ULONG t0, ULONG s1, ULONG t1)
+{ TOPO t = { n, { { s0, t0 }, { s1, t1 } } }; return t; }
+
+static void plug(const UCHAR *e)
+{
+    Bd.hpd[0] = e != NULL;
+    Bd.edid[0] = e;
+    Bd.edidBlocks[0] = 2;
+    HwPut(0x2604A440u, e ? 1u << 3 | 1u << 6 : 0);
+}
+
+static int sink;                        /* a monitor on USB-C at start, UsbcDp 1 */
+static void begin(const UCHAR *e, int dup)
+{
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    ClearSettings();
+    SetSetting("HdmiHpd", 3);
+    SetSetting("HdmiExtend", 1);
+    if (dup) SetSetting("HdmiDuplicate", 1);
+    if (sink) { SetSetting("UsbcDp", 1); Bd.dp = 1; Bd.dpEdid = e1440; }
+    HwReset(BOOT_R76_DSI);
+    plug(e);
+    CHECK(AdapterStart() == 1, "start");
+    Pump(8);
+    CHECK(Ad->Hdmi.Children == 2 + sink && Ad->Hdmi.Sources == 2 + sink && !Ad->Hdmi.R88, "children %u, sources %u",
+          Ad->Hdmi.Children, Ad->Hdmi.Sources);
+}
+
+/* What a port shows: its one layer's window. */
+typedef struct { int on, esm; unsigned aw, ah, x, y, w, h, pitch, fb, scl, fac; } SHOWN;
+static SHOWN shown(int vp)
+{
+    SHOWN s = { 0 };
+    ULONG id = HwRd(VOP(MW_OVL_LAYER_SEL(vp))) & 0xF, b, v;
+
+    if (HwRd(VOP(0xC00) + vp * 0x100) >> 31)
+        return s;                               /* standby */
+    for (s.esm = 0; s.esm < 4 && MwEsmartLayerId((unsigned)s.esm, (unsigned)vp) != id; s.esm++) ;
+    if (s.esm == 4 || id == 0xF) return s;
+    b = VOP(MW_ESMART_BASE(s.esm));
+    if (!(HwRd(b + MW_ESMART_REGION0_CTRL) & 1) || (HwRd(b + MW_ESMART_PORT_SEL) & 3) != (ULONG)vp) return s;
+    s.on = 1;
+    v = HwRd(b + MW_ESMART_ACT_INFO); s.aw = (v & 0xFFFF) + 1; s.ah = (v >> 16) + 1;
+    v = HwRd(b + MW_ESMART_DSP_INFO); s.w = (v & 0xFFFF) + 1; s.h = (v >> 16) + 1;
+    v = HwRd(b + MW_ESMART_DSP_ST); s.x = v & 0xFFFF; s.y = v >> 16;
+    s.pitch = HwRd(b + MW_ESMART_VIR) * 4;
+    s.fb = HwRd(b + MW_ESMART_YRGB_MST);
+    s.scl = HwRd(b + MW_ESMART_SCL_CTRL);
+    s.fac = HwRd(b + MW_ESMART_SCL_FACTOR);
+    return s;
+}
+/* A whole screen of w x h, one to one. */
+static void whole(int vp, int esm, unsigned w, unsigned h)
+{
+    SHOWN s = shown(vp);
+    CHECK(s.on && s.esm == esm && s.aw == w && s.ah == h && s.w == w && s.h == h && !s.x && !s.y && s.pitch == w * 4 &&
+          (s.scl & 0x33) == 0, "%s: VP%d Esmart%d %ux%u at %u,%u %ux%u pitch %u scl %x", what, vp, s.esm, s.aw, s.ah, s.x, s.y,
+          s.w, s.h, s.pitch, s.scl);
+}
+/* The dw x dh desktop on a W x H screen: as large as it goes, its shape
+ * kept, in the middle, from the buffer Duplicate copies into. */
+static void letterboxed(unsigned dw, unsigned dh, unsigned W, unsigned H)
+{
+    SHOWN s = shown(0);
+    unsigned w = dw * H < dh * W ? dw * H / dh : W, h = dw * H < dh * W ? H : dh * W / dw;
+
+    CHECK(s.on && s.esm == 0 && s.aw == dw && s.ah == dh && s.pitch == dw * 4 && s.fb == Ad->Hdmi.ResPa.LowPart,
+          "%s: Esmart%d reads %ux%u pitch %u at %x", what, s.esm, s.aw, s.ah, s.pitch, s.fb);
+    CHECK(abs((int)(s.w - w)) <= 2 && abs((int)(s.h - h)) <= 2 && s.x + s.w <= W && s.y + s.h <= H &&
+          abs((int)(W - s.w - 2 * s.x)) <= 1 && abs((int)(H - s.h - 2 * s.y)) <= 1, "%s: at %u,%u %ux%u", what, s.x, s.y, s.w, s.h);
+    /* the last pixel read is in the picture (vop2_scale_factor, 16.16 up) */
+    if (s.w > s.aw)
+        CHECK((s.scl & 3) == 1 && ((ULONG64)(s.fac & 0xFFFF) * (s.w - 1) >> 16) < s.aw, "%s: across %x %x", what, s.scl, s.fac);
+    if (s.h > s.ah)
+        CHECK((s.scl >> 4 & 3) == 1 && ((ULONG64)(s.fac >> 16) * (s.h - 1) >> 16) < s.ah, "%s: down %x %x", what, s.scl, s.fac);
+}
+
+static ULONG *view(MW_ALLOCATION *a) { return (ULONG *)MwAllocKva(a, NULL); }
+/* Three frames of source src; the pixels of the last. */
+static MW_ALLOCATION *draw(ULONG src, UINT w, UINT h, ULONG tag)
+{
+    MW_ALLOCATION *p[2] = { Primary(src, w, h), Primary(src, w, h) };
+    for (int f = 0; f < 3; f++) {
+        ULONG *v = view(p[f & 1]);
+        for (UINT i = 0; i < w * h; i++) v[i] = tag << 24 | f << 22 | i;
+        Flip(src, p[f & 1]);
+        /* a copy lets the host's other threads, and with them its clock, run too */
+        for (int k = 0; k < 10 && (k < 2 || Ad->ShownSeq != Ad->FlipSeq); k++)
+            RunVsync(40);
+    }
+    Unprimary(p[1]);
+    return p[0];
+}
+
+/* Duplicate: the panel's picture is the primary's, HDMI's the desktop
+ * upright, whatever the panel's rotation. */
+static void duplicated(ULONG src, int rot, unsigned W, unsigned H, ULONG tag)
+{
+    const unsigned dw = rot % 180 ? 1280 : 800, dh = rot % 180 ? 800 : 1280;
+    MW_ALLOCATION *p = draw(src, 800, 1280, tag);
+    const ULONG *v = view(p), *c = (ULONG *)Ad->Hdmi.ResVa, *f = (ULONG *)Ad->FbVa;
+    unsigned bad = 0, badPanel = 0;
+    SHOWN s = shown(2);
+
+    letterboxed(dw, dh, W, H);
+    CHECK(s.on && s.esm == 1 && s.aw == 800 && s.ah == 1280 && s.fb == Ad->Fb.PhysicAddress.LowPart, "%s: the panel", what);
+    for (unsigned y = 0; y < dh; y++)
+        for (unsigned x = 0; x < dw; x++) {
+            long col, row;
+            MwRotPoint((unsigned)rot, 800, 1280, (long)x, (long)y, &col, &row);
+            bad += c[y * dw + x] != v[row * 800 + col];
+        }
+    for (unsigned i = 0; i < 800 * 1280; i++)
+        badPanel += f[i] != v[i];
+    CHECK(bad == 0 && badPanel == 0, "%s: %u pixels wrong on HDMI, %u on the panel (%x, %x, not %x)", what, bad, badPanel, c[0], f[0], v[0]);
+    Unprimary(p);
+}
+
+static int lit(void) { return !Ad->BlOff; }     /* the backlight, whose ramp is a timer the host does not run */
+
+static void extended(unsigned W, unsigned H)
+{
+    TOPO t = T(2, 0, 0, 1, 1);
+    CHECK(Set(&t) == 0, "%s: Extend", what);
+    whole(2, 1, 800, 1280);
+    whole(0, 0, W, H);
+    CHECK(!Ad->Hdmi.Clone, "%s: still copying", what);
+    Unprimary(draw(1, W, H, 1));
+    Unprimary(draw(0, 800, 1280, 2));
+    whole(2, 1, 800, 1280);
+    whole(0, 0, W, H);
+}
+
+/* "PC screen only" and "Second screen only", back and forth, and an HDMI
+ * mode set that fails. */
+static void onlys(const UCHAR *e, unsigned W, unsigned H)
+{
+    TOPO panel = T(1, 0, 0, 0, 0), hdmi = T(1, 0, 1, 0, 0);
+
+    begin(e, 0);
+    for (int k = 0; k < 2; k++) {
+        what = "HDMI alone";
+        CHECK(Set(&hdmi) == 0 && !lit(), "%s", what);
+        whole(0, 0, W, H);
+        what = "the panel alone, after HDMI alone";
+        CHECK(Set(&panel) == 0 && lit(), "%s: backlight %d", what, lit());
+        whole(0, 0, 800, 1280);
+    }
+    what = "HDMI does not come up";
+    HwPut(0x26032080u, 0);
+    CHECK(Set(&hdmi) != 0 && lit(), "%s: backlight %d", what, lit());
+    whole(0, 0, 800, 1280);
+    HwPut(0x26032080u, 0xF);
+    AdapterStop(1);
+}
+
+static void ways(const UCHAR *e, unsigned W, unsigned H)
+{
+    TOPO dup = T(2, 0, 0, 0, 1), dup1 = T(2, 1, 0, 1, 1), panel = T(1, 0, 0, 0, 0), hdmi = T(1, 0, 1, 0, 0);
+    unsigned v0, v1;
+
+    printf("== Duplicate and Extend, a %ux%u monitor\n", W, H);
+    begin(e, 1);
+    what = "at start";
+    CHECK(Set(&panel) == 0, "panel alone");
+    whole(0, 0, 800, 1280);
+
+    what = "panel to Duplicate";
+    CHECK(Set(&dup) == 0, "%s", what);
+    v0 = VsyncBy[0]; v1 = VsyncBy[1];
+    duplicated(0, 0, W, H, 3);
+    CHECK(VsyncBy[0] > v0 && VsyncBy[1] - v1 == VsyncBy[0] - v0, "a vsync on each target: %u, %u", VsyncBy[0] - v0,
+          VsyncBy[1] - v1);
+    what = "Duplicate to Extend";
+    extended(W, H);
+    what = "Extend to Duplicate, on source 1";
+    CHECK(Set(&dup1) == 0, "%s", what);
+    duplicated(1, 0, W, H, 4);
+    for (int rot = 90; rot < 360; rot += 90) {
+        static char name[32];
+        sprintf(name, "Duplicate turned by %d", rot);
+        what = name;
+        dup.p[0].rot = dup.p[1].rot = rot;
+        CHECK(Set(&dup) == 0, "%s", what);
+        duplicated(0, rot, W, H, (ULONG)rot);
+    }
+    dup.p[0].rot = dup.p[1].rot = 0;
+
+    what = "Duplicate to the panel alone";
+    CHECK(Set(&dup) == 0 && Set(&panel) == 0, "%s", what);
+    whole(0, 0, 800, 1280);
+    CHECK(!shown(2).on, "%s: VP2 is still on", what);
+    Unprimary(draw(0, 800, 1280, 5));
+    whole(0, 0, 800, 1280);
+
+    what = "Duplicate to HDMI alone";
+    CHECK(Set(&dup) == 0 && Set(&hdmi) == 0, "%s", what);
+    whole(0, 0, W, H);
+    Unprimary(draw(0, W, H, 6));
+    whole(0, 0, W, H);
+
+    what = "HDMI alone to Duplicate, and unplugged";
+    CHECK(Set(&dup) == 0, "%s", what);
+    duplicated(0, 0, W, H, 7);
+    plug(NULL);
+    Pump(12);
+    CHECK(Told[1] == 0 && Set(&panel) == 0, "%s", what);
+    whole(0, 0, 800, 1280);
+    plug(e);
+    Pump(12);
+    CHECK(Told[1] == 1 && Set(&dup) == 0, "%s: plugged in again", what);
+    duplicated(0, 0, W, H, 8);
+
+    /* The next driver, or the next start, finds the panel as the firmware
+     * had it, and this one drives it. */
+    for (int k = 0; k < 3; k++) {
+        TOPO ext = T(2, 0, 0, 1, 1);
+        const TOPO *from[3] = { &dup, &ext, &hdmi };
+        static const char *const names[3] = { "a restart in Duplicate", "a restart in Extend", "a restart on HDMI alone" };
+
+        what = names[k];
+        CHECK(Set(from[k]) == 0, "%s", what);
+        AdapterStop(1);
+        whole(0, 0, 800, 1280);
+        CHECK(shown(0).fb == 0xED000000u && !shown(2).on, "%s: the panel's framebuffer, VP2 off", what);
+        CHECK(AdapterStart() == 1, "%s", what);
+        Pump(8);
+        CHECK(Ad->Hdmi.Children == 2 && Ad->Hdmi.Sources == 2 && Set(&panel) == 0, "%s: %u children", what, Ad->Hdmi.Children);
+        Unprimary(draw(0, 800, 1280, 9));
+        whole(0, 0, 800, 1280);
+        CHECK(Set(&dup) == 0, "%s", what);
+        duplicated(0, 0, W, H, 10);
+    }
+    AdapterStop(1);
+}
+
+/* The panel, HDMI and DP: every set of them, from any set to any other, and
+ * every source on every output. What is not in use is dark. */
+static void three(void)
+{
+    static const ULONG perm[6][3] = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+    TOPO dup = T(2, 0, 0, 0, 2), all = { 3, { { 0, 0 }, { 1, 1 }, { 2, 2 } } }, panel = T(1, 0, 0, 0, 0);
+    char name[64];
+
+    printf("== the panel, HDMI and USB-C\n");
+    sink = 1;
+    begin(e1080, 1);
+    CHECK(Ad->Hdmi.Dp.Connected && Told[2] == 1, "DP is seen");
+    for (int from = 1; from < 8; from++)
+        for (int to = 1; to < 8; to++)
+            for (int k = 0; k < 2; k++) {
+                const int m = k ? to : from;
+                TOPO t = { 0 };
+
+                for (ULONG o = 0; o < 3; o++)
+                    if (m >> o & 1) { t.p[t.n].src = perm[(from + to) % 6][t.n]; t.p[t.n++].tgt = o; }
+                sprintf(name, "outputs %d to %d%s", from, to, k ? "" : ", before");
+                what = name;
+                CHECK(Set(&t) == 0, "%s", what);
+                if (m & 1) whole(m & 2 ? 2 : 0, m & 2 ? 1 : 0, 800, 1280);
+                if (m & 2) whole(0, 0, 1920, 1080);
+                if (m & 4) whole(1, 3, 2560, 1440);
+                CHECK(lit() == (m & 1), "%s: backlight %d", what, lit());
+                CHECK(shown(1).on == !!(m & 4) && shown(2).on == ((m & 3) == 3), "%s: a port too many", what);
+                for (int i = 0; i < t.n; i++) {
+                    static const UINT size[3][2] = { { 800, 1280 }, { 1920, 1080 }, { 2560, 1440 } };
+                    unsigned v = VsyncBy[t.p[i].tgt];
+                    Unprimary(draw(t.p[i].src, size[t.p[i].tgt][0], size[t.p[i].tgt][1], 1));
+                    CHECK(VsyncBy[t.p[i].tgt] > v, "%s: no vsync for output %u", what, t.p[i].tgt);
+                }
+            }
+
+    /* The panel's desktop on the USB-C monitor, HDMI off, and out of it. */
+    what = "Duplicate with USB-C";
+    CHECK(Set(&dup) == 0, "%s", what);
+    whole(0, 0, 800, 1280);
+    {
+        SHOWN s = shown(1);
+        MW_ALLOCATION *p = draw(0, 800, 1280, 2);
+        CHECK(s.on && s.esm == 3 && s.aw == 800 && s.ah == 1280 && s.h == 1440 && s.fb == Ad->Hdmi.Dp.ResPa.LowPart,
+              "%s: Esmart%d %ux%u to %ux%u", what, s.esm, s.aw, s.ah, s.w, s.h);
+        CHECK(memcmp(Ad->Hdmi.Dp.ResVa, view(p), 800 * 1280 * 4) == 0, "%s: its picture", what);
+        Unprimary(p);
+    }
+    what = "from that to all three";
+    CHECK(Set(&all) == 0, "%s", what);
+    whole(2, 1, 800, 1280); whole(0, 0, 1920, 1080); whole(1, 3, 2560, 1440);
+
+    what = "a mode set of one leaves the others";
+    all.p[1].w = 1280; all.p[1].h = 720;
+    HwLogReset();
+    CHECK(Set(&all) == 0, "%s", what);
+    for (unsigned i = 0; i < HwLogN; i++)
+        CHECK((HwLog[i].pa & ~0xFFu) != VOP(0xD00) && (HwLog[i].pa & ~0xFFu) != VOP(0xE00) &&
+              (HwLog[i].pa & ~0xFFFu) != 0x27E40000u, "%s: %x = %x", what, HwLog[i].pa, HwLog[i].v);
+    whole(2, 1, 800, 1280); whole(0, 0, 1280, 720); whole(1, 3, 2560, 1440);
+
+    what = "handed back with three";
+    AdapterStop(1);
+    whole(0, 0, 800, 1280);
+    CHECK(!shown(1).on && !shown(2).on, "%s", what);
+    CHECK(AdapterStart() == 1 && Set(&panel) == 0, "%s", what);
+    whole(0, 0, 800, 1280);
+    AdapterStop(1);
+
+    printf("== USB-C without a monitor, and without HdmiExtend\n");
+    sink = 0;
+    begin(e1080, 0);
+    SetSetting("UsbcDp", 1);
+    AdapterStop(1);
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Children == 2 && !Ad->Hdmi.Dp.On, "no monitor, no output");
+    AdapterStop(1);
+    Bd.dp = 1; Bd.dpEdid = e1440;
+    SetSetting("HdmiExtend", 0);
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Sources == 1 && !Ad->Hdmi.Dp.On, "one source: no DP next to the panel");
+    AdapterStop(1);
+}
+
+int main(void)
+{
+    TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
+
+    mon(e1080, &T1080, 1, 0);
+    mon(e1440, &T1440, 2, 0);
+    printf("== without HdmiDuplicate\n");
+    begin(e1080, 0);
+    what = "Extend";
+    extended(1920, 1080);
+    CHECK(!Supported(&dup), "Duplicate is refused");
+    rot.p[0].rot = 90;
+    CHECK(Set(&rot) == 0, "the panel turns in Extend");
+    rot.p[0].rot = 0;
+    CHECK(Set(&rot) == 0, "and back");
+    AdapterStop(1);
+    onlys(e1080, 1920, 1080);
+    ways(e1080, 1920, 1080);
+    ways(e1440, 2560, 1440);
+    three();
+    printf("%d checks, %d failed\n", checks, fails);
+    return fails != 0;
+}
