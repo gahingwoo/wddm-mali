@@ -229,10 +229,34 @@ static void odd(void)
         }
 }
 
+/* Rk3588LateHdmi 0: a single HDMI or panel output is taken over, nothing
+ * else, and hot plug works on it without the first plug's own handling. */
+static void off(void)
+{
+    for (unsigned lit = 0; lit < 16; lit++) {
+        int n = (lit & 1) + ((lit >> 1) & 1) + ((lit >> 3) & 1), panel = (lit & F_DSI) != 0;
+        snprintf(what, sizeof(what), "Rk3588LateHdmi 0, lit 0x%x", lit);
+        SetSetting("Rk3588LateHdmi", 0);
+        CHECK(boot(lit, 0, panel ? 800 : 1920, panel ? 1280 : 1080, 1), "%s: no start", what);
+        CHECK(vopWrites == 0, "%s: %u VOP2 writes at start", what, vopWrites);
+        if (n != 1) {
+            CHECK(Ad->Hdmi.Level == 0 && Trace("R88_Off") == 3, "%s: taken over", what);
+        } else {
+            CHECK(Ad->Hdmi.Level == 3 && Trace("R88_Off") == 0, "%s: hot plug is off", what);
+            pins(lit & F_HDMI1 ? 2 : 1); Pump(14);
+            CHECK(!Ad->Hdmi.R88Assumed && !Ad->Hdmi.R88Late && !Ad->Hdmi.R88Keep && Ad->Hdmi.R88Extra == 0, "%s: the late plug's handling", what);
+            CHECK(Ad->Hdmi.EdidSize == (panel ? 256 : 0) || !panel, "%s: hot plug", what);
+            if (panel) CHECK(Told[1] == 1, "%s: the plug is not told", what);
+        }
+        AdapterStop(0);
+        ClearSettings();
+    }
+}
+
 int main(void)
 {
     mon(e1080, &T1080, 1, 0); mon(e1440, &T1440, 2, 0);
-    sets(); odd();
+    sets(); odd(); off();
     printf("late: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

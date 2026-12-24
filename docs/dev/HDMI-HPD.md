@@ -129,7 +129,11 @@ picture. `MwR88FwTake` (`rk3588_hdmi_calc.h`) decides:
 | Nothing | The first commit sets a mode |
 | DisplayPort or eDP alone, or outputs on other ports only | Left alone, no HDMI hot plug (`R88_Off 3`) |
 
-Trace: `R88_FwLit`, `R88_FwExtra` (the other outputs, `DSP_IF_EN` bits),
+`Rk3588LateHdmi` 0 turns this table off: one lit output is taken over as it
+is, anything else gives `R88_Off 3`, and a monitor plugged in later gets no
+mode set of its own. Hot plug of a single lit output stays on.
+
+Trace: `R88_TakeAll` (that setting), `R88_FwLit`, `R88_FwExtra` (the other outputs, `DSP_IF_EN` bits),
 `R88_FwHpd` (bit 0 HDMI0, bit 1 HDMI1), `R88_AnyWin` (no window was on the
 firmware's framebuffer, one of VP2's is used), `R88_Shut` (PHYs turned off).
 `R88_*` and `Hpd_*` are deleted at every start. Before that change they

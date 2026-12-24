@@ -657,6 +657,7 @@ typedef struct _MW_HDMI {
      * what the firmware left on VP2, written back for the panel. */
     BOOLEAN R88, R88Dsi, R88Fixed;
     ULONG R88FwKind, R88FwPort, R88Win, R88Switches;
+    BOOLEAN R88TakeAll;         /* Rk3588LateHdmi */
     /* What else the firmware left (MwR88FwTake). R88Lit: it lit the HDMI
      * port in use. R88Extra: its other outputs on VP2, still on. R88AnyWin:
      * R88Win was not on its framebuffer. R88Assumed: HDMI counts as

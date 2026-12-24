@@ -2299,7 +2299,9 @@ static void R88VpProgram(MW_ADAPTER *A, const MW_TIMING *T, const MW_VP_REGS *R,
     }
     MwAfbcOff(A);               /* VP2's Cluster window off, the Esmart written below */
     H->R88IfCtrl = MwR88IfCtrlHdmi(H->R88IfCtrl, p);
-    H->R88IfEn = MwR88IfEnHdmi(H->R88IfEn, p);
+    /* Rk3588LateHdmi 0: DP and eDP on VP2 are left on it, as before. */
+    H->R88IfEn = MwR88IfEnHdmi(H->R88IfEn, p) |
+                 (H->R88TakeAll ? 0 : H->R88IfEn & (R88H_IF_DP | R88H_IF_EDP(0) | R88H_IF_EDP(1)));
     MwLog(A, L"R88_W_IfEn", H->R88IfEn);
     MwLog(A, L"R88_W_IfCtrl", H->R88IfCtrl);
     MwLog(A, L"R88_W_SyncPol", MwR88SyncPol(T, p));
@@ -2553,6 +2555,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
 
     H->R88 = FALSE;
     H->R88Lit = H->R88AnyWin = H->R88Assumed = H->R88Keep = H->R88Late = FALSE;
+    H->R88TakeAll = TRUE;
     H->R88Extra = 0;
     if (A->Gpu.Soc == NULL || A->Gpu.Soc->Id != MK_SOC_RK3588 || Level == 0)
         return FALSE;
@@ -2570,7 +2573,14 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
         MwLog(A, L"R88_IfEn", H->R88IfEn);
         MwLog(A, L"R88_IfCtrl", H->R88IfCtrl);
         H->Source = MwSetting(A, L"HdmiHpdSource", 0);
-        {
+        /* Rk3588LateHdmi 0: only a single lit output is taken over, and an
+         * output without a monitor is not set again when one appears. */
+        H->R88TakeAll = MwSetting(A, L"Rk3588LateHdmi", 1) != 0;
+        MwLog(A, L"R88_TakeAll", H->R88TakeAll);
+        if (!H->R88TakeAll) {
+            take.Kind = MwR88FwOutput(H->R88IfEn, &take.Port);
+            take.Lit = take.Kind != MW_R88_FW_NONE;
+        } else {
             ULONG st = Rd(H->Ioc, R88H_GRF_SOC_STATUS1);
             ULONG there = (MwR88Hpd(st, 0, H->Source) ? 1u : 0) | (MwR88Hpd(st, 1, H->Source) ? 2u : 0);
 
@@ -2596,7 +2606,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
             sel = Rd(H->Vop, R88H_OVL_PORT_SEL);
             /* HDMI: a mode set gives the window its address, so any of
              * VP2's will do. The panel has to be found as it is. */
-            if (win == 4 && kind != MW_R88_FW_DSI && Level >= 3) {
+            if (win == 4 && kind != MW_R88_FW_DSI && Level >= 3 && H->R88TakeAll) {
                 unsigned on = 0;
                 for (ULONG n = 0; n < 4; n++)
                     on |= (Rd(H->Vop, R88H_ESMART(n) + R88H_WIN_REGION0_CTRL) & 1) << n;
@@ -2657,7 +2667,7 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
     H->R88Fixed = set <= 1;
     if (H->R88Fixed) {
         port = set;
-        if (!H->R88Dsi && port != H->R88FwPort) {
+        if (!H->R88Dsi && port != H->R88FwPort && H->R88TakeAll) {
             /* The pinned port and the chosen one change places. */
             ULONG was = H->R88Lit ? R88H_IF_HDMI_EN(H->R88FwPort) : 0;
             H->R88Lit = (H->R88Extra & R88H_IF_HDMI_EN(port)) != 0;

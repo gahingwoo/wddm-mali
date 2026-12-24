@@ -91,6 +91,7 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiHpd` | 3 on an HDMI boot, 0 on a DSI panel boot (RK3588: 3 on both) | 0: nothing. 1: poll HPD and read the EDID, trace only. 2: report plug, unplug and the EDID to Windows, no mode set. 3: the driver's own HDMI mode set and HDMI audio. A value set by hand wins over the boot default. |
 | `HdmiHpdSource` | 0 | HPD bit. 0: `IOC_HDMI_HPD_STATUS` bit 3. 1: bit 6. 2: the GPIO4_PC1 pad. RK3588: 0 LEVEL_INT, 1 HPD_PORT_LEVEL, 2 IHPD_PORT (SOC_STATUS1). |
 | `Rk3588HdmiPort` | unset | RK3588 with `HdmiHpd` 1 to 3: 0 HDMI0 only, 1 HDMI1 only. Unset: the firmware's port, then whichever has a monitor. |
+| `Rk3588LateHdmi` | 1 | RK3588 with one HDMI output: take over whatever the firmware lit, and set a mode for a monitor plugged in after power on. 0: as before that, a single lit output only; hot plug itself stays on. |
 | `HdmiHpdPollMs` | 200 | HPD poll period, 50 to 2000. |
 | `HdmiHpdDebounceMs` | 1000 | A level counts after holding this long, 300 to 10000. |
 | `HdmiAudio` | 1 | 0: no audio setup after a mode set. |

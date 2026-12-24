@@ -289,6 +289,36 @@ MW_HC_INLINE void MwR88FwTake(mwh_u32 IfEn, unsigned Hpd, int PanelOk, MW_R88_TA
     T->Extra = on & ~R88H_IF_HDMI_EN(p);
 }
 
+/* Rk3588LateHdmi 0: the one output, HDMI or a panel, that is on VP2, as it
+ * was before MwR88FwTake; NONE with none or more than one. */
+MW_HC_INLINE unsigned MwR88FwOutput(mwh_u32 IfEn, unsigned *Port)
+{
+    unsigned n = 0, kind = MW_R88_FW_NONE;
+
+    *Port = 0;
+    if ((IfEn & R88H_IF_HDMI0) && ((IfEn >> 16) & 3) == R88H_FW_VP) {
+        kind = MW_R88_FW_HDMI0;
+        n++;
+    }
+    if ((IfEn & R88H_IF_HDMI1) && ((IfEn >> 18) & 3) == R88H_FW_VP) {
+        kind = MW_R88_FW_HDMI1;
+        *Port = 1;
+        n++;
+    }
+    /* rk3588_get_mipi_port_mux: VP2 is mux 0 for both. */
+    if ((IfEn & R88H_IF_MIPI0) && ((IfEn >> 20) & 1) == 0) {
+        kind = MW_R88_FW_DSI;
+        *Port = 0;
+        n++;
+    }
+    if ((IfEn & R88H_IF_MIPI1) && ((IfEn >> 21) & 3) == 0) {
+        kind = MW_R88_FW_DSI;
+        *Port = 1;
+        n++;
+    }
+    return n == 1 ? kind : MW_R88_FW_NONE;
+}
+
 /* Is Hz dclk_vop2_src at the panel's rate, for a port that runs HTotal x
  * VTotal (45 to 75 frames a second)? The firmware sets that clock for a
  * panel it lights first; HDMI lit after it only moves VP2 off it. With HDMI

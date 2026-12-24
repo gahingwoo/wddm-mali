@@ -1203,7 +1203,7 @@ children:
     H->Connected = H->Dsi ? hpd : TRUE;
     MwLog(A, L"Hpd_Raw", raw);
     MwLog(A, L"Hpd_State", hpd);
-    if (H->R88 && H->Switch && !H->Dsi) {
+    if (H->R88 && H->Switch && !H->Dsi && H->R88TakeAll) {
         /* More than one output lit, or not this one: a commit has to set a
          * mode here. Without a monitor the picture the firmware has on its
          * outputs stays, for a DisplayPort monitor or one without HPD; not
