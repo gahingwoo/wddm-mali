@@ -7,6 +7,10 @@
  *    address-only stop, an EDID offset write with MOT.
  *  - VPLL settings for the common DP modes, each exact, VCO in range, the
  *    divider even (the vendor's rule), and the CRU writes for one of them.
+ *  - The clocks with no exact setting (241.70 MHz): the fraction k, under
+ *    0.1 ppm off, over VP1's whole range; every exact setting what the
+ *    exact-only search found; VPLL left alone while another output has it.
+ *  - The window's line buffer: 2560 wide on Esmart1, not on Esmart3.
  *  - TU and init threshold for 1080p60 and 1440p60 on two lanes
  *    (dw_dp_video_enable's dual-pixel branch), the HBLANK interval.
  *  - The drive tables rk3576 uses, picked by rate (RBR/HBR share one).
@@ -114,6 +118,140 @@ static void test_vpll(void)
         CHECK(n == 5, "VP1's dclk: five writes (gates in two registers)");
         CHECK(w[2].Off == 0x548 && w[2].Val == (0x07FF0000u | 2u << 8 | 3), "CLKSEL_CON146: VPLL / 4");
     }
+}
+
+/* The search as it was before the fraction: whole m, k 0. */
+static int exact_only(mwh_u32 px, MW_VPLL *v)
+{
+    for (mwh_u32 div = 2; div <= 16; div += 2) {
+        mwh_u32 f = px * div;
+        if (f < 500000 || f > 1600000)
+            continue;
+        for (mwh_u32 s = 0; s <= 6; s++) {
+            unsigned long long vco = (unsigned long long)f << s;
+            if (vco < 2250000 || vco > 4500000)
+                continue;
+            for (mwh_u32 p = 1; p <= 8; p++) {
+                unsigned long long mp = vco * p;
+                if (mp % 24000 != 0 || mp / 24000 < 64 || mp / 24000 > 1023)
+                    continue;
+                v->M = (mwh_u32)(mp / 24000); v->P = p; v->S = s; v->Div = div; v->Khz = f;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The pixel clock in Hz the registers give (clk-pll.c's formula, k signed). */
+static double pixel_hz(const MW_VPLL *v)
+{
+    MW_REGW w[MW_VPLL_WRITES];
+    int m, p, s, k;
+
+    MwVpllWrites(v, w);
+    m = (int)(w[2].Val & 0x3FF);
+    p = (int)(w[3].Val & 0x3F);
+    s = (int)(w[3].Val >> 6 & 7);
+    k = (short)(w[4].Val & 0xFFFF);
+    return 24e6 * (m + k / 65536.0) / p / (1 << s) / v->Div;
+}
+
+static void test_vpll_frac(void)
+{
+    /* the usual monitor clocks, and the 59.94 Hz ones */
+    static const struct { mwh_u32 Khz; int Frac; } clk[] = {
+        { 148500, 0 }, { 154000, 0 }, { 162000, 0 }, { 193250, 0 }, { 235500, 0 }, { 241500, 0 },
+        { 268500, 0 }, { 297000, 0 }, { 241700, 1 }, { 148352, 1 }, { 296703, 1 }, { 74176, 1 },
+    };
+    double worst = 0;
+    unsigned none = 0, frac = 0, low = 0;
+    MW_VPLL v, e;
+    MW_REGW w[MW_VPLL_WRITES];
+
+    for (unsigned i = 0; i < sizeof(clk) / sizeof(clk[0]); i++) {
+        CHECK(MwVpllFor(clk[i].Khz, &v), "VPLL for %u kHz", clk[i].Khz);
+        CHECK((v.K != 0) == clk[i].Frac, "%u kHz: k %d", clk[i].Khz, v.K);
+    }
+    /* 241.70 MHz * 4 = 966.8 MHz, VCO 3867.2 MHz = 24 * 161.1333, k = 0.1333 * 65536 */
+    CHECK(MwVpllFor(241700, &v) && v.M == 161 && v.K == 8738 && v.P == 1 && v.S == 2 && v.Div == 4 && v.Khz == 966800,
+          "1440p60 at 241.70 MHz: m %u k %d p %u s %u div %u", v.M, v.K, v.P, v.S, v.Div);
+    CHECK(MwVpllWrites(&v, w) == 6 && w[4].Off == 0x168 && w[4].Val == (0xFFFF0000u | 8738), "k in CON2: 0x%08x", w[4].Val);
+    v.K = -2;
+    MwVpllWrites(&v, w);
+    CHECK(w[4].Val == 0xFFFFFFFEu, "a negative k in two's complement: 0x%08x", w[4].Val);
+
+    /* every clock VP1 may be asked for; VPLL / 16 begins at 31250 kHz */
+    for (mwh_u32 px = MW_DP_MIN_KHZ; px <= MW_VP1_MAX_KHZ; px++) {
+        int ok = MwVpllFor(px, &v), was = exact_only(px, &e);
+        double hz, ppm, vco;
+
+        if (!ok) {
+            none++;
+            if (px >= 31250)
+                CHECK(0, "%u kHz: no setting", px);
+            continue;
+        }
+        hz = pixel_hz(&v);
+        ppm = (hz / (px * 1000.0) - 1) * 1e6;
+        if (ppm < 0)
+            ppm = -ppm;
+        if (ppm > worst)
+            worst = ppm;
+        vco = hz * v.Div * (1 << v.S);
+        if (vco < 2249.999e6 || vco > 4500.001e6 || v.M < 64 || v.M > 1023 || v.P < 1 || v.P > 8 || v.S > 6 ||
+            v.K < -32768 || v.K > 32767 || v.Div % 2 != 0 || v.Div > 16)
+            CHECK(0, "%u kHz: m %u k %d p %u s %u div %u", px, v.M, v.K, v.P, v.S, v.Div);
+        if (was) {
+            if (v.K != 0 || v.M != e.M || v.P != e.P || v.S != e.S || v.Div != e.Div || v.Khz != e.Khz || ppm > 1e-6)
+                CHECK(0, "%u kHz: the exact setting changed", px);
+        } else {
+            frac++;
+            low += vco < 2999.999e6;
+            if (v.K == 0 || v.P != 1)
+                CHECK(0, "%u kHz: not exact, k %d p %u", px, v.K, v.P);
+        }
+    }
+    CHECK(none == 31250 - MW_DP_MIN_KHZ, "no setting only below 31250 kHz, as before: %u", none);
+    CHECK(worst < 0.1, "worst rate error %f ppm", worst);
+    printf("VPLL fraction: %u clocks, worst %.4f ppm, %u with the VCO below 3 GHz\n", frac, worst, low);
+
+    /* the other outputs: CPLL (1) and the HDMI PHY's clock as today; VPLL when really in use */
+    CHECK(MwVpllOthers(0x101, 0x10E | 1u << 11, 0, 0, 0, 0) == 0, "HDMI on its PHY's PLL, the panel on CPLL");
+    CHECK(MwVpllOthers(0x203, 1u << 11, 0, 0, 0, 0) == 0, "dclk_vp0_src on VPLL, DCLK_VP0 on the PHY: free");
+    CHECK(MwVpllOthers(0x203, 0, 0, 0, 0, 0) == 1, "DCLK_VP0 from VPLL");
+    CHECK(MwVpllOthers(0x203, 0, 0, 1u << 13, 0, 0) == 0, "the same, gated");
+    CHECK(MwVpllOthers(0, 0x207, 0, 0, 0, 0) == 2 && MwVpllOthers(0, 0x207, 0, 0, 2, 0) == 0, "DCLK_VP2 from VPLL, and gated");
+    CHECK(MwVpllOthers(0, 0, 3u << 7, 0, 0, 0) == 4 && MwVpllOthers(0, 0, 3u << 7, 0, 0, 1u << 6) == 0, "clk_dsihost0");
+}
+
+static void test_1440(void)
+{
+    /* The AOC's preferred timing on DP, as an EDID detailed timing. */
+    static const mwh_u8 dtd[18] = { 0x6A, 0x5E, 0x00, 0xA0, 0xA0, 0xA0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00,
+                                    0x55, 0x50, 0x21, 0x00, 0x00, 0x1A };
+    mwh_u8 e[128];
+    MW_TIMING m[16];
+    MW_DP_VIDEO v;
+    mwh_u32 n;
+
+    memset(e, 0, sizeof(e));
+    e[18] = 1; e[19] = 4;
+    memcpy(e + 54, dtd, sizeof(dtd));
+    n = MwDpModes(e, 128, 540000, 2560 * 1600, m, 16);
+    CHECK(n == 3 && m[0].HDisplay == 2560 && m[0].VDisplay == 1440 && m[0].Clock == 241700,
+          "the preferred mode is first: %u modes, %ux%u %u kHz", n, m[0].HDisplay, m[0].VDisplay, m[0].Clock);
+    CHECK(2560u * 1440 * 4 <= 0xFA0000u, "it fits DP's framebuffer");
+    MwDpVideo(&m[0], 540000, 2, &v);
+    /* 241700 * 3 * 64 / 1080 = 42968 -> 42.9 of 64; 666 * 558 * 43 / 1e6 = 15 -> 40 */
+    CHECK(v.AvgTu == 42 && v.AvgTuFrac == 9 && v.InitThr == 40, "TU %u.%u, threshold %u", v.AvgTu, v.AvgTuFrac, v.InitThr);
+    CHECK((v.Msa2 & (1u << 24 | 0xFFFFFF)) == 0 && (v.Msa3 & 0xFFFFFF) == 0, "asynchronous: the controller measures Mvid");
+    CHECK(MwDpModesWithin(m, n, MwEsmartMaxW(MW_DP_ESMART)) == 3, "Esmart1: 2560 wide stays");
+    CHECK(MwDpModesWithin(m, n, MwEsmartMaxW(MW_DP_ESMART_PANEL)) == 2 && m[0].HDisplay == 1920,
+          "Esmart3, next to the panel: 2048 at most");
+    /* HBR x2 carries 540 MB/s: not this mode */
+    n = MwDpModes(e, 128, 270000, 2560 * 1600, m, 16);
+    CHECK(n == 2 && m[0].HDisplay == 1920, "HBR only: 1080p60 first");
 }
 
 static void test_video(void)
@@ -418,6 +556,8 @@ int main(void)
 {
     test_aux();
     test_vpll();
+    test_vpll_frac();
+    test_1440();
     test_video();
     test_drive();
     test_lanes();

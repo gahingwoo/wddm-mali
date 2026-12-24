@@ -120,8 +120,10 @@ reported: child 0 HDMI, child 1 DisplayPort (`D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`)
 Mode set (`MwDpModeSet`, from `DpDualCommit`):
 
 1. Stream off, DP0 off its port, VP1 to standby (DSP_HOLD_VALID).
-2. VPLL to an even multiple of the pixel clock (`MwVpllFor`, exact or not
-   offered), dclk_vp1_src = VPLL / Div.
+2. VPLL to an even multiple of the pixel clock (`MwVpllFor`: a whole
+   setting if there is one, else the PLL's 16-bit fraction, under 0.1 ppm
+   off), dclk_vp1_src = VPLL / Div. If another output runs from VPLL
+   (`MwVpllOthers`), the mode set is refused and nothing is changed.
 3. Overlay (Esmart1 as VP1's layer 2, the three mixers, BG_DLY 16) and
    Esmart1 on DP's own framebuffer.
 4. VP1 timing with STANDBY set, VP_DSP_CTRL written whole once (AAAA);
@@ -138,6 +140,10 @@ Rates: at most HBR2 (5.4 Gb/s). Two lanes of HBR2 carry 8.64 Gb/s, more
 than VP1's largest mode needs (2560x1600 at 60 Hz reduced blanking: 268.5
 MHz, 6.44 Gb/s). Lanes: always two, whatever the pin assignment; see the
 edk2 doc for why D is preferred and C works the same way.
+
+Width: 2560 through Esmart1 (HDMI boot). Next to the panel DP has Esmart3,
+which has a 2K line buffer (TRM part 2, 11.4.2.6), so modes wider than 2048
+are left out there.
 
 ## The setting
 
@@ -167,6 +173,7 @@ Under `Device Parameters\maliwddm`:
 | `Dp_Commits`, `Dp_Commit`, `Dp_CommitStatus`, `Dp_ModeSet` | commits (source 0's target << 24 \| source 1's << 16) |
 | `Dp_Step` | mode set stage: 1 standby, 2 clock, 3 window, 4 timing, 5 link, 6 video, 7 released |
 | `Dp_Vpll`, `Dp_VpllLock`, `Dp_Hold` | m \| p << 10 \| s << 16 \| div << 20; CON6; VP1 reached standby |
+| `Dp_VpllK`, `Dp_VpllUsers` | the fraction k (16 bits, two's complement; 0 for a whole setting); who else runs from VPLL: 1 VP0, 2 VP2, 4 the DSI host (not 0: refused) |
 | `Dp_TrainStep`, `Dp_TrainRate`, `Dp_TrainStatus`, `Dp_TrainDrive`, `Dp_Ropll` | training: 1 configure 2 CR 3 EQ 4 done; rate in MHz \| status << 16; DPCD 0x202..0x205; vs/pe per lane; the ROPLL's lock bits on failure |
 | `Dp_Video5`, `Dp_IfCtrl`, `Dp_GenInt`, `Dp_Status` | VIDEO_CONFIG5; DP0_IF_CTRL; GENERAL_INTERRUPT 40 ms after (bit 6 = FIFO overflow); result |
 | `Dp_Changes`, `Dp_Indicate`, `Dp_ParkHold` | sink came or went; DxgkCbIndicateChildStatus; VP1 standby on park |
@@ -264,6 +271,10 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
 2. **Driver**: `Dp_On` 1, `Dp_Caps0` sane, `Dp_Modes` > 2, Windows shows two
    displays; extend works; set 1920x1080, 2560x1440, 1280x720 on the DP one;
    `Dp_TrainStep` 4 and `Dp_GenInt` bit 6 clear each time.
+   A monitor whose 2560x1440 is at 241.70 MHz: `Dp_Mode0` 0x0A0005A0,
+   `Dp_Vpll` 0x004204A1, `Dp_VpllK` 0x2222, `Dp_VpllUsers` 0, `Dp_Status` 0;
+   HDMI at 2560x1440 next to it keeps its picture, ten minutes with a video
+   on each.
 3. **Both orientations** of the USB-C plug.
 4. **Monitor off and on**, adapter's HDMI cable out and in: `Dp_Changes`,
    the display comes back.

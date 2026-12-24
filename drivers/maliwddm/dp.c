@@ -516,7 +516,8 @@ BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
         n = MwR88DpModes(len ? e : NULL, len, MwDpStartRate(&D->Caps), D->Lanes, (mwh_u32)(H->Dp.ResBytes / 4),
                          D->GpllKhz, D->CpllKhz, m, MW_HDMI_MODES);
     else
-        n = MwDpModes(len ? e : NULL, len, MwDpStartRate(&D->Caps), (mwh_u32)(D->ResBytes / 4), m, MW_HDMI_MODES);
+        n = MwDpModesWithin(m, MwDpModes(len ? e : NULL, len, MwDpStartRate(&D->Caps), (mwh_u32)(D->ResBytes / 4),
+                                         m, MW_HDMI_MODES), MwEsmartMaxW(D->Esmart));
     if (H->Default60)
         MwHdmiDefaultFirst(m, n);
     KeWaitForSingleObject(&H->StateLock, Executive, KernelMode, FALSE, NULL);
@@ -739,7 +740,8 @@ void MwDpPark(MW_ADAPTER *A)
 
 /* DP at T, VP1 scanning out FbAddr (Pitch bytes a line) through D->Esmart.
  * Trace: Dp_Step (1 VP1 standby, 2 clock, 3 window, 4 timing, 5 link, 6
- * video, 7 released), Dp_Div, Dp_Vpll, Dp_Video5, Dp_Status. */
+ * video, 7 released), Dp_Vpll, Dp_VpllK, Dp_VpllUsers (MwVpllOthers; not 0:
+ * refused), Dp_Video5, Dp_Status. */
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -761,9 +763,17 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
         MwLog(A, L"Dp_Status", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
+    n = MwVpllOthers(Rd(H->Cru, MW_CRU_CLKSEL(145)), Rd(H->Cru, MW_CRU_CLKSEL(147)), Rd(H->Cru, MW_CRU_CLKSEL(151)),
+                     Rd(H->Cru, MW_CRU_GATE(61)), Rd(H->Cru, MW_CRU_GATE(62)), Rd(H->Cru, MW_CRU_GATE(64)));
+    MwLog(A, L"Dp_VpllUsers", n);
+    if (n != 0) {
+        MwLog(A, L"Dp_Status", (ULONG)STATUS_DEVICE_BUSY);
+        return STATUS_DEVICE_BUSY;
+    }
     D->ModeSets++;
     MwVpRegsPort(T, FALSE, 1, &r);
     MwLog(A, L"Dp_Vpll", v.M | v.P << 10 | v.S << 16 | v.Div << 20);
+    MwLog(A, L"Dp_VpllK", (ULONG)v.K & 0xFFFF);
 
     /* The old stream off, the port off DP0, VP1 to standby. */
     Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);

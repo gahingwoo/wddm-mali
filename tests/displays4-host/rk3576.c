@@ -264,6 +264,7 @@ static void three(void)
     sink = 1;
     begin(e1080, 1);
     CHECK(Ad->Hdmi.Dp.Connected && Told[2] == 1, "DP is seen");
+    /* its 2560x1440 is not offered: Esmart3 has a 2K line buffer (dp_calc.h MwEsmartMaxW) */
     for (int from = 1; from < 8; from++)
         for (int to = 1; to < 8; to++)
             for (int k = 0; k < 2; k++) {
@@ -277,11 +278,11 @@ static void three(void)
                 CHECK(Set(&t) == 0, "%s", what);
                 if (m & 1) whole(m & 2 ? 2 : 0, m & 2 ? 1 : 0, 800, 1280);
                 if (m & 2) whole(0, 0, 1920, 1080);
-                if (m & 4) whole(1, 3, 2560, 1440);
+                if (m & 4) whole(1, 3, 1920, 1080);
                 CHECK(lit() == (m & 1), "%s: backlight %d", what, lit());
                 CHECK(shown(1).on == !!(m & 4) && shown(2).on == ((m & 3) == 3), "%s: a port too many", what);
                 for (int i = 0; i < t.n; i++) {
-                    static const UINT size[3][2] = { { 800, 1280 }, { 1920, 1080 }, { 2560, 1440 } };
+                    static const UINT size[3][2] = { { 800, 1280 }, { 1920, 1080 }, { 1920, 1080 } };
                     unsigned v = VsyncBy[t.p[i].tgt];
                     Unprimary(draw(t.p[i].src, size[t.p[i].tgt][0], size[t.p[i].tgt][1], 1));
                     CHECK(VsyncBy[t.p[i].tgt] > v, "%s: no vsync for output %u", what, t.p[i].tgt);
@@ -295,14 +296,14 @@ static void three(void)
     {
         SHOWN s = shown(1);
         MW_ALLOCATION *p = draw(0, 800, 1280, 2);
-        CHECK(s.on && s.esm == 3 && s.aw == 800 && s.ah == 1280 && s.h == 1440 && s.fb == Ad->Hdmi.Dp.ResPa.LowPart,
+        CHECK(s.on && s.esm == 3 && s.aw == 800 && s.ah == 1280 && s.h == 1080 && s.fb == Ad->Hdmi.Dp.ResPa.LowPart,
               "%s: Esmart%d %ux%u to %ux%u", what, s.esm, s.aw, s.ah, s.w, s.h);
         CHECK(memcmp(Ad->Hdmi.Dp.ResVa, view(p), 800 * 1280 * 4) == 0, "%s: its picture", what);
         Unprimary(p);
     }
     what = "from that to all three";
     CHECK(Set(&all) == 0, "%s", what);
-    whole(2, 1, 800, 1280); whole(0, 0, 1920, 1080); whole(1, 3, 2560, 1440);
+    whole(2, 1, 800, 1280); whole(0, 0, 1920, 1080); whole(1, 3, 1920, 1080);
 
     what = "a mode set of one leaves the others";
     all.p[1].w = 1280; all.p[1].h = 720;
@@ -311,7 +312,7 @@ static void three(void)
     for (unsigned i = 0; i < HwLogN; i++)
         CHECK((HwLog[i].pa & ~0xFFu) != VOP(0xD00) && (HwLog[i].pa & ~0xFFu) != VOP(0xE00) &&
               (HwLog[i].pa & ~0xFFFu) != 0x27E40000u, "%s: %x = %x", what, HwLog[i].pa, HwLog[i].v);
-    whole(2, 1, 800, 1280); whole(0, 0, 1280, 720); whole(1, 3, 2560, 1440);
+    whole(2, 1, 800, 1280); whole(0, 0, 1280, 720); whole(1, 3, 1920, 1080);
 
     what = "handed back with three";
     AdapterStop(1);

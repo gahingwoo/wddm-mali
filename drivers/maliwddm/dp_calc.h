@@ -405,11 +405,46 @@ MW_HC_INLINE int MwDpLinkCarries(mwh_u32 ClockKhz, mwh_u32 Rate, mwh_u32 Lanes)
  * clock and divides it down with dclk_vp1_src; this does the same, the
  * divider even from 2 to 16 with VPLL between 500 MHz and 1.6 GHz, the
  * first exact setting found. dclk_vp0 (HDMI, the HDPTX PLL) and dclk_vp2
- * (CPLL / 15) do not use VPLL. */
+ * (CPLL / 15) do not use VPLL; MwVpllOthers makes sure.
+ *
+ * A clock with no exact setting (241.70 MHz, a monitor's 2560x1440) takes
+ * the PLL's fraction: Fout = 24 MHz * (m + k / 65536) / p >> s, k a 16-bit
+ * two's complement number in CON2 (clk-pll.c; VPLL is one of the RK3576's
+ * four fractional PLLs, TRM part 1, 2.3.3). p is 1 there: the reference
+ * stays at 24 MHz (the TRM wants 6 to 30), and a step of k is 366 Hz of
+ * the VCO. The rate is at most half a step off, 183 Hz in 2.25 GHz or
+ * more: under 0.1 ppm, where a monitor takes 5000 ppm and the crystal
+ * itself is tens of ppm off. The VCO is above 3 GHz where it can be: the
+ * period jitter is 1 % there, 2 % below. */
 typedef struct _MW_VPLL {
     mwh_u32 M, P, S, Div;
-    mwh_u32 Khz;                /* VPLL's rate */
+    int K;                      /* -32768..32767, 0 for an exact setting */
+    mwh_u32 Khz;                /* VPLL's rate, to the nearest kHz */
 } MW_VPLL;
+
+/* The fractional setting, VCO at least MinVco kHz. */
+MW_HC_INLINE int MwVpllFrac(mwh_u32 PixelKhz, mwh_u32 MinVco, MW_VPLL *V)
+{
+    for (mwh_u32 div = 2; div <= 16; div += 2) {
+        mwh_u32 f = PixelKhz * div;
+        if (f < 500000 || f > 1600000)
+            continue;
+        for (mwh_u32 s = 0; s <= 6; s++) {
+            unsigned long long vco = (unsigned long long)f << s, mk;
+            if (vco < MinVco || vco > 4500000)
+                continue;
+            mk = (vco * 65536u + 12000u) / 24000u;      /* m + k / 65536, times 65536; m is 93..188 */
+            V->M = (mwh_u32)((mk + 32768u) >> 16);
+            V->K = (int)((long long)mk - ((long long)V->M << 16));
+            V->P = 1;
+            V->S = s;
+            V->Div = div;
+            V->Khz = f;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 MW_HC_INLINE int MwVpllFor(mwh_u32 PixelKhz, MW_VPLL *V)
 {
@@ -430,6 +465,7 @@ MW_HC_INLINE int MwVpllFor(mwh_u32 PixelKhz, MW_VPLL *V)
                 if (mp / 24000 < 64 || mp / 24000 > 1023)
                     continue;
                 V->M = (mwh_u32)(mp / 24000);
+                V->K = 0;
                 V->P = p;
                 V->S = s;
                 V->Div = div;
@@ -438,12 +474,33 @@ MW_HC_INLINE int MwVpllFor(mwh_u32 PixelKhz, MW_VPLL *V)
             }
         }
     }
-    return 0;
+    return MwVpllFrac(PixelKhz, 3000000, V) || MwVpllFrac(PixelKhz, 2250000, V);
+}
+
+/* Who else runs from VPLL, from the CRU's registers: a bit each, 1 dclk_vp0
+ * (CLKSEL_CON145 [10:8] = 2, DCLK_VP0 on it: CLKSEL_CON147 bit 11 = 0), 2
+ * dclk_vp2 (CLKSEL_CON147 [10:8] = 2, bit 13 = 0), 4 clk_dsihost0
+ * (CLKSEL_CON151 [9:7] = 3); a gated clock (CLKGATE_CON61 bits 10, 13 and
+ * 12, CON62 bit 1, CON64 bit 6) is not in use. clk-rk3576.c. Nothing here
+ * puts them there; if something did, a DP mode would take its picture, so
+ * the mode set refuses instead. */
+MW_HC_INLINE mwh_u32 MwVpllOthers(mwh_u32 Sel145, mwh_u32 Sel147, mwh_u32 Sel151,
+                                  mwh_u32 Gate61, mwh_u32 Gate62, mwh_u32 Gate64)
+{
+    mwh_u32 u = 0;
+
+    if (((Sel145 >> 8) & 7) == 2 && !(Sel147 & (1u << 11)) && !(Gate61 & (1u << 10 | 1u << 13)))
+        u |= 1;
+    if (((Sel147 >> 8) & 7) == 2 && !(Sel147 & (1u << 13)) && !(Gate61 & (1u << 12)) && !(Gate62 & (1u << 1)))
+        u |= 2;
+    if (((Sel151 >> 7) & 7) == 3 && !(Gate64 & (1u << 6)))
+        u |= 4;
+    return u;
 }
 
 /* VPLL's register writes, hiword masked, in clk-pll.c's order with the
  * mode switched to slow around them (rockchip_rk3588_pll_set_params):
- * slow, power down, m, p and s, k 0, power up; then the caller waits for
+ * slow, power down, m, p and s, k, power up; then the caller waits for
  * CON6 bit 15 and writes MwVpllNormal. */
 #define MW_CRU_VPLL_CON(n)      (0x160u + (mwh_u32)(n) * 4u)
 #define MW_CRU_MODE_CON0        0x280u
@@ -458,7 +515,7 @@ MW_HC_INLINE unsigned MwVpllWrites(const MW_VPLL *V, MW_REGW *Out)
     Out[n].Off = MW_CRU_VPLL_CON(1); Out[n++].Val = 1u << 29 | 1u << 13;                 /* PWRDOWN */
     Out[n].Off = MW_CRU_VPLL_CON(0); Out[n++].Val = 0x3FFu << 16 | (V->M & 0x3FF);
     Out[n].Off = MW_CRU_VPLL_CON(1); Out[n++].Val = 0x1FFu << 16 | (V->S & 7) << 6 | (V->P & 0x3F);
-    Out[n].Off = MW_CRU_VPLL_CON(2); Out[n++].Val = 0xFFFFu << 16;                      /* k 0 */
+    Out[n].Off = MW_CRU_VPLL_CON(2); Out[n++].Val = 0xFFFFu << 16 | ((mwh_u32)V->K & 0xFFFF);
     Out[n].Off = MW_CRU_VPLL_CON(1); Out[n++].Val = 1u << 29;                            /* power up */
     return n;
 }
@@ -472,7 +529,7 @@ MW_HC_INLINE MW_REGW MwVpllNormal(void)
 }
 
 /* A timing dp.c may program: progressive, within VP1, a clock VPLL can make
- * exactly, the controller's limits (dw_dp_bridge_atomic_check: front porch
+ * (MwVpllFor), the controller's limits (dw_dp_bridge_atomic_check: front porch
  * even, sync at least 9, back porch at least 16), a width of whole 4-pixel
  * groups as on VP0, and what two lanes at Rate carry. */
 MW_HC_INLINE int MwDpTimingOk(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixels)
@@ -511,6 +568,27 @@ MW_HC_INLINE mwh_u32 MwDpModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mwh_u
     for (mwh_u32 i = 0; i < n && k < Max; i++)
         if (MwDpTimingOk(&all[i], Rate, MaxPixels))
             Out[k++] = all[i];
+    return k;
+}
+
+/* The widest line an Esmart window takes. The four share an 8K line buffer
+ * and SYS_ESMART_PD_CTRL [7:6] is left at its reset value 3, two windows of
+ * 4K and two of 2K (TRM part 2, 11.4.2.6); the 2K ones are Esmart2 and
+ * Esmart3 (the vendor kernel's vop2_get_max_output_width). So DP next to
+ * the panel (Esmart3) stops at 2048, with Esmart1 at VP1's limit. */
+MW_HC_INLINE mwh_u32 MwEsmartMaxW(unsigned Esmart)
+{
+    return Esmart >= 2 ? 2048u : 4096u;
+}
+
+/* The list without the modes wider than MaxW; how many are left. */
+MW_HC_INLINE mwh_u32 MwDpModesWithin(MW_TIMING *M, mwh_u32 N, mwh_u32 MaxW)
+{
+    mwh_u32 k = 0;
+
+    for (mwh_u32 i = 0; i < N; i++)
+        if (M[i].HDisplay <= MaxW)
+            M[k++] = M[i];
     return k;
 }
 
@@ -555,7 +633,11 @@ MW_HC_INLINE void MwDpVideoPm(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 Lanes, i
     V->Cfg4 = ((mwh_u32)T->VSyncEnd - T->VSyncStart) << 16 | ((mwh_u32)T->VSyncStart - T->VDisplay);
     V->Cfg5 = ((thr >> 6) & 3) << 21 | (frac & 0xF) << 16 | (thr & 0x7F) << 7 | (avg & 0x7F);
     V->Msa1 = ((mwh_u32)T->VTotal - T->VSyncStart) << 16 | ((mwh_u32)T->HTotal - T->HSyncStart);
-    V->Msa2 = 0x20u << 24;                              /* MISC0: RGB, 8 bpc (DP_MSA_MISC_8_BPC) */
+    /* MISC0: RGB, 8 bpc (DP_MSA_MISC_8_BPC). Its bit 0 (bit 24 here) is 0,
+     * asynchronous clocks: the controller measures Mvid from the pixel clock
+     * it gets, and the MVID and NVID fields here are not used (TRM part 2,
+     * DPTX_VIDEO_MSA2/3), so the sink is told VPLL's real rate. */
+    V->Msa2 = 0x20u << 24;
     V->Msa3 = 0;
     V->Hblank = 1u << 16 | ((hblank * (Rate / 4) / T->Clock) & 0xFFFF);
     V->AvgTu = avg;

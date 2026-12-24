@@ -77,7 +77,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 设置模式（`MwDpModeSet`，由 `DpDualCommit` 调用）：
 
 1. 关视频流，DP0 离开它的 port，VP1 进入 standby（DSP_HOLD_VALID）。
-2. VPLL 设为像素时钟的偶数倍（`MwVpllFor`，要么精确，要么不提供这个模式），dclk_vp1_src = VPLL / Div。
+2. VPLL 设为像素时钟的偶数倍（`MwVpllFor`：有整数设置就用整数，没有就用 PLL 的 16 位小数，误差不到 0.1 ppm），dclk_vp1_src = VPLL / Div。如果别的输出也在用 VPLL（`MwVpllOthers`），就拒绝这次设置，什么都不改。
 3. 叠加层（Esmart1 作为 VP1 的第 2 层、三个混合器、BG_DLY 16），Esmart1 指向 DP 自己的帧缓冲。
 4. 在 STANDBY 置位的情况下写 VP1 时序，VP_DSP_CTRL 整个只写一次（AAAA）；DP0_IF_CTRL 写 MUX 1、PCLK_DIV、极性，不写 EN。
 5. 链路：接收端进 D0，设置 PHY 的链路速率（DP_CMN_RSTN、TX_LINK_BW、ROPLL 锁定），两条 lane，时钟恢复（TPS1）和通道均衡（TPS4、TPS3 或 TPS2），把接收端要求的摆幅和预加重写进 PHY 的驱动寄存器；速率按 HBR2、HBR、RBR 逐级下降。
@@ -85,6 +85,8 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 7. VP1 退出 standby，DP0_IF_CTRL 置 EN，打开视频流；如果 TU 或像素时钟不对，`Dp_GenInt` 会显示视频 FIFO 溢出。
 
 速率：最高 HBR2（5.4 Gb/s）。两条 HBR2 lane 是 8.64 Gb/s，超过 VP1 最大模式的需要（2560x1600 60 Hz 缩减消隐：268.5 MHz，6.44 Gb/s）。lane：不管引脚分配是什么，总是两条；为什么优先 D、以及 C 为什么同样可行，见 edk2 文档。
+
+宽度：经 Esmart1（HDMI 启动）到 2560。和屏一起用时 DP 走 Esmart3，它只有 2K 行缓冲（TRM 第 2 部分 11.4.2.6），所以那时不提供宽于 2048 的模式。
 
 ## 设置
 
@@ -113,6 +115,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 | `Dp_Commits`、`Dp_Commit`、`Dp_CommitStatus`、`Dp_ModeSet` | commit 次数（source 0 的目标 << 24 \| source 1 的 << 16） |
 | `Dp_Step` | 模式设置进行到哪一步：1 standby、2 时钟、3 窗口、4 时序、5 链路、6 视频、7 放开 |
 | `Dp_Vpll`、`Dp_VpllLock`、`Dp_Hold` | m \| p << 10 \| s << 16 \| div << 20；CON6；VP1 是否进了 standby |
+| `Dp_VpllK`、`Dp_VpllUsers` | 小数 k（16 位补码，整数设置时为 0）；还有谁在用 VPLL：1 VP0，2 VP2，4 DSI 主机（不为 0 就拒绝） |
 | `Dp_TrainStep`、`Dp_TrainRate`、`Dp_TrainStatus`、`Dp_TrainDrive`、`Dp_Ropll` | 训练：1 配置 2 CR 3 EQ 4 完成；速率（MHz）\| 状态 << 16；DPCD 0x202..0x205；每条 lane 的 vs/pe；失败时 ROPLL 的锁定位 |
 | `Dp_Video5`、`Dp_IfCtrl`、`Dp_GenInt`、`Dp_Status` | VIDEO_CONFIG5；DP0_IF_CTRL；40 ms 后的 GENERAL_INTERRUPT（bit 6 = FIFO 溢出）；结果 |
 | `Dp_Changes`、`Dp_Indicate`、`Dp_ParkHold` | 接收端出现或消失；DxgkCbIndicateChildStatus；停用时 VP1 是否进了 standby |
@@ -147,6 +150,7 @@ HDMI 启动时是第二个源；DSI 启动且 HdmiExtend 时是第三个源（�
 
 1. **只测固件**（选项开，驱动设置为 0），每种对端设备、两个插入方向，各至少 3 次：串口显示 `DP alt mode: configured`，`pin D`（扩展坞）或 `pin C`（转接头），`UsbDpPhy DP: PD_VO1 on, lanes 0x..`。扩展坞上的 USB3 仍然是 SuperSpeed（设备管理器）。不接对端、以及接 USB 硬盘时，启动时间不变。
 2. **驱动**：`Dp_On` 为 1，`Dp_Caps0` 合理，`Dp_Modes` 大于 2，Windows 显示两块屏；扩展能用；在 DP 屏上分别设 1920x1080、2560x1440、1280x720；每次 `Dp_TrainStep` 为 4，`Dp_GenInt` 第 6 位为 0。
+   2560x1440 为 241.70 MHz 的显示器：`Dp_Mode0` 0x0A0005A0，`Dp_Vpll` 0x004204A1，`Dp_VpllK` 0x2222，`Dp_VpllUsers` 0，`Dp_Status` 0；旁边的 HDMI 开 2560x1440，画面不变，两边各放视频十分钟。
 3. USB-C 插头**两个方向**都测。
 4. **显示器关了再开**，转接头的 HDMI 线拔了再插：`Dp_Changes` 增加，画面回来。
 5. **HDMI 不受影响**：`UsbcDp` 为 0 时，注册表跟踪值和 HDMI 的行为（改模式、热插拔）都和以前一样。
