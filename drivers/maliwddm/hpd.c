@@ -1466,7 +1466,8 @@ ULONG MwHpdTargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
      * no known one, is gone once another was on the wire. */
     for (ULONG i = 0; i < H->ModeCount; i++)
         if ((!H->R88Keep || MwTimingEqual(&H->Modes[i], &H->Wire)) &&
-            MwHdmiCommits(&H->Modes[i], H->WireKind == MW_WIRE_HDMI ? &H->Wire : NULL, H->ResBytes, H->R68))
+            MwHdmiCommits(&H->Modes[i], H->WireKind == MW_WIRE_HDMI ? &H->Wire : NULL, H->ResBytes,
+                          H->ScrambleSetting && H->Sink.Scdc, H->R68))
             Out[n++] = H->Modes[i];
     Unlock(&H->StateLock);
     if (n == 0) {
@@ -2205,7 +2206,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     }
     /* The firmware's timing cannot be set again (its syncs are unknown),
      * nor one larger than the reserved framebuffer. */
-    if (H->ResVa == NULL || !MwHdmiCommits(T, NULL, H->ResBytes, H->R68))
+    if (H->ResVa == NULL || !MwHdmiCommits(T, NULL, H->ResBytes, H->ScrambleSetting && H->Sink.Scdc, H->R68))
         return STATUS_GRAPHICS_INVALID_VIDPN;
     /* What is on the wire now, for a restore if this mode set fails. */
     prevKind = H->WireKind;
@@ -3404,18 +3405,24 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     return STATUS_SUCCESS;
 }
 
-/* RK3576 with HdmiExtend: the screen goes to another driver, or to the next
+/* HdmiExtend: the screen goes to another driver, or to the next
  * start of this one. Both take the panel to be where the firmware had it,
  * on VP0 through Esmart0: a start that found it on VP2 drove HDMI's window
  * for the panel's, and an HDMI desktop handed over was not known for a panel
  * boot at all. So it goes back there, HDMI dark, and D is its framebuffer.
+ * On the RK3588 (HdmiExtend by default) the same after HDMI alone: the next
+ * start looked for the panel's window on HDMI's framebuffer, found none of
+ * VP2's (R88_Off 4), and left the panel dark with no hot plug.
  * Nobody commits meanwhile. PASSIVE_LEVEL. Trace: Dual_HandBack. */
 void MwDualHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
 {
     MW_HDMI *H = &A->Hdmi;
     NTSTATUS st;
 
-    if (H->R88 || H->R68 || H->Four || !H->Dsi || !MwDualOn(A) || H->PanelVp == MW_PANEL_VP0)
+    /* The RK3588's panel never leaves VP2; only a desktop on HDMI alone
+     * has to come back to it. */
+    if (H->R68 || H->Four || !H->Dsi || !MwDualOn(A) || H->PanelVp == MW_PANEL_VP0 ||
+        (H->R88 && H->PanelVp != MW_PANEL_OFF))
         return;
     CloneSet(A, FALSE);
     if (H->CloneWinOn) {

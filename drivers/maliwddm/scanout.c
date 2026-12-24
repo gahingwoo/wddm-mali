@@ -1560,12 +1560,22 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
 void MwScanStop(MW_ADAPTER *A)
 {
     MW_ESCAPE_SCANOUT_DATA d = {0};
+    BOOLEAN on = A->ScanOn != 0;
 
     if (!A->ScanReady)
         return;
     MwScanNativeWindow(A);
     d.Mode = 2;
     MwScanSet(A, &d);
+    /* RK3566: a stop in good order (a driver update, a device restart)
+     * inside the guard's two minutes is no failed start. A restart of
+     * Windows does not come here. */
+    if (A->Hdmi.R68 && A->Hdmi.R68Guarded && A->Hdmi.R68Guard == MW_R68_GUARD_TRYING && on && !A->ScanPaging &&
+        A->Hdmi.R68Bad == 0) {
+        A->Hdmi.R68Guard = MW_R68_GUARD_CLEAR;
+        MwSetSetting(A, L"Rk356xIommuGuard", MW_R68_GUARD_CLEAR);
+        MwLog(A, L"R68_Guard", A->Hdmi.R68Guard);
+    }
     A->ScanReady = FALSE;
     if (A->VopVa != NULL && !A->ScanPaging) {
         MmUnmapIoSpace(A->VopVa, VOP_SIZE);

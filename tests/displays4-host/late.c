@@ -229,6 +229,33 @@ static void odd(void)
         }
 }
 
+/* The panel and HDMI, HDMI alone, and the driver restarted there: the panel
+ * is given back, and the next start knows it. */
+static void restart(void)
+{
+    for (int hdmi = 0; hdmi < 2; hdmi++)
+        for (int both = 0; both < 2; both++) {
+            TOPO t = { 1, { { 0, 1 } } };
+            VM_PICTURE p;
+            snprintf(what, sizeof(what), "DSI, HDMI%d %s, restart", hdmi, both ? "next to it" : "alone");
+            if (both) { t.n = 2; t.p[1].src = 1; t.p[1].tgt = 0; }
+            CHECK(boot(F_DSI, 1 << hdmi, 800, 1280, 1), "%s: no start", what);
+            Pump(14);
+            CHECK(Set(&t) == 0, "%s: no commit", what);
+            for (int n = 0; n < 2; n++) {
+                AdapterStop(1);
+                CHECK(AdapterStart(), "%s: no second start", what);
+                CHECK(Ad->Hdmi.Level == 3 && Trace("R88_Off") == 0 && Ad->Hdmi.Dsi, "%s: level %u, R88_Off %u", what, Ad->Hdmi.Level,
+                      Trace("R88_Off"));
+                CHECK(VmShows(&vm, 2, &p) && p.Out == VM_MIPI1 && p.Win >= 0 && p.W == 800 && p.H == 1280, "%s: the panel is dark", what);
+                Pump(14);
+                CHECK(Set(&t) == 0, "%s: no commit after it", what);
+                CHECK(VmShows(&vm, 0, &p) && p.Out == VM_HDMI0 + hdmi && p.Win >= 0, "%s: HDMI is dark after it", what);
+            }
+            AdapterStop(0);
+        }
+}
+
 /* Rk3588LateHdmi 0: a single HDMI or panel output is taken over, nothing
  * else, and hot plug works on it without the first plug's own handling. */
 static void off(void)
@@ -256,7 +283,7 @@ static void off(void)
 int main(void)
 {
     mon(e1080, &T1080, 1, 0); mon(e1440, &T1440, 2, 0);
-    sets(); odd(); off();
+    sets(); odd(); off(); restart();
     printf("late: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

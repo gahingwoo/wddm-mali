@@ -586,7 +586,7 @@ static void test_commits(void)
 
     CHECK(n >= 2, "the safe set");
     for (unsigned i = 0; i < n; i++)
-        CHECK(MwHdmiCommits(&m[i], 0, res, 0), "offered %ux%u commits", m[i].HDisplay, m[i].VDisplay);
+        CHECK(MwHdmiCommits(&m[i], 0, res, 1, 0), "offered %ux%u commits", m[i].HDisplay, m[i].VDisplay);
     /* The firmware's own timing, not a known one: while it is on the wire. */
     fw.Clock = 253044;
     fw.HDisplay = 2560;
@@ -595,14 +595,19 @@ static void test_commits(void)
     fw.VTotal = 1485;
     fw.Fw = 1;
     CHECK(!MwKnownTiming(&fw, &known), "an unknown timing");
-    CHECK(MwHdmiCommits(&fw, &fw, res, 0), "on the wire: stays");
-    CHECK(!MwHdmiCommits(&fw, &m[0], res, 0) && !MwHdmiCommits(&fw, 0, res, 0), "another there: gone");
-    CHECK(MwHdmiCommits(&m[0], &fw, res, 0), "and away from it");
-    CHECK(!MwHdmiCommits(&m[0], 0, 1280 * 720 * 4 - 1, 0) && !MwHdmiCommits(&m[0], 0, 0, 0), "larger than the framebuffer");
-    CHECK(!MwHdmiCommits(&m[0], 0, 0, 1), "the RK3566 too");
+    CHECK(MwHdmiCommits(&fw, &fw, res, 1, 0), "on the wire: stays");
+    CHECK(!MwHdmiCommits(&fw, &m[0], res, 1, 0) && !MwHdmiCommits(&fw, 0, res, 1, 0), "another there: gone");
+    CHECK(MwHdmiCommits(&m[0], &fw, res, 1, 0), "and away from it");
+    CHECK(!MwHdmiCommits(&m[0], 0, 1280 * 720 * 4 - 1, 1, 0) && !MwHdmiCommits(&m[0], 0, 0, 1, 0), "larger than the framebuffer");
+    CHECK(!MwHdmiCommits(&m[0], 0, 0, 1, 1), "the RK3566 too");
+    {
+        MW_TIMING uhd = { 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 97, 0 };
+        CHECK(MwHdmiCommits(&uhd, 0, res, 1, 0) && !MwHdmiCommits(&uhd, 0, res, 0, 0), "4K60 only with scrambling");
+        CHECK(MwHdmiCommits(&uhd, &uhd, res, 0, 0), "but it stays when the firmware lit it");
+    }
     known = m[0];
     known.HDisplay = 1366;
-    CHECK(!MwHdmiCommits(&known, 0, res, 0), "a width the mode set refuses");
+    CHECK(!MwHdmiCommits(&known, 0, res, 1, 0), "a width the mode set refuses");
 }
 
 int main(void)

@@ -605,13 +605,16 @@ MW_HC_INLINE int MwKnownTiming(const MW_TIMING *Fw, MW_TIMING *Out)
 /* Can a commit put T on HDMI: Wire, the timing on it now (NULL: none), can
  * stay; another must be known whole (not Fw), one the mode set takes
  * (MwTimingUsable; the RK3566 has its own list, MwR68Filter) and fit the
- * reserved framebuffer of MaxBytes. The list Windows is offered and asked
+ * reserved framebuffer of MaxBytes, above 340 MHz only with Scramble (the
+ * setting, and a sink with SCDC). The list Windows is offered and asked
  * about (hpd.c) and the commit both go by this. */
-MW_HC_INLINE int MwHdmiCommits(const MW_TIMING *T, const MW_TIMING *Wire, unsigned long long MaxBytes, int Rk3566)
+MW_HC_INLINE int MwHdmiCommits(const MW_TIMING *T, const MW_TIMING *Wire, unsigned long long MaxBytes, int Scramble,
+                               int Rk3566)
 {
     if (Wire != 0 && MwTimingEqual(Wire, T))
         return 1;
     return !T->Fw && (unsigned long long)T->HDisplay * T->VDisplay * 4 <= MaxBytes &&
+           (Scramble || !MwHdmiScrambled(T)) &&
            (Rk3566 || MwTimingUsable(T, 0xFFFFFFFFu));
 }
 
