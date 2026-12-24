@@ -69,6 +69,12 @@ static TOPO topo(const COMBO *c)
     return t;
 }
 
+/* A pointer and a gamma ramp on source 0, where the arrangement has
+ * HwCursor and VopGamma: what MwVxStop takes away at D3 and MwVxCommitted
+ * brings back at D0. */
+static unsigned extrasRegs;
+static void extras(const COMBO *c);
+
 static int begin(const COMBO *c, ULONG resume)
 {
     TOPO t = topo(c);
@@ -94,6 +100,7 @@ static int begin(const COMBO *c, ULONG resume)
     if (Set(&t) != 0) { CHECK(0, "%s: the arrangement", c->name); return 0; }
     Pump(4);
     RunVsync(40);
+    extras(c);
     return 1;
 }
 
@@ -206,6 +213,43 @@ static void vsyncs(unsigned by[8])
     memset(VsyncBy, 0, sizeof(VsyncBy));
     RunVsync(1000);
     memcpy(by, VsyncBy, sizeof(VsyncBy));
+}
+
+static void extras(const COMBO *c)
+{
+    static D3DDDI_GAMMA_RAMP_RGB256x3x16 ramp;
+    static UCHAR shape[32 * 32 * 4];
+    DXGKARG_SETPOINTERSHAPE sh = { 0 };
+    DXGKARG_SETPOINTERPOSITION pos = { 0 };
+    D3DKMDT_VIDPN_PRESENT_PATH p = { 0 };
+    SNAP a, b;
+    NTSTATUS st;
+
+    extrasRegs = 0;
+    if (!c->set[0] || strcmp(c->set[0], "HwCursor"))
+        return;
+    snap(&a);
+    for (int i = 0; i < 256; i++)
+        ramp.Red[i] = ramp.Green[i] = ramp.Blue[i] = (USHORT)((i * i / 255) << 8);
+    p.GammaRamp.Type = D3DDDI_GAMMARAMP_RGB256x3x16;
+    p.GammaRamp.DataSize = sizeof(ramp);
+    p.GammaRamp.Data.pRgb256x3x16 = &ramp;
+    MwVxGammaPath(Ad, &p);
+    memset(shape, 0xFF, sizeof(shape));
+    sh.Flags.Value = 2;                 /* DXGK_POINTERFLAGS: Color */
+    sh.Width = sh.Height = 32;
+    sh.Pitch = 32 * 4;
+    sh.pPixels = shape;
+    st = MwVxSetPointerShape(Ad, &sh);
+    pos.X = pos.Y = 100;
+    pos.Flags.Visible = 1;
+    (void)MwVxSetPointerPosition(Ad, &pos);
+    MwVxCommitted(Ad);
+    Pump(2);
+    snap(&b);
+    extrasRegs = differ(&a, &b, 0);
+    CHECK(st == 0 && extrasRegs != 0, "%s: the pointer (0x%x, why 0x%x) and the ramp changed %u registers", c->name, (unsigned)st,
+          Trace("Vx_CurWhy"), extrasRegs);
 }
 
 /* Without the setting: the same writes, to the last one, as the old code. */

@@ -100,7 +100,7 @@ Not run on a board. The model tests are what there is.
 | `tests/jm-host` | G52 (RK3576, RK3566): idle D3, a chain cut at D3, evicted and paged in again, 50 hibernations, a reset that fails, PD_GPU off |
 | `tests/g610-host` (`csf-wddm-host`) | G610: the same, with one VM and with one per process |
 | `tests/rk3568-host` | RK3566: the VOP2's IOMMU off at D3, a power cycle, on again at D0, 50 times |
-| `tests/displays4-host/powertest.c` | VOP2 of the RK3588 and RK3576, 12 arrangements: setting 0 writes as before, D3 and back, a hibernation, the firmware's screen changed or none, another monitor, no monitor, 50 hibernations |
+| `tests/displays4-host/powertest.c` | VOP2 of the RK3588 and RK3576, 12 arrangements: setting 0 writes as before, D3 and back, a hibernation, the firmware's screen changed or none, another monitor, no monitor, 50 hibernations; one arrangement with a pointer and a gamma ramp, the vsyncs of each target before and after |
 
 ## Open
 
@@ -109,8 +109,6 @@ Not run on a board. The model tests are what there is.
 - RK3566: the GPU half and the IOMMU are tested on their models; the rest
   of its display (`rk356x.c`: ports, HDMI) has none in `powertest`.
   `Displays4`: outputs are not set again.
-- Cursor and gamma come back through the code that brings them back after
-  a display timeout; no model test sets a pointer or a ramp.
 - A firmware that sets no display up at all (`Pw_Fb` 2) is only traced.
 - RK3576: a clock above 600 MHz is 594 MHz after a hibernation until the
   next start. The TSADC and the rail are taken to be as at the start.
