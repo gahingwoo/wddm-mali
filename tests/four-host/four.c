@@ -312,6 +312,7 @@ static void start(const UCHAR *E0, const UCHAR *E1, int lines)
     *reg(VOPB + 0x28) = OTHERS;
     plug(0, E0);
     plug(1, E1);
+    MwHpdLinesStart(&A);                                /* the order of MwStartDevice */
     NEED(NT_SUCCESS(MwHdmiMap(&A)));
     MwHdmiPortsStart(&A);
     on_write = watch;
@@ -685,6 +686,81 @@ static void irq(void)
     stuck = 0;
 }
 
+/* The hot plug lines with nobody listening (Displays4 0): a level interrupt
+ * comes back until the latch is cleared or masked. The latch is set before
+ * the driver starts, by a cable plugged in while the firmware ran. */
+static int hpd_level(void)
+{
+    ULONG m = *reg(0xFD58C308);
+    return (port[0].Ohpd && !(m & 1u << 13)) || (port[1].Ohpd && !(m & 1u << 15));
+}
+static int nwr;
+static ULONG wr_last;
+static void count_wr(ULONG Pa, ULONG V) { nwr++; wr_last = Pa; }
+/* MwInterruptRoutine's hot plug part, until the line is low. */
+static int storm(int max)
+{
+    int n = 0;
+    while (hpd_level() && n < max) {
+        BOOLEAN mine = A.Hdmi.HpdIrqOn && MwHdmiHpdIsr(&A);
+        MwIrqSeen(&A, mine);
+        n++;
+    }
+    return n;
+}
+static void lines_quiet(void)
+{
+    for (int lines = 3; lines <= 5; lines += 2) {
+        on_write = NULL;
+        world(1);
+        memset(&A, 0, sizeof(A));
+        A.Gpu.Soc = &Soc88;
+        A.IrqLines = lines;
+        port[0].Ohpd = port[1].Ohpd = 1;
+        nwr = 0;
+        on_write = count_wr;
+        CHECK(hpd_level(), "the latch is set and unmasked before the start");
+        MwHpdLinesStart(&A);
+        if (lines == 3) {
+            CHECK(nwr == 0 && A.HpdGrf == NULL, "without the lines nothing is mapped or written");
+            for (int i = 0; i < 5000; i++)
+                MwIrqSeen(&A, FALSE);
+            CHECK(nwr == 0 && !A.HpdLinesOff, "nor by interrupts that were nobody's");
+            continue;
+        }
+        CHECK(nwr == 2 && wr_last == 0xFD58C308, "two writes, to SOC_CON2 (%d)", nwr);
+        CHECK(!hpd_level() && !port[0].Ohpd && !port[1].Ohpd, "quiet before the display and the GPU start");
+        port[0].Ohpd = port[1].Ohpd = 1;
+        CHECK(!hpd_level(), "a plug later stays masked");
+        /* Something unmasks it: the ISR ends that by itself. */
+        *reg(0xFD58C308) = 0;
+        CHECK(storm(100000) == MW_IRQ_IDLE, "the storm ends after %d", MW_IRQ_IDLE);
+        CHECK(A.IrqStorms == 1 && A.HpdLinesOff, "counted, the lines are off");
+        for (int i = 0; i < 3 * MW_IRQ_IDLE; i++)
+            MwIrqSeen(&A, i % 500 == 499);
+        CHECK(A.IrqStorms == 1, "interrupts with an owner in between are no storm");
+        /* A driver restart starts over. */
+        port[1].Ohpd = 1;
+        *reg(0xFD58C308) = 0;
+        MwHpdLinesStart(&A);
+        CHECK(!hpd_level() && !A.HpdLinesOff, "a restart: quiet again, the lines allowed again");
+    }
+    /* Displays4: armed as before; after a storm polling goes on alone. */
+    start(aoc, old, 5);
+    run(2000);
+    CHECK(!(*reg(0xFD58C308) & (1u << 13 | 1u << 15)), "the ports are armed after the quiet start");
+    A.Hdmi.HpdIrqOn = FALSE;                            /* nobody claims */
+    port[1].Ohpd = 1;
+    on_write = NULL;                                    /* the ISR's writes */
+    CHECK(storm(100000) == MW_IRQ_IDLE && A.IrqStorms == 1, "a storm with four displays ends too");
+    on_write = watch;
+    memset(told, 0, sizeof(told));
+    plug(1, NULL);
+    run(3000);
+    CHECK(told[1][0] == 1, "unplug is still seen, by polling");
+    CHECK((*reg(0xFD58C308) & (1u << 13 | 1u << 15)) == (1u << 13 | 1u << 15) && !hpd_level(), "not armed again");
+}
+
 /* One port fails, the other must not notice. */
 static void failures(void)
 {
@@ -832,6 +908,7 @@ int main(void)
     edid_other();
     monitors();
     irq();
+    lines_quiet();
     failures();
     adopt();
 #ifdef MODEL

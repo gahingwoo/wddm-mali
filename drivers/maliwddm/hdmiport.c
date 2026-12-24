@@ -197,6 +197,63 @@ void MwHdmiPortsPoll(MW_ADAPTER *A, MW_PORT_TELL *Tell)
             ScrambleLook(A, &H->Port[p]);
 }
 
+/* ---- the hot plug lines when nobody listens ----
+ *
+ * Firmware may list GSIV 392 and 393 in GPU0's _CRS; dxgkrnl then connects
+ * them whatever Displays4 is. The latch behind them is set by any plug
+ * since the firmware started, the lines are level triggered, and with
+ * Displays4 0 nobody claimed or masked them: one plug, and the core that
+ * takes the interrupt never does anything else. So the latch is cleared and
+ * masked at a start before anything else, and again whenever the ISR was
+ * called MW_IRQ_IDLE times in a row for nothing. Without the lines nothing
+ * is mapped or written. */
+
+void MwHpdLinesQuiet(MW_ADAPTER *A)
+{
+    PUCHAR grf = A->HpdGrf;
+
+    if (grf == NULL)
+        return;
+    for (ULONG p = 0; p < 2; p++)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(grf + R88H_GRF_SOC_CON2), MW_HPD_QUIET(p));
+}
+
+/* From StartDevice, before the display and the GPU, with IrqLines counted.
+ * PASSIVE_LEVEL. The mapping stays until RemoveDevice: the ISR uses it. */
+void MwHpdLinesStart(MW_ADAPTER *A)
+{
+    PHYSICAL_ADDRESS pa;
+
+    A->IrqIdle = 0;
+    A->HpdLinesOff = FALSE;
+    MwLog(A, L"IrqLines", A->IrqLines);
+    if (A->Gpu.Soc == NULL || A->Gpu.Soc->Id != MK_SOC_RK3588 || A->IrqLines <= 3)
+        return;
+    if (A->HpdGrf == NULL) {
+        pa.QuadPart = R88H_PA_SYS_GRF;
+        A->HpdGrf = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    MwHpdLinesQuiet(A);
+}
+
+/* From the ISR, for each interrupt: was it anybody's. */
+void MwIrqSeen(MW_ADAPTER *A, BOOLEAN Mine)
+{
+    if (Mine) {
+        A->IrqIdle = 0;
+    } else if (InterlockedIncrement(&A->IrqIdle) >= MW_IRQ_IDLE) {
+        /* Hot plug goes on by polling; the lines stay masked until the
+         * next start (hdmi.c MwHdmiHpdArm). */
+        A->IrqIdle = 0;
+        InterlockedIncrement(&A->IrqStorms);
+        if (A->HpdGrf != NULL) {
+            A->HpdLinesOff = TRUE;
+            A->Hdmi.HpdIrqOn = FALSE;
+            MwHpdLinesQuiet(A);
+        }
+    }
+}
+
 /* ---- the hot plug interrupts (GSIV 392 and 393) ----
  *
  * Only when the firmware lists both behind the GPU's three in GPU0's _CRS;

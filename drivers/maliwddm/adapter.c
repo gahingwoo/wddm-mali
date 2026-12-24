@@ -1325,6 +1325,22 @@ static void PublishIdentity(MW_ADAPTER *A)
     ZwClose(key);
 }
 
+/* The interrupts dxgkrnl connects for this device: what _CRS lists. */
+static void CountIrqLines(MW_ADAPTER *A)
+{
+    DXGK_DEVICE_INFO info;
+    PCM_RESOURCE_LIST list;
+
+    A->IrqLines = 0;
+    if (!NT_SUCCESS(A->Dxgk.DxgkCbGetDeviceInformation(A->Dxgk.DeviceHandle, &info)))
+        return;
+    list = info.TranslatedResourceList;
+    for (ULONG l = 0; list != NULL && l < list->Count; l++)
+        for (ULONG i = 0; i < list->List[l].PartialResourceList.Count; i++)
+            if (list->List[l].PartialResourceList.PartialDescriptors[i].Type == CmResourceTypeInterrupt)
+                A->IrqLines++;
+}
+
 /* The first memory resource is the GPU's register block. */
 static NTSTATUS MapGpu(MW_ADAPTER *A)
 {
@@ -1333,13 +1349,10 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
     if (!NT_SUCCESS(st))
         return st;
     PCM_RESOURCE_LIST list = info.TranslatedResourceList;
-    A->IrqLines = 0;
     for (ULONG l = 0; list && l < list->Count; l++) {
         PCM_PARTIAL_RESOURCE_LIST p = &list->List[l].PartialResourceList;
         for (ULONG i = 0; i < p->Count; i++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &p->PartialDescriptors[i];
-            if (d->Type == CmResourceTypeInterrupt)
-                A->IrqLines++;
             if (d->Type == CmResourceTypeMemory && A->Gpu.Regs == NULL) {
                 /* Only the SoC's GPU block (malisoc.c): a DSDT that says
                  * otherwise is refused rather than believed. */
@@ -1644,7 +1657,9 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwCommandSettings(a);
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
+    CountIrqLines(a);
 #if !MW_RENDER_ONLY
+    MwHpdLinesStart(a);
     st = MwDisplayStart(a);
     if (!NT_SUCCESS(st))
         return MwRet(a, L"Fail_StartDisplay", st);
@@ -1857,6 +1872,7 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwLog(A, L"JobsDone", A->JobsDone);
     MwLog(A, L"JobsFailed", A->JobsFailed);
     SpaceTrace(A);
+    MwLog(A, L"IrqStorms", (ULONG)A->IrqStorms);
     MwLog(A, L"Vsyncs", A->Vsyncs);
     MwLog(A, L"Flips", A->Flips);
     MwLog(A, L"FlipCopies", A->FlipCopies);
@@ -1907,6 +1923,8 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
     /* What stays behind when the adapter is gone: the same every time, or
      * a restart leaks (tools/windows/restart-leak.ps1). */
     MwLeftSave(a);
+    if (a->HpdGrf != NULL)
+        MmUnmapIoSpace(a->HpdGrf, PAGE_SIZE);
     ExFreePoolWithTag(a, MW_TAG);
     MwStepNote(MW_STEP_REMOVED);
     return STATUS_SUCCESS;
@@ -2032,6 +2050,7 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
     /* Displays4: the RK3588's HDMI hot plug lines (hdmiport.c). */
     if (a->Hdmi.HpdIrqOn && MwHdmiHpdIsr(a))
         mine = TRUE;
+    MwIrqSeen(a, mine);
 #endif
     MwRing(MW_RING_ISR, mine, 0);
     MwProfEnd(&a->Prof[MW_DDI_ISR], t0);
@@ -3113,6 +3132,7 @@ static void StatsTrace(MW_ADAPTER *a)
     MwLog(a, L"T_FlipWaitUsAvg", TicksEachUs(a, a->FlipWaitTicks, a->FlipCopies));
     MwLog(a, L"T_FlipWaitUsMax", TicksToUs(a, a->FlipWaitMaxTicks));
     SpaceTrace(a);
+    MwLog(a, L"T_IrqStorms", (ULONG)a->IrqStorms);
     MwLog(a, L"T_JobUsAvg", TicksEachUs(a, a->JobTicks, a->JobsDone + a->JobsFailed));
     MwLog(a, L"T_JobUsMax", TicksToUs(a, a->JobMaxTicks));
     MwLog(a, L"T_VsyncGapUsAvg", TicksEachUs(a, a->VsyncTicks, a->Vsyncs));

@@ -56,5 +56,7 @@ static __inline void MwPlugDone(MW_PLUG *P, int Told)
  * 14, OHPD_INT bits 17 and 25. Hiword-masked. */
 #define MW_HPD_OHPD(p)  ((p) ? (1u << 25) : (1u << 17))
 #define MW_HPD_MASK(p)  ((0x10001u << 13) << ((p) ? 2 : 0))
+/* cleared and masked in one write */
+#define MW_HPD_QUIET(p) ((0x30003u << 12) << ((p) ? 2 : 0))
 /* dw_hdmi_qp_rk3588_unmask_hpd: cleared and unmasked in one write */
 #define MW_HPD_ARM(p)   (((3u << 28) | (1u << 12)) << ((p) ? 2 : 0))

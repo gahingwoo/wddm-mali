@@ -388,5 +388,8 @@ scrambling, PHY clock, errors and lock. With it 0 there is one HDMI output, as d
   `H1_Edid_Id`. `H1_Err` is the last failed mode set: the step in bits 31:24, the status below.
 - The hot plug interrupts are used when the firmware lists GSIV 392 and 393 in GPU0's `_CRS` (`Hpd_IrqOn` 1). Without
   them the ports are read every `HdmiHpdPollMs`.
+- With those lines in `_CRS`, both latches are cleared and masked at every start before anything else, also with
+  `Displays4` 0, where nobody would claim them. After 1000 interrupts in a row that were nobody's, the lines are
+  masked until the next start and the polling goes on (`T_IrqStorms`).
 
 Not tested on a board. Host test: `make -C tests/four-host run`.

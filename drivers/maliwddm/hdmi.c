@@ -2903,7 +2903,8 @@ BOOLEAN MwHdmiPortHpd(MW_ADAPTER *A, ULONG Port, ULONG *Raw)
 void MwHdmiHpdArm(MW_ADAPTER *A, ULONG Port, BOOLEAN Arm)
 {
     if (A->Hdmi.Ioc != NULL)
-        Wr(A->Hdmi.Ioc, R88H_GRF_SOC_CON2, Arm ? MW_HPD_ARM(Port) : MW_HPD_MASK(Port));
+        Wr(A->Hdmi.Ioc, R88H_GRF_SOC_CON2, !Arm ? MW_HPD_MASK(Port) :
+           A->HpdLinesOff ? MW_HPD_QUIET(Port) : MW_HPD_ARM(Port));      /* off: hdmiport.c MwIrqSeen */
 }
 
 /* Is it latched. Any IRQL. */

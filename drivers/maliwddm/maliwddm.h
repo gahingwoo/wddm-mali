@@ -1103,7 +1103,13 @@ struct _MW_ADAPTER {
     ULONG Win0Vir;              /* the window's VIR register (Esmart0's but on the RK3588) */
     BOOLEAN ScanR88;            /* RK3588: the VOP2 at 0xFDD90000, the firmware's window (scanout.c) */
     BOOLEAN ScanReady, ScanPaging;
-    ULONG IrqLines;             /* interrupts in GPU0's resources (MapGpu) */
+    ULONG IrqLines;             /* interrupts in GPU0's resources (CountIrqLines) */
+    /* hdmiport.c MwHpdLinesStart, MwIrqSeen: SYS_GRF when the firmware lists
+     * the hot plug lines, interrupts in a row that were nobody's, how often
+     * there were MW_IRQ_IDLE of them. */
+    PUCHAR HpdGrf;
+    volatile LONG IrqIdle, IrqStorms;
+    volatile BOOLEAN HpdLinesOff;
     volatile BOOLEAN ScanShowing;
     volatile LONG ScanOn;
     /* Which primary: while ScanShowing, the IO address source 0's window
@@ -1816,6 +1822,10 @@ ULONG MwLinkScrambleCheck(MW_HDMI_LINK *L);
 void MwHdmiPortBlocks(MW_ADAPTER *A, ULONG Port);
 void MwHdmiPortAdopt(MW_ADAPTER *A, ULONG Port);
 void MwHdmiHpdArm(MW_ADAPTER *A, ULONG Port, BOOLEAN Arm);
+#define MW_IRQ_IDLE 1000
+void MwHpdLinesStart(MW_ADAPTER *A);
+void MwHpdLinesQuiet(MW_ADAPTER *A);
+void MwIrqSeen(MW_ADAPTER *A, BOOLEAN Mine);
 BOOLEAN MwHdmiHpdLatched(MW_ADAPTER *A, ULONG Port);
 void MwHdmiPortDdcReset(MW_ADAPTER *A, ULONG Port);
 /* Displays4, scanout.c (branch four-core): output Out's window on its
