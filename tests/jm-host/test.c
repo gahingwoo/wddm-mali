@@ -535,10 +535,48 @@ static void hung(ULONG on)
     free(A);
 }
 
+/* G52HangTest: with the driver's own timeout at 10 s a chain that never
+ * ends is still on the GPU after 3 s (Windows' TDR comes first) and is
+ * stopped after 11 s. */
+static void slow_timeout(void)
+{
+    prog a;
+    D3DKMT_HANDLE t;
+    ULONG was;
+
+    printf("== a chain that never ends, G52HangTest\n");
+    start(0);
+    A->JobTimeoutMs = 10000;
+    a = begin(1);
+    t = create();
+    CHECK(open_in(a.dev, t) == 0 && page_in(t) == 0, "target");
+    was = A->JobsTimedOut;
+    sim_tile_budget = 1;
+    submit(&a, allocs[t]->GpuVa, 0, 50);
+    CHECK(A->Running, "running");
+    mock_later += 3000 * 10000ull;
+    poll();
+    CHECK(A->Running && A->JobsTimedOut == was, "not after 3 s");
+    mock_later += 8000 * 10000ull;
+    poll();
+    CHECK(A->JobsTimedOut == was + 1, "after 11 s");
+    CHECK(Synchronize(A, SyncReset, A), "reset");
+    sim_tile_budget = 0;
+    A->ResetHadJob = FALSE;
+    A->LastCompletedFence = A->LastSubmittedFence;
+    done = A->LastSubmittedFence;
+    close_in(a.dev, t);
+    destroy(t);
+    end(&a);
+    stop();
+    free(A);
+}
+
 int main(void)
 {
     hung(0);
     hung(1);
+    slow_timeout();
     isolation(0);
     isolation(1);
     leaving();

@@ -749,17 +749,38 @@ function Step-restart {
 }
 
 function Step-hang {
-    if ($script:Cfg.chip -ne 'RK3588') { return Skip "the $($script:Cfg.chip)'s driver has no hang test" }
     if (-not $script:Cfg.m5test) { return Skip 'm5test.exe not found (-M5Test)' }
-    $iso = (Read-Setting 'CsfIsolate' 1) -ne 0
-    Set-TestSetting (Get-DeviceKey $script:Dev) 'CsfHangTest' 1
+    # The G52 (RK3576, RK3566): G52HangTest makes the driver's own timeout
+    # 10 s so that Windows' TDR comes first. It is read when the adapter
+    # starts, so the adapter is turned off and on; the driver keeps the 10 s
+    # until its next start, the setting itself is put back with the others.
+    $g52 = $script:Cfg.chip -ne 'RK3588'; $isoName = $(if ($g52) { 'G52Isolate' } else { 'CsfIsolate' })
+    $iso = $(if ($g52) { (Read-Setting 'G52Isolate' 0) -eq 1 } else { (Read-Setting 'CsfIsolate' 1) -ne 0 })
+    Set-TestSetting (Get-DeviceKey $script:Dev) $(if ($g52) { 'G52HangTest' } else { 'CsfHangTest' }) 1
+    $was = 0
+    if ($g52) {
+        Set-Mark 'turning the adapter off and on for G52HangTest'
+        Add-Journal 'adapter' @{ on = $false }
+        $r = Set-AdapterState $script:Dev $false
+        if ($r) { return Fail "the adapter did not stop: $r" }
+        Pause-Sec 2
+        $r = Set-AdapterState $script:Dev $true
+        if ($r) { return Fail "the adapter did not start: $r" }
+        Add-Journal 'adapter' @{ on = $true }
+        Remove-EnableTask
+        if (-not (Wait-For { (Read-Trace $script:Dev)['GpuUp'] -eq 1 } 15)) { return Fail 'the GPU is not up after the adapter was turned on' }
+        Pause-Sec 4
+        $was = [int](Read-Trace $script:Dev)['G52Isolated']
+    }
     Set-Mark 'a job that never ends is on the GPU'
-    $r = Invoke-Exe $script:Cfg.m5test 'csf hangdev' 60
+    $r = Invoke-Exe $script:Cfg.m5test $(if ($g52) { 'hang' } else { 'csf hangdev' }) 60
     $e = @("$($r.out)" -split "`r?`n" | Where-Object { $_ })
     if ($r.timedout) { return Fail 'the GPU did not come back in 60 s' @{} $e }
     if ("$($r.out)" -notmatch 'reset \d+ about (\d+) ms later.*PASS') { return Fail "no reset seen (m5test answered $($r.code))" @{} $e }
     $ms = [int]$Matches[1]; $only = "$($r.out)" -match 'only this device was reset'
-    $bad = $(if ($iso -and -not $only) { 'every program lost its GPU work although CsfIsolate is 1' }
+    # The G52: only this device = the trace value G52Isolated went up.
+    if ($g52) { $only = [int](Read-Trace $script:Dev)['G52Isolated'] -gt $was }
+    $bad = $(if ($iso -and -not $only) { "every program lost its GPU work although $isoName is 1" }
              elseif ($script:User) { Pause-Sec 3; $w = Test-Pace (Invoke-Desk 'pace' @{ seconds = 5 } 60) 0.5 120; if ($w) { "afterwards: $w" } })
     $x = $(if ($bad) { Fail $bad @{} $e } else { Pass "recovered after $ms ms$(if ($only) { ', other programs untouched' })" @{ recover_ms = $ms } $e })
     $x.expect = @('tdr', 'livedump', 'reset')

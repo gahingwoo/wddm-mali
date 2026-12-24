@@ -1042,6 +1042,9 @@ struct _MW_ADAPTER {
      * ResetHadJob and ResetFence are what SyncReset found (JmAborted). */
     BOOLEAN JmIsolate, ResetHadJob;
     ULONG ResetFence, JmIsolated;
+    /* The driver's own job timeout, ms. 0 means MW_JOB_TIMEOUT_MS; the
+     * setting G52HangTest makes it 10 s (MwCommandSettings). */
+    ULONG JobTimeoutMs;
     ULONG JobsDone, JobsFailed, JobsTimedOut, ChainFlag;
     ULONG LastJsStatus, LastFaultStatus;
     ULONG64 LastFaultAddress;

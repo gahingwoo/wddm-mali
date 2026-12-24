@@ -78,6 +78,9 @@ void MwCommandSettings(MW_ADAPTER *A)
     A->PreemptAnswer = MwSetting(A, L"PreemptAnswer", 1) != 0;
     /* G52Isolate (default 0): maliwddm.h, MwResetEngine. */
     A->JmIsolate = !MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"G52Isolate", 0) == 1;
+    /* G52HangTest (default 0): 1, the driver's own job timeout is 10 s, so
+     * that Windows' TDR (2 s) comes first and G52Isolate can be seen. */
+    A->JobTimeoutMs = !MwSocHas(A, MK_SOC_CAP_CSF) && MwSetting(A, L"G52HangTest", 0) == 1 ? 10000 : MW_JOB_TIMEOUT_MS;
     /* VsyncTimer (default 1): the emulated vsync at the mode's own rate on
      * a high-resolution timer. 0: the 16 ms KTIMER it always was. */
     A->VsyncMode = MwSetting(A, L"VsyncTimer", 1) != 0 ? 1 : 0;
@@ -1554,7 +1557,8 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
         if (A->StopAsked)
             A->StopsRacedDone++;
         failed = FALSE;
-    } else if (CheckTimeout && (KeQueryInterruptTime() - A->JobStart) / 10000 > MW_JOB_TIMEOUT_MS) {
+    } else if (CheckTimeout && (KeQueryInterruptTime() - A->JobStart) / 10000 >
+                               (A->JobTimeoutMs ? A->JobTimeoutMs : MW_JOB_TIMEOUT_MS)) {
         A->LastJsStatus = MkJobSlotStatus(gpu, slot);
         MkJobHardStop(gpu, slot);
         A->JobsTimedOut++;
