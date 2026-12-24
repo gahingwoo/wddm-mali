@@ -441,7 +441,8 @@ static void afterOld(ULONG ramMb, int sinkBack)
     d = Ad->Fb;
     HwPut(VOP(0x1814), 0x10000000u);
     Ad->Hdmi.WinReg[0][1] = 0x10000000u;
-    Ad->Hdmi.KeepAll = FALSE;
+    MmFreeContiguousMemorySpecifyCache(Ad->Hdmi.ResVa, Ad->Hdmi.ResBytes + PAGE_SIZE, MmWriteCombined);
+    Ad->Hdmi.ResVa = NULL;
     MwAdapterStop(Ad);
     post = d;
     Bd.ramMb = ramMb;
@@ -492,6 +493,111 @@ static void rk3588(int boot)
     ForgetKept();
 }
 
+/* ---- no memory in one piece after the first start ----
+ *
+ * TaishanPi 4M, 2026-12-25: the panel alone, 25 stops and starts; from the
+ * 15th on no framebuffer for HDMI, one child, no EDID for the panel, and
+ * Windows took it for another monitor. */
+static ULONG panelEdid(UCHAR e[128])
+{
+    DXGK_DEVICE_DESCRIPTOR d = { 0, 128, e };
+
+    memset(e, 0, 128);
+    return (ULONG)MwQueryDeviceDescriptor(Ad, 0, &d);
+}
+static BOOLEAN isMwd(const UCHAR e[128]) { return e[8] == 0x36 && e[9] == 0xE4 && e[10] == 1 && e[11] == 0; }
+
+static void world(int boot)
+{
+    if (Ad && Ad->Hdmi.Started) AdapterStop(0);
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    ClearSettings();
+    HwReset(boot);
+    HwPut(0xFD58C384u, 0);
+}
+
+static void restarts(int boot, const char *board, int hdmi, int four)
+{
+    TOPO one = T(1, 0, 0, 0, 0);
+    ULONG res = 0, pa = 0, live = 0;
+    UCHAR first[128], e[128];
+    char name[80];
+
+    world(boot);
+    if (four) SetSetting("Displays4", 1);
+    if (boot == BOOT_R76_DSI) SetSetting("HdmiHpd", 3);
+    if (hdmi && boot == BOOT_HDMI0) { Bd.hpd[0] = 1; Bd.edid[0] = e1440; Bd.edidBlocks[0] = 2; HwPut(0xFD58C384u, 0x1Fu << 16); }
+    if (hdmi && boot != BOOT_HDMI0) plug(e1440);
+    for (int k = 0; k < 25; k++) {
+        ULONG now;
+        sprintf(name, "%s, start %d", board, k + 1);
+        what = name;
+        CHECK(AdapterStart() == 1, "%s", what);
+        now = four ? (ULONG)Ad->Hdmi.Out[1].FbBytes + (ULONG)Ad->Hdmi.Out[2].FbBytes : (ULONG)Ad->Hdmi.ResBytes;
+        if (k == 0) res = now;
+        CHECK(now == res && res != 0, "%s: %u bytes of framebuffers, %u at first", what, now, res);
+        if (!four) CHECK(Ad->Hdmi.Switch && Ad->Hdmi.Expose, "%s: no mode sets", what);
+        CHECK(Ad->Hdmi.Children == (hdmi ? 1u : four ? Ad->Hdmi.Children : 2u), "%s: %u children", what, Ad->Hdmi.Children);
+        if (!hdmi && !four) {
+            if (k == 0) pa = Ad->Hdmi.ResPa.LowPart;
+            CHECK(Ad->Hdmi.ResPa.LowPart == pa, "%s: another buffer", what);
+        }
+        if (!hdmi && HwBoot < BOOT_R76_DSI) {
+            CHECK(panelEdid(k ? e : first) == 0 && isMwd(first), "%s: the panel's EDID", what);
+            CHECK(k == 0 || memcmp(first, e, 128) == 0, "%s: another EDID", what);
+        }
+        if (!four) {
+            one.p[0].tgt = 0;
+            CHECK(Set(&one) == 0, "%s: a commit", what);
+            if (hdmi) { one.p[0].w = k & 1 ? 1280 : 1920; one.p[0].h = k & 1 ? 720 : 1080; CHECK(Set(&one) == 0, "%s: a mode set", what); one.p[0].w = one.p[0].h = 0; }
+        }
+        Pump(2);
+        AdapterStop(1);
+        CHECK(Trace("Fb_Lost") == 0, "%s: lost", what);
+        CHECK(!(HwRd(VOP(0x7E04)) & 1) && !(HwRd(VOP(0x7F04)) & 1), "%s: the IOMMU is on", what);
+        if (k == (hdmi ? 1 : 0)) { Bd.ramMb = 1; live = MmLive(); }     /* nothing new from here on */
+        if (k > 1) CHECK(MmLive() == live, "%s: %u blocks, %u before", what, MmLive(), live);
+    }
+}
+
+/* No framebuffer for HDMI from the start on. */
+static void identity(void)
+{
+    UCHAR with[128], e[128];
+    DXGK_CHILD_DESCRIPTOR c[4];
+
+    what = "the panel's identity";
+    world(BOOT_DSI_VP2);
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Children == 2 && panelEdid(with) == 0 && isMwd(with), "%s: with HDMI", what);
+    world(BOOT_DSI_VP2);
+    Bd.ramMb = 1;
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Children == 1 && !Ad->Hdmi.Switch, "%s: %u children", what, Ad->Hdmi.Children);
+    CHECK(panelEdid(e) == 0 && memcmp(e, with, 128) == 0, "%s: another monitor without HDMI", what);
+    CHECK(MwQueryChildRelations(Ad, c, sizeof(c)) == 0 && c[0].ChildUid == 0 &&
+          c[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology == D3DKMDT_VOT_INTERNAL, "%s: the output", what);
+    /* Where the panel had none it still has none. */
+    world(BOOT_DSI_VP2);
+    SetSetting("HdmiHpd", 1);
+    CHECK(AdapterStart() == 1 && panelEdid(e) != 0, "%s: HdmiHpd 1", what);
+    for (int ram = 0; ram < 2; ram++) {
+        world(BOOT_R76_DSI);
+        SetSetting("HdmiHpd", 3);
+        Bd.ramMb = ram;
+        CHECK(AdapterStart() == 1 && panelEdid(e) != 0, "%s: RK3576, %d", what, ram);
+    }
+    /* HDMI turned off by the setting: the spare buffer goes. */
+    world(BOOT_DSI_VP2);
+    CHECK(AdapterStart() == 1, "start");
+    AdapterStop(1);
+    CHECK(MmLive() == 1, "kept %u", MmLive());
+    SetSetting("HdmiHpd", 0);
+    CHECK(AdapterStart() == 1, "start");
+    AdapterStop(1);
+    CHECK(MmLive() == 0, "HdmiHpd 0: %u blocks stay", MmLive());
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -518,6 +624,13 @@ int main(void)
     printf("== the RK3588\n");
     rk3588(BOOT_HDMI0);
     rk3588(BOOT_DSI_VP2);
+    printf("== many starts without new memory\n");
+    restarts(BOOT_DSI_VP2, "RK3588 panel", 0, 0);
+    restarts(BOOT_DSI_VP3, "RK3588 panel, Displays4", 0, 1);
+    restarts(BOOT_HDMI0, "RK3588 HDMI", 1, 0);
+    restarts(BOOT_R76_DSI, "RK3576 panel", 0, 0);
+    restarts(BOOT_R76_HDMI, "RK3576 HDMI", 1, 0);
+    identity();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

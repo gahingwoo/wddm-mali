@@ -222,11 +222,17 @@ NTSTATUS MwFourReserve(MW_ADAPTER *A)
     for (ULONG i = 0; i < n; i++) {
         MW_OUT *o = &H->Out[order[i]];
         ULONG px;
-        for (ULONG t = 0; o->FbVa == NULL && (px = MwFourFbPixels(t, H->ResMaxPixels, i, ram)) != 0; t++) {
-            SIZE_T bytes = ((SIZE_T)px * 4 + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
-            o->FbVa = MwFbKeepAlloc(A, bytes, lo, hi, &o->FbPa);
-            o->FbBytes = o->FbVa != NULL ? bytes : 0;
+        /* The buffers of the last start first: they are not given up for a
+         * larger one, only when none of the sizes can be had. */
+        for (ULONG give = 0; o->FbVa == NULL && give < 2; give++) {
+            H->KeepTight = give == 0;
+            for (ULONG t = 0; o->FbVa == NULL && (px = MwFourFbPixels(t, H->ResMaxPixels, i, ram)) != 0; t++) {
+                SIZE_T bytes = ((SIZE_T)px * 4 + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
+                o->FbVa = MwFbKeepAlloc(A, bytes, lo, hi, &o->FbPa);
+                o->FbBytes = o->FbVa != NULL ? bytes : 0;
+            }
         }
+        H->KeepTight = FALSE;
         if (o->FbVa != NULL) {
             RtlZeroMemory(o->FbVa, o->FbBytes);
             got++;

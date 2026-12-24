@@ -23,11 +23,17 @@
  * Order, so that the list never names memory that is not ours: written
  * without a buffer first, the buffer freed after.
  *
- * With UsbcDp (KeepAll) both framebuffers stay, also the one no window
- * reads: freed, it was lost to the next start more than once (board
- * 2026-12-24: no 16 MB in one piece for DP, then none for HDMI either).
- * HDMI's is the one on the screen and the next start takes it as it is
- * (MwFbKeepScreen), DP's is spare, so restarts need no new memory.
+ * Every framebuffer of a start stays at its stop, also one no window reads
+ * or ever read: freed, it was lost to a later start, with gigabytes free but
+ * not in one piece (boards: 2026-12-24 DP's and then HDMI's on a TaishanPi
+ * 3M, 2026-12-25 HDMI's on a 4M after 14 restarts). The next start takes it
+ * back at the size it had, or frees it (MwFbKeepTrim, MwFbKeepDrop). With
+ * UsbcDp HDMI's is the one on the screen and is taken as it is
+ * (MwFbKeepScreen), so restarts need no new memory.
+ *
+ * It is not freed when the image is unloaded: Windows unloads it for a
+ * disable, an update and a removal alike and does not say which. Without a
+ * next start it stays until a reboot, as the one on the screen always did.
  *
  * On the RK3576 which windows read what is not asked of the hardware
  * (KeepLook): 0.8.1 read no window register there, and neither does this.
@@ -261,12 +267,31 @@ void MwFbKeepStart(MW_ADAPTER *A)
         KeepLook(A, &seen);
         for (ULONG i = 0; i < H->Keeps; i++) {
             H->Keep[i].Why = MwKeepAtStart(MwKeepIn(&H->Keep[i].B, (ULONG64)A->Fb.PhysicAddress.QuadPart),
-                                           MwKeepScanned(&seen, &H->Keep[i].B));
+                                           KeepMark(&H->Keep[i].B)->Idle ? 0 : MwKeepScanned(&seen, &H->Keep[i].B));
             held += H->Keep[i].Why == MW_KEEP_HOLD;
         }
     }
     MwLog(A, L"Fb_Held", held);
     H->KeepReused = 0;
+}
+
+/* Is there a spare one of that size. */
+BOOLEAN MwFbKeepSpare(MW_ADAPTER *A, SIZE_T Bytes)
+{
+    for (ULONG i = 0; i < A->Hdmi.Keeps; i++)
+        if (A->Hdmi.Keep[i].Why == MW_KEEP_SPARE && A->Hdmi.Keep[i].B.Bytes == Bytes)
+            return TRUE;
+    return FALSE;
+}
+
+/* A start that has no framebuffers of its own (HdmiHpd below 3): the spare
+ * ones of earlier starts are freed, the others stay on the list. */
+void MwFbKeepDrop(MW_ADAPTER *A)
+{
+    MwFbKeepStart(A);
+    if (A->Hdmi.Keeps != 0)
+        MwFbKeepTrim(A);
+    A->Hdmi.Keeps = 0;
 }
 
 /* The remembered buffer that is on the screen, taken as one of this start's
@@ -285,6 +310,7 @@ PUCHAR MwFbKeepScreen(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL
         for (ULONG k = i; k < H->Keeps; k++)
             H->Keep[k] = H->Keep[k + 1];
         H->KeepReused++;
+        KeepMark(&b)->Idle = 0;
         Pa->QuadPart = (LONGLONG)b.Pa;
         MwLog(A, L"Fb_ScreenPa", (ULONG)b.Pa);
         return (PUCHAR)(ULONG_PTR)b.Va;
@@ -310,6 +336,7 @@ PUCHAR MwFbKeepAlloc(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_
         for (ULONG k = i; k < H->Keeps; k++)
             H->Keep[k] = H->Keep[k + 1];
         H->KeepReused++;
+        KeepMark(&b)->Idle = 0;
         Pa->QuadPart = (LONGLONG)b.Pa;
         return (PUCHAR)(ULONG_PTR)b.Va;
     }
@@ -348,9 +375,9 @@ void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
     MW_HDMI *H = &A->Hdmi;
     MW_KEEP_BUF b[MW_KEEP_MAX + 2 + MW_OUTS], stay[MW_KEEP_MAX + 2 + MW_OUTS];
     MW_KEEP_STOP s[MW_KEEP_MAX + 2 + MW_OUTS];
-    BOOLEAN keep[MW_KEEP_MAX + 2 + MW_OUTS];
+    BOOLEAN keep[MW_KEEP_MAX + 2 + MW_OUTS], need;
     MW_KEEP_SEEN seen;
-    ULONG n = 0, k = 0, lost = 0, pages = 0;
+    ULONG n = 0, k = 0, lost = 0, pages = 0, old = H->Keeps, needed = 0;
     BOOLEAN shown = H->ModeSets != 0 || H->Dp.ModeSets != 0, listed = H->Keeps != 0, written;
     LARGE_INTEGER frame;
 
@@ -393,13 +420,17 @@ void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
                       MwKeepIn(&b[i], (ULONG64)H->FwFb.PhysicAddress.QuadPart);
         s[i].Paging = A->ScanPaging;
         s[i].Scanned = MwKeepScanned(&seen, &b[i]);
-        keep[i] = MwKeepAtStop(&s[i]) != 0 || H->KeepAll;
+        /* This start's own always, an older one only while it has to. */
+        need = MwKeepAtStop(&s[i]) != 0;
+        keep[i] = need || (i >= old && k < MW_KEEP_MAX);
+        KeepMark(&b[i])->Idle = !s[i].Screen && !s[i].Paging && s[i].Scanned == 0;
         listed = listed || KeepMark(&b[i])->Recorded != 0;
         /* Also in one that is not kept: an old list may still name it below. */
         RtlCopyMemory(KeepMark(&b[i])->Win, H->WinReg, sizeof(H->WinReg));
         if (!keep[i])
             continue;
         pages += (ULONG)(b[i].Bytes / PAGE_SIZE) + 1;
+        needed += need;
         if (k < MW_KEEP_MAX)
             stay[k++] = b[i];
         else
@@ -407,8 +438,13 @@ void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
     }
     /* No list where none is needed: nothing kept, now or before. */
     written = k == 0 && !listed ? TRUE : (BOOLEAN)NT_SUCCESS(KeepWrite(A, stay, k));
-    if (!written)
-        lost += k;
+    /* What nobody would find again stays only if something reads it. */
+    if (!written) {
+        for (ULONG i = old; i < n; i++)
+            keep[i] = MwKeepAtStop(&s[i]) != 0;
+        lost += needed < k ? needed : k;
+        k = needed;
+    }
     for (ULONG i = 0; written && i < k; i++)
         KeepMark(&stay[i])->Recorded = 1;
     /* When the list could not be written the old one may name this buffer. */

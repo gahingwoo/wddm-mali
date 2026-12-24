@@ -391,6 +391,8 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     MwHpdSettings(A);
     if (A->Hdmi.Level >= 3)
         (void)MwHpdReserve(A);
+    else
+        MwFbKeepDrop(A);
     /* HwCursor: the cursor buffers, which MwScanStart enters too. */
     MwVxStart(A);
     MwScanStart(A);
@@ -544,7 +546,7 @@ NTSTATUS APIENTRY MwQueryChildRelations(IN_CONST_PVOID MiniportDeviceContext,
     RtlZeroMemory(ChildRelations, sizeof(DXGK_CHILD_DESCRIPTOR));
     ChildRelations[0].ChildDeviceType = TypeVideoOutput;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
-        dev->BlVa != NULL ? D3DKMDT_VOT_INTERNAL : D3DKMDT_VOT_HDMI;
+        dev->BlVa != NULL || dev->Hdmi.PanelEdidSize != 0 ? D3DKMDT_VOT_INTERNAL : D3DKMDT_VOT_HDMI;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
     ChildRelations[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
@@ -585,12 +587,9 @@ NTSTATUS APIENTRY MwQueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, 
 
     if (dev->Hdmi.Expose)
         InterlockedIncrement(&dev->Hdmi.DescCalls);
-    /* HDMI's EDID from DDC, and UsbcDp's DP child's from AUX (hpd.c); a
-     * child that is no output is refused there. */
-    if (dev->Hdmi.Expose && MwOutOfChild(dev, ChildUid) != MW_OUT_PANEL)
-        return MwHpdQueryDeviceDescriptor(dev, ChildUid, DeviceDescriptor);
-    /* The panel's, built at start (PanelEdid, hpd.c). */
-    if (dev->Hdmi.Expose && dev->Hdmi.Dsi && ChildUid == 0 && dev->Hdmi.PanelEdidSize != 0) {
+    /* The panel's, built at start (PanelEdid, hpd.c), with or without HDMI
+     * next to it. */
+    if (dev->Hdmi.Dsi && ChildUid == 0 && dev->Hdmi.PanelEdidSize != 0) {
         off = DeviceDescriptor->DescriptorOffset;
         len = DeviceDescriptor->DescriptorLength;
         if (off >= dev->Hdmi.PanelEdidSize)
@@ -603,6 +602,10 @@ NTSTATUS APIENTRY MwQueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, 
             RtlZeroMemory((PUCHAR)DeviceDescriptor->DescriptorBuffer + n, len - n);
         return STATUS_SUCCESS;
     }
+    /* HDMI's EDID from DDC, and UsbcDp's DP child's from AUX (hpd.c); a
+     * child that is no output is refused there. */
+    if (dev->Hdmi.Expose && MwOutOfChild(dev, ChildUid) != MW_OUT_PANEL)
+        return MwHpdQueryDeviceDescriptor(dev, ChildUid, DeviceDescriptor);
     if (ChildUid != 0 || dev->EdidSize == 0)
         return STATUS_MONITOR_NO_DESCRIPTOR;
     off = DeviceDescriptor->DescriptorOffset;

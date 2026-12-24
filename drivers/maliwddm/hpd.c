@@ -247,16 +247,17 @@ static BOOLEAN InFb(MW_ADAPTER *A, PHYSICAL_ADDRESS Pa, SIZE_T Bytes)
 
 /* HDMI's framebuffer. With UsbcDp the one HDMI shows already, if it is ours
  * and of that size; otherwise that one only when nothing else can be had.
- * More: a smaller size is tried after this one, so with UsbcDp the spare
- * buffers, DP's among them, are not given up for it. */
+ * More: a smaller size (MW_RES_SMALL) is tried after this one, so a spare
+ * buffer of that size, and with UsbcDp any, is not given up for it. */
 static PUCHAR ReserveOne(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS Hi, BOOLEAN More)
 {
     MW_HDMI *H = &A->Hdmi;
+    BOOLEAN dp = H->Dp.Setting != 0 && !H->R68;
     PUCHAR va = NULL;
 
-    if (H->KeepAll && !H->FbNotHdmi)
+    if (dp && !H->FbNotHdmi)
         va = MwFbKeepScreen(A, Bytes, Lo, &H->ResPa);
-    H->KeepTight = H->KeepAll && More;
+    H->KeepTight = More && (dp || MwFbKeepSpare(A, MW_RES_SMALL));
     if (va == NULL)
         va = MwFbKeepAlloc(A, Bytes, Lo, Hi, &H->ResPa);
     H->KeepTight = FALSE;
@@ -289,7 +290,6 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
     MwFbKeepStart(A);
     H->ResBytes = 0;
     H->Dp.ResVa = NULL;
-    H->KeepAll = H->Dp.Setting != 0 && !H->R68;
     H->ResVa = ReserveOne(A, n, lo, hi, H->ResMaxPixels > 2560 * 1600);
     if (H->ResVa == NULL && H->ResMaxPixels > 2560 * 1600) {
         /* What it always was before 3840x2160 became the default. */
@@ -1097,6 +1097,7 @@ void MwHpdStart(MW_ADAPTER *A)
 
     H->Children = 1;
     H->Sources = 1;
+    H->PanelEdidSize = 0;
     if (H->Level == 0)
         return;
     InterlockedExchange(&H->Stop, 0);           /* a restart of the adapter */
@@ -1226,9 +1227,12 @@ children:
      * and not HDMI (dual_calc.h MwPanelEdid). PanelSizeMm (width << 16 |
      * height) or PanelDiagonal (tenths of an inch, default 101, the 10.1in
      * kit panel) give its size. Panel_Edid: width << 16 | height in mm, 0
-     * none. */
-    H->PanelEdidSize = 0;
-    if (H->Dsi && H->Expose && H->Children >= 2 && MwSetting(A, L"PanelEdid", H->PanelAny ? 1 : 0) != 0) {
+     * none. Also when HDMI is missing only because its framebuffer could not
+     * be had: Windows keeps the panel's rotation and size with this EDID, and
+     * without it the panel was another monitor. Not where HDMI is off by a
+     * setting: there the panel never had one. */
+    if (H->Dsi && ((H->Expose && H->Children >= 2) || (H->Level >= 3 && H->ResVa == NULL && H->HavePanel)) &&
+        MwSetting(A, L"PanelEdid", H->PanelAny ? 1 : 0) != 0) {
         const MW_TIMING *pt = H->HavePanel ? &H->Panel : &H->FwTiming;
         mwh_u32 wmm, hmm;
         MwPanelSizeMm(MwSetting(A, L"PanelSizeMm", 0), MwSetting(A, L"PanelDiagonal", 101), pt->HDisplay,
@@ -1350,10 +1354,10 @@ void MwHpdStop(MW_ADAPTER *A)
 
 /* From MwDisplayStop, after MwScanStop has put the window on A->Fb and
  * turned translation off. The firmware's framebuffer is unmapped. Ours are
- * freed unless one is on the screen: a hand-back gives it to the next
- * driver (MwStopDeviceAndReleasePostDisplayOwnership), which then draws in
- * it. That one is left allocated, and the next start takes it over
- * (fbkeep.c). */
+ * left allocated, and the next start takes them over (fbkeep.c): one may be
+ * on the screen, which a hand-back gives to the next driver
+ * (MwStopDeviceAndReleasePostDisplayOwnership) to draw in, and the others
+ * may not be had a second time. */
 void MwHpdDisplayStop(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;

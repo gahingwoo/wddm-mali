@@ -24,12 +24,13 @@ between. If the script dies, the adapter comes back after 90 seconds.
 
 `LeftPages` is in 4 KiB pages: 8101 is a 3840x2160 framebuffer.
 
-With HDMI or DP on a mode of the driver's own, a framebuffer stays while the
-adapter is off: the screen still reads it and Basic Display draws in it. The
-next start takes it over and uses it again (`drivers/maliwddm/fbkeep.c`).
-So `LeftPages` settles after the second round, at two such framebuffers for
-one screen, and `Fb_Kept` says how many. With only the firmware's
-framebuffer in use nothing stays.
+The driver's own framebuffers stay while the adapter is off, also one that
+was never shown: a later start may find no piece of memory that large. The
+next start takes them over (`drivers/maliwddm/fbkeep.c`). So `LeftPages`
+settles after the first round with a panel (one framebuffer), after the second
+with HDMI (two: the one on the screen cannot be reused at once), and `Fb_Kept`
+says how many. When the driver is removed and not started again they stay
+until Windows restarts.
 
 In CI: `tests/restart-leak` (the script on a pretend board),
 `tests/fbkeep-host` (the framebuffers, on a pretend display), and 50 starts

@@ -440,7 +440,7 @@ static void Restarts(int c, int what, int forget)
         return;
     }
     if (what == NOTHING || what == BACK_TO_PANEL)
-        NEED(most == 0, "%llu bytes left", (unsigned long long)most);
+        NEED(nmem == 1, "%d buffers", nmem);        /* never shown, or no longer: HDMI's for the next start */
     if (with_dp && parks)               /* HDMI's and DP's, and no third */
         NEED(nmem == 2, "%d buffers", nmem);
     if (what == HDMI_ALONE)
@@ -559,7 +559,7 @@ static void BadLists(void)
     Start();
     NEED(taken == 0, "%u taken over", taken);
     Stop(1);
-    NEED(Left() == 0, "%llu", (unsigned long long)Left());
+    NEED(nmem == 1, "%d buffers, not only this start's own", nmem);
 }
 
 /* The RK3566's second window of a pair reads the first one's buffer. */
@@ -659,11 +659,14 @@ int main(void)
     for (int c = 0; c < 3; c++)
         Restarts(c, HDMI_ALONE, 1);
     unload = 1;
-    for (int c = 0; c < 3; c++)
+    for (int c = 0; c < 3; c++) {
+        Tight(c, NOTHING, 1);
+        Tight(c, BACK_TO_PANEL, 1);
         if (c != MW_KEEP_RK3566) {
             Tight(c, HDMI_ALONE, 1);
             Tight(c, DP_TOO, 2);
         }
+    }
     BoardSize();
     BadLists();
     for (unsigned s = 0; s < 200; s++)

@@ -31,11 +31,14 @@ typedef struct _MW_KEEP_BUF {
  * described it. Recorded: some record names it, so it must not be freed
  * before a record without it is written. Win: the Esmart windows as the last
  * stop left them, for a chip whose windows are not read (the RK3576); here
- * and not in the registry, which can refuse a write. */
+ * and not in the registry, which can refuse a write. Idle: that stop saw no
+ * window on it, and nobody puts one there while no driver has it. 0 from a
+ * driver that did not write it. */
 typedef struct _MW_KEEP_MARK {
     mwh_u32 Magic, Recorded;
     MW_KEEP_BUF B;
     mwh_u32 Win[4][2];
+    mwh_u32 Idle;
 } MW_KEEP_MARK;
 
 /* What the next start reads (a volatile registry value). */
