@@ -432,6 +432,9 @@ jobs:
       - name: u_geom, OpenGL 4.0
         if: always()
         run: GEOM_TEST=40 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test
+      - name: u_geom, OpenGL 4.0, with the primitives a Mali has
+        if: always()
+        run: GEOM_TEST=40 GEOM_TEST_MALI_PRIMS=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test --no-speed
       - name: Every step of the tessellation, for a board to be compared with
         if: always()
         run: |

@@ -1620,7 +1620,7 @@ new file mode 100644
 index 0000000..0b52bec
 --- /dev/null
 +++ b/src/gallium/auxiliary/geom/u_geom.c
-@@ -0,0 +1,2937 @@
+@@ -0,0 +1,2953 @@
 +/*
 + * Copyright (C) 2026 gahingwoo <gahing@gahingwoo.com>
 + * SPDX-License-Identifier: MIT
@@ -2699,16 +2699,19 @@ index 0000000..0b52bec
 + * and the indices, in place of what the GPU computed. Control points are those
 + * of a control shader that passes gl_Position on.
 + */
++DEBUG_GET_ONCE_OPTION(dump_file, "GEOM_DUMP", NULL)
++DEBUG_GET_ONCE_OPTION(cpu, "GEOM_CPU", "")
++
 +static const char *
 +dump_file(void)
 +{
-+   return debug_get_option("GEOM_DUMP", NULL);
++   return debug_get_option_dump_file();
 +}
 +
 +static bool
 +from_cpu(const char *what)
 +{
-+   const char *option = debug_get_option("GEOM_CPU", "");
++   const char *option = debug_get_option_cpu();
 +   return option && strstr(option, what);
 +}
 +
@@ -4538,6 +4541,19 @@ index 0000000..0b52bec
 +      memset(&stages[MESA_SHADER_TESS_CTRL], 0, sizeof(geometry));
 +      memset(&stages[MESA_SHADER_TESS_EVAL], 0, sizeof(geometry));
 +   }
++
++   /* We take these apart. Without the bits u_vbuf puts an index buffer of its
++    * own under such a draw, and for patches the table it takes the function
++    * from has no entry (PRIM_COUNT in u_indices_priv.h): with the last vertex
++    * provoking it reads the next one, and writes 32-bit indices into a buffer
++    * for 16-bit ones. */
++   const unsigned ours = BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
++                         BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
++                         BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
++                         BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) |
++                         (tessellation ? BITFIELD_BIT(MESA_PRIM_PATCHES) : 0);
++   caps->supported_prim_modes |= ours;
++   caps->supported_prim_modes_with_restart |= ours;
 +
 +   caps->max_geometry_output_vertices = 256;
 +   caps->max_geometry_total_output_components = 1024;
