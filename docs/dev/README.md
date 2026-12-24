@@ -22,6 +22,7 @@ the Mesa patches still say `docs/NAME.md`; it is the file of that name here.
 | [BOARD-TEST.md](BOARD-TEST.md) | The unattended regression test for a board: running it, reading and comparing results |
 | [PERFDATA.md](PERFDATA.md) | GPU temperature and clock in Task Manager, the "RK3576 GPU" counters |
 | [HDMI-HPD.md](HDMI-HPD.md) | HDMI hot-plug, the driver's mode set, HDMI audio, trace values |
+| [POWER.md](POWER.md) | Hibernation and back: the setting `PowerResume`, what D3 and D0 do, tests |
 | [DISPLAY-MODES.md](DISPLAY-MODES.md) | Resolutions and refresh rates |
 | [FOUR-DISPLAYS.md](FOUR-DISPLAYS.md) | Panel, two HDMI and USB-C at once on the RK3588 (`Displays4`) |
 | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) | Panel and HDMI at once (`HdmiExtend`); board test in [Chinese](DUAL-DISPLAY-TEST.zh.md) |

@@ -64,7 +64,8 @@ at the process's first GPU use.
 - **TDR:** the groups of every space end. After an MCU reboot, page tables
   are built again from the driver's list at the next use.
 - **Sleep:** the driver does not power the GPU off in `SetPowerState`, so
-  nothing changes. If that is added, treat resume as an MCU reboot.
+  nothing changes. With `PowerResume` ([POWER.md](POWER.md)) D0 is an MCU reboot, and on the
+  G52 every process is bound to an address space again at its next job.
 
 ## Limits
 

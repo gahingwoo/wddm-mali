@@ -106,6 +106,8 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiMaxPixels` | 8294400 (3840x2160; RK3566: 1920x1080, 2560x1440 with `Rk356xIommu` 1) | Size of the level 3 framebuffer; larger modes are not offered. 1280x720 to 4096x2304. When that much contiguous memory is not there at start, 2560x1600 (`Hpd_ReserveFellBack`). |
 | `DisplayOffSignal` | 0 | With `HdmiHpd` 3: 1 takes the HDMI and DisplayPort signal away while Windows has the display off, so the monitor sleeps ([HDMI-HPD.md](HDMI-HPD.md#display-off)). 0: the picture goes black, the signal stays. No effect with `Displays4` 1. Not run on a board. |
 | `DisplayOffHoldMs` | 10000 | With `DisplayOffSignal` 1: a monitor that drops hot plug while it wakes is reported as unplugged only after this long, at most 60000. |
+| `PowerResume` | 0 | Hibernation and back ([POWER.md](POWER.md)). Bit 1: the GPU is stopped at D3 and brought up again at D0. Bit 2: the display is looked at again and outputs the driver had set are set again. 3: both. 0: as before. Not run on a board. |
+| `PowerResumeReplugMs` | 2000 | With `PowerResume` bit 2: how long HDMI's monitor stays reported gone after D0 before it is reported again, at most 30000. |
 | `HdmiScrambling` | 1 | Level 3: modes above 340 MHz TMDS (up to 600) with HDMI 2.0 scrambling, for a sink whose EDID has SCDC. 0: nothing above 340 MHz. |
 | `Displays4` | 0 | RK3588: 1 lets the panel, both HDMI outputs and USB-C be on at once, with the firmware option "Four Displays"; without it the panel and two more. Not board-tested. [FOUR-DISPLAYS.md](FOUR-DISPLAYS.md). |
 | `Displays4MaxMHz` | 1260 | With `Displays4` 1: the pixel clocks of all displays together, 100 to 4000. For tests. |
