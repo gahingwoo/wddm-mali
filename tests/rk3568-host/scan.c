@@ -404,11 +404,57 @@ static void Vsync(void)
     CHECK(MwR68TimerSrcs(1333334, last, 2, 166667) == 1, "source 0's port stopped");
 }
 
+/* PowerResume on the RK3566 (docs/dev/POWER.md): the IOMMU across the
+ * adapter's D3 and D0 with a hibernation between them, as scanout.c does
+ * it there. D3: both windows on the framebuffers, translation off. The
+ * board without power: every register of the VOP2 as the firmware leaves
+ * it, the windows on the framebuffers again; the tables are memory and are
+ * still entered. D0: translation on from nothing (no reset: no driver left
+ * it on), then the windows on their slots, and no fetch faults. */
+static void Hibernate(void)
+{
+    VOP v;
+    MW_R68_IO io;
+
+    Scanning(&v, &io);
+    for (int i = 0; i < 50; i++) {
+        mwh_u32 lo[4], hi[4];
+        unsigned n = v.Ranges, us;
+
+        CHECK(Fetch(&v, 0, 800) == 0 && Fetch(&v, 2, 1080) == 0, "round %d: scanned out", i);
+        Win(&v, 0, PANEL_FB, 480, 800);
+        Win(&v, 2, HDMI_FB, 1920, 1080);
+        CHECK(MwR68MmuOff(&io) && v.Resets == 0, "round %d: off at D3 without a reset", i);
+        CHECK(!((*At(&v, R68_VOP_MMU0 + R68_MMU_STATUS) | *At(&v, R68_VOP_MMU1 + R68_MMU_STATUS)) & R68_MMU_ST_PAGING),
+              "round %d: both instances off", i);
+        memcpy(lo, v.Lo, sizeof(lo));
+        memcpy(hi, v.Hi, sizeof(hi));
+        us = v.Us;
+        Init(&v, &io);                  /* the power went, and the firmware ran */
+        memcpy(v.Lo, lo, sizeof(lo));
+        memcpy(v.Hi, hi, sizeof(hi));
+        v.Ranges = n;
+        v.Us = us;
+        Win(&v, 0, PANEL_FB, 480, 800);
+        Win(&v, 2, HDMI_FB, 1920, 1080);
+        CHECK(*At(&v, R68_VOP_MMU0) == 0 && *At(&v, R68_VOP_MMU1) == 0, "round %d: no directory after the power cycle", i);
+        CHECK(MwR68MmuOn(&io, DTE, 1) && v.Resets == 0, "round %d: on again at D0", i);
+        CHECK(*At(&v, R68_VOP_MMU0) == (DTE & ~0xFu) && *At(&v, R68_VOP_MMU1) == (DTE & ~0xFu) &&
+                  *At(&v, R68_VOP_MMU1 + R68_MMU_INT_MASK) == 3 && (*At(&v, R68_VOP_MMU1 + R68_MMU_AUTO_GATING) >> 31),
+              "round %d: the directory, the interrupt and bit 31 again", i);
+        Win(&v, 0, SLOT(0), 480, 800);
+        Win(&v, 2, SLOT(1), 1920, 1080);
+        CHECK(!MwR68MmuFaulted(&io) && MwR68ScanBad(&io, DTE) == 0, "round %d: nothing wrong", i);
+    }
+    CHECK(Fetch(&v, 0, 800) == 0 && Fetch(&v, 2, 1080) == 0 && v.Us < 50 * 100000, "after 50 (%u us)", v.Us);
+}
+
 void ScanTests(void)
 {
     Faults();
     Fallback();
     OnOff();
+    Hibernate();
     CfgDone();
     Vsync();
 }

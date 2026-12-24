@@ -4160,6 +4160,13 @@ static void SigWake(MW_ADAPTER *A, ULONG K)
 {
     MW_SIG *S = &A->Hdmi.Sig[K];
 
+    /* PowerResume: HDMI's monitor is reported gone and not yet back
+     * (MwHpdPowerBack). No mode set on what the firmware left; the commit
+     * that follows the plug sets it. */
+    if (K == MW_SIG_HDMI && A->PwPlugHold != 0 && !A->Hdmi.Connected) {
+        S->D3 = 0;
+        return;
+    }
     if (S->Off) {
         S->OnAt = KeQueryInterruptTime();
         S->Tries = 0;

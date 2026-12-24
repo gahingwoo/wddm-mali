@@ -15,13 +15,6 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v);
 void KeStallExecutionProcessor(ULONG us);
 
 typedef ULONG ACCESS_MASK, DEVICE_POWER_STATE, POWER_ACTION;
-/* wdm.h's values. */
-enum { PowerDeviceUnspecified = 0, PowerDeviceD0, PowerDeviceD1, PowerDeviceD2, PowerDeviceD3 };
-enum { PowerActionNone = 0, PowerActionReserved, PowerActionSleep, PowerActionHibernate, PowerActionShutdown,
-       PowerActionShutdownReset, PowerActionShutdownOff, PowerActionWarmEject };
-#ifndef DISPLAY_ADAPTER_HW_ID
-#define DISPLAY_ADAPTER_HW_ID 0xFFFFFFFF
-#endif
 typedef const void *PCVOID;
 typedef CHAR *PSZ;
 #define __sys_reg_unused

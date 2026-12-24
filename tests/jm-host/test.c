@@ -610,6 +610,8 @@ static void power(ULONG as, ULONG soc)
     CHECK(done == A->LastSubmittedFence && A->QCount == 0 && pb[0] == 0, "completed, not run");
     page_out(tb);
     CHECK(page_in(tb) == 0, "paging goes on");
+    /* A TDR all the same (Windows can be made to): nothing is reset. */
+    CHECK(Synchronize(A, SyncReset, A) && A->PwDead && !A->Gpu.Ready, "a TDR without power");
     CHECK(memcmp(regs, sim_regs, sizeof(regs)) == 0, "a register written without power");
     MwJmPowerDown(A);
     CHECK(!A->PwDown, "a dead GPU is not taken down again");

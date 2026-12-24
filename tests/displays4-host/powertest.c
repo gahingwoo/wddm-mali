@@ -41,6 +41,7 @@ static const COMBO combos[] = {
     { "RK3576 panel, HDMI", BOOT_R76_DSI, 1, 0, 2, { "HdmiHpd", "HdmiExtend" }, { 3, 1 } },
     { "RK3576 panel, HDMI, Duplicate", BOOT_R76_DSI, 1, 0, -2, { "HdmiHpd", "HdmiExtend", "HdmiDuplicate" }, { 3, 1, 1 } },
     { "RK3576 panel, HDMI, DP", BOOT_R76_DSI, 1, 1, 3, { "HdmiHpd", "HdmiExtend", "UsbcDp" }, { 3, 1, 1 } },
+    { "RK3576 panel, HDMI, DisplayOffSignal", BOOT_R76_DSI, 1, 0, 2, { "HdmiHpd", "HdmiExtend", "DisplayOffSignal" }, { 3, 1, 1 } },
 };
 #define NCOMBO (sizeof(combos) / sizeof(combos[0]))
 
@@ -138,6 +139,8 @@ static void up(void)
     /* D0's action is not to be relied on (Microsoft Learn): a wrong one. */
     CHECK(MwPowerState(Ad, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0, PowerActionShutdown) == 0, "%s: D0", what);
     children(TRUE);
+    for (ULONG s2 = 0; s2 < Ad->Hdmi.Sources; s2++)
+        MwHpdSourceVisible(Ad, s2);     /* and its sources are to be seen */
     Pump(2);
     windows();
     Pump(6);
@@ -197,6 +200,14 @@ static unsigned differ(const SNAP *a, const SNAP *b, int say)
     return n;
 }
 
+/* The vsyncs Windows is told of in a second, by target. */
+static void vsyncs(unsigned by[8])
+{
+    memset(VsyncBy, 0, sizeof(VsyncBy));
+    RunVsync(1000);
+    memcpy(by, VsyncBy, sizeof(VsyncBy));
+}
+
 /* Without the setting: the same writes, to the last one, as the old code. */
 static void identical(const COMBO *c)
 {
@@ -212,6 +223,9 @@ static void identical(const COMBO *c)
     oldPower(DISPLAY_ADAPTER_HW_ID, PowerDeviceD3);
     oldPower(DISPLAY_ADAPTER_HW_ID, PowerDeviceD0);
     for (ULONG u = 0; u < Ad->Hdmi.Children; u++) oldPower(u, PowerDeviceD0);
+    for (ULONG s2 = 0; s2 < Ad->Hdmi.Sources; s2++) MwHpdSourceVisible(Ad, s2);
+    Pump(2);
+    windows();
     Pump(6); RunVsync(40);
     n = HwLogN;
     first = malloc((n + 1) * sizeof(HWW));
@@ -232,7 +246,7 @@ static void identical(const COMBO *c)
 static void cycles(const COMBO *c)
 {
     SNAP before, after;
-    unsigned live, relit, ind;
+    unsigned live, relit, ind, v0[8], v1[8];
     ULONG duty, maps;
 
     int told[8];
@@ -268,6 +282,7 @@ static void cycles(const COMBO *c)
         MwBacklightPower(Ad, FALSE); MwBacklightPower(Ad, TRUE);
     }
     duty = Ad->BlDuty;
+    vsyncs(v0);
     ind = Indicates;
     replugs = 0;
     down(PowerActionHibernate);
@@ -275,6 +290,12 @@ static void cycles(const COMBO *c)
     pins(c);
     up();
     snap(&after);
+    vsyncs(v1);
+    for (int k = 0, any = 0; k < 8; k++) {
+        any |= v0[k] != 0;
+        CHECK(v1[k] + 2 >= v0[k] && v1[k] <= v0[k] + 2 && (k < 7 || any), "%s: target %d: %u vsyncs in a second, %u before", what, k,
+              v1[k], v0[k]);
+    }
     CHECK(Trace("Pw_Step") == 15 && Trace("Pw_Fb") == 0 && GpuUps == 2, "%s: hibernation, step %u fb %u", what,
           Trace("Pw_Step"), Trace("Pw_Fb"));
     if (differ(&before, &after, 0))

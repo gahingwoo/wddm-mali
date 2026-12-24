@@ -34,6 +34,13 @@ typedef union _LARGE_INTEGER {
     LONGLONG QuadPart;
 } LARGE_INTEGER, *PLARGE_INTEGER, PHYSICAL_ADDRESS;
 
+/* wdm.h's device power states and power actions (DxgkDdiSetPowerState,
+ * maliwddm's power.c). */
+typedef ULONG DEVICE_POWER_STATE, POWER_ACTION;
+enum { PowerDeviceUnspecified = 0, PowerDeviceD0, PowerDeviceD1, PowerDeviceD2, PowerDeviceD3 };
+enum { PowerActionNone = 0, PowerActionReserved, PowerActionSleep, PowerActionHibernate, PowerActionShutdown,
+       PowerActionShutdownReset, PowerActionShutdownOff, PowerActionWarmEject };
+
 #define TRUE 1
 #define FALSE 0
 #define APIENTRY

@@ -2985,7 +2985,8 @@ static void TdrSnap(MW_ADAPTER *a)
     t->Running = a->Running;
     t->Slot = a->RunningSlot;
     t->RunMs = a->Running ? (ULONG)((it - a->JobStart) / 10000) : 0;
-    if (a->Gpu.Regs != NULL && a->GpuUp && a->Csf == NULL) {
+    /* Not out of D0 or without power (PowerResume): no register is read. */
+    if (a->Gpu.Regs != NULL && a->GpuUp && a->Csf == NULL && !a->PwDown && !a->PwDead) {
         t->JsStatus = MkJobSlotStatus(&a->Gpu, a->RunningSlot);
         t->JsHeadLo = (ULONG)MkJobHead(&a->Gpu, a->RunningSlot);
         t->JsTailLo = (ULONG)MkJobTail(&a->Gpu, a->RunningSlot);
@@ -3085,8 +3086,10 @@ static BOOLEAN SyncReset(PVOID Context)
     MwHitchForget();
     a->ResetGen++;
     /* A CSF Mali, or a GPU that did not start or StopDevice has stopped
-     * (StopGpu; no page tables): no job manager there. */
-    if (a->Gpu.Regs != NULL && a->GpuUp && !MwSocHas(a, MK_SOC_CAP_CSF)) {
+     * (StopGpu; no page tables): no job manager there. Nor with the
+     * adapter out of D0, or a GPU that had no power when it came back
+     * (PowerResume): its registers are not to be touched. */
+    if (a->Gpu.Regs != NULL && a->GpuUp && !a->PwDown && !a->PwDead && !MwSocHas(a, MK_SOC_CAP_CSF)) {
         a->Gpu.Resets++;
         if (MkGpuBringup(&a->Gpu)) {
             a->Gpu.Ready = TRUE;
