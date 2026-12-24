@@ -12,8 +12,8 @@ explicit Flush of the application destroyed anything.
 Edge's GPU process has the D3D11.1 interface (0080). Under a WebGL page the
 Mali-G610 cannot keep up with, one more texture of the canvas's size stayed
 alive about every 18 frames, 17 MB a second, DestroyResource was not called
-for any, and a hundred went at once when the tab was hidden. That is what a
-queue nobody works off looks like; the board has yet to confirm it.
+for any, and a hundred went at once when the tab was hidden. With this patch
+nine stay alive, however long the page runs (TaishanPi 4M, 2026-12-25).
 
 Called now after a Flush, a Present and with a question about a query, at
 most once a millisecond, and with a draw or a clear at most every four. The

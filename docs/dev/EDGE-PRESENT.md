@@ -112,6 +112,29 @@ up itself, removes the device with 0x887A0020. So the UMD:
   runtime resources (shared, created or opened), which are listed only
   when the job names them. At 2.x residency comes from MakeResident.
 
+- The D3D11 runtime destroys what a program has released (and had bound
+  once) only when the driver calls `pfnPerformAmortizedProcessingCb`, or in
+  the program's own `ID3D11DeviceContext::Flush`. For a driver with the
+  D3D11 interface it no longer hooks `pfnRenderCb` for that. The UMD calls
+  it since patch 0182. Before, a WebGL page the GPU could not keep up with
+  gained a canvas texture about every 18 frames (17 MB/s at 1280x1440)
+  until the segment's 1024 MB were full and the page lost its context.
+- **The driver's Flush is not the program's Flush.** On the 4M the UMD's
+  Flush is called about once a frame during such a page (`m5test mem`,
+  flags 0x1, `D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS`), and still nothing was
+  destroyed. The runtime calls it for work of its own as well: with
+  `IDXGIDevice2::EnqueueSetEvent`, one Flush each, and its queue of released
+  objects is not touched. Only a Flush the program asks for works that queue
+  off. `destroytest event` shows it in CI. Which call it is in Edge is not
+  known.
+- `m5test mem`, by process: `textures >= 1 MiB ... alive` should stay level
+  while a page runs, and `closed` below about 32 MiB for each device. From
+  there on what the GPU is done with is destroyed at the next close. The
+  wait for the GPU at 64 buffers or 128 MiB is for a GPU that is behind.
+- A full segment (1024 MB for all processes together) is out of memory at
+  WDDM 2.x: the shim destroys closed buffers and asks again, Panfrost empties
+  its cache and asks again, then the program gets E_OUTOFMEMORY.
+
 ## Known issues
 
 - Edge's own GPU process at 2.0 once logged `DCompositionCreateDevice3

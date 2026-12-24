@@ -771,14 +771,14 @@ jobs:
           $env:D3D10UMD_UMDVIDEO = '3'          # the D3D11.1 interface for all
           foreach ($no in '0', '1') {
             $env:D3D10UMD_NO_AMORTIZED = $no
-            foreach ($mode in 'query', 'draw') {
+            foreach ($mode in 'query', 'event', 'draw') {
               & .\destroytest.exe $dll $mode | Out-Host
               $res["$no$mode"] = $LASTEXITCODE
               Write-Host "===== destroytest $mode, NO_AMORTIZED ${no}: exit $LASTEXITCODE"
             }
           }
           Remove-Item Env:D3D10UMD_UMDVIDEO, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_NO_AMORTIZED
-          foreach ($mode in 'query', 'draw') {
+          foreach ($mode in 'query', 'event', 'draw') {
             if ($res["0$mode"] -ne 0) { throw "destroytest $mode failed ($($res["0$mode"]))" }
             if ($res["1$mode"] -ne 1) { throw "destroytest $mode without the callback did not fail ($($res["1$mode"])): it tests nothing" }
           }
