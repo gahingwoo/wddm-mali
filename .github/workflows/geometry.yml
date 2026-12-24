@@ -25,6 +25,7 @@ env:
 jobs:
   piglit-build:
     name: piglit (Linux)
+    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -107,6 +108,7 @@ jobs:
   piglit-run:
     name: piglit, ${{ matrix.name }}
     needs: [piglit-build, mesa-build]
+    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -263,10 +265,10 @@ jobs:
 
   cts:
     # Khronos' own tests of OpenGL 3.2, 3.3 and 4.0, on llvmpipe with its own
-    # stages and with u_geom's.
+    # stages and with u_geom's. [cts] in the message runs these and no others.
     name: OpenGL conformance tests
     needs: mesa-build
-    if: contains(github.event.head_commit.message, '[wide]')
+    if: contains(github.event.head_commit.message, '[wide]') || contains(github.event.head_commit.message, '[cts]')
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
@@ -284,7 +286,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libllvm18 libegl-dev libgles-dev libgl-dev libdrm-dev libpng-dev zlib1g-dev \
             ninja-build python3-lxml zstd
           tar -xf install.tar.zst
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         id: cts
         with:
           path: cts.tar.zst
@@ -301,23 +303,34 @@ jobs:
           mkdir cts/lists; find cts-src/external/openglcts/data -path '*mustpass/gl/khronos_mustpass/main/*' -name 'gl[34]*-main.txt' -exec cp {} cts/lists/ \;
           ls cts/lists; find cts -name '*.o' -delete
           tar -c cts | zstd -T0 -6 -o cts.tar.zst; ls -la cts.tar.zst
+      - uses: actions/cache/save@v4
+        if: steps.cts.outputs.cache-hit != 'true'
+        with:
+          path: cts.tar.zst
+          key: glcts-${{ env.CTS_TAG }}-1
       - name: Run
         run: |
           tar -xf cts.tar.zst; cd cts; ls lists | tr '\n' ' '
           export LD_LIBRARY_PATH=$PWD/../install/lib LIBGL_DRIVERS_PATH=$PWD/../install/lib/dri GBM_BACKENDS_PATH=$PWD/../install/lib/gbm
           export __EGL_VENDOR_LIBRARY_FILENAMES=$(ls $PWD/../install/share/glvnd/egl_vendor.d/*.json)
           export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1 MESA_SHADER_CACHE_DISABLE=true
-          # Each list by itself: one run of glcts knows one version
+          A="--deqp-surface-width=256 --deqp-surface-height=256 --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-visibility=hidden"
+          # One run of glcts knows one version, and the lists of 3.3 and 4.0 are
+          # a wildcard: the names come from the program.
+          for v in 32 33 40; do
+            grep -v '\*' lists/gl$v-main.txt > gl$v.txt || true
+            [ -s gl$v.txt ] || ./glcts $A --deqp-runmode=stdout-caselist --deqp-case="KHR-GL$v.*" | sed -n 's/^TEST: *//p' > gl$v.txt
+            wc -l gl$v.txt; done
           run() { : > "$1.csv"; for v in 32 33 40; do
-            ./deqp-runner run --deqp ./glcts --caselist lists/gl$v-main.txt --output "$1-$v" --jobs "$(nproc)" --timeout 600 -- \
-              --deqp-surface-width=256 --deqp-surface-height=256 --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-visibility=hidden > "$1-$v.log" 2>&1 || true
-            wc -l lists/gl$v-main.txt; tail -3 "$1-$v.log"; cat "$1-$v/results.csv" >> "$1.csv"; done; }
-          run native || true
-          GEOM_TEST=40 run geom || true
-          python3 ../repo/tests/gl/compare-cts.py native.csv geom.csv --known ../repo/tests/gl/known-cts.txt | tee ../compare.txt
-          r=${PIPESTATUS[0]}
-          for t in $(grep -E '^  (Fail|Crash|Timeout)' ../compare.txt | awk '{print $2}' | head -25); do
-            echo "=== $t"; GEOM_TEST=40 timeout 120 ./glcts --deqp-case="$t" --deqp-log-images=disable --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-log-filename=t.qpa 2>&1 | grep -v "^$" | tail -5; grep -a -A3 "<Text>\|Fail\|rror" t.qpa | head -12; done
+            ./deqp-runner run --deqp ./glcts --caselist gl$v.txt --output "$1-$v" --jobs "$(nproc)" --timeout 600 -- $A > "$1-$v.log" 2>&1 || true
+            tail -3 "$1-$v.log"; cat "$1-$v/results.csv" >> "$1.csv"; done; }
+          run native
+          GEOM_TEST=40 run geom
+          r=0; python3 ../repo/tests/gl/compare-cts.py native.csv geom.csv --known ../repo/tests/gl/known-cts.txt > ../compare.txt || r=$?
+          cat ../compare.txt
+          for t in $(grep -E '^  (Fail|Crash|Timeout|Missing)' ../compare.txt | awk '{print $2}' | head -25); do for g in "" 40; do
+            echo "=== $t, GEOM_TEST=$g"; rm -f t.qpa; GEOM_TEST=$g timeout 120 ./glcts $A --deqp-case="$t" --deqp-log-images=disable --deqp-log-filename=t.qpa 2>&1 | grep -E "Passed:|Failed:|supported:|ssert" || true
+            grep -a "<Text>\|StatusCode" t.qpa | cut -c1-400 | head -12 || true; done; done
           cp native.csv geom.csv ..; exit $r
       - uses: actions/upload-artifact@v4
         if: always()
@@ -333,6 +346,7 @@ jobs:
     # with its own stages and with u_geom's.
     name: gl40test
     needs: mesa-build
+    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -383,6 +397,7 @@ jobs:
     # and every job is built. No pixel is right, so only crashes count.
     name: Panfrost builds the work, ${{ matrix.gpu }}
     needs: [piglit-build, mesa-build]
+    if: ${{ !contains(github.event.head_commit.message, '[cts]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
