@@ -123,6 +123,7 @@ void ExFreePoolWithTag(PVOID p, ULONG t) { NEED(p == pool); }
 static void Periodic(MW_ADAPTER *a) { }
 void MwScanPoll(MW_ADAPTER *a) { }              /* the RK3566's scan-out */
 static void R88Select(MW_ADAPTER *a) { }
+static BOOLEAN R88FirstPlug(MW_ADAPTER *a) { NEED(0); return FALSE; }
 /* Displays4's part of the thread: never on here. */
 static void FourTell(MW_ADAPTER *a, ULONG Port, BOOLEAN C) { NEED(0); }
 void MwHdmiPortsPoll(MW_ADAPTER *a, MW_PORT_TELL *t) { NEED(0); }

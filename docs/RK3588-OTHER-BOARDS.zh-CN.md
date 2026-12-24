@@ -131,7 +131,7 @@ shutdown /r /t 0
 | `Started`、`GpuUp` | 1 | `GpuUp` 是错误码。检查 `PcdGpuPowerOnAtBoot` |
 | `CsfFirmwareOpen`、`CsfStart` | 0 | 检查 `C:\Windows\System32\drivers` 里有没有 `mali_csffw.bin` |
 | `CsfJobs` | 拖动窗口时增加 | 不是 Mali 在绘制 |
-| `R88_Off` | 不存在 | HDMI 热插拔没有启用：3 表示固件的输出不是单个 HDMI 口，其余见 [HDMI-HPD.md](dev/HDMI-HPD.md#rk3588-taishanpi-4m) |
+| `R88_Off` | 0 | HDMI 热插拔没有启用：3 表示固件点亮的既不是 HDMI 也不是 DSI 屏，其余见 [HDMI-HPD.md](dev/HDMI-HPD.md#rk3588-taishanpi-4m) |
 | `TsadcMapped` | 1 | 没有 GPU 温度：驱动会自己保持固件设的 GPU 频率 |
 
 然后试试：拔插 HDMI、改分辨率、播放视频、运行游戏或 FurMark 几分钟。所有开关见 [SETTINGS.md](dev/SETTINGS.md) 和 [G610-M4.md](dev/G610-M4.md#settings-and-trace)。

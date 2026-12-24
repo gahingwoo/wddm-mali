@@ -2331,6 +2331,64 @@ static void R88VpProgram(MW_ADAPTER *A, const MW_TIMING *T, const MW_VP_REGS *R,
     VopW(H, R88H_VP_INT_CLR(R88H_FW_VP), (VP_INT_POST_BUF_EMPTY << 16) | VP_INT_POST_BUF_EMPTY);
 }
 
+/* The HDMI outputs in Ports (DSP_IF_EN bits) that the firmware lit and
+ * nothing uses: their PHYs off, so that a monitor there sees no signal
+ * instead of a black one. Off VP2 already, and VP2 off their clock. HwLock
+ * held. Trace: R88_Shut (the ports, bit 0 HDMI0). */
+static void R88Shut(MW_ADAPTER *A, ULONG Ports)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG raw, done = 0;
+
+    for (ULONG p = 0; p < 2; p++) {
+        MW_HDMI_LINK l;
+
+        if (!(Ports & R88H_IF_HDMI_EN(p)) || H->R88Phy[p] == NULL || H->R88PhyGrf[p] == NULL)
+            continue;
+        RtlZeroMemory(&l, sizeof(l));
+        l.A = A;
+        l.R88Port = p;
+        l.Ctl = H->R88Ctl[p];
+        l.Phy = H->R88Phy[p];
+        l.PhyGrf = H->R88PhyGrf[p];
+        /* With its bus clock off it cannot run, nor be written. */
+        if (!R88Clocked(&l, &raw) || !(Rd(l.PhyGrf, GRF_HDPTX_STATUS) & HDPTX_O_PLL_LOCK_DONE))
+            continue;
+        PhyDisable(&l);
+        done |= 1u << p;
+    }
+    MwLog(A, L"R88_Shut", done);
+}
+
+/* The panel boot with HDMI lit on VP2 too, once at start (HdmiHpd 3): the
+ * panel alone on VP2, on its own clock, as a panel boot without HDMI has it.
+ * R88Snap says the same from here on. HDMI's PHYs off; HDMI comes back with
+ * its own mode set. Trace: R88_Alone (1 the port stopped at a frame's end),
+ * R88_W_IfEn. PASSIVE_LEVEL, HwLock held. */
+void MwR88PanelAlone(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG b = R88H_VP(R88H_FW_VP), extra = H->R88Extra;
+
+    if (!H->R88 || !H->R88Dsi || extra == 0 || !MwHdmiPowered(A))
+        return;
+    MwLog(A, L"R88_Alone", R88VpStandby(H));
+    R88Dclk(H, R88H_DCLK_VOP2_SRC);
+    H->R88Snap.Clksel112 &= ~(3u << R88H_DCLK_VOP2_SHIFT);
+    H->R88Snap.ClkCtrl = R88H_PANEL_CLK_CTRL;
+    H->R88Snap.DspCtrl = MwR88PanelDspCtrl(H->R88Snap.DspCtrl);
+    H->R88IfEn &= ~extra;
+    H->R88Snap.IfEn = H->R88IfEn;
+    VopW(H, R88H_DSP_IF_EN, H->R88IfEn);
+    VopW(H, b + R88H_VP_CLK_CTRL, H->R88Snap.ClkCtrl);
+    VopW(H, b + R88H_VP_DSP_CTRL, H->R88Snap.DspCtrl);
+    R88CfgDone(H);
+    Ms(20);
+    MwLog(A, L"R88_W_IfEn", H->R88IfEn);
+    H->R88Extra = 0;
+    R88Shut(A, extra);
+}
+
 /* HDMI R88Port on VP2 at T, from FbAddr. As MwHdmiModeSet: PASSIVE_LEVEL,
  * HwLock held, flips held off; the same Mset_* trace, and R88_* for what
  * is the RK3588's. Order: clocks, VP2 to standby and onto dclk_vop2_src
@@ -2369,6 +2427,12 @@ static NTSTATUS R88ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULON
         Wr(H->Cru, R88H_CRU_CLKSEL(R88H_DCLK_VOP0_SRC_SEL), R88H_DCLK_VOP0_SRC_SAFE);
     R88DclkOn(H, H->R88HdmiVp, R88H_DCLK_VOP2_SRC);
     R88VpProgram(A, T, &r, FbAddr, Pitch);
+    if (H->R88Extra != 0) {
+        /* The firmware's other outputs left VP2 with this DSP_IF_EN, and
+         * VP2 their clock. */
+        R88Shut(A, H->R88Extra & ~R88H_IF_HDMI_EN(H->R88Port));
+        H->R88Extra = 0;
+    }
     st = HdmiSetup(&m, T, &r);
     if (NT_SUCCESS(st) && H->Audio && H->Sink.IsHdmi && H->Sink.BasicAudio) {
         /* The controller's audio; the I2S5/I2S6 clock and path are the
@@ -2452,23 +2516,44 @@ static NTSTATUS R88DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     return STATUS_SUCCESS;
 }
 
+/* Does VP2 run the panel's timing (MwR88PanelClock): only asked when HDMI
+ * is on VP2 next to the panel. Reads only. */
+static BOOLEAN R88PanelRuns(MW_HDMI *H)
+{
+    ULONG b = R88H_VP(R88H_FW_VP), sel = Rd(H->Cru, R88H_CRU_CLKSEL(R88H_DCLK_VOP2_SEL)), hz;
+
+    switch ((sel >> 5) & 3) {           /* dclk_vop2_src: gpll, cpll, v0pll, aupll */
+    case 0:  hz = PllRate(H, 0x1C0, 2); break;
+    case 1:  hz = PllRate(H, 0x1A0, 8); break;
+    case 2:  hz = PllRate(H, 0x160, 4); break;
+    default: hz = PllRate(H, 0x180, 6); break;
+    }
+    return MwR88PanelClock(hz / ((sel & 0x1F) + 1), Rd(H->Vop, b + R88H_VP_HTOTAL_HS_END) >> 16,
+                           Rd(H->Vop, b + R88H_VP_VTOTAL_VS_END) >> 16) != 0;
+}
+
 /* From MwHpdSettings, with HdmiHpd 1 or more on an RK3588: is this path to
  * run, and what did the firmware leave. Reads only (DSP_IF_EN, the
  * windows, OVL_PORT_SEL, VP2's registers, CLKSEL_CON(112), HPD), the
- * registers the firmware and scanout.c's R88Window read themselves. FALSE
- * (and nothing left mapped) when the firmware's output is not one VP2
- * output this path knows, or its window is not found on VP2. Trace:
- * R88_Off (1 not mapped, 2 not powered, 3 the output, 4 the window),
- * R88_IfEn, R88_IfCtrl, R88_FwKind, R88_FwPort, R88_Win, R88_PortSel,
- * R88_DspCtrl, R88_Clksel112, R88_Port, R88_Fixed. */
+ * registers the firmware and scanout.c's R88Window read themselves. Any
+ * set of outputs on VP2 with HDMI or a panel in it is taken
+ * (rk3588_hdmi_calc.h MwR88FwTake), and none at all. FALSE (and nothing
+ * left mapped) with DP or eDP alone, with outputs on other ports only, and
+ * when the panel's window is not found on VP2. Trace: R88_Off (0 it runs,
+ * 1 not mapped, 2 not powered, 3 the output, 4 the window), R88_IfEn,
+ * R88_IfCtrl, R88_FwKind, R88_FwPort, R88_FwLit, R88_FwExtra, R88_FwHpd,
+ * R88_Win, R88_AnyWin, R88_PortSel, R88_DspCtrl, R88_Clksel112, R88_Port,
+ * R88_Fixed. */
 BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
 {
     MW_HDMI *H = &A->Hdmi;
     ULONG port = 0, kind = 0, win = 4, sel = 0, why = 0, fb = A->Fb.PhysicAddress.LowPart;
     ULONG b = R88H_VP(R88H_FW_VP), set;
-    unsigned fwPort = 0;
+    MW_R88_TAKE take = { 0 };
 
     H->R88 = FALSE;
+    H->R88Lit = H->R88AnyWin = H->R88Assumed = H->R88Keep = H->R88Late = FALSE;
+    H->R88Extra = 0;
     if (A->Gpu.Soc == NULL || A->Gpu.Soc->Id != MK_SOC_RK3588 || Level == 0)
         return FALSE;
     H->R88 = TRUE;              /* MwHdmiMap and friends take the RK3588's way from here */
@@ -2484,8 +2569,21 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
         H->R88IfCtrl = Rd(H->Vop, R88H_DSP_IF_CTRL);
         MwLog(A, L"R88_IfEn", H->R88IfEn);
         MwLog(A, L"R88_IfCtrl", H->R88IfCtrl);
-        kind = MwR88FwOutput(H->R88IfEn, &fwPort);
-        port = fwPort;
+        H->Source = MwSetting(A, L"HdmiHpdSource", 0);
+        {
+            ULONG st = Rd(H->Ioc, R88H_GRF_SOC_STATUS1);
+            ULONG there = (MwR88Hpd(st, 0, H->Source) ? 1u : 0) | (MwR88Hpd(st, 1, H->Source) ? 2u : 0);
+
+            /* Below level 3 nothing is set: only what is lit counts. */
+            MwR88FwTake(H->R88IfEn, Level >= 3 ? there : 0, 1, &take);
+            if (take.Kind == MW_R88_FW_DSI && take.Extra != 0 && !R88PanelRuns(H))
+                MwR88FwTake(H->R88IfEn, Level >= 3 ? there : 0, 0, &take);
+            MwLog(A, L"R88_FwHpd", there);
+        }
+        kind = take.Kind;
+        port = take.Port;
+        MwLog(A, L"R88_FwLit", take.Lit);
+        MwLog(A, L"R88_FwExtra", take.Extra);
         MwLog(A, L"R88_FwKind", kind);
         MwLog(A, L"R88_FwPort", port);
         if (kind == MW_R88_FW_NONE)
@@ -2496,7 +2594,17 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
                 win = n;
         if (why == 0) {
             sel = Rd(H->Vop, R88H_OVL_PORT_SEL);
+            /* HDMI: a mode set gives the window its address, so any of
+             * VP2's will do. The panel has to be found as it is. */
+            if (win == 4 && kind != MW_R88_FW_DSI && Level >= 3) {
+                unsigned on = 0;
+                for (ULONG n = 0; n < 4; n++)
+                    on |= (Rd(H->Vop, R88H_ESMART(n) + R88H_WIN_REGION0_CTRL) & 1) << n;
+                win = MwR88AnyWin(sel, on);
+                H->R88AnyWin = win != 4;
+            }
             MwLog(A, L"R88_Win", win);
+            MwLog(A, L"R88_AnyWin", H->R88AnyWin);
             MwLog(A, L"R88_PortSel", sel);
             if (win == 4 || ((sel >> (24 + 2 * win)) & 3) != R88H_FW_VP)
                 why = 4;
@@ -2504,6 +2612,8 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
         if (why == 0) {
             H->R88FwKind = kind;
             H->R88FwPort = port;
+            H->R88Lit = take.Lit != 0;
+            H->R88Extra = take.Extra;
             H->R88Dsi = kind == MW_R88_FW_DSI;
             H->R88Win = win;
             H->R88Snap.IfEn = H->R88IfEn;
@@ -2534,20 +2644,25 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level)
             MwLog(A, L"R88_WinCtrl", H->R88Snap.WinCtrl);
         }
     }
+    MwLog(A, L"R88_Off", why);          /* 0 too: the trace outlives a restart */
     if (why != 0) {
-        MwLog(A, L"R88_Off", why);
         R88Unmap(A);
         H->R88 = FALSE;
         return FALSE;
     }
     /* The HDMI port: Rk3588HdmiPort 0 or 1 pins it; without it the
-     * firmware's on an HDMI boot, and next to a panel the one with a
-     * monitor (HDMI1 when both or neither have one). */
-    H->Source = MwSetting(A, L"HdmiHpdSource", 0);
+     * one MwR88FwTake chose on an HDMI boot, and next to a panel the one
+     * with a monitor (HDMI1 when both or neither have one). */
     set = MwSetting(A, L"Rk3588HdmiPort", 0xFFFFFFFFu);
     H->R88Fixed = set <= 1;
     if (H->R88Fixed) {
         port = set;
+        if (!H->R88Dsi && port != H->R88FwPort) {
+            /* The pinned port and the chosen one change places. */
+            ULONG was = H->R88Lit ? R88H_IF_HDMI_EN(H->R88FwPort) : 0;
+            H->R88Lit = (H->R88Extra & R88H_IF_HDMI_EN(port)) != 0;
+            H->R88Extra = (H->R88Extra & ~R88H_IF_HDMI_EN(port)) | was;
+        }
     } else if (!H->R88Dsi) {
         port = H->R88FwPort;
     } else {

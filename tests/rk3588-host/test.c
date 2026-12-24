@@ -27,22 +27,82 @@ static int fails, checks;
 static const MW_TIMING m1080 = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1, 16, 0 };
 static const MW_TIMING mneg = { 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0, 1, 0 };
 
+/* What the firmware left: every set of outputs, each on VP2 or elsewhere,
+ * with every set of monitors. */
+static void takes(void)
+{
+    static const mwh_u32 off[8] = { 0, 0, 0, 0, 0, 0, 1u << 20, 1u << 21 };     /* another port than VP2 */
+    static const mwh_u32 vp2[8] = { 2u << 12, 2u << 14, 2u << 16, 2u << 16, 2u << 18, 2u << 18, 0, 0 };
+    MW_R88_TAKE t;
+#define TAKE(v, h, ok) MwR88FwTake(v, h, ok, &t)
+#define IS(k, p, l, x) (t.Kind == (k) && t.Port == (p) && t.Lit == (l) && t.Extra == (x))
+
+    TAKE((1u << 5) | (2u << 18), 2, 1);
+    CHECK(IS(MW_R88_FW_HDMI1, 1, 1, 0), "HDMI1 on VP2");
+    TAKE((1u << 3) | (2u << 16), 0, 1);
+    CHECK(IS(MW_R88_FW_HDMI0, 0, 1, 0), "HDMI0 on VP2, no monitor");
+    TAKE((1u << 5) | (2u << 18), 1, 1);
+    CHECK(IS(MW_R88_FW_HDMI0, 0, 0, 1u << 5), "HDMI1 lit, the monitor on HDMI0");
+    TAKE((1u << 5) | (2u << 18), 3, 1);
+    CHECK(IS(MW_R88_FW_HDMI1, 1, 1, 0), "HDMI1 lit, two monitors: it stays");
+    TAKE(0x000A2029u, 0, 1);
+    CHECK(IS(MW_R88_FW_HDMI0, 0, 1, 0x21), "all lit, no monitor");
+    TAKE(0x000A2029u, 2, 1);
+    CHECK(IS(MW_R88_FW_HDMI1, 1, 1, 0x09), "all lit, the monitor on HDMI1");
+    TAKE(0x000A2029u, 1, 1);
+    CHECK(IS(MW_R88_FW_HDMI0, 0, 1, 0x21), "all lit, the monitor on HDMI0");
+    TAKE(1u << 7, 1, 1);
+    CHECK(IS(MW_R88_FW_DSI, 1, 1, 0), "MIPI1 on VP2 (mux 0)");
+    TAKE(1u << 6, 0, 0);
+    CHECK(IS(MW_R88_FW_DSI, 0, 1, 0), "MIPI0 alone, whatever its clock");
+    TAKE((1u << 3) | (2u << 16) | (1u << 7), 1, 1);
+    CHECK(IS(MW_R88_FW_DSI, 1, 1, 1u << 3), "the panel and HDMI0");
+    TAKE((1u << 3) | (2u << 16) | (1u << 7), 1, 0);
+    CHECK(IS(MW_R88_FW_HDMI0, 0, 1, 1u << 7), "HDMI0's timing, the panel along with it");
+    TAKE((1u << 7) | (1u << 21), 0, 1);
+    CHECK(t.Kind == MW_R88_FW_NONE, "MIPI1 on VP3 is not ours");
+    TAKE(1u << 3, 1, 1);
+    CHECK(t.Kind == MW_R88_FW_NONE, "HDMI0 on VP0 is not ours");
+    TAKE(1u | 2u << 12, 1, 1);
+    CHECK(t.Kind == MW_R88_FW_NONE, "DP0 alone");
+    TAKE(0, 2, 1);
+    CHECK(IS(MW_R88_FW_HDMI1, 1, 0, 0), "nothing lit, a monitor on HDMI1");
+    for (unsigned on = 0; on < 256; on++)
+        for (unsigned where = 0; where < 256; where++)
+            for (unsigned h = 0; h < 8; h++) {
+                mwh_u32 v = on, x, after;
+                for (unsigned o = 0; o < 8; o++)
+                    v |= (where >> o) & 1 ? vp2[o] : off[o];
+                x = MwR88OnVp2(v);
+                TAKE(v, h & 3, (int)(h >> 2));
+                if ((x & 0xE8) || on == 0)
+                    CHECK(t.Kind != MW_R88_FW_NONE, "0x%x refused", v);
+                else
+                    CHECK(t.Kind == MW_R88_FW_NONE, "0x%x taken", v);
+                CHECK(!(t.Extra & ~x), "0x%x: 0x%x is not on VP2", v, t.Extra);
+                if (t.Kind == MW_R88_FW_HDMI0 || t.Kind == MW_R88_FW_HDMI1) {
+                    CHECK((h & 3) == 0 || (h & (1u << t.Port)), "0x%x, monitors %u: HDMI%u", v, h & 3, t.Port);
+                    CHECK((t.Extra | (t.Lit ? R88H_IF_HDMI_EN(t.Port) : 0)) == x, "0x%x: extra 0x%x", v, t.Extra);
+                    after = MwR88IfEnHdmi(v, t.Port);
+                    CHECK(MwR88OnVp2(after) == R88H_IF_HDMI_EN(t.Port), "0x%x: VP2 has 0x%x", v, MwR88OnVp2(after));
+                }
+            }
+    CHECK(MwR88PanelClock(72000000, 908, 1317) && MwR88PanelClock(0, 908, 1317), "the panel's clock, and an unknown one");
+    CHECK(!MwR88PanelClock(72000000, 2200, 1125) && !MwR88PanelClock(148500000, 908, 1317), "not the panel's clock");
+    CHECK(MwR88PanelDspCtrl(0x8000000Fu) == 0x10000u, "DSP_CTRL of the panel 0x%x", MwR88PanelDspCtrl(0x8000000Fu));
+    CHECK(MwR88AnyWin(0xA5A47738u, 0) == 2 && MwR88AnyWin(0xA5A47738u, 8) == 3 && MwR88AnyWin(0xA5A47738u, 3) == 2 &&
+          MwR88AnyWin(0, 15) == 4, "a window of VP2's");
+}
+
 int main(void)
 {
-    unsigned port = 9, n;
+    unsigned n;
     MW_VP_REGS r;
     MW_R88_RST rst[2];
     MW_R88_GATE g[MW_R88_GATES];
 
     /* What the firmware left on VP2. */
-    CHECK(MwR88FwOutput((1u << 5) | (2u << 18), &port) == MW_R88_FW_HDMI1 && port == 1, "HDMI1 on VP2");
-    CHECK(MwR88FwOutput((1u << 3) | (2u << 16), &port) == MW_R88_FW_HDMI0 && port == 0, "HDMI0 on VP2");
-    CHECK(MwR88FwOutput(1u << 7, &port) == MW_R88_FW_DSI && port == 1, "MIPI1 on VP2 (mux 0)");
-    CHECK(MwR88FwOutput(1u << 6, &port) == MW_R88_FW_DSI && port == 0, "MIPI0 on VP2 (mux 0)");
-    CHECK(MwR88FwOutput((1u << 7) | (1u << 21), &port) == MW_R88_FW_NONE, "MIPI1 on VP3 is not ours");
-    CHECK(MwR88FwOutput((1u << 3) | (0u << 16), &port) == MW_R88_FW_NONE, "HDMI0 on VP0 is not ours");
-    CHECK(MwR88FwOutput((1u << 3) | (2u << 16) | (1u << 7), &port) == MW_R88_FW_NONE, "two outputs on VP2");
-    CHECK(MwR88FwOutput(1u << 0, &port) == MW_R88_FW_NONE, "DP0 alone");
+    takes();
 
     /* DSP_IF_EN for HDMI on VP2 (rk3588_set_intf_mux). */
     CHECK(MwR88IfEnHdmi(1u << 7, 0) == ((1u << 3) | (2u << 16)), "panel off, HDMI0 on: 0x%x", MwR88IfEnHdmi(1u << 7, 0));
@@ -53,6 +113,9 @@ int main(void)
           "DP0 on VP1 untouched");
     CHECK(MwR88IfEnHdmi((1u << 7) | (3u << 21), 1) == ((1u << 7) | (3u << 21) | (1u << 5) | (2u << 18)),
           "MIPI1 on VP1 untouched");
+
+    CHECK(MwR88IfEnHdmi(0x000A203Fu, 0) == (0x000A2000u | 1u << 1 | 1u << 3), "all on, HDMI0 alone but DP1 on VP0: 0x%x",
+          MwR88IfEnHdmi(0x000A203Fu, 0));
 
     /* DSP_IF_CTRL: HDMI0 DCLK_DIV 17:16 = 2, PCLK_DIV 18 = 1; HDMI1 21:20, 22. */
     CHECK(MwR88IfCtrlHdmi(0, 0) == 0x00060000u, "if ctrl hdmi0 0x%x", MwR88IfCtrlHdmi(0, 0));

@@ -15,7 +15,7 @@ reg query "$k\maliwddm" | findstr /i "Hpd_ Edid_ Mset_ Dsi_ Aud_ R88_ Scr_"
    `Hpd_Mapped 0x1FFF`、`Hpd_State 1`、`Edid_Status 0`。拔掉等 2 秒再插回：`Hpd_Changes` 加 2。
    - `Hpd_State` 不变但 `Hpd_Raw` 变：看 `Hpd_Raw` 第 8-12 位哪一位跟着线走，
      设 `HdmiHpdSource` 为 1（PORT_LEVEL，第 11 位）或 2（IHPD，第 10 位），重启再测。
-   - 有 `R88_Off`：记下数值，回到 0。
+   - `R88_Off` 不是 0：记下数值，回到 0。
 3. **级别 1，换口**：拔 HDMI1，插 HDMI0：`R88_Switches 1`、`R88_Port 0`、新的 `Edid_Id`。
 4. **级别 3，HDMI1 开机**：桌面正常；在设置里换一个分辨率：`Mset_Step 12`、`Mset_Status 0`，
    画面正常。再试 60 Hz 以外的刷新率，和 1440p@100 这类 340 MHz 以上的模式（`Mset_ScrScdc 3`）。

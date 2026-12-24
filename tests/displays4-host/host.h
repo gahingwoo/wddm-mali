@@ -29,6 +29,7 @@ extern BOARD Bd;
 #define BOOT_F_HDMI0    4       /* the four display firmware without a panel: HDMI0 on VP0 */
 #define BOOT_F_HDMI1    5       /* HDMI1 on VP2 through Esmart3 */
 void HwReset(int boot);         /* what the firmware left */
+void HwScreen(UINT w, UINT h);  /* the size of the firmware's framebuffer, after HwReset */
 ULONG HwRd(ULONG pa);
 void HwPut(ULONG pa, ULONG v);  /* behind the driver's back */
 extern int HwBoot;

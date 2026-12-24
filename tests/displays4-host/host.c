@@ -218,6 +218,8 @@ void HwReset(int boot)
     post.Pitch = post.Width * 4;
 }
 
+void HwScreen(UINT w, UINT h) { post.Width = w; post.Height = h; post.Pitch = w * 4; }
+
 /* ---- time, locks, threads ---- */
 void (*HwOnDelay)(void);
 

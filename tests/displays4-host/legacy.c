@@ -3,7 +3,9 @@
  * Displays4 0: what the driver writes, scenario by scenario, as a hash of
  * every register write in order, against legacy.txt, which was made from
  * the driver before Displays4 and DisplayOffSignal (next-integration
- * 3fd04ff; make golden).
+ * 3fd04ff; make golden). dsi-hdmi0-exclusive is newer: its last start finds
+ * HDMI lit through a window that is not on the firmware's framebuffer, which
+ * hot plug now takes over (R88_AnyWin).
  */
 #include "host.h"
 #include "edid.h"
