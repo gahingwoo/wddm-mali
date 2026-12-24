@@ -6,7 +6,10 @@
 //   Windows: gl40test.exe [system | <path to an opengl32.dll>] [--no-speed]
 //            gl40test.exe [...] --info           version, limits, extensions
 //            gl40test.exe [...] --demo [seconds] a tessellated ball in a window
-//   Linux:   gl40test [--no-speed | --info]      (EGL, no window; CI runs this)
+//            gl40test.exe [...] --dump-tess expected.txt
+//            Each step of the tessellation with GEOM_DUMP=file set (u_geom.c),
+//            then every step compared with the file another driver wrote.
+//   Linux:   gl40test [--no-speed | --info | --dump-tess]      (EGL, no window; CI runs this)
 //
 // One line for each test: PASS, FAIL with what was found, or SKIP when the
 // context is too old. Then a few timings, in milliseconds a frame. Exit
@@ -87,6 +90,7 @@ FUNCS(DECLARE)
 typedef void (*anyproc)(void);
 static anyproc glproc(const char *name);
 static bool speed = true;
+static const char *dump_tess;
 static int fails, passes, skips, version;
 
 enum { S = 64 };
@@ -1084,6 +1088,171 @@ static void t_speed()
     }
 }
 
+// ---- Tessellation step by step ---------------------------------------------
+
+static void note(const char *what, const float *v, int n, int columns)
+{
+    FILE *f = fopen(getenv("GEOM_DUMP"), "a");
+    if (!f)
+        return;
+    fprintf(f, "== %s", what);
+    for (int i = 0; i < n; i++) {
+        if (i % columns == 0)
+            fprintf(f, "\n%5d:", i / columns);
+        fprintf(f, " %.6g", v[i]);
+    }
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+// Draws with capture and notes what was captured
+static void captured(const char *what, GLenum mode, GLenum out, int count, int columns)
+{
+    static float r[60000];
+    memset(r, 0, sizeof r);
+    GLuint b = buffer(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof r, NULL), q;
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b);
+    glGenQueries(1, &q);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+    glBeginTransformFeedback(out);
+    glDrawArrays(mode, 0, count);
+    glEndTransformFeedback();
+    glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glDisable(GL_RASTERIZER_DISCARD);
+    int n = (int)query_result(q) * (out == GL_TRIANGLES ? 3 : 1) * columns;
+    if (n > (int)(sizeof r / sizeof r[0]))
+        n = (int)(sizeof r / sizeof r[0]);
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)(n * 4), r);
+    note(what, r, n, columns);
+}
+
+static bool dump_all()
+{
+    static const char *arithmetic[] = {"v"};
+    static const char VS_ARITHMETIC[] =
+        "uniform float scale; out vec4 v; void main() { uint i = uint(gl_VertexID) * 13107u; float f = float(i);"
+        " v = vec4(f, f * (1.0 / 65536.0), f * scale, f * 0.5); gl_Position = vec4(0.0); }";
+    GLuint p = program(G400, STAGES({GL_VERTEX_SHADER, VS_ARITHMETIC}), arithmetic, 1);
+    if (!p)
+        return false;
+    glUniform1f(glGetUniformLocation(p, "scale"), 1.0f / 65536.0f);
+    captured("arithmetic: n, n / 65536 by a constant, by a uniform, n / 2", GL_POINTS, GL_POINTS, 6, 4);
+
+    static const char VS3[] =
+        "void main() { int k = gl_VertexID % 3; gl_Position = vec4(k == 1 ? 0.5 : -0.5, k == 2 ? 0.5 : -0.5, float(gl_VertexID / 3), 1.0); }";
+    static const char *v[] = {"at", "gl_Position"};
+    for (int domain = 0; domain < 2; domain++)
+        for (int level : {1, 2, 4, 5}) {
+            const int n = domain ? 3 : 4;
+            char tcs[700], tes[700], what[100];
+            snprintf(tcs, sizeof tcs, "layout(vertices = %d) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+                     " gl_TessLevelOuter = float[4](%d.0, %d.0, %d.0, %d.0); gl_TessLevelInner = float[2](%d.0, %d.0); }",
+                     n, level, level, level, level, level, level);
+            snprintf(tes, sizeof tes, domain
+                     ? "layout(triangles, equal_spacing, ccw) in; out vec4 at; void main() { at = vec4(gl_TessCoord, float(gl_PrimitiveID));"
+                       " gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position + gl_TessCoord.z * gl_in[2].gl_Position; }"
+                     : "layout(quads, equal_spacing, ccw) in; out vec4 at; void main() { vec2 p = gl_TessCoord.xy; at = vec4(gl_TessCoord, float(gl_PrimitiveID));"
+                       " gl_Position = mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, p.x), mix(gl_in[2].gl_Position, gl_in[3].gl_Position, p.x), p.y); }");
+            if (!program(G400, STAGES({GL_VERTEX_SHADER, domain ? VS3 : VS_PATCH}, {GL_TESS_CONTROL_SHADER, tcs}, {GL_TESS_EVALUATION_SHADER, tes}), v, 2))
+                return false;
+            glPatchParameteri(GL_PATCH_VERTICES, n);
+            snprintf(what, sizeof what, "%s, level %d: gl_TessCoord, patch, position, captured", domain ? "triangle" : "quad", level);
+            captured(what, GL_PATCHES, GL_TRIANGLES, n, 8);
+        }
+
+    // What each invocation of the control shader knows: two patches of three
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS3},
+        {GL_TESS_CONTROL_SHADER, "layout(vertices = 3) out; void main() { gl_out[gl_InvocationID].gl_Position ="
+         " vec4(float(gl_InvocationID), float(gl_PrimitiveID), gl_in[gl_InvocationID].gl_Position.xy);"
+         " gl_TessLevelOuter = float[4](1.0, 1.0, 1.0, 1.0); gl_TessLevelInner = float[2](1.0, 1.0); }"},
+        {GL_TESS_EVALUATION_SHADER, "layout(triangles, ccw) in; out vec4 at; void main() { at = gl_in[1].gl_Position;"
+         " gl_Position = gl_in[2].gl_Position; }"}), v, 2))
+        return false;
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    captured("ids: points 1 and 2 of each patch as invocation, patch, x, y, captured", GL_PATCHES, GL_TRIANGLES, 6, 8);
+
+    // Without capture the evaluation shader is the vertex shader of the draw
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_PATCH},
+        {GL_TESS_CONTROL_SHADER, "layout(vertices = 4) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+         LV("4.0, 4.0, 4.0, 4.0", "4.0, 4.0") " }"},
+        {GL_TESS_EVALUATION_SHADER, "layout(quads, equal_spacing, ccw) in; out vec3 c; void main() { vec2 p = gl_TessCoord.xy; c = vec3(p, 1.0);"
+         " gl_Position = mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, p.x), mix(gl_in[2].gl_Position, gl_in[3].gl_Position, p.x), p.y); }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    glPatchParameteri(GL_PATCH_VERTICES, 4);
+    target();
+    glDrawArrays(GL_PATCHES, 0, 4);
+    read();
+    float some[64];
+    for (int i = 0; i < 64; i++)
+        some[i] = px[((i / 8 * 8 + 4) * S + i % 8 * 8 + 4) * 4 + 2];
+    note("drawn: blue of every 8th pixel", some, 64, 8);
+    GLenum e = glGetError();
+    return e == 0 || bad("GL error 0x%x", e);
+}
+
+// Two dumps, step by step. Numbers may differ by rounding.
+static int compare_dumps(const char *got, const char *expected)
+{
+    FILE *a = fopen(got, "r"), *b = fopen(expected, "r");
+    if (!a || !b) {
+        printf("FAIL %s cannot be read\n", a ? expected : got);
+        return 1;
+    }
+    static char la[4096], lb[4096], step[300], first_a[300], first_b[300];
+    int lines = 0, wrong = 0, steps = 0, bad_steps = 0;
+    bool more = true;
+    while (more) {
+        char *ra = fgets(la, sizeof la, a), *rb = fgets(lb, sizeof lb, b);
+        la[ra ? strcspn(la, "\r\n") : 0] = 0;
+        lb[rb ? strcspn(lb, "\r\n") : 0] = 0;
+        more = ra || rb;
+        if (!more || strncmp(lb, "== ", 3) == 0) {
+            if (steps) {
+                printf("%s %s: %d lines", wrong ? "DIFF" : "SAME", step + 3, lines);
+                if (wrong)
+                    printf(", %d wrong, the first\n       is  %s\n       not %s", wrong, first_a, first_b);
+                printf("\n");
+                bad_steps += wrong != 0;
+            }
+            snprintf(step, sizeof step, "%.290s", lb);
+            steps++;
+            lines = wrong = 0;
+            if (more && strcmp(la, lb) != 0) {
+                printf("DIFF the dumps go apart: \"%.200s\", expected \"%.200s\"\n", la, lb);
+                bad_steps++;
+                break;
+            }
+            continue;
+        }
+        lines++;
+        bool same = true;
+        char *x = la, *y = lb;
+        while (same && (*x || *y)) {
+            char *ex, *ey;
+            double vx = strtod(x, &ex), vy = strtod(y, &ey);
+            if (ex == x || ey == y) {
+                same = *x == *y;
+                x += *x != 0;
+                y += *y != 0;
+            } else {
+                same = fabs(vx - vy) <= 1e-4 + 1e-5 * fabs(vy);
+                x = ex;
+                y = ey;
+            }
+        }
+        if (!same && !wrong++) {
+            snprintf(first_a, sizeof first_a, "%.290s", la);
+            snprintf(first_b, sizeof first_b, "%.290s", lb);
+        }
+    }
+    fclose(a);
+    fclose(b);
+    printf("%d steps, %d differ\n", steps, bad_steps);
+    return bad_steps ? 1 : 0;
+}
+
 // ---- The list -------------------------------------------------------------
 
 static const struct {
@@ -1148,6 +1317,20 @@ static int run_all()
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fbotex, 0);
     }
+    if (dump_tess) {
+        const char *file = getenv("GEOM_DUMP");
+        if (!file || version < 40) {
+            printf("FAIL --dump-tess wants GEOM_DUMP=file and OpenGL 4.0\n");
+            return 100;
+        }
+        remove(file);
+        if (!dump_all()) {
+            printf("FAIL %s\n", why);
+            return 1;
+        }
+        glFinish();
+        return dump_tess[0] ? compare_dumps(file, dump_tess) : 0;
+    }
     for (const auto &t : tests) {
         if (version < t.version) {
             printf("SKIP %d.%d %s\n", t.version / 10, t.version % 10, t.name);
@@ -1197,6 +1380,8 @@ int main(int argc, char **argv)
             speed = false;
         else if (strcmp(argv[i], "--info") == 0)
             only_info = true;
+        else if (strcmp(argv[i], "--dump-tess") == 0)
+            dump_tess = i + 1 < argc ? argv[++i] : "";
         else if (strcmp(argv[i], "--demo") == 0)
             demo = i + 1 < argc && atoi(argv[i + 1]) > 0 ? atoi(argv[++i]) : 20;
         else
@@ -1322,6 +1507,8 @@ int main(int argc, char **argv)
             speed = false;
         else if (strcmp(argv[i], "--info") == 0)
             only_info = true;
+        else if (strcmp(argv[i], "--dump-tess") == 0)
+            dump_tess = i + 1 < argc ? argv[++i] : "";
     EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     if (!eglInitialize(d, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) {
         printf("FAIL EGL: 0x%x\n", eglGetError());
