@@ -1,0 +1,20 @@
+Subject: panfrost: print the constants of a shader with its machine code
+
+For CI only: tests/gl/run-valhall.py runs what
+BIFROST_MESA_DEBUG=shaders,internal prints, and needs them.
+---
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 567a045..f2430fd 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -4636,6 +4636,10 @@ bi_compile_variant_nir(nir_shader *nir,
+                              bifrost_debug & BIFROST_DBG_VERBOSE);
+       }
+ 
++      pan_fau_foreach_imm(ctx->info.fau, i)
++         fprintf(stderr, "constant u%u.w%u = 0x%x\n", i / 2, i % 2,
++                 ctx->info.fau->words[i].constant);
++
+       fflush(stderr);
+    }
+ 

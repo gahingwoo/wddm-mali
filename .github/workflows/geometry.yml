@@ -25,7 +25,7 @@ env:
 jobs:
   piglit-build:
     name: piglit (Linux)
-    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') && !contains(github.event.head_commit.message, '[arm only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -61,6 +61,7 @@ jobs:
 
   mesa-build:
     name: Mesa with u_geom in llvmpipe and Panfrost (Linux)
+    if: ${{ !contains(github.event.head_commit.message, '[arm only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -105,10 +106,51 @@ jobs:
           path: install.tar.zst
           retention-days: 2
 
+  mesa-arm:
+    # Panfrost alone, to run on an ARM computer: with [arm only] in the message,
+    # to look at the machine code of the steps without a Mali.
+    name: Panfrost for ARM Linux
+    if: contains(github.event.head_commit.message, '[arm only]')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
+            python3-mako python3-yaml python3-packaging bison flex pkg-config \
+            libexpat1-dev zlib1g-dev ninja-build libglvnd-dev libegl-dev libgl-dev zstd
+          python3 -m pip install --break-system-packages meson
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Build
+        run: |
+          git clone -q --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
+          for p in repo/mesa-patches/*.patch repo/tests/gl/*.patch; do git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
+          meson setup build mesa --prefix="$PWD/install" --libdir=lib \
+            -Dbuildtype=debugoptimized -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
+            -Dglx=disabled -Degl=enabled -Dgbm=enabled -Dglvnd=enabled \
+            -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dtools=drm-shim,panfrost \
+            -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
+            -Dpanfrost-geometry=true > meson.log || { tail -60 meson.log; exit 1; }
+          ninja -C build install > build.log 2>&1 || { grep -a -A25 "FAILED:" build.log | cut -c1-300 | head -120; exit 1; }
+          g++ -std=c++17 -O1 -Wall repo/tools/windows/gl40test.cpp -o install/gl40test -lEGL
+          find build -name '*.h' -path '*geom*' -exec cp {} install/ \;
+          find install -name '*.so*' -type f | xargs strip --strip-debug
+          tar -c install | zstd -T0 -6 -o install.tar.zst; ls -la install.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-arm
+          path: install.tar.zst
+          retention-days: 2
+
   piglit-run:
     name: piglit, ${{ matrix.name }}
     needs: [piglit-build, mesa-build]
-    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') && !contains(github.event.head_commit.message, '[arm only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -361,7 +403,7 @@ jobs:
     # with its own stages and with u_geom's.
     name: gl40test
     needs: mesa-build
-    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') && !contains(github.event.head_commit.message, '[arm only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -406,13 +448,18 @@ jobs:
           for id in 7402 a867; do
             PAN_GPU_ID=$id PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaderdb LD_PRELOAD=$SHIM ./gl40test 2>&1 | grep -a "FRAGMENT shader" | tail -2
           done
+      - name: The tessellator's machine code for the G610, run without a GPU
+        if: always()
+        run: |
+          PAN_GPU_ID=a867 PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaders,internal LD_PRELOAD=$SHIM ./gl40test --no-speed > code.txt 2>&1 || true
+          python3 repo/tests/gl/run-valhall.py code.txt
 
   noop-gpu:
     # Panfrost on a kernel driver that runs nothing: every shader is compiled
     # and every job is built. No pixel is right, so only crashes count.
     name: Panfrost builds the work, ${{ matrix.gpu }}
     needs: [piglit-build, mesa-build]
-    if: ${{ !contains(github.event.head_commit.message, '[cts') }}
+    if: ${{ !contains(github.event.head_commit.message, '[cts') && !contains(github.event.head_commit.message, '[arm only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
