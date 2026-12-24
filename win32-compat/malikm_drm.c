@@ -1146,7 +1146,7 @@ static struct wring {
 
 /* For MW_ESCAPE_UMDMEM (wumd_mem), of the whole process. */
 static struct {
-   uint32_t closed, freed, free_fails, pending_max, ring_full;
+   uint32_t closed, freed, free_fails, pending_max, ring_full, no_room;
 } wmem;
 
 static void
@@ -1873,8 +1873,8 @@ w_create(D3DDDI_ALLOCATIONINFO *ai)
 static int wneeds_residency = -1;
 static volatile LONG wres_made, wres_failed;
 
-/* 0, or -1 when it could not be: a render that names it, or a job that
- * touches it, will fail. */
+/* 0; -1 when there is no room (a render that names it, or a job that touches
+ * it, will fail); -2 when nothing can be made resident on this device. */
 static int
 w_make_resident(D3DKMT_HANDLE h)
 {
@@ -1917,7 +1917,7 @@ w_make_resident(D3DKMT_HANDLE h)
                   ddi.on, (unsigned)d->rq, d->rq_state > 0 ? "made" : "NOT made: renders will fail");
    }
    if (d->rq_state < 0)
-      return -1;
+      return -2;
    mr.hPagingQueue = d->rq;
    mr.NumAllocations = 1;
    mr.AllocationList = &h;
@@ -2325,6 +2325,7 @@ wumd_mem(void)
    m->FreeFails = wmem.free_fails;
    m->PendingMax = wmem.pending_max;
    m->RingFull = wmem.ring_full;
+   m->NoRoom = wmem.no_room;
    m->FlushFlags = tex.flush_flags;
    m->DestroyRes = tex.ddi[MALI_DDI_DESTROY_RESOURCE];
    m->DestroyBig = tex.ddi[MALI_DDI_DESTROY_BIG];
@@ -4457,12 +4458,27 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          }
       }
       /* WDDM 2.x: before any render can name it, whichever way it came. */
-      if (w_make_resident(ai.hAllocation) && sstate && (!shared || shared == SHARED_KMT)) {
-         /* The segment is full. Vulkan has an answer for that
-          * (VK_ERROR_OUT_OF_DEVICE_MEMORY); taken for a buffer all the same,
+      int room = w_make_resident(ai.hAllocation);
+      if (room == -1 && !wactive->lost && wdead_n) {
+         /* What is closed keeps its place in the segment until it is
+          * destroyed: that first, then once more. */
+         if (wddm_idle("no room") == 0)
+            room = w_make_resident(ai.hAllocation);
+      }
+      if (room == -1 && !wactive->lost) {
+         /* The segment is full. Out of memory: Panfrost then empties its
+          * cache and asks once more (panfrost_bo_create), and only if that
+          * fails too the program is told. Taken for a buffer all the same,
           * the next submission failed and the device was lost. */
-         if (!shared)
+         wmem.no_room++;
+         DebugPrintf("residency: no room for %llu bytes\n", (unsigned long long)sz);
+         if (!shared || shared == SHARED_PRESENT) {
             w_destroy(ai.hAllocation);
+         } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
+            D3DDDICB_DEALLOCATE d = {0};
+            d.hResource = shared_next.rt_resource;
+            ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+         }
          return -MK_ENOMEM;
       }
       uint32_t h = 0;

@@ -660,7 +660,7 @@ typedef struct _MW_UMDMEM {
      * of 1 MiB and more; of shader resource and render target views; Flush;
      * QueryGetData; and pfnPerformAmortizedProcessingCb, the driver's. */
     mw_u32 DestroyRes, DestroyBig, DestroySrv, DestroyRtv, Flushes, QueryData, Amortized;
-    mw_u32 Reserved;
+    mw_u32 NoRoom;                      /* buffers refused because the segment was full */
 } MW_UMDMEM;
 #define MW_UMDMEM_PROCS         16
 typedef struct _MW_UMDMEM_PROC {

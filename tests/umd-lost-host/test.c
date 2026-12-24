@@ -492,10 +492,26 @@ cb_paging(HANDLE d, D3DDDICB_CREATEPAGINGQUEUE *q)
    return cb_hr(st);
 }
 
+/* The segment: not 0, no more bytes than this are resident at once. */
+static size_t k_segment;
+static int32_t
+k_resident(const D3DDDI_MAKERESIDENT *m)
+{
+   int32_t st = k_call("MakeResident", 0);
+   const uint32_t h = m->AllocationList[0];
+   size_t used = 0;
+
+   if (st < 0 || !k_segment)
+      return st;
+   for (int i = 1; i < KALLOCS; i++)
+      used += k.a[i].used && i != h ? k.a[i].size : 0;
+   return used + k.a[h].size > k_segment ? (int32_t)0xC0000017 : 0;
+}
+
 static HRESULT
 cb_resident(HANDLE d, D3DDDI_MAKERESIDENT *m)
 {
-   int32_t st = k_call("MakeResident", 0);
+   int32_t st = k_resident(m);
    (void)d;
    if (st >= 0)
       m->PagingFenceValue = ++k.paging;
@@ -671,7 +687,7 @@ kmt_paging(void *p)
 static NTSTATUS
 kmt_resident(void *p)
 {
-   int32_t st = k_call("MakeResident", 0);
+   int32_t st = k_resident(p);
    if (st >= 0)
       ((D3DDDI_MAKERESIDENT *)p)->PagingFenceValue = ++k.paging;
    return st;
@@ -1488,6 +1504,58 @@ t_closed_bytes(void)
    CHECK(wdead_n == 0 && wdead_bytes == 0);
 }
 
+/* The segment is full (WDDM 2.x). What is closed goes first and the buffer is
+ * there; with nothing left to give up the caller is told, the allocation is
+ * not left behind, and the device goes on. Until 2026-12-25 a Direct3D
+ * program got the buffer all the same and lost its device at the next
+ * render. */
+static void
+t_no_room(void)
+{
+   void *rt = RT_DEVICE(1);
+   struct dev d = {.fd = -1, .i = 1};
+   const size_t big = 4 << 20;
+   unsigned count = 0, now = 0;
+
+   if (!k.wddm2)
+      return;                           /* VidMm makes the room itself */
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   k_segment = 4 * big + 65536;
+   for (int i = 2; i < 6; i++)
+      CHECK(buf_new(&d, &d.b[i], big) == 0);
+   CHECK(draw(&d) == 0);
+   buf_free(&d, &d.b[2]);
+   CHECK(wdevs[1].st.wdead_n || wdead_n);
+   CHECK(buf_new(&d, &d.b[2], big) == 0);       /* in the closed one's place */
+   CHECK(wmem.no_room == 0);
+
+   for (int h = 1; h < KALLOCS; h++)
+      count += k.a[h].used;
+   CHECK(buf_new(&d, &d.b[6], big) != 0);
+   memset(&d.b[6], 0, sizeof(d.b[6]));
+   CHECK(wmem.no_room == 1);
+   for (int h = 1; h < KALLOCS; h++)
+      now += k.a[h].used;
+   CHECK(now == count);
+   malikm_primary_begin_create(rt, RT_RESOURCE, 1024, 1024, 4096, 0, 0);
+   CHECK(buf_new(&d, &d.b[6], big) != 0);
+   memset(&d.b[6], 0, sizeof(d.b[6]));
+   CHECK(malikm_shared_end() == 0);
+   for (int i = 0; i < 8; i++)
+      CHECK(!k_res[i].h);
+   CHECK(!malikm_device_lost(rt));
+   CHECK(draw(&d) == 0);
+   buf_free(&d, &d.b[3]);
+   CHECK(buf_new(&d, &d.b[6], big) == 0);
+   k_segment = 0;
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+}
+
 static void
 label(struct dev *d, struct buf *b, const char *l)
 {
@@ -1904,7 +1972,7 @@ main(int argc, char **argv)
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
-      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0}, {"mem-report", t_mem_report, 0},
+      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0}, {"mem-report", t_mem_report, 0}, {"no-room", t_no_room, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},
