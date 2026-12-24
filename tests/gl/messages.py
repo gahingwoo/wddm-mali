@@ -39,7 +39,7 @@ for n in names:
         continue
     text = (t.get("err") or "") + "\n" + (t.get("out") or "")
     lines = [x for x in text.splitlines()
-             if re.search(r"ssert|rror|NIR|nvalid|Unhandled|UNREACHABLE|Probe|Expected|fail", x)]
+             if re.search(r"ssert|rror|NIR|nvalid|Unhandled|UNREACHABLE|Probe|Expected|ail", x)]
     key = lines[0] if lines else "(nothing), exit %s" % t.get("returncode")
     key = re.sub(r"0x[0-9a-f]+|\d+\.\d+|\d+", "#", key)[:200]
     groups[(t["result"], key)].append((n, lines[:6]))
