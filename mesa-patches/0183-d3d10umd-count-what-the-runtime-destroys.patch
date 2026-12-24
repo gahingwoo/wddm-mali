@@ -1,0 +1,184 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: count what the runtime destroys
+
+For m5test mem: calls of DestroyResource, of all and of those for textures of
+1 MiB and more, of DestroyShaderResourceView and DestroyRenderTargetView,
+Flush with every flag it came with, QueryGetData, and how often the runtime
+was given time to destroy (0182).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+index d1490f7..34218a6 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -102,7 +102,7 @@ SetRenderTargets11(D3D10DDI_HDEVICE hDevice, const D3D10DDI_HRENDERTARGETVIEW *p
+ static BOOL APIENTRY
+ Flush11(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
+ {
+-   (void)FlushFlags;
++   mali_mem_flush_flags(FlushFlags);
+    Statics.Flush(hDevice);
+    return TRUE;
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 0bb6403..1425b90 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -695,6 +695,7 @@ AmortizedProcessing(Device *pDevice, int64_t min_ns)
+       return;
+    pDevice->amortized_time = now;
+    pDevice->amortized_now = true;
++   mali_mem_ddi(MALI_DDI_AMORTIZED);
+    pDevice->UMCallbacks11->pfnPerformAmortizedProcessingCb(pDevice->hRTCoreLayer);
+    pDevice->amortized_now = false;
+ }
+@@ -715,6 +716,7 @@ void APIENTRY
+ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+ {
+    LOG_ENTRYPOINT();
++   mali_mem_ddi(MALI_DDI_FLUSH);
+    CastDevice(hDevice)->flush_count++;
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index 698181c..c6f6944 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -174,6 +174,7 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
+                         D3D10DDI_HRENDERTARGETVIEW hRenderTargetView)   // IN
+ {
+    LOG_ENTRYPOINT();
++   mali_mem_ddi(MALI_DDI_DESTROY_RTV);
+ 
+    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 9943c19..f64c32b 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -442,6 +442,7 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+              UINT Flags)                                    // IN
+ {
+    LOG_ENTRYPOINT();
++   mali_mem_ddi(MALI_DDI_QUERY_DATA);
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_SUBMIT_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index ca95c0e..a6de4ee 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -1091,7 +1091,9 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Resource *pResource = CastResource(hResource);
+ 
++   mali_mem_ddi(MALI_DDI_DESTROY_RESOURCE);
+    if (pResource->counted) {
++      mali_mem_ddi(MALI_DDI_DESTROY_BIG);
+       mali_mem_texture(-1, pResource->counted);
+       pResource->counted = 0;
+    }
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index 55f16df..3df16e8 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -1707,6 +1707,7 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
+                           D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)   // IN
+ {
+    LOG_ENTRYPOINT();
++   mali_mem_ddi(MALI_DDI_DESTROY_SRV);
+ 
+    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 7512b2e..11b03ce 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -35,6 +35,7 @@
+ 
+ #include "DriverIncludes.h"
+ #include "util/u_hash_table.h"
++#include "util/mali_count.h"
+ #include "cso_cache/cso_context.h"
+ 
+ #include "dxbc_nir/DxbcNir.h"
+diff --git a/src/util/mali_count.c b/src/util/mali_count.c
+index d95105b..fb49ff8 100644
+--- a/src/util/mali_count.c
++++ b/src/util/mali_count.c
+@@ -54,6 +54,7 @@ mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS])
+ 
+ static volatile LONG mem_tex, mem_tex_made, mem_fetch[3];
+ static volatile LONG64 mem_tex_bytes;
++static volatile LONG mem_ddi[7], mem_flush_flags;
+ 
+ void
+ mali_mem_texture(int n, uint64_t bytes)
+@@ -71,6 +72,20 @@ mali_mem_fetch(unsigned how)
+       InterlockedIncrement(&mem_fetch[how]);
+ }
+ 
++void
++mali_mem_ddi(unsigned what)
++{
++   if (what < 7)
++      InterlockedIncrement(&mem_ddi[what]);
++}
++
++void
++mali_mem_flush_flags(uint32_t f)
++{
++   if ((uint32_t)mem_flush_flags != ((uint32_t)mem_flush_flags | f))
++      InterlockedOr(&mem_flush_flags, (LONG)f);
++}
++
+ void
+ mali_mem_get(struct mali_mem *out)
+ {
+@@ -79,6 +94,9 @@ mali_mem_get(struct mali_mem *out)
+    out->tex_bytes = (uint64_t)mem_tex_bytes;
+    for (unsigned i = 0; i < 3; i++)
+       out->fetch[i] = (uint32_t)mem_fetch[i];
++   for (unsigned i = 0; i < 7; i++)
++      out->ddi[i] = (uint32_t)mem_ddi[i];
++   out->flush_flags = (uint32_t)mem_flush_flags;
+ }
+ 
+ uint32_t
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index 551578d..aeafa88 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -74,10 +74,17 @@ struct mali_mem {
+    uint32_t tex, tex_made;      /* alive now; ever made */
+    uint64_t tex_bytes;          /* alive now, as the application asked */
+    uint32_t fetch[3];           /* MALI_MEM_* */
++   uint32_t ddi[7];             /* MALI_DDI_* */
++   uint32_t flush_flags;        /* every flag a Flush came with */
+ };
+ enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
++/* Calls of the runtime, and into it: textures of MALI_MEM_BIG and up apart. */
++enum { MALI_DDI_DESTROY_RESOURCE, MALI_DDI_DESTROY_BIG, MALI_DDI_DESTROY_SRV, MALI_DDI_DESTROY_RTV,
++       MALI_DDI_FLUSH, MALI_DDI_QUERY_DATA, MALI_DDI_AMORTIZED };
+ void mali_mem_texture(int n, uint64_t bytes);
+ void mali_mem_fetch(unsigned how);
++void mali_mem_ddi(unsigned what);
++void mali_mem_flush_flags(uint32_t flags);
+ void mali_mem_get(struct mali_mem *out);
+ 
+ /* The switches maliwddm handed out; every bit set until it has. */
+@@ -94,8 +101,13 @@ static inline void mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
+ static inline uint32_t mali_count_flags(void) { return ~0u; }
+ #define MALI_MEM_BIG (1024 * 1024)
+ enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
++/* Calls of the runtime, and into it: textures of MALI_MEM_BIG and up apart. */
++enum { MALI_DDI_DESTROY_RESOURCE, MALI_DDI_DESTROY_BIG, MALI_DDI_DESTROY_SRV, MALI_DDI_DESTROY_RTV,
++       MALI_DDI_FLUSH, MALI_DDI_QUERY_DATA, MALI_DDI_AMORTIZED };
+ static inline void mali_mem_texture(int n, uint64_t bytes) { (void)n; (void)bytes; }
+ static inline void mali_mem_fetch(unsigned how) { (void)how; }
++static inline void mali_mem_ddi(unsigned what) { (void)what; }
++static inline void mali_mem_flush_flags(uint32_t flags) { (void)flags; }
+ 
+ #endif
+ 

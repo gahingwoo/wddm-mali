@@ -1537,6 +1537,8 @@ t_mem_report(void)
    CHECK(k_mem.Devices == 1 && k_mem.Closed == 1 && k_mem.Freed == 0 && k_mem.FreeFails == 0);
    CHECK(k_mem.Pending == k.nq && k_mem.Pending >= 2);
    CHECK(k_mem.Tex == 7 && k_mem.TexMade == 9 && k_mem.TexBytes == 70 << 20);
+   CHECK(k_mem.DestroyRes == 11 && k_mem.DestroyBig == 12 && k_mem.DestroySrv == 13 && k_mem.DestroyRtv == 14);
+   CHECK(k_mem.Flushes == 15 && k_mem.QueryData == 16 && k_mem.Amortized == 17 && k_mem.FlushFlags == 3);
    CHECK(k_mem.FetchHit == 1 && k_mem.FetchBusy == 2 && k_mem.FetchNone == 3);
    for (int i = 0; i < MW_UMDMEM_KINDS; i++) {
       sum += k_mem.Bytes[i];

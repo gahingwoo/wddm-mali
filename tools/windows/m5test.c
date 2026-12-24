@@ -819,6 +819,9 @@ static void umd_mem(D3DKMT_HANDLE adapter, const MW_ESCAPE_MEMORY_DATA *all)
         printf("    closed %u, destroyed %u, refused %u; submissions not known done %u (most %u),"
                " events dropped %u; devices %u\n", m->Closed, m->Freed, m->FreeFails, m->Pending, m->PendingMax,
                m->RingFull, m->Devices);
+        printf("    the runtime destroyed %u resources (%u textures >= 1 MiB), %u SRVs, %u RTVs; Flush %u (flags 0x%x),"
+               " GetData %u, time to destroy given %u\n", m->DestroyRes, m->DestroyBig, m->DestroySrv, m->DestroyRtv,
+               m->Flushes, m->FlushFlags, m->QueryData, m->Amortized);
     }
 }
 

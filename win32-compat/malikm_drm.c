@@ -2325,6 +2325,14 @@ wumd_mem(void)
    m->FreeFails = wmem.free_fails;
    m->PendingMax = wmem.pending_max;
    m->RingFull = wmem.ring_full;
+   m->FlushFlags = tex.flush_flags;
+   m->DestroyRes = tex.ddi[MALI_DDI_DESTROY_RESOURCE];
+   m->DestroyBig = tex.ddi[MALI_DDI_DESTROY_BIG];
+   m->DestroySrv = tex.ddi[MALI_DDI_DESTROY_SRV];
+   m->DestroyRtv = tex.ddi[MALI_DDI_DESTROY_RTV];
+   m->Flushes = tex.ddi[MALI_DDI_FLUSH];
+   m->QueryData = tex.ddi[MALI_DDI_QUERY_DATA];
+   m->Amortized = tex.ddi[MALI_DDI_AMORTIZED];
    (void)w_escape(&d, (UINT)MW_ESCAPE_UMDMEM_PUT_SIZE);
 }
 

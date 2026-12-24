@@ -655,6 +655,11 @@ typedef struct _MW_UMDMEM {
     mw_u32 Closed, Freed, FreeFails;    /* allocations closed; destroyed; destroys refused */
     mw_u32 Pending, PendingMax;         /* submissions not known done, now and the most ever */
     mw_u32 RingFull;                    /* a submission's event dropped for want of room */
+    mw_u32 FlushFlags;                  /* every flag Flush came with (D3D11.1) */
+    /* Calls of the Direct3D runtime: DestroyResource, all and for textures
+     * of 1 MiB and more; of shader resource and render target views; Flush;
+     * QueryGetData; and pfnPerformAmortizedProcessingCb, the driver's. */
+    mw_u32 DestroyRes, DestroyBig, DestroySrv, DestroyRtv, Flushes, QueryData, Amortized;
     mw_u32 Reserved;
 } MW_UMDMEM;
 #define MW_UMDMEM_PROCS         16
@@ -670,7 +675,7 @@ typedef struct _MW_ESCAPE_UMDMEM_DATA {
     MW_UMDMEM_PROC Proc[MW_UMDMEM_PROCS];
 } MW_ESCAPE_UMDMEM_DATA;
 #define MW_ESCAPE_UMDMEM_PUT_SIZE (2 * sizeof(mw_u32) + sizeof(MW_UMDMEM))
-typedef char mw_umdmem_size[sizeof(MW_UMDMEM) == 144 ? 1 : -1];
+typedef char mw_umdmem_size[sizeof(MW_UMDMEM) == 176 ? 1 : -1];
 
 /* Where the time goes, in more detail than MW_ESCAPE_STATS (m5test prof,
  * docs/PERF.md). Everything is a running total since the driver started:
