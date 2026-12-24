@@ -381,6 +381,10 @@ function Invoke-Recover($s) {
     if ($c.phase -in 'off', 'starting' -or ($d -and $d.status -ne 'OK')) { [void](Set-Adapter $false); [void](Set-Adapter $true) }
     $o = @($s.items | Where-Object name -eq $c.name)[0]
     $t = Read-Trace
+    if (-not $o) {      # the baseline: the default settings themselves did it
+        $s.baseline = @{ before = @{}; after = @{}; metrics = @{}; fails = @("the board reset, hung or crashed with the default settings; LastStep $($t['LastStep']) CrashStep $($t['CrashStep'])"); skips = @(); screenshot = '' }
+        $s.current = $null; Save-State $s; return
+    }
     $o.crashed = $true
     $dump = @(Get-ChildItem "$env:SystemRoot\Minidump\*.dmp" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt [datetime]$c.at } | ForEach-Object Name)
     Close-Item $s $o 'FAIL' "the board reset, hung or crashed in phase '$($c.phase)'; LastStep $($t['LastStep']) CrashStep $($t['CrashStep'])$(if ($dump.Count) { '; dump ' + ($dump -join ', ') })$(if ($bad.Count) { '; NOT PUT BACK: ' + ($bad -join ', ') })"
@@ -503,8 +507,8 @@ function Invoke-Watch {
 function Get-Advice($o, $base) {
     $it = @($script:Items | Where-Object { $_.name -eq $o.name })[0]
     switch ($o.status) {
-        'FAIL' { return 'keep off: ' + $o.detail, '保持关闭：' + $o.detail }
-        'SKIP' { return 'not tested: ' + $o.detail, '没测：' + $(if ($o.detail_zh) { $o.detail_zh } else { $o.detail }) }
+        'FAIL' { return "keep off: $($o.detail)", "保持关闭：$($o.detail)" }
+        'SKIP' { return "not tested: $($o.detail)", "没测：$(if ($o.detail_zh) { $o.detail_zh } else { $o.detail })" }
         'todo' { return 'not reached', '没轮到' }
     }
     $slow = @()
@@ -546,7 +550,7 @@ function Write-Reports($s) {
     }
     if ($pe.Count) {
         $how = ($s.items | Where-Object status -eq 'PERSON' | ForEach-Object { $_.name -replace ' .*', '' }) -join ','
-        $en += '', '## For a person, about 5 minutes', '', "Each of these is off again. Turn them on together, look, turn them off:  `feature-sweep.ps1 -Look $how` is not there yet; set the values by hand (docs/user-settings.md) and restart.", '' ; $en += $pe
+        $en += '', '## For a person, about 5 minutes', '', "Each of these is off again. Set the values by hand ($how; docs/user-settings.md), restart, look, take them out again.", '' ; $en += $pe
         $zh += '', '## 要人看的，大约 5 分钟', '', '这些现在都已经关回去了。手动打开（docs/user-settings.zh-CN.md）、重启、看、再关掉。', ''; $zh += $pz
     }
     if ($s.baseline -and @($s.baseline.fails).Count) { $en += '', "**The default settings themselves had problems: $(@($s.baseline.fails) -join '; ')**"; $zh += '', "**默认设置本身就有问题：$(@($s.baseline.fails) -join '; ')**" }
