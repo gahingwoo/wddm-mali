@@ -65,6 +65,13 @@
 #define MW_DV_INVALID_LIMIT     3u
 #define MW_DV_UNGUARDED_HZ      600000000ul
 #define MW_DV_FW_RAIL_UV        750000ul    /* TaishanPi 4M: BUCK1 = vdd_gpu_s0 */
+/* Hard limits, whatever the firmware or a setting says: mainline
+ * rk3588-opp.dtsi's highest GPU point (opp-1000000000, 850 mV, which is
+ * also the maximum of every point) and the TaishanPi 4M device tree's
+ * range for vdd_gpu_s0 (dcdc-reg1, 550 to 950 mV). */
+#define MW_DV_HARD_MAX_HZ       1000000000ul
+#define MW_DV_HARD_MAX_UV       850000ul
+#define MW_DV_REG_MAX_UV        950000ul
 
 #define MW_DV_SETTING_ABSENT    0xFFFFFFFFul
 #define MW_DV_START_DEFAULT_MHZ 750ul       /* GpuClkR88's default */
@@ -104,16 +111,22 @@ MW_DV_INLINE int MwDvPllSane(unsigned long Hz)
 /* The step table, ascending: GPLL / 6, 4, 3, 2 and CPLL / 2, each at or
  * below TopHz and covered by RailUv. Returns the count (0 when GPLL is not
  * sane: then nothing is switched). */
-MW_DV_INLINE unsigned MwDvBuildSteps(unsigned long Gpll, unsigned long Cpll, unsigned long TopHz,
-                                     unsigned long RailUv, MW_DV_STEP Out[MW_DV_MAX_STEPS])
+MW_DV_INLINE unsigned MwDvBuildStepsEx(unsigned long Gpll, unsigned long Cpll, unsigned long Npll,
+                                       unsigned long TopHz, unsigned long RailUv,
+                                       MW_DV_STEP Out[MW_DV_MAX_STEPS])
 {
-    static const struct { unsigned Mux, Div; } cand[] = { { 0, 6 }, { 0, 4 }, { 0, 3 }, { 0, 2 }, { 1, 2 } };
+    /* NPLL undivided is mux 3 of clk_gpu_src (gpll_cpll_aupll_npll_spll_p). */
+    static const struct { unsigned Mux, Div; } cand[] = { { 0, 6 }, { 0, 4 }, { 0, 3 }, { 0, 2 }, { 1, 2 }, { 3, 1 } };
     unsigned n = 0;
 
     if (!MwDvPllSane(Gpll))
         return 0;
+    if (TopHz > MW_DV_HARD_MAX_HZ)
+        TopHz = MW_DV_HARD_MAX_HZ;
+    if (RailUv > MW_DV_HARD_MAX_UV)
+        RailUv = MW_DV_HARD_MAX_UV;     /* a higher rail unlocks nothing */
     for (unsigned i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
-        unsigned long pll = cand[i].Mux == 0 ? Gpll : Cpll;
+        unsigned long pll = cand[i].Mux == 0 ? Gpll : cand[i].Mux == 1 ? Cpll : Npll;
         unsigned long hz, need;
 
         if (!MwDvPllSane(pll))
@@ -129,6 +142,45 @@ MW_DV_INLINE unsigned MwDvBuildSteps(unsigned long Gpll, unsigned long Cpll, uns
         n++;
     }
     return n;
+}
+
+/* The table without NPLL: what every caller had before the firmware could
+ * raise the rail. */
+MW_DV_INLINE unsigned MwDvBuildSteps(unsigned long Gpll, unsigned long Cpll, unsigned long TopHz,
+                                     unsigned long RailUv, MW_DV_STEP Out[MW_DV_MAX_STEPS])
+{
+    return MwDvBuildStepsEx(Gpll, Cpll, 0, TopHz, RailUv, Out);
+}
+
+/* What the firmware allows ("GPU clock limit" in setup, told through the
+ * _DSD of GPU0: the maximum in MHz and the rail in microvolts, after it
+ * raised vdd_gpu_s0 and read it back). Absent (MW_DV_SETTING_ABSENT) or
+ * anything that does not hold together gives the 750 MHz and 750 mV of
+ * firmware without the option: a rail below 750 mV, above mainline's
+ * highest point (850 mV) or above the regulator's device tree range
+ * (950 mV), a maximum below 750 MHz or above 1 GHz, or a maximum the rail
+ * it names does not cover. Returns 1 when the firmware's values were
+ * taken. The driver never writes the PMIC, so the rail stays at this value
+ * whatever the clock. */
+MW_DV_INLINE int MwDvFwLimit(unsigned long FwMaxMhz, unsigned long FwRailUv, unsigned long *TopHz,
+                             unsigned long *RailUv)
+{
+    unsigned long need;
+
+    *TopHz = MW_DV_START_DEFAULT_MHZ * 1000000ul;
+    *RailUv = MW_DV_FW_RAIL_UV;
+    if (FwMaxMhz == MW_DV_SETTING_ABSENT || FwRailUv == MW_DV_SETTING_ABSENT)
+        return 0;
+    if (FwRailUv < MW_DV_FW_RAIL_UV || FwRailUv > MW_DV_HARD_MAX_UV || FwRailUv > MW_DV_REG_MAX_UV)
+        return 0;
+    if (FwMaxMhz < MW_DV_START_DEFAULT_MHZ || FwMaxMhz > MW_DV_HARD_MAX_HZ / 1000000ul)
+        return 0;
+    need = MwDvRequiredUv(FwMaxMhz * 1000000ul);
+    if (need == 0 || need > FwRailUv)
+        return 0;
+    *TopHz = FwMaxMhz * 1000000ul;
+    *RailUv = FwRailUv;
+    return 1;
 }
 
 /* The index of the step whose Sel is Sel, or -1. */

@@ -46,6 +46,54 @@ static void volts(void)
     CHECK(MwDvRequiredUv(1188000000ul) == 0, "nothing above 1 GHz");
 }
 
+/* The firmware's "GPU clock limit": taken only when it holds together, and
+ * no step is ever above it, above 1 GHz or above what 850 mV covers. */
+static void fwlimit(void)
+{
+    MW_DV_STEP s[MW_DV_MAX_STEPS];
+    unsigned long top, rail;
+    unsigned n;
+
+    CHECK(MW_DV_HARD_MAX_UV <= MW_DV_REG_MAX_UV, "the OPP maximum is inside the regulator's range");
+    CHECK(MwDvRequiredUv(MW_DV_HARD_MAX_HZ) == MW_DV_HARD_MAX_UV, "1 GHz is the 850 mV point");
+    CHECK(!MwDvFwLimit(MW_DV_SETTING_ABSENT, MW_DV_SETTING_ABSENT, &top, &rail) && top == 750000000ul &&
+          rail == 750000ul, "old firmware: 750 MHz at 750 mV");
+    CHECK(MwDvFwLimit(1000, 850000, &top, &rail) && top == 1000000000ul && rail == 850000ul, "1 GHz at 850 mV taken");
+    CHECK(MwDvFwLimit(900, 800000, &top, &rail) && top == 900000000ul, "900 at 800 mV taken");
+    CHECK(MwDvFwLimit(750, 750000, &top, &rail) && top == 750000000ul, "the option off, said aloud");
+    CHECK(!MwDvFwLimit(1000, 800000, &top, &rail) && top == 750000000ul && rail == 750000ul,
+          "1 GHz on an 800 mV rail refused");
+    CHECK(!MwDvFwLimit(1001, 850000, &top, &rail) && top == 750000000ul, "above 1 GHz refused");
+    CHECK(!MwDvFwLimit(1000, 851000, &top, &rail) && rail == 750000ul, "above 850 mV refused");
+    CHECK(!MwDvFwLimit(1000, 950001, &top, &rail) && rail == 750000ul, "above the regulator's range refused");
+    CHECK(!MwDvFwLimit(1000, 0, &top, &rail) && !MwDvFwLimit(0, 850000, &top, &rail), "zeros refused");
+    CHECK(!MwDvFwLimit(600, 850000, &top, &rail) && top == 750000000ul, "a maximum below 750 refused");
+    CHECK(!MwDvFwLimit(800, 700000, &top, &rail), "a rail below 750 mV refused");
+
+    /* NPLL at mainline's 850 MHz: one more step, only when the firmware said so. */
+    n = MwDvBuildStepsEx(GPLL, CPLL, 850000000ul, 1000000000ul, 850000ul, s);
+    CHECK(n == 6 && s[5].Hz == 850000000ul && s[5].Sel == MwClkVal(3, 1), "850 is NPLL / 1 (n %u)", n);
+    n = MwDvBuildStepsEx(GPLL, CPLL, 850000000ul, 750000000ul, 750000ul, s);
+    CHECK(n == 5 && s[4].Hz == 750000000ul, "the option off: the old five steps (n %u)", n);
+    n = MwDvBuildStepsEx(GPLL, CPLL, 850000000ul, 1000000000ul, 750000ul, s);
+    CHECK(n == 5, "850 MHz needs 800 mV, not on a 750 mV rail (n %u)", n);
+    n = MwDvBuildStepsEx(GPLL, CPLL, 850000000ul, 800000000ul, 850000ul, s);
+    CHECK(n == 5, "a limit of 800: no 850 (n %u)", n);
+    n = MwDvBuildStepsEx(GPLL, CPLL, 1188000000ul, 2000000000ul, 950000ul, s);
+    CHECK(n == 5, "NPLL above 1 GHz gives no step, whatever top and rail are asked (n %u)", n);
+    n = MwDvBuildStepsEx(GPLL, CPLL, 0, 1000000000ul, 850000ul, s);
+    CHECK(n == 5, "NPLL unknown: no step (n %u)", n);
+    /* Every table, under every input tried: inside the hard limits. */
+    for (unsigned long npll = 700000000ul; npll <= 1300000000ul; npll += 50000000ul)
+        for (unsigned long uv = 600000ul; uv <= 1000000ul; uv += 25000ul) {
+            n = MwDvBuildStepsEx(GPLL, CPLL, npll, 0xFFFFFFFFul, uv, s);
+            for (unsigned i = 0; i < n; i++)
+                CHECK(s[i].Hz <= MW_DV_HARD_MAX_HZ && MwDvRequiredUv(s[i].Hz) != 0 &&
+                      MwDvRequiredUv(s[i].Hz) <= uv && MwDvRequiredUv(s[i].Hz) <= MW_DV_HARD_MAX_UV,
+                      "step %lu Hz at %lu uV (NPLL %lu)", s[i].Hz, uv, npll);
+        }
+}
+
 static void steps(void)
 {
     static const unsigned long mhz[] = { 198, 297, 396, 594, 750 };
@@ -270,6 +318,7 @@ int main(void)
     notemp();
     volts();
     steps();
+    fwlimit();
     explicit_top();
     switches();
     governor();
