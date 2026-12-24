@@ -175,12 +175,13 @@ typedef struct {
     unsigned LastFallbackReason;
     unsigned NoBack;            /* Mw2NoFallback of the chip */
     unsigned ArmedBuild;
+    unsigned Rk3588;
     unsigned OldDriver;         /* the package is from before ArmedBuild and Reload */
 } REG;
 
 static unsigned known(unsigned v)
 {
-    return v == MW2_WDDM_2_0 || v == 0x2100u;
+    return v == MW2_WDDM_2_0 || v == 0x2100u || v == MW2_WDDM_2_4;
 }
 
 /* The watchdog over one boot, second by second (probe.c and version.c):
@@ -254,6 +255,13 @@ static unsigned load(REG *r, int how, unsigned reload)
         if (r->Want != 0)
             r->Want = 0;
         r->Armed = 0;
+        /* version.c: the same DriverEntry goes on with the default. */
+        if (Mw2ProbeFallsToDefault(r->Rk3588, in.Want, in.Default)) {
+            in.Want = 0;
+            in.Known = 1;
+            in.Armed = 0;
+            Mw2BootDecide(&in, &out);
+        }
     }
     if (out.Arm && !r->RegistryBroken) {
         r->Stage = MW2_STAGE_ARMED;
@@ -546,6 +554,78 @@ static void check_rk3588_stays(void)
     CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "RK3588: and the boots after it are 2.0");
 }
 
+/* What each reported version asks of a monitor's link (dxgkrnl's rule as
+ * Mw2LinkInfoAccepted has it), against what the driver has at the interface
+ * version.c pairs with it. The two tries of 2026-12-22 fail it. */
+static void check_link_info(void)
+{
+    static const struct { unsigned Wddm, Ddi; } levels[] = {
+        { MW2_WDDM_1_3, 0x4002u }, { MW2_WDDM_2_0, 0x5023u }, { 0x2100u, 0x6003u },
+        { 0x2200u, 0x700Au }, { 0x2300u, 0x8001u }, { MW2_WDDM_2_4, 0x9006u },
+    };
+
+    CHECK(!Mw2LinkInfoAccepted(MW2_WDDM_2_4, 0x9006u, 0, 0), "12-22, WddmProbe 0x2400: no DDI, no monitor");
+    CHECK(!Mw2LinkInfoAccepted(MW2_WDDM_2_4, 0x5023u, 1, 0), "12-22, caps 2.4 over interface 2.0: never asked");
+    CHECK(Mw2LinkInfoAccepted(0x2300u, 0x8001u, 0, 0), "2.3 without the DDI: the failure is dropped");
+    for (unsigned i = 0; i < sizeof(levels) / sizeof(levels[0]); i++)
+        CHECK(Mw2LinkInfoAccepted(levels[i].Wddm, levels[i].Ddi, Mw2HasLinkInfoDdi(levels[i].Ddi),
+                                  MW2_LINK_CAPABILITIES), "0x%x: the monitor is accepted", levels[i].Wddm);
+    CHECK(!Mw2HasLinkInfoDdi(0x4002u) && !Mw2HasLinkInfoDdi(0x5023u), "1.3 and 2.0: the DDI table as it was");
+    CHECK(!Mw2LinkInfoAccepted(MW2_WDDM_2_4, 0x9006u, 1, 0x400u), "a 2.5 capability at 2.4 is refused");
+    CHECK(!Mw2LinkInfoAccepted(MW2_WDDM_2_4, 0x9006u, 1, 0x100u), "SyncLockIdentical outside a panel is refused");
+
+    CHECK(Mw2GammaByPath(0x4002u) && Mw2GammaByPath(0x5023u), "up to 2.0 a ramp comes with the path");
+    CHECK(!Mw2GammaByPath(0x700Au) && !Mw2GammaByPath(0x9006u), "from 2.2 it does not: VopGamma not claimed");
+    CHECK(Mw2WireRgb(0x5023u, 0) == 0 && Mw2WireRgb(0x5023u, 1) == 0, "2.0: no wire format field");
+    CHECK(Mw2WireRgb(0x9006u, 0) == 0x02u && Mw2WireRgb(0x9006u, 1) == 0x06u, "2.4: RGB 8, or 8 and 10");
+}
+
+/* WddmProbe 0x2400: off by default, and one start that does not confirm is
+ * the last one, on every chip: the next one is 2.0. */
+static void check_probe_2_4(void)
+{
+    REG r;
+
+    for (unsigned rk = 0; rk <= 1; rk++) {
+        reg_init(&r, 0);
+        r.Rk3588 = rk;
+        r.NoBack = Mw2NoFallback((int)rk, r.Default);
+        CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "nobody asked for 2.4: 2.0");
+        for (int how = B_NOFRAME; how <= B_QUICK; how++) {
+            reg_init(&r, MW2_WDDM_2_4);
+            r.Rk3588 = rk;
+            r.NoBack = Mw2NoFallback((int)rk, r.Default);
+            CHECK(boot(&r, how) == MW2_WDDM_2_4, "chip %u: the 2.4 start", rk);
+            if (how == B_OK) {
+                CHECK(boot(&r, B_OK) == MW2_WDDM_2_4 && r.FellBack == 0, "confirmed: 2.4 stays");
+                continue;
+            }
+            CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "chip %u, kind %d: the next start is 2.0", rk, how);
+            CHECK(r.Want == 0 && r.FellBack == MW2_WDDM_2_4 && r.Reason == MW2_REASON_PROBE, "and says why");
+            for (int i = 0; i < 4; i++)
+                CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "and it stays 2.0");
+            /* The start failed, and Windows loads the driver again in the same boot. */
+            reg_init(&r, MW2_WDDM_2_4);
+            r.Rk3588 = rk;
+            r.NoBack = Mw2NoFallback((int)rk, r.Default);
+            (void)boot(&r, how);
+            CHECK(load(&r, B_OK, 1) == MW2_WDDM_2_0, "chip %u, kind %d: a second load is 2.0", rk, how);
+        }
+        /* It worked for a week and then does not: also one start. */
+        reg_init(&r, MW2_WDDM_2_4);
+        r.Rk3588 = rk;
+        r.NoBack = Mw2NoFallback((int)rk, r.Default);
+        for (int i = 0; i < 7; i++)
+            CHECK(boot(&r, B_OK) == MW2_WDDM_2_4, "2.4, day %d", i);
+        CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_4 && boot(&r, B_OK) == MW2_WDDM_2_0, "a later hang: 2.0 next");
+        /* The arming cannot be written: never an unarmed 2.4. */
+        reg_init(&r, MW2_WDDM_2_4);
+        r.Rk3588 = rk;
+        r.RegistryBroken = 1;
+        CHECK(boot(&r, B_NOFRAME) != MW2_WDDM_2_4, "no arming, no 2.4");
+    }
+}
+
 /* A package installed into a running Windows: one or more loads, no frame in
  * any, and a restart seconds later (0.8.2 on the 4M, 2026-12-24). */
 static void check_install(void)
@@ -602,7 +682,7 @@ static void check_install(void)
     /* An explicit probe is one-shot by loads, as before. */
     reg_init(&r, 0x2100u);
     CHECK(boot(&r, B_CUT) == 0x2100u, "a probe");
-    CHECK(load(&r, B_OK, 1) == MW2_WDDM_1_3 && r.Want == 0, "loaded again unconfirmed: refused");
+    CHECK(load(&r, B_OK, 1) == MW2_WDDM_2_0 && r.Want == 0, "loaded again unconfirmed: refused, 2.0");
 }
 
 /* ---- what each start-up gives the driver: the plan version.c builds ---- */
@@ -811,14 +891,21 @@ int main(void)
     check_fallback();
     check_install();
     check_rk3588_stays();
-    /* A refused probe on the RK3588 lands on 2.0, elsewhere on 1.3. */
+    check_link_info();
+    check_probe_2_4();
+    /* A refused probe above 2.0 lands on 2.0; an explicit 2.0 only on the
+     * RK3588, elsewhere on 1.3. */
     CHECK(Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_2_0), "RK3588: 2.4 falls back to 2.0");
     CHECK(Mw2ProbeFallsToDefault(1, 0x2100u, MW2_WDDM_2_0), "RK3588: 2.1 falls back to 2.0");
-    CHECK(!Mw2ProbeFallsToDefault(0, 0x2400u, MW2_WDDM_2_0), "RK3576: 2.4 falls back to 1.3 as before");
+    CHECK(Mw2ProbeFallsToDefault(0, 0x2400u, MW2_WDDM_2_0), "RK3576: 2.4 falls back to 2.0 too");
+    CHECK(!Mw2ProbeFallsToDefault(0, 0x2000u, MW2_WDDM_2_0), "RK3576: an explicit 2.0 falls back to 1.3 as before");
+    CHECK(!Mw2ProbeFallsToDefault(0, 0x1300u, MW2_WDDM_2_0) && !Mw2ProbeFallsToDefault(0, 0, MW2_WDDM_2_0),
+          "RK3576: 0x1300 and the default are no probes");
     CHECK(Mw2ProbeFallsToDefault(1, 0x2000u, MW2_WDDM_2_0), "RK3588: an explicit 2.0 falls back to the plain default");
     CHECK(!Mw2ProbeFallsToDefault(1, 0x1300u, MW2_WDDM_2_0), "RK3588: 0x1300 asks for 1.3");
     CHECK(!Mw2ProbeFallsToDefault(1, 0, MW2_WDDM_2_0), "RK3588: the default is not a probe");
-    CHECK(!Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_1_3), "no 2.x default: nothing to land on");
+    CHECK(!Mw2ProbeFallsToDefault(1, 0x2400u, MW2_WDDM_1_3) && !Mw2ProbeFallsToDefault(0, 0x2400u, MW2_WDDM_1_3),
+          "no 2.x default: nothing to land on");
     {
         /* The decision a fall-back-to-default boot takes: the default,
          * armed, as a fresh default boot. */

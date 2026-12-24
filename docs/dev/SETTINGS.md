@@ -159,7 +159,7 @@ Read once per boot. Details in [WDDM2.md](WDDM2.md).
 
 | Name | Default | Meaning |
 |---|---|---|
-| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (on the RK3588 every version above 2.0 is torn down by dxgkrnl: stay at 2.0). The driver deletes it when a probe falls back; the next boot is 1.3, or 2.0 on the RK3588. |
+| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (0x2400: Task Manager's GPU temperature on Windows 26100 and later, not confirmed on a board). The driver deletes it when a probe falls back; the next boot is 2.0, or 1.3 after an explicit 0x2000 (2.0 on the RK3588). |
 | `WddmProbeKeep` | 0 | 1: no fallback for a probe. |
 | `Wddm2Shape` | 0 | 0: physical mode with a copy paging node. 1: also GpuMmu caps and DDIs. |
 | `Wddm2Budget` | 1 | 0: no segment budget group or application-target flags. |

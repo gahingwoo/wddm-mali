@@ -1590,13 +1590,10 @@ static NTSTATUS AddTargetModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3D
          * rates. Preferred: the monitor's preferred mode (the list's first)
          * alone, also when the source size pinned leaves it out. */
         MwHpdSignal(A, &M[i], &mode->VideoSignalInfo);
-        mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
-        /* The depths the wire can have, for Windows to know: the fields
-         * exist from interface 2.2 (d3dkmdt.h; below it the whole word is
-         * Preference). Only with Hdmi10Bit on. */
-        if (DeepKhz != 0 && MwDdiInterface >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-            mode->WireFormatAndPreference.Rgb = MwDeepBpc(&M[i], DeepKhz) == 10
-                ? D3DKMDT_BITS_PER_COMPONENT_08 | D3DKMDT_BITS_PER_COMPONENT_10 : D3DKMDT_BITS_PER_COMPONENT_08;
+        /* With the depths the wire can have, for Windows to know: 10 bits
+         * only with Hdmi10Bit on. */
+        Mw2xTargetMode(mode, i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED,
+                       DeepKhz != 0 && MwDeepBpc(&M[i], DeepKhz) == 10);
         st = ti->pfnAddMode(set, mode);
         if (!NT_SUCCESS(st)) {
             ti->pfnReleaseModeInfo(set, mode);

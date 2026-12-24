@@ -51,11 +51,12 @@ rem                           the probe is judged by
 rem
 rem The driver reads the setting in DriverEntry, so each change needs a FULL
 rem REBOOT. pnputil /restart-device keeps the loaded driver image and is not
-rem a test of anything here. A version dxgkrnl refuses falls back to 1.3 by itself on the boot
-rem after the failed one (version.c); "check" then shows WddmProbeFellBack
+rem a test of anything here. A version dxgkrnl refuses falls back by itself on the boot
+rem after the failed one (version.c): to 2.0 from 2100 and up, to 1.3 from an
+rem explicit 2000 (2.0 on the RK3588); "check" then shows WddmProbeFellBack
 rem (and WddmProbeFellBackBuild, the package build it fell back with).
 rem If the screen stays black, RDP still answers, or power off, boot again,
-rem and the fallback takes it back to 1.3.
+rem and the fallback takes it back.
 rem
 rem A hang leaves its breadcrumbs in two places the 1.3 fallback boot never
 rem writes (probe.c):
@@ -195,7 +196,7 @@ echo == 1. what the driver decided (service Parameters) >> "%OUT%"
 reg query %PARAMS% >> "%OUT%" 2>&1
 echo   WddmProbeConfirmed = this version reached 300 Render calls, 120 s up, nothing stuck >> "%OUT%"
 echo   WddmProbeArmFailed = the arming did not read back; the probe was not used >> "%OUT%"
-echo   WddmProbeFellBack  = this version was refused or hung; now on 1.3 >> "%OUT%"
+echo   WddmProbeFellBack  = this version was refused or hung; now on 2.0 after 2100 and up, else 1.3 >> "%OUT%"
 echo   WddmProbeFellBackBuild = the build it fell back with; with no WddmProbe, 1.3 stays until another build >> "%OUT%"
 echo   WddmProbe absent = the default, 2.0; 0x1300 = forced 1.3 >> "%OUT%"
 

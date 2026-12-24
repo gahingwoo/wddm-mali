@@ -21,7 +21,7 @@ comments cite them; sections that were cut leave gaps.
 | WDDM 2.0, physical mode (`Wddm2Shape` 0) | the default since 2026-11-24. LogonUI and the desktop on HDMI, GPU jobs through WDDM, dxdiag "Driver Model WDDM 2.0", feature level 10_1, the Task Manager GPU page. Board-tested on the JLCLab (LCKFB) TaishanPi 3M |
 | WDDM 1.3 | `WddmProbe` 0x1300, or after a fallback. No Task Manager GPU page |
 | WDDM 2.0 with GpuMmu (`Wddm2Shape` 1) | built, never confirmed on a board. Page tables are written but no work runs in virtual mode |
-| WDDM 2.1 to 3.1 | the probe can report them (`wddm-probe set 2100` ... `3100`); not a goal (section 3.3) |
+| WDDM 2.1 to 3.1 | the probe can report them (`wddm-probe set 2100` ... `3100`). 2.4 is the one wanted, for Task Manager's GPU temperature on Windows 26100 and later; off by default, not confirmed on a board (section 3.3) |
 
 The options the 2026-11-21 study weighed, and where each ended:
 
@@ -114,7 +114,8 @@ Decided in `Mw2BootDecide` (`wddm2plan.h`), run in DriverEntry:
   still forces 1.3. The price: a build that crashes at 2.0 crashes at every
   boot, until safe mode, Windows recovery or a registry edit.
 - **An explicit `WddmProbe`** is one-shot: one unconfirmed boot falls back
-  whatever its stage, and the value is deleted.
+  whatever its stage, and the value is deleted. A probe above 2.0 lands on
+  the default 2.0; an explicit 0x2000 on 1.3 (2.0 on the RK3588).
 - **A fallback sticks per build:** the default stays at 1.3
   (`WddmProbeResult` 6) until another package is installed or
   `wddm-probe default` is run.
@@ -176,19 +177,86 @@ StartDevice that the caps and DDIs a reported version requires are present,
 and fails the adapter otherwise (event 549 in the DxgKrnl Admin log names
 the reason). On Windows 11 ARM64, `WDDMVersion` 0x2300 or higher makes
 dxgkrnl tear down a lost VidPN source instead of pausing it, and 0x2200
-hung at LogonUI on a G615 driver. 2.0 is the target.
+hung at LogonUI on a G615 driver. 2.0 is the default.
 
 ### 3.3 WDDM 2.1 to 2.9
 
-| Version | Documented mandatory | Relevance here |
-|---|---|---|
-| 2.1 | UMD callbacks (`pfnReclaimAllocations3Cb`, `pfnSyncTokenCb`), driver-store install, NV12 camera frame sharing | mostly UMD; NV12 sharing may block 2.1 |
-| 2.2, 2.3 | none | none |
-| 2.4 | none; GPU paravirtualization optional | dxgkrnl asks QAI 26 and 27 (performance caps, GPU version) from 2.4 on and validates node metadata flags from interface 0x9000: [PERFDATA.md](PERFDATA.md) section 4 |
-| 2.5 | none documented; possibly a hidden GPU-PV rule | unknown |
-| 2.6 | `DxgkDdiCollectDiagnosticInfo` | registered by the driver at 2.6 and above |
-| 2.7 | none; HAGS optional | HAGS impossible: Bifrost's job manager has no scheduling processor |
-| 2.8, 2.9 | none | none |
+What each version up to 2.4 adds for a render and display driver without
+hardware scheduling, in physical mode. Source: a Microsoft page, or
+"dxgkrnl", read from the public symbols of 10.0.22621.2428, 26100.9974 and
+28000.3779 (amd64) and not documented. No page lists what 2.2, 2.3 or 2.4
+make mandatory; [Features added in prior WDDM 2.x versions][prior] starts
+at 2.5.
+
+**2.1** (interface 0x6003)
+
+| Obligation | Source | Here | Gap |
+|---|---|---|---|
+| The caps and DDIs of a reported version must be there, or the adapter is not created | [WDDM 2.1][w21] | checked by `tests/wddm2-host` | |
+| `.sys` file version equal to DriverVer | dxgkrnl, `DpiFdoInitializeFdo` | both from `MwVersion` | |
+| UMD: offer and reclaim (`pfnReclaimAllocations3Cb`), present batching (`pfnSyncTokenCb`) | [WDDM 2.1][w21], "Mandatory" | the UMD speaks the D3D10, 11.0 and 11.1 DDIs, which have neither | yes. The page does not say what happens without them; dxgkrnl does not check |
+| Camera surfaces: shared NV12 textures | [WDDM 2.1][w21], "Mandatory" | not tested | open |
+| Run from the driver store | [WDDM 2.1][w21], "Mandatory" | the KMD does; the UMD on Windows 11 is in System32 (`maliwddm.inf`) | yes, not checked by dxgkrnl |
+| `DxgkDdiUpdateMonitorLinkInfo` | [DDI][link] (added in 2.1); that it is needed: see 2.4 | `MwUpdateMonitorLinkInfo`: success, no capabilities | closed |
+| `DxgkDdiControlModeBehavior` | [DDI][mode]; no word on being needed | not there; dxgkrnl has a default that answers "not supported" | |
+
+**2.2** (interface 0x700A)
+
+| Obligation | Source | Here | Gap |
+|---|---|---|---|
+| `QUERYCOLORIMETRYOVERRIDES` (QAI 19): success and a zeroed buffer when there is no override | [QAI types][qai] | was refused, now as documented | closed |
+| The old hot plug page covers drivers "earlier than WDDM version 2.2"; new are `DxgkDdiDisplayDetectControl` and `DxgkDdiQueryConnectionChange` | [Hot plug][hpd], [detect][detect], [change][change] | neither; dxgkrnl then keeps `DxgkCbIndicateChildStatus` and `DxgkDdiQueryChildStatus` (`DpiFdoStartAdapter`) | not on a board yet |
+| `DxgkDdiSetTimingsFromVidPn` "replaces DxgkDdiCommitVidPn" | [DDI][timing] | not there; dxgkrnl goes on with CommitVidPn (`DriverSupportSetTimingsFromVidPn`) | |
+| Gamma ramps come through `DxgkDdiSetTargetGamma` | [DDI][gamma]; dxgkrnl tests interface 0x700A | not there: `VopGamma` is not claimed from 2.2 on | no gamma ramp at 2.2 and up |
+| Target modes name their wire formats | [Wire format][wire] | RGB 8 bits, and 10 with `Hdmi10Bit` | closed |
+| `DxgkDdiCreateHwQueue` and the like | hardware scheduling only | not claimed | |
+
+**2.3** (interface 0x8001)
+
+| Obligation | Source | Here | Gap |
+|---|---|---|---|
+| `DISPLAYID_DESCRIPTOR` (QAI 20) | [QAI types][qai]; no word on "none" | `STATUS_MONITOR_NO_DESCRIPTOR`, dxgkrnl's own answer below 2.3 | |
+| A 3x4 colour matrix cap needs `DxgkDdiSetTargetGamma` | dxgkrnl, `DXGADAPTER::Initialize` | not claimed | |
+| Display state synchronization: when a source loses its owner dxgkrnl flushes the presents of that source, not the scheduler | dxgkrnl, `IsLegacyDisplayStateSynchronization` | nothing to answer | not on a board yet |
+
+**2.4** (interface 0x9006)
+
+| Obligation | Source | Here | Gap |
+|---|---|---|---|
+| `DxgkDdiUpdateMonitorLinkInfo` must be there and succeed, over an interface of 0x7000 or more | dxgkrnl, `DXGMONITOR::_UpdateLinkInfo`: below a reported 2.4 a failure is dropped, from 2.4 on the monitor is not created and the adapter start fails | was missing: both tries of 2026-12-22 | **closed** |
+| `ADAPTERPERFDATA_CAPS` and `GPUVERSION` (QAI 26, 27) | [QAI types][qai]; a failure is only logged | answered | |
+| `INTEGRATED_DISPLAY_DESCRIPTOR2` (QAI 23) in place of 17 | [QAI types][qai] | our panels are `TypeVideoOutput`: not asked | |
+| `MiscCaps` reserved bits and node metadata flags are 0 | dxgkrnl | zeroed | |
+| `DxgkDdiBeginExclusiveAccess`, `EndExclusiveAccess` | [IOMMU isolation][iommu]: only with `IoMmuSecureModeSupported` | not claimed | |
+| GPU paravirtualization | [GPU-PV][pv]: a cap | not claimed | |
+| Diagnostic DDIs: both or neither | dxgkrnl | neither | |
+| Flips with `FlipImmediate`: dxgkrnl sets `FlipImmediateMmIo` itself from a reported 2.4 (26100, 28000) | [Flip caps][flip] says what the cap means | the VOP2 takes the address at the next vertical sync | open: look at a program with vsync off |
+
+GpuMmu, GPU virtual addresses and [monitored fences][fence] came with 2.0.
+None of the pages above adds to them in 2.1 to 2.4, and dxgkrnl ties no
+such test to these versions: physical mode stays possible. Nothing
+documents a rule that ties the UMD's DDI version to the reported WDDM
+version.
+
+2.5 has no documented mandatory item, 2.6 needs `DxgkDdiCollectDiagnosticInfo`
+(registered from 2.6 on), 2.7 to 2.9 have none. HAGS is optional and
+impossible on Bifrost, whose job manager has no scheduling processor.
+
+[prior]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/what-s-new-for-prior-wddm-2-x-versions
+[w21]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-2-1-features
+[link]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_updatemonitorlinkinfo
+[mode]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_controlmodebehavior
+[qai]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ne-d3dkmddi-_dxgk_queryadapterinfotype
+[hpd]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/monitor-hot-plug-detection
+[detect]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_displaydetectcontrol
+[change]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_queryconnectionchange
+[timing]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_settimingsfromvidpn
+[gamma]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_settargetgamma
+[wire]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ns-d3dkmdt-_d3dkmdt_wire_format_and_preference
+[iommu]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iommu-based-gpu-isolation
+[pv]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-paravirtualization
+[flip]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_flipcaps
+[fence]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/context-monitoring
 
 GPU-PV (WSL GPU, Sandbox) needs GpuMmu, Hyper-V and, for WSL, a D3D12 UMD.
 None is available here.

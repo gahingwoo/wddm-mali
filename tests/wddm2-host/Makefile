@@ -32,7 +32,11 @@ lint:
 	@grep -q 'Mw2BudgetMode(MwWddm2Budget, MwWddm2LocalBudget)' $(SRC)/version.c || { echo "FAIL: the budget group is not Mw2BudgetMode's"; exit 1; }
 	@grep -q 'd->Flags.LocalBudgetGroup = p->SegLocalBudget;' $(SRC)/memory.c || { echo "FAIL: QUERYSEGMENT4 local budget group not from MwPlan"; exit 1; }
 	@! sed -n '/^NTSTATUS MwQuerySegment(/,/^}/p' $(SRC)/memory.c | grep -n 'BudgetGroup\|ApplicationTarget' || { echo "FAIL: the 1.3 segment (QUERYSEGMENT3) gained a budget flag"; exit 1; }
-	@grep -q 'if (Mw2ProbeFallsToDefault(MwWddmRk3588, in.Want, in.Default)) {' $(SRC)/version.c || { echo "FAIL: a refused RK3588 probe does not land on the default"; exit 1; }
+	@grep -q 'if (Mw2ProbeFallsToDefault(MwWddmRk3588, in.Want, in.Default)) {' $(SRC)/version.c || { echo "FAIL: a refused probe does not land on the default"; exit 1; }
+	@grep -A1 'if (Mw2HasLinkInfoDdi(MwDdiInterface))' $(SRC)/adapter.c | grep -q 'init.DxgkDdiUpdateMonitorLinkInfo = T_UpdateMonitorLinkInfo;' || { echo "FAIL: no UpdateMonitorLinkInfo: 2.4 does not start"; exit 1; }
+	@grep -q 'Capabilities.Value = MW2_LINK_CAPABILITIES;' $(SRC)/wddm2x.c || { echo "FAIL: the link capabilities are not wddm2plan.h's"; exit 1; }
+	@sed -n '/case 19:/,/case 20:/p' $(SRC)/adapter.c | grep -q 'st = STATUS_SUCCESS;' || { echo "FAIL: QAI 19 (colorimetry) refused"; exit 1; }
+	@! grep -n 'WireFormatAndPreference' $(SRC)/display.c $(SRC)/hpd.c || { echo "FAIL: a target mode's wire format not from Mw2xTargetMode"; exit 1; }
 	@grep -q 'in.Default = Mw2DefaultFor(MwWddmRk3588);' $(SRC)/version.c || { echo "FAIL: version.c does not use the default version"; exit 1; }
 	@grep -q 'level = FindLevel(Mw2Wanted(in.Want, in.Default));' $(SRC)/version.c || { echo "FAIL: the level is not the wanted version's"; exit 1; }
 	@grep -q 'ParamWrite(L"WddmProbeFellBackBuild", (ULONG)MW_BUILD);' $(SRC)/version.c || { echo "FAIL: a fallback does not record its build (no sticky fallback)"; exit 1; }
