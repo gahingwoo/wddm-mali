@@ -25,6 +25,7 @@
  * PASSIVE_LEVEL; hpd.c holds HwLock around it, except the HPD read.
  */
 #include "maliwddm.h"
+#include "hdmi_audio_calc.h"
 
 #define CRU_CLKSEL(n)           (0x100u + (n) * 4u)
 #define CRU_GATE(n)             (0x300u + (n) * 4u)
@@ -498,6 +499,78 @@ static NTSTATUS Controller(MW_ADAPTER *A, const MW_TIMING *T)
     return st;
 }
 
+/* ---- HDMI audio preset (HdmiAudioPreset, default 0 = off) ---- */
+
+#define DWH_FC_AUDICONF0        0x1025u
+#define DWH_FC_AUDSCONF         0x1063u
+#define DWH_FC_AUDSCHNLS7       0x106Eu
+#define DWH_FC_AUDSCHNLS8       0x106Fu
+#define DWH_AUD_CONF0           0x3100u
+#define DWH_AUD_CONF1           0x3101u
+#define DWH_AUD_CONF2           0x3103u
+#define DWH_AUD_N1              0x3200u
+#define DWH_AUD_CTS1            0x3203u
+#define DWH_AUD_INPUTCLKFS      0x3206u
+#define R68_AUD_FS              48000u
+#define R68_AUD_BITS            16u
+
+/* The controller's audio input set once for what the I2S driver plays into
+ * I2S0: I2S, 2 channels, 48 kHz, 16 bits, 64 fs. Mainline
+ * dw-hdmi-i2s-audio.c dw_hdmi_i2s_hw_params (line 37) and dw-hdmi.c
+ * hdmi_set_cts_n (543), hdmi_set_clk_regenerator (650),
+ * hdmi_enable_audio_clk (776). The registry value HdmiAudioPreset turns it
+ * on; without it nothing here is written. Trace: R68_Aud* . */
+static void AudioPreset(MW_ADAPTER *A, const MW_TIMING *T)
+{
+    MW_HDMI *H = &A->Hdmi;
+    unsigned long long tmds = (unsigned long long)T->Clock * 1000u;
+    ULONG n, cts;
+
+    if (MwSetting(A, L"HdmiAudioPreset", 0) == 0)
+        return;
+    if (!H->Sink.IsHdmi)
+        return;                 /* a DVI sink takes no audio packets */
+    n = MwHdmiAudioN(R68_AUD_FS, tmds);
+    /* hdmi_set_clk_regenerator computes CTS for AHB and parallel audio
+     * only: with I2S the controller measures it (CTS manual off, 0
+     * written). The computed value is what a readback should be near. */
+    MwLog(A, L"R68_AudCtsCalc", MwHdmiAudioCts(n, R68_AUD_FS, tmds));
+    cts = 0;
+
+    /* dw_hdmi_i2s_hw_params: reset the audio FIFO, I2S input, lane 0 */
+    HW(H, DWH_AUD_CONF0, 0x80);
+    HW(H, DWH_AUD_CONF0, 0x20 | 0x01);
+    HW(H, DWH_AUD_CONF1, R68_AUD_BITS);         /* standard I2S, word length */
+    HW(H, DWH_AUD_CONF2, 0);                    /* linear PCM, not HBR */
+    HW(H, DWH_AUD_INPUTCLKFS, 4);               /* 64 fs */
+    /* channel status: the rate, the original rate and the word length */
+    HW(H, DWH_FC_AUDSCHNLS7, MwHdmiAudioCsRate(R68_AUD_FS) & 0x0F);
+    HW(H, DWH_FC_AUDSCHNLS8, (MwHdmiAudioCsOrigRate(R68_AUD_FS) << 4) |
+                             MwHdmiAudioCsWordLen(R68_AUD_BITS));
+    /* the audio frame: 2 channels, allocation 0 (FL FR), the rest as the
+     * stream header says; layout 0 in the sample packets */
+    HW(H, DWH_FC_AUDSCONF, 0);
+    HMod(H, DWH_FC_AUDICONF0, 0x70, (2 - 1) << 4);
+    HW(H, DWH_FC_AUDICONF0 + 1, 0);
+    HW(H, DWH_FC_AUDICONF0 + 2, 0);
+    HW(H, DWH_FC_AUDICONF0 + 3, 0);
+    /* hdmi_set_cts_n: CTS manual off, N atomic, then CTS and N, high
+     * byte first */
+    HMod(H, DWH_AUD_CTS1 + 2, 0x10, 0);
+    HMod(H, DWH_AUD_N1 + 2, 0x80, 0x80);
+    HW(H, DWH_AUD_CTS1 + 2, ((cts >> 16) & 0x0F) | (cts ? 0x10 : 0));
+    HW(H, DWH_AUD_CTS1 + 1, (cts >> 8) & 0xFF);
+    HW(H, DWH_AUD_CTS1, cts & 0xFF);
+    HW(H, DWH_AUD_N1 + 2, (n >> 16) & 0x0F);
+    HW(H, DWH_AUD_N1 + 1, (n >> 8) & 0xFF);
+    HW(H, DWH_AUD_N1, n & 0xFF);
+    /* hdmi_enable_audio_clk: the audio sampler clock on */
+    HMod(H, DWH_MC_CLKDIS, 0x08, 0);
+    MwLog(A, L"R68_AudN", n);
+    MwLog(A, L"R68_AudCts", cts);
+    MwLog(A, L"R68_AudClkDis", HR(H, DWH_MC_CLKDIS));
+}
+
 /* ---- the VOP2 ---- */
 
 static void CfgDone(MW_HDMI *H, ULONG Vp)
@@ -668,6 +741,8 @@ NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pit
     Us(100);
 
     st = Controller(A, T);
+    if (NT_SUCCESS(st))
+        AudioPreset(A, T);
     /* One source (no HdmiExtend): HDMI is source 0's now, and the panel,
      * which Windows was told is gone, shows black. */
     if (H->R68Dsi && !H->Extend) {
