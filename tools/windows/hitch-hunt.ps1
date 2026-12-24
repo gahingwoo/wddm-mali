@@ -18,7 +18,8 @@ param(
     [string]$Out = "C:\mali\hunt-$(Get-Date -f yyyyMMdd-HHmmss)",
     [int]$Timelines = 30,           # after so many files only summaries
     [switch]$NoLoad,                # the desktop at rest only
-    [switch]$AnySession             # tests/hitch-hunt only
+    [switch]$AnySession,            # tests/hitch-hunt only
+    [string]$Devices = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI'      # tests/hitch-hunt only
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $M5Test)) { throw "no $M5Test (artifact m3test-arm64)" }
@@ -37,7 +38,7 @@ function Say($Text) { $Text | Tee-Object -FilePath $log -Append }
 function M5 { & $M5Test @args | Where-Object { "$_" -notmatch '^adapter ' } | ForEach-Object { "$_" } }
 function Captured { if ("$(M5 hitch count)" -match '(\d+) captured') { [int]$Matches[1] } else { 0 } }
 
-$key = 'RKCP7410', 'RKCP7402', 'RKCP6402' | ForEach-Object { "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\$_\0\Device Parameters" } |
+$key = 'RKCP7410', 'RKCP7402', 'RKCP6402' | ForEach-Object { "$Devices\$_\0\Device Parameters" } |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $key) { throw 'no Mali display adapter' }
 function Trace {

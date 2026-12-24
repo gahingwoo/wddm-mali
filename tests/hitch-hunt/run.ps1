@@ -1,5 +1,6 @@
 # run.ps1 - tests tools/windows/hitch-hunt.ps1 without a board: an m5test
-# that has two hitches to give, once, and a FurMark that ends after 8 s.
+# that has two hitches to give, once, a FurMark that ends after 8 s, and a
+# registry with a TaishanPi 1M's adapter (the last one looked for).
 #
 #   powershell -ExecutionPolicy Bypass -File tests/hitch-hunt/run.ps1
 #
@@ -46,20 +47,30 @@ echo %*>>"%~dp0gpu.txt"
 ping -n 9 127.0.0.1 >nul
 '@ | Set-Content -Encoding ascii "$work\GpuTest.cmd"
 
-$t = & $shell -NoProfile -ExecutionPolicy Bypass -File $script -AnySession -Minutes 0.6 `
+$devices = "HKCU:\Software\hitch-hunt-$PID"
+New-Item -Force $devices | Out-Null
+$t = & $shell -NoProfile -ExecutionPolicy Bypass -File $script -AnySession -Devices $devices -Minutes 0.1 `
+    -M5Test "$work\m5test.cmd" -GpuTest "$work\GpuTest.cmd" -Out "$work\none" 2>&1 | Out-String
+Check ($t -match 'no Mali display adapter' -and -not (Test-Path "$work\calls.txt")) 'without an adapter nothing is started'
+
+$trace = "$devices\RKCP6402\0\Device Parameters\maliwddm"
+New-Item -Force $trace | Out-Null
+New-ItemProperty $trace -Name TdrCount -Value 7 -PropertyType DWord | Out-Null
+$t = & $shell -NoProfile -ExecutionPolicy Bypass -File $script -AnySession -Devices $devices -Minutes 0.6 `
     -M5Test "$work\m5test.cmd" -GpuTest "$work\GpuTest.cmd" -Out "$work\out" 2>&1 | Out-String
-$calls = Get-Content "$work\calls.txt"
+$calls = @(Get-Content "$work\calls.txt" -ErrorAction SilentlyContinue)
 $one = Get-Content "$work\out\001.txt" -Raw -ErrorAction SilentlyContinue
 Check ($t -match '2 hitch\(es\) of 150 ms and more') 'both are counted'
 Check ($t -match '1  the worker was ready and not run' -and $t -match "1  dwm's work alone on the GPU") 'and by step'
 Check ($t -match 'longest frame of all: 312.5 ms') 'the longest frame'
 Check ($one -match 'hitch 1: 180.0' -and $one -match 'free memory: \d+ KB' -and $one -match '== processes') 'the evidence is saved'
+Check ($one -match 'TdrCount=7') "the driver's trace is in it"
 Check (-not (Test-Path "$work\out\002.txt")) 'once'
 Check (@(Get-Content "$work\gpu.txt").Count -ge 2) 'FurMark is started again'
 Check ($calls -contains 'hitch on 150') 'the recorder is turned on'
 Check ("$($calls[-1])" -eq 'hitch off') 'and off at the end'
 Check ($t -notmatch 'STOPPED') 'nothing went wrong'
 if ($wrong) { Write-Host $t }
-Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item $work, $devices -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host $(if ($wrong) { "$wrong WRONG" } else { 'all as expected' })
 exit ([int]($wrong -ne 0))
