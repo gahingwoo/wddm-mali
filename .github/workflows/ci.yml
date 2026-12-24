@@ -668,4 +668,4 @@ jobs:
           path: pkg
       # Windows PowerShell 5.1, which is what the boards have.
       - shell: cmd
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-driver\run.ps1 -Package %GITHUB_WORKSPACE%\pkg
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-driver\run.ps1 -Package %GITHUB_WORKSPACE%\pkg\wddm-mali-g52-driver-arm64
