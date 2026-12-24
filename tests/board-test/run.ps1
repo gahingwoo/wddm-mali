@@ -243,7 +243,7 @@ Test-Case 'isolation, where it cannot run' {
     Check ((Get-Step (Get-Result) 'iso-endless').detail -match 'TdrLimitCount is 2') 'Windows would give up on the driver: no endless jobs'
     New-Board @{ chip = 'RK3576'; device = 'ACPI\RKCP7402\0' }
     Invoke-Test @('-Mode', 'isolation', '-AllowBlackScreen'); $r = Get-Result
-    Check (-not @($r.steps | Where-Object { $_.name -match '^(iso|as)-' -and $_.status -ne 'SKIP' }).Count) 'RK3576: skipped'
+    Check (-not @($r.steps | Where-Object { $_.name -like 'iso-*' -and $_.status -ne 'SKIP' }).Count) 'RK3576: the RK3588 steps are skipped (as-* are G52ProcessAs there)'
     Invoke-Test @('-Only', 'iso-fault'); Check ($code -eq 2 -and $text -match 'needs -Mode isolation') 'a step of another mode is refused'
 }
 
@@ -302,7 +302,7 @@ Test-Case 'the adapter does not come back' {
 Test-Case 'other chips and missing tools' {
     New-Board @{ chip = 'RK3576'; device = 'ACPI\RKCP7402\0'; absent = @('GpuTest', 'm5test') }
     Invoke-Test @('-Mode', 'full'); $r = Get-Result; Show $r
-    Check ($r.result -eq 'PASS' -and (Get-Step $r 'hang').status -eq 'SKIP' -and (Get-Step $r 'decode-10bit').status -eq 'SKIP' -and (Get-Step $r 'decode-av1').status -eq 'PASS') 'RK3576: no hang test, no 10 bit'
+    Check ($r.result -eq 'PASS' -and (Get-Step $r 'hang').status -eq 'SKIP' -and (Get-Step $r 'decode-10bit').status -eq 'PASS' -and (Get-Step $r 'decode-av1').status -eq 'PASS') 'RK3576: no hang test, 10 bit decoded'
     Check ((Get-Step $r 'furmark').detail -match 'GpuTest\.exe not found') 'no GpuTest: skipped with the reason'
     New-Board @{ chip = 'RK3566'; device = 'ACPI\RKCP6402\0' }
     Invoke-Test; $r = Get-Result; Show $r
