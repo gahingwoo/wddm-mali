@@ -18,7 +18,7 @@ extern ULONG MwDdiInterface;    /* DRIVER_INITIALIZATION_DATA::Version */
 extern ULONG MwWddmProbe;       /* the 2.x version in effect (WddmProbe or the default), 0 at 1.3 */
 extern BOOLEAN MwWddmDefault;   /* it is the default: no WddmProbe value */
 extern BOOLEAN MwWddmRk3588;    /* GPU0 is an RK3588's (RKCP7410): its own default */
-extern BOOLEAN MwWddmFellToDefault; /* a refused probe fell back to the default, not 1.3 */
+extern BOOLEAN MwWddmFellToDefault; /* a refused probe fell back to the default, not to 1.3 */
 extern ULONG MwWddmProbeResult;
 
 #define MW_PROBE_NONE       MW2_RESULT_NONE
@@ -127,6 +127,8 @@ DXGKDDI_SETSTABLEPOWERSTATE MwSetStablePowerState;
 BOOLEAN Mw2xPagingOp(MW_ADAPTER *A, DXGKARG_BUILDPAGINGBUFFER *Arg);
 NTSTATUS Mw2xPagingFill(DXGKARG_BUILDPAGINGBUFFER *Arg);
 void Mw2xCounters(ULONG *Out, ULONG Count);
+DXGKDDI_UPDATEMONITORLINKINFO MwUpdateMonitorLinkInfo;
+void Mw2xTargetMode(D3DKMDT_VIDPN_TARGET_MODE *Mode, D3DKMDT_MODE_PREFERENCE Preference, BOOLEAN TenBit);
 void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R);
 void Mw2xBcQai(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info, NTSTATUS St);
 

@@ -37,7 +37,7 @@
  *     bits, and its GpuMmuSupported must agree with the adapter's caps;
  *   - a display driver reporting WDDM 2.3 or later has a lost VidPN source
  *     torn down instead of paused, and 2.2 hung at LogonUI there: 2.0 is the
- *     version that worked for a display.
+ *     version that worked for a display. 2.4 is a probe (Mw2LinkInfoAccepted).
  */
 #include "maliwddm.h"
 #include "wddm2.h"
@@ -420,6 +420,34 @@ void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R)
 {
     if (MwPlan.RotationOffset0 && Mw2PathIndependentRotation(MwDdiInterface))
         R->Offset0 = 1;
+}
+
+/* ---- a monitor and its link, from 2.1 (wddm2plan.h, Mw2LinkInfoAccepted) ---- */
+
+NTSTATUS APIENTRY MwUpdateMonitorLinkInfo(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_UPDATEMONITORLINKINFO Arg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (Arg == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Arg->MonitorLinkInfo.Capabilities.Value = MW2_LINK_CAPABILITIES;
+    /* Below interface 2.4 dxgkrnl's structure ends before this field. */
+    if (MwDdiInterface >= MW2_DDI_WDDM2_4)
+        Arg->MonitorLinkInfo.DitheringSupport.Value = 0;
+    MwBc("UpdateMonitorLinkInfo: target %u, hints 0x%x, capabilities 0x%x", Arg->VideoPresentTargetId,
+         Arg->MonitorLinkInfo.UsageHints.Value, Arg->MonitorLinkInfo.Capabilities.Value);
+    return STATUS_SUCCESS;
+}
+
+/* A target mode's preference, and from interface 2.2 its wire formats. */
+void Mw2xTargetMode(D3DKMDT_VIDPN_TARGET_MODE *Mode, D3DKMDT_MODE_PREFERENCE Preference, BOOLEAN TenBit)
+{
+    unsigned rgb = Mw2WireRgb(MwDdiInterface, TenBit ? 1u : 0u);
+
+    if (rgb != 0) {
+        Mode->WireFormatAndPreference.Value = 0;
+        Mode->WireFormatAndPreference.Rgb = rgb;
+    }
+    Mode->Preference = Preference;
 }
 
 /* ---- paging operations a 2.x VidMm asks for ---- */

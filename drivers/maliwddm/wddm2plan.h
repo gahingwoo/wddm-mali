@@ -30,9 +30,9 @@
 
 /* The default where GPU0 is an RK3588's (RKCP7410, the TaishanPi 4M), which
  * DriverEntry tells from the ACPI enumeration (version.c): 2.0 for good.
- * 2.4 (Task Manager's GPU temperature on 26100 and later) was dropped on
- * 2026-12-22: dxgkrnl tears the adapter down at any reported 2.3 or later
- * (docs/PERFDATA.md section 3). */
+ * 2.4 (Task Manager's GPU temperature on 26100 and later) is WddmProbe
+ * 0x2400, off by default. The tries of 2026-12-22 were torn down because
+ * DxgkDdiUpdateMonitorLinkInfo was missing (Mw2LinkInfoAccepted below). */
 #define MW2_WDDM_2_4            0x2400u
 #define MW2_WDDM_DEFAULT_RK3588 MW2_WDDM_2_0
 
@@ -45,10 +45,12 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
  * the RK3588 1.3 is no fallback at all (a black desktop: the G610's path
  * was only ever brought up at 2.0, 2026-12-22), so any explicit 2.x probe
  * falls back to the default, armed and judged as the default; an explicit
- * 2.0 too (with other probe switches it is a probe of its own). */
+ * 2.0 too (with other probe switches it is a probe of its own). A probe
+ * above the default lands on the default on every chip: that it was refused
+ * says nothing about 2.0. */
 static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned Default)
 {
-    return Rk3588 && Want != 0 && Want != MW2_WDDM_1_3 && Default >= MW2_WDDM_2_0;
+    return Default >= MW2_WDDM_2_0 && Want != 0 && Want != MW2_WDDM_1_3 && (Rk3588 || Want > Default);
 }
 
 /* The RK3588's default stays at 2.0 whatever the boots before it did: 1.3 is
@@ -509,6 +511,67 @@ static __inline unsigned Mw2NeedsPowerDdis(unsigned DdiInterface)
 static __inline unsigned Mw2FileVersionChecked(unsigned DdiInterface)
 {
     return DdiInterface >= MW2_DDI_FILE_VERSION_CHECKED;
+}
+
+/* ---- a monitor's link: DxgkDdiUpdateMonitorLinkInfo, from 2.1 on ----
+ * Microsoft: called after RecommendMonitorModes and before mode enumeration.
+ * That a 2.4 driver must have it is not documented; dxgkrnl is what says so
+ * (DXGMONITOR::_UpdateLinkInfo, the same in 10.0.22621.2428, 26100.9974 and
+ * 28000.3779, amd64, public symbols): below interface 0x7000 it does not
+ * call the DDI and takes STATUS_NOT_SUPPORTED, as it does where the DDI is
+ * not filled in; a failure is dropped below a reported 2.4 and returned from
+ * 2.4 on. The monitor is then not created and the start fails
+ * (DpiFdoCreateRelatedObjects). That is where both tries of 2026-12-22
+ * ended, 0x2400 over 0x9006 without the DDI and 0x2400 over 0x5023. */
+#define MW2_DDI_WDDM2_1             0x6003u
+#define MW2_DDI_LINK_INFO_CALLED    0x7000u
+#define MW2_DDI_WDDM2_4             0x9006u
+
+static __inline unsigned Mw2HasLinkInfoDdi(unsigned DdiInterface)
+{
+    return DdiInterface >= MW2_DDI_WDDM2_1;
+}
+
+/* dxgkrnl's rule for a monitor of a TypeVideoOutput child, for a reported
+ * version below 2.5: does it accept what the driver has and answered?
+ * Ok: the DDI is there and returned success. Capabilities:
+ * DXGK_MONITORLINKINFO_CAPABILITIES.Value; at 2.4 bits 0 to 9 are known
+ * (d3dkmdt.h), and SyncLockIdentical (8) is refused outside an integrated
+ * display. Below 2.4 dxgkrnl masks what it does not know. */
+static __inline unsigned Mw2LinkInfoAccepted(unsigned Wddm, unsigned DdiInterface, unsigned Ok,
+                                             unsigned Capabilities)
+{
+    if (Wddm < MW2_WDDM_2_4)
+        return 1;
+    if (DdiInterface < MW2_DDI_LINK_INFO_CALLED || !Ok)
+        return 0;
+    return (Capabilities & ~0x3FFu) == 0 && (Capabilities & 0x100u) == 0;
+}
+
+/* What this driver answers: none of the capabilities. All of them are
+ * promises (HDR and wide colour pipelines, glitch-free wire format changes,
+ * independent timing, sync lock) that it does not keep. */
+#define MW2_LINK_CAPABILITIES       0u
+
+/* ---- what interface 2.2 (0x700A) changes for a path and a mode ----
+ * A gamma ramp comes through DxgkDdiSetTargetGamma, not
+ * UpdateActiveVidPnPresentPath (Microsoft's reference; dxgkrnl's
+ * DMMVIDPNPRESENTPATH::SetTargetGamma). This driver has the old way only,
+ * so VopGamma is not claimed there. A target mode carries the wire formats
+ * it can have beside its preference; ours is RGB, 8 bits, or 8 and 10. */
+#define MW2_DDI_WDDM2_2             0x700Au
+
+static __inline unsigned Mw2GammaByPath(unsigned DdiInterface)
+{
+    return DdiInterface < MW2_DDI_WDDM2_2;
+}
+
+/* D3DKMDT_BITS_PER_COMPONENT_08 | _10, 0 where the field does not exist. */
+static __inline unsigned Mw2WireRgb(unsigned DdiInterface, unsigned TenBit)
+{
+    if (DdiInterface < MW2_DDI_WDDM2_2)
+        return 0;
+    return TenBit ? 0x02u | 0x04u : 0x02u;
 }
 
 /* ---- path-independent rotation: the Offset bits of a path ----

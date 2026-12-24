@@ -40,6 +40,7 @@
  */
 
 #include "maliwddm.h"
+#include "wddm2.h"
 
 #define VX_NONE         0xFFu
 
@@ -195,7 +196,7 @@ void MwVxDriverCaps(MW_ADAPTER *A, DXGK_DRIVERCAPS *Caps)
         Caps->PointerCaps.Color = 1;
         Caps->PointerCaps.MaskedColor = 1;
     }
-    if (A->Vx.GamSetting & 1)
+    if ((A->Vx.GamSetting & 1) && Mw2GammaByPath(MwDdiInterface))
         Caps->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
 }
 

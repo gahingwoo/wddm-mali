@@ -2533,6 +2533,13 @@ static NTSTATUS APIENTRY MwQueryAdapterInfo(IN_CONST_HANDLE hAdapter, const DXGK
         RtlZeroMemory(Info->pOutputData, Info->OutputDataSize);
         st = STATUS_SUCCESS;
         break;
+    case 19: /* DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES, asked from a reported 2.2 on */
+        /* Microsoft: with no overrides for the monitor, STATUS_SUCCESS and
+         * the output buffer left zeroed. */
+        if (Info->pOutputData != NULL)
+            RtlZeroMemory(Info->pOutputData, Info->OutputDataSize);
+        st = STATUS_SUCCESS;
+        break;
     case 20: /* DXGKQAITYPE_DISPLAYID_DESCRIPTOR */
         /* Asked from WDDM 2.3 on, for each monitor as it is created
          * (dxgkrnl's DpiQueryDisplayIDDescriptor, which returns our status
@@ -3315,6 +3322,7 @@ static NTSTATUS APIENTRY T_RemoveDevice(IN_CONST_PVOID Context)
     MwDdiEnter(&S_RemoveDevice);
     return MwDdiExit(&S_RemoveDevice, MwRemoveDevice(Context));
 }
+TRACE_ADAPTER(UpdateMonitorLinkInfo, (IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_UPDATEMONITORLINKINFO a), (hAdapter, a))
 /* WDDM 2.x (wddm2x.c). SetStablePowerState returns nothing. */
 TRACE_ADAPTER(CalibrateGpuClock, (IN_CONST_HANDLE hAdapter, IN UINT32 n, IN UINT32 e, DXGKARG_CALIBRATEGPUCLOCK *a),
               (hAdapter, n, e, a))
@@ -3400,6 +3408,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * the same as before. */
     if (MwDdiInterface >= DXGKDDI_INTERFACE_VERSION_WDDM2_6)
         init.DxgkDdiCollectDiagnosticInfo = MwCollectDiagnosticInfo;
+    /* From interface 2.1; without it no monitor, and so no start, at a
+     * reported 2.4 (wddm2plan.h, Mw2LinkInfoAccepted). */
+    if (Mw2HasLinkInfoDdi(MwDdiInterface))
+        init.DxgkDdiUpdateMonitorLinkInfo = T_UpdateMonitorLinkInfo;
     /* GpuMmu (Wddm2Shape 1, wddm2x.c). Left NULL otherwise: a DDI in the
      * table is itself a claim. */
     if (MwGpuMmu()) {

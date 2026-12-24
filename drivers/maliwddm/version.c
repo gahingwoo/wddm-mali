@@ -37,7 +37,9 @@
  *     with this value never confirmed. An explicit WddmProbe then falls back
  *     at once: it deletes WddmProbe, writes WddmProbeFellBack = the refused
  *     value, WddmProbeFellBackBoot = the journal number of that boot and
- *     WddmProbeFellBackReason, and starts as WDDM 1.3.
+ *     WddmProbeFellBackReason, and starts as WDDM 1.3; after a probe above
+ *     the default (0x2400, say), and on the RK3588 after any, as the default
+ *     2.0 (Mw2ProbeFallsToDefault).
  *   - The default (no WddmProbe) judges that boot by its stage first: no
  *     frame or a TDR storm is a failure (WddmProbeHardMisses), frames and
  *     then nothing is a cut (WddmProbeSoftMisses). It falls back after two
@@ -76,6 +78,11 @@
 
 C_ASSERT(DXGKDDI_WDDMv1_3 == MW2_WDDM_1_3);
 C_ASSERT(DXGKDDI_WDDMv2 == MW2_WDDM_2_0);
+C_ASSERT(DXGKDDI_WDDMv2_4 == MW2_WDDM_2_4);
+C_ASSERT(DXGKDDI_INTERFACE_VERSION_WDDM2_1 == MW2_DDI_WDDM2_1);
+C_ASSERT(DXGKDDI_INTERFACE_VERSION_WDDM2_2 == MW2_DDI_WDDM2_2);
+C_ASSERT(DXGKDDI_INTERFACE_VERSION_WDDM2_4 == MW2_DDI_WDDM2_4);
+C_ASSERT(D3DKMDT_BITS_PER_COMPONENT_08 == 0x02 && D3DKMDT_BITS_PER_COMPONENT_10 == 0x04);
 
 typedef struct {
     ULONG Caps;         /* DXGK_DRIVERCAPS::WDDMVersion */
@@ -379,7 +386,8 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
         ParamWrite(L"WddmProbeFellBackBoot", ParamRead(L"ProbeBoots", 0));
         ParamWrite(L"WddmProbeFellBackReason", out.Reason);
         MwWddmFallbackReason = out.Reason;
-        /* The RK3588 lands on its default, not on 1.3 (wddm2plan.h). */
+        /* A probe above the default, and any on the RK3588, lands on the
+         * default, not on 1.3 (wddm2plan.h). */
         if (Mw2ProbeFallsToDefault(MwWddmRk3588, in.Want, in.Default)) {
             const MW_WDDM_LEVEL *d = FindLevel(in.Default);
             if (d != NULL) {

@@ -79,28 +79,23 @@ the first 2.4 probe on the TaishanPi 4M was refused this way. The build
 now stamps both from one value (`MwVersion`, maliwddm.vcxproj), and the
 package job fails if they differ.
 
-With that fixed (2026-12-22, 26300), dxgkrnl started the 4M at 2.4 and
-asked QAI 26 and 27, then removed the adapter about 0.5 s later, after
-the panel's descriptors, QAI 20 and 19 and RecommendMonitorModes, before
-any VidPN call. The cause is not found yet. dxgkrnl decides QAI 26 on
-`DXGK_DRIVERCAPS.WDDMVersion` (2.4 and up), the file version check and
-the DDI table on the DDI interface. A probe that reported 2.4 in the
-caps over the 2.0 interface was torn down the same way (2026-12-22): the
-teardown follows the reported version. dxgkrnl 28000
-switches to its newer display state synchronization from a reported 2.3
-(`DXGADAPTER::IsLegacyDisplayStateSynchronization`), and QAI 26 needs
-2.4, so no reported version gives the temperature without it. 2.4 is
-dropped; the RK3588 stays at 2.0.
+With that fixed (2026-12-22, 26300), dxgkrnl started the 4M at 2.4, asked
+QAI 26 and 27, and removed the adapter 0.5 s later, right after
+RecommendMonitorModes. 2.4 in the caps over the 2.0 interface ended the same
+way. Both fit what dxgkrnl does next, `DXGMONITOR::_UpdateLinkInfo`: from a
+reported 2.4 on, a missing `DxgkDdiUpdateMonitorLinkInfo`, or an interface
+below 0x7000, is an error that ends the start. The driver now has the DDI
+([WDDM2.md](WDDM2.md) 3.3, with the other rules of 2.1 to 2.4). Not
+confirmed on a board, so 2.4 stays off.
 
-On the RK3588 a refused probe now falls back to the default 2.0
-(`WddmFellToDefault` 1), not to 1.3, which gives a black desktop there.
+A refused 2.4 falls back to the default 2.0 at the next start
+(`WddmFellToDefault` 1) on every chip.
 
 What dxgkrnl checks differently at 2.4 and the driver already handles:
 `DXGK_NODEMETADATA.Flags` reserved bits must be clear (the driver zeroes
 the structure); the brightness interface is asked as version 3 first
-(the driver refuses it and dxgkrnl falls back to 2). Not examined:
-`SetModeBehavior` and the newer VidPN path calls. A failure costs one
-boot at 1.3, then the default returns.
+(the driver refuses it and dxgkrnl falls back to 2). A failure costs that
+one boot.
 
 ## 4. How to check
 
@@ -125,7 +120,7 @@ For the 2.4 probe: `wddm-probe set 2400`, reboot; `wddm-probe check`
 shows `WddmVersion` 0x2400 and after 120 s `WddmProbeConfirmed` 0x2400;
 the journal has `QAI 26 answered 0` and `QAI 27 answered 0`;
 `m5test temp 3` shows `TemperatureMax 115.0 C, TemperatureWarning 85.0 C`
-and the GPU version strings. On failure the next boot is 1.3 with
+and the GPU version strings. On failure the next boot is 2.0 with
 `WddmProbeFellBack` 0x2400; keep `Probe\Boot<n>` and the event 494 text.
 `wddm-probe default` and a reboot go back.
 

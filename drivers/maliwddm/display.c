@@ -747,7 +747,7 @@ static NTSTATUS AddTargetMode(MW_ADAPTER *Dev, const DXGK_VIDPN_INTERFACE *VidPn
     if (NT_SUCCESS(st)) {
         /* The same timing the monitor mode carries. */
         FillSignal(Dev, &mode->VideoSignalInfo);
-        mode->Preference = D3DKMDT_MP_PREFERRED;
+        Mw2xTargetMode(mode, D3DKMDT_MP_PREFERRED, FALSE);
         st = setIf->pfnAddMode(set, mode);
         if (!NT_SUCCESS(st))
             setIf->pfnReleaseModeInfo(set, mode);

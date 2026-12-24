@@ -92,6 +92,7 @@ typedef struct {
     D3DKMDT_VIDEO_SIGNAL_INFO VideoSignalInfo;
     union { int Preference; struct { UINT Preference : 2, Rgb : 6; } WireFormatAndPreference; };
 } D3DKMDT_VIDPN_TARGET_MODE;
+typedef int D3DKMDT_MODE_PREFERENCE;
 typedef struct {
     ULONG Id;
     D3DKMDT_VIDEO_SIGNAL_INFO VideoSignalInfo;
@@ -267,3 +268,4 @@ typedef void DXGKDDI_GETROOTPAGETABLESIZE(void);
 typedef void DXGKDDI_SUBMITCOMMANDVIRTUAL(void);
 typedef void DXGKDDI_CALIBRATEGPUCLOCK(void);
 typedef void DXGKDDI_SETSTABLEPOWERSTATE(void);
+typedef void DXGKDDI_UPDATEMONITORLINKINFO(void);
