@@ -880,7 +880,9 @@ SwapChain(Step &s)
    CALL(s, s.v.d->CreateRenderTargetView(back, NULL, &rtv));
    for (UINT f = 0; f < g_frames; f++) {
       const float c[4] = { (f & 31) / 31.0f, 0, 0, 1 };
-      RECT dirty = { 0, 0, 256, 64 }, scroll = { 0, 64, 256, 256 };
+      /* The scrolled part comes from 8 lines below it, which have to be in
+       * the buffer too; what it leaves behind is drawn anew. */
+      RECT dirty[2] = { { 0, 0, 256, 64 }, { 0, 248, 256, 256 } }, scroll = { 0, 64, 256, 248 };
       POINT by = { 0, -8 };
       DXGI_PRESENT_PARAMETERS p = {};
       if (WaitHandle(s, wait, "the frame latency waitable object") != PASS)
@@ -888,8 +890,8 @@ SwapChain(Step &s)
       s.v.c->OMSetRenderTargets(1, &rtv, NULL);
       s.v.c->ClearRenderTargetView(rtv, c);
       if (f) {
-         p.DirtyRectsCount = 1;
-         p.pDirtyRects = &dirty;
+         p.DirtyRectsCount = 2;
+         p.pDirtyRects = dirty;
          if (f & 1) {
             p.pScrollRect = &scroll;
             p.pScrollOffset = &by;
