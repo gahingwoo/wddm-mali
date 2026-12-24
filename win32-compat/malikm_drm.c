@@ -1214,10 +1214,20 @@ wring_event_for(uint64_t seq)
  * Destroying the allocation at GEM_CLOSE let VidMm unmap pages under a
  * running job (PE runs 18 on: two job faults per present.exe, a read
  * translation fault, 0x4002c3, every time at the same VA). They are
- * destroyed after the next wait for idle instead. */
-static D3DKMT_HANDLE *wdead;
+ * destroyed after the next wait for idle instead, or, when there are
+ * WDEAD_FLUSH of them or WDEAD_BYTES, those that no submission can use any
+ * more (wdead_trim). By number alone 63 closed surfaces of 1280x1440 were
+ * 480 MB of the segment's 1024 that nobody could use. */
+static struct wdead {
+   D3DKMT_HANDLE h;
+   uint64_t seq;                /* the newest submission when it was closed */
+   uint64_t size;
+} *wdead;
 static uint32_t wdead_n, wdead_cap;
+static uint64_t wdead_bytes;
 #define WDEAD_FLUSH 64
+#define WDEAD_BYTES (32ull << 20)
+#define WDEAD_BYTES_WAIT (128ull << 20)
 
 /*
  * One of these per runtime device.
@@ -1252,8 +1262,9 @@ struct wstate {
    D3DDDI_PATCHLOCATIONLIST *wpatch;
    UINT wpatch_size;
    uint64_t wseq;
-   D3DKMT_HANDLE *wdead;
+   struct wdead *wdead;
    uint32_t wdead_n, wdead_cap;
+   uint64_t wdead_bytes;
    /* a copy of ddi */
    int on;
    HANDLE adapter, device, context;
@@ -1299,6 +1310,7 @@ wsave(struct wstate *s)
    s->wpatch = wpatch; s->wpatch_size = wpatch_size;
    s->wseq = wseq;
    s->wdead = wdead; s->wdead_n = wdead_n; s->wdead_cap = wdead_cap;
+   s->wdead_bytes = wdead_bytes;
    s->on = ddi.on; s->adapter = ddi.adapter; s->device = ddi.device; s->context = ddi.context;
    s->cb = ddi.cb; s->dxgi = ddi.dxgi;
    s->present = ddi.present; s->present_cpu = ddi.present_cpu;
@@ -1317,6 +1329,7 @@ wload(const struct wstate *s)
    wpatch = s->wpatch; wpatch_size = s->wpatch_size;
    wseq = s->wseq;
    wdead = s->wdead; wdead_n = s->wdead_n; wdead_cap = s->wdead_cap;
+   wdead_bytes = s->wdead_bytes;
    ddi.on = s->on; ddi.adapter = s->adapter; ddi.device = s->device; ddi.context = s->context;
    ddi.cb = s->cb; ddi.dxgi = s->dxgi;
    ddi.present = s->present; ddi.present_cpu = s->present_cpu;
@@ -2317,16 +2330,35 @@ wddm_poll_idle(void)
    return -MK_ETIMEDOUT;
 }
 
+/* The first n closed allocations go. */
+static void
+wdead_free(uint32_t n)
+{
+   D3DKMT_HANDLE h[WDEAD_FLUSH];
+
+   if (!n)
+      return;
+   for (uint32_t at = 0, k; at < n; at += k) {
+      k = n - at < WDEAD_FLUSH ? n - at : WDEAD_FLUSH;
+      for (uint32_t i = 0; i < k; i++) {
+         h[i] = wdead[at + i].h;
+         wdead_bytes -= wdead[at + i].size;
+      }
+      if (k > 1 && dead_batch() && w_destroy_n(h, k) >= 0)
+         continue;              /* all of them in one call */
+      for (uint32_t i = 0; i < k; i++)
+         w_destroy(h[i]);
+   }
+   if (trace_on())
+      fprintf(stderr, "malikm-wddm: destroyed %u closed allocations\n", n);
+   wdead_n -= n;
+   memmove(wdead, wdead + n, wdead_n * sizeof(*wdead));
+}
+
 static void
 wdead_flush(void)
 {
-   if (wdead_n > 1 && dead_batch() && w_destroy_n(wdead, wdead_n) >= 0)
-      wdead_n = 0;              /* all of them in one call */
-   for (uint32_t i = 0; i < wdead_n; i++)
-      w_destroy(wdead[i]);
-   if (wdead_n && trace_on())
-      fprintf(stderr, "malikm-wddm: destroyed %u closed allocations after idle\n", wdead_n);
-   wdead_n = 0;
+   wdead_free(wdead_n);
 }
 
 /*
@@ -4149,6 +4181,22 @@ wddm_lost_drm(uint32_t nr, uint8_t *b, int *r)
    }
 }
 
+/* Enough closed allocations: those the GPU is done with go, without a wait.
+ * If that leaves too many, the GPU is behind with what used them: wait. */
+static void
+wdead_trim(void)
+{
+   uint32_t n = 0;
+
+   if (wdead_n < WDEAD_FLUSH && wdead_bytes < WDEAD_BYTES)
+      return;
+   while (n < wdead_n && s_done(1, wdead[n].seq))
+      n++;
+   wdead_free(n);
+   if (wdead_n >= WDEAD_FLUSH || wdead_bytes >= WDEAD_BYTES_WAIT)
+      wddm_idle("closed BOs");
+}
+
 static int
 wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 {
@@ -4550,7 +4598,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       /* Not destroyed yet: see wdead. The handle number is free at once. */
       if (wdead_n == wdead_cap) {
          uint32_t cap = wdead_cap ? wdead_cap * 2 : WDEAD_FLUSH;
-         D3DKMT_HANDLE *n = realloc(wdead, cap * sizeof(*n));
+         struct wdead *n = realloc(wdead, cap * sizeof(*n));
          if (!n) {
             wddm_idle("bo-close, no memory");
             w_destroy(bo->h);
@@ -4560,10 +4608,10 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          wdead = n;
          wdead_cap = cap;
       }
-      wdead[wdead_n++] = bo->h;
+      wdead[wdead_n++] = (struct wdead){bo->h, wseq, bo->size};
+      wdead_bytes += bo->size;
       memset(bo, 0, sizeof(*bo));
-      if (wdead_n >= WDEAD_FLUSH)
-         wddm_idle("64 closed BOs");
+      wdead_trim();
       return 0;
    }
    case MALIKM_NR_SYNCOBJ_CREATE: {

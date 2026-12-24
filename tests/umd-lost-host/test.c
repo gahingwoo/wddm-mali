@@ -1437,6 +1437,51 @@ t_deep_queue(void)
    malikm_unbind_d3dddi(rt);
 }
 
+/* Large buffers closed while the GPU always has work: they are given back
+ * by their size, not only when there are 64 of them, never while a
+ * submission may use them, and without a wait for the whole queue. */
+static void
+t_closed_bytes(void)
+{
+   void *rt = RT_DEVICE(1);
+   struct dev d = {.fd = -1, .i = 1};
+   const size_t big = 8 << 20;
+
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 8192) == 0);
+   k_run();
+   k_each_ms = 10;
+   waited_locked = 0;
+   for (int i = 0; i < 3; i++)
+      CHECK(draw(&d) == 0);
+   for (int i = 0; i < 60; i++) {
+      size_t held = 0;
+      uint32_t kh;
+
+      CHECK(buf_new(&d, &d.b[2], big) == 0);
+      kh = wbo[d.b[2].h - 1].h;
+      CHECK(draw(&d) == 0);
+      buf_free(&d, &d.b[2]);
+      CHECK(k.a[kh].used);                       /* its submission has not run */
+      while (k.nq > 3) {                         /* older ones have */
+         now_ms += 10;
+         k_run();
+      }
+      for (int h = 1; h < KALLOCS; h++)
+         held += k.a[h].used ? k.a[h].size : 0;
+      CHECK(held <= WDEAD_BYTES + 2 * big);
+   }
+   CHECK(!waited_locked);
+   k_each_ms = 0;
+   k_run();
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+   CHECK(wdead_n == 0 && wdead_bytes == 0);
+}
+
 /* The G52: a batch's vertex/tiler chain is kept for its fragment chain
  * (wmerge). Between the two another thread comes in with another device: the
  * kept chain stays with its own. It was rendered at once, through the first
@@ -1786,7 +1831,7 @@ main(int argc, char **argv)
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
-      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0},
+      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},
