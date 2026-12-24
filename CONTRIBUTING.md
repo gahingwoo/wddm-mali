@@ -43,11 +43,12 @@ RK3588 install the released
 it brings the GPU's firmware. Unpack the artifact, and as administrator:
 
 ```
-certutil -addstore -f Root wddm-mali-g52-test.cer
-certutil -addstore -f TrustedPublisher wddm-mali-g52-test.cer
-pnputil /add-driver driver\maliwddm.inf /install
-shutdown /r /t 0
+install.cmd
 ```
+
+It stages the driver and restarts; the new one starts with the restart. Do not
+use `pnputil /add-driver ... /install`: that swaps the driver under the running
+desktop, and the next shutdown can hang.
 
 **The screen stays black:** nothing is broken for good. Hold the power off;
 after a few failed starts Windows opens Automatic Repair. Troubleshoot >

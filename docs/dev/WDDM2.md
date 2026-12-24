@@ -411,11 +411,10 @@ version. The one 2.x addition is residency (16.10), turned on when
 
 ### 16.1 Installing a package for a WDDM test
 
-Stage the package without hot-installing it:
-`pnputil /add-driver C:\mali\pkg\maliwddm.inf`. Then, as SYSTEM, set
-`ConfigFlags |= 0x20` (CONFIGFLAG_REINSTALL) on
-`HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0`, wait until the value
-has 0x20, and do a clean restart. For a baseline, `wddm-probe off`, reboot,
+Stage the package without hot-installing it: `install.cmd` in the package,
+or `install.cmd -NoRestart` and a clean restart. It runs
+`pnputil /add-driver` and, as SYSTEM, sets `ConfigFlags |= 0x20`
+(CONFIGFLAG_REINSTALL) on the GPU's instance keys. For a baseline, `wddm-probe off`, reboot,
 `wddm-probe check`: `WddmVersion 0x1300`, dxdiag WDDM 1.3.
 
 ### 16.2 Running a probe

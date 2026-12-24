@@ -2,7 +2,7 @@
 
 说明见 [USBC-DP.md](USBC-DP.md) 的 RK3588 一节。固件用板上的 v1.1-tspi4m.1（或更新的 fork master），
 setup 里 "USB-C DisplayPort" 保持开。**USB-C 转 DP 转接头和 DP 显示器在开机前插好**（Windows 下没有热插拔）。
-装驱动只用 `pnputil /add-driver maliwddm.inf`（不加 /install），然后：
+装驱动只用驱动包里的 `install.cmd -NoRestart`（不要用 `pnputil ... /install`），设好下面的值再重启：
 
 ```
 $k='HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters'

@@ -12,6 +12,9 @@ rem Only maliumd.dll goes into System32, plus the VC runtime if Windows has
 rem none; d3d11, dxgi, DXCore and the HLSL compiler are Windows' own here,
 rem and mali\tri\sys (copies taken for WinPE) is NOT copied over them.
 rem
+rem The driver is staged and starts with the reboot (install-driver.ps1, which
+rem has to be next to this script), never swapped under the running desktop.
+rem
 rem Run from an ADMINISTRATOR prompt. Output: m5-win-install-out.txt here.
 net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & pause & exit /b 1)
 setlocal
@@ -39,14 +42,6 @@ dir %SystemRoot%\System32\maliumd.dll %SystemRoot%\System32\vcruntime140*.dll >>
 echo == device before >> "%OUT%"
 pnputil /enum-devices /instanceid "%DEV%" >> "%OUT%" 2>&1
 
-rem dxgkrnl's own account of the VidPN negotiation goes to an .etl on this
-rem stick: on 2026-10-17 the first install left the screen black with the
-rem commit unpinned and no SetVidPnSourceAddress, and maliwddm's registry
-rem trace cannot say why Windows did not pin a mode. Everything below runs
-rem blind if the screen goes; the board can be powered off after ~1 min.
-echo == etwrec start >> "%OUT%"
-"%HERE%etwrec.exe" start "%HERE%dxgkrnl-install.etl" >> "%OUT%" 2>&1
-
 rem A rescue from Linux renames the driver store copy to maliwddm.sys.disabled
 rem (no registry edit). pnputil then sees the same package as installed and
 rem does not copy it again, so put the file back first.
@@ -61,25 +56,13 @@ for /d %%d in ("%SystemRoot%\System32\DriverStore\FileRepository\maliwddm.inf_ar
   )
 )
 
-echo == installing maliwddm >> "%OUT%"
+echo == staging maliwddm for the reboot >> "%OUT%"
 reg delete %KEY%\maliwddm /f >nul 2>&1
-pnputil /add-driver "%HERE%maliwddm\maliwddm.inf" /install >> "%OUT%" 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%install-driver.ps1" -Inf "%HERE%maliwddm\maliwddm.inf" -NoRestart >> "%OUT%" 2>&1
 echo exit %ERRORLEVEL% >> "%OUT%"
-rem Already installed (a re-run): start it again so this run is recorded.
-pnputil /restart-device "%DEV%" >> "%OUT%" 2>&1
-ping -n 31 127.0.0.1 >nul
-
-echo == etwrec stop >> "%OUT%"
-"%HERE%etwrec.exe" stop >> "%OUT%" 2>&1
-dir "%HERE%dxgkrnl-install.etl" >> "%OUT%" 2>&1
-
-echo == device after >> "%OUT%"
-pnputil /enum-devices /instanceid "%DEV%" >> "%OUT%" 2>&1
-reg query %KEY%\maliwddm /v Build >> "%OUT%" 2>&1
 
 type "%OUT%"
 echo.
 echo Saved to %OUT%
-echo The .etl is on the stick. If the screen is black, wait a minute and power off.
-echo Otherwise REBOOT, then run m5-win-check.cmd from an administrator prompt.
+echo If it says exit 0: REBOOT, then run m5-win-check.cmd from an administrator prompt.
 pause

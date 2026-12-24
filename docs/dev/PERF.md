@@ -510,12 +510,10 @@ show what that costs.
 
 ## How to collect evidence
 
-Installing a test package: stage it with
-`pnputil /add-driver C:\mali\pkg\maliwddm.inf` (never install a display
-driver over the running one), set `ConfigFlags |= 0x20` on
-`HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0` as SYSTEM, wait until
-the value has 0x20, then do a full restart. Each CI run has a new test
-certificate; on a board without an RTC battery, `Set-Date` first.
+Installing a test package: `install.cmd` in it (never install a display
+driver over the running one). It trusts the run's certificate, stages the
+package, marks the GPU and restarts. On a board without an RTC battery,
+`Set-Date` first.
 
 A benchmark run: start the load, wait 10 s, then
 

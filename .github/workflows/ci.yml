@@ -604,6 +604,8 @@ jobs:
           Copy-Item wddm-mali-g52-test.cer $rel
           Copy-Item LICENSE, LICENSES.txt, THIRD_PARTY.md $rel
           Copy-Item wddm-mali-g52-test.cer pkg\maliwddm\
+          # Stage, mark, restart (INSTALL.txt).
+          Copy-Item tools\windows\install.cmd, tools\windows\install-driver.ps1 $rel
           # The WDDM version probe (docs/WDDM2.md, P1).
           Copy-Item tools\windows\wddm-probe.cmd $rel
           # The "RK3576 GPU" performance counters: lodctr on the installed manifest.
@@ -650,3 +652,20 @@ jobs:
           name: wddm-mali-g52-driver-arm64
           path: rel/
           if-no-files-found: error
+
+  install:
+    # The package's install.cmd with Windows' own pnputil, on a machine that is
+    # thrown away: staged and marked, nothing of it running.
+    name: The package's install.cmd (ARM64)
+    needs: package
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wddm-mali-g52-driver-arm64
+          path: pkg
+      # Windows PowerShell 5.1, which is what the boards have.
+      - shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-driver\run.ps1 -Package %GITHUB_WORKSPACE%\pkg

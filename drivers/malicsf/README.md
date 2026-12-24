@@ -52,7 +52,9 @@ pnputil /delete-driver oemNN.inf /uninstall
 pnputil /add-driver malicsf.inf /install
 ```
 
-Take the CI artifact `malicsf-arm64`. Test signing must be on.
+Take the CI artifact `malicsf-arm64`. Test signing must be on. Not on a Windows
+whose graphics driver is `maliwddm`: this would swap it under the running
+desktop.
 
 ## Check it
 

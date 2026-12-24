@@ -1,7 +1,7 @@
 # 泰山派 4M 双屏扩展（HdmiExtend）上板测试
 
 说明见 [DUAL-DISPLAY.md](DUAL-DISPLAY.md) 的 RK3588 一节。DSI 屏 + 一台 HDMI 显示器。装驱动只用
-`pnputil /add-driver maliwddm.inf`（**不要加 /install**，它会热替换正在显示的驱动，4M 上会挂死），然后重启：
+驱动包里的 `install.cmd -NoRestart`（**不要用 `pnputil ... /install`**，它会热替换正在显示的驱动，4M 上会挂死），设好下面的值再重启：
 
 ```
 $k='HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters'

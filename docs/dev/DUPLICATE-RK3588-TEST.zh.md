@@ -1,7 +1,7 @@
 # 泰山派 4M 复制模式（HdmiDuplicate）上板测试
 
 说明见 [DUAL-DISPLAY.md](DUAL-DISPLAY.md) 的 Duplicate 一节。DSI 屏 + HDMI 或 USB-C DP 显示器。
-装驱动：在只有屏的桌面上 `pnputil /add-driver maliwddm.inf /install`，然后重启。
+装驱动：运行驱动包里的 `install.cmd`，它暂存驱动并重启（不要用 `pnputil ... /install`，那会在桌面运行时换驱动）。
 
 ```
 $k='HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters'

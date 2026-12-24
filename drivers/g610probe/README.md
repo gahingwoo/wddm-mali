@@ -37,6 +37,9 @@ bcdedit /set testsigning on        (once, then reboot)
 pnputil /add-driver g610probe.inf /install
 ```
 
+Not on a Windows whose graphics driver is `maliwddm`: this would swap it under
+the running desktop.
+
 Take the CI artifact `g610probe-arm64` (`g610probe.inf`, `.sys`, `.cat`).
 Get `mali_csffw.bin` from linux-firmware `arm/mali/arch10.8/`. Its sha256 is
 `a27847ea11f8efb3136340c3ba8aab413ae25145eeb4a7f64ff5edd829a2405b`.

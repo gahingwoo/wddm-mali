@@ -11,9 +11,12 @@ on:
       - 'tools/windows/isotest.c'
       - 'tools/windows/restart-leak.ps1'
       - 'tools/windows/hitch-hunt.ps1'
+      - 'tools/windows/install.cmd'
+      - 'tools/windows/install-driver.ps1'
       - 'tests/board-test/**'
       - 'tests/restart-leak/**'
       - 'tests/hitch-hunt/**'
+      - 'tests/install-driver/**'
       - '.github/workflows/board-test.yml'
   workflow_dispatch:
 
@@ -48,6 +51,9 @@ jobs:
       - name: The hitch hunt
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\hitch-hunt\run.ps1
+      - name: The driver package's installer
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-driver\run.ps1
       - name: Package
         shell: pwsh
         run: |

@@ -32,11 +32,10 @@ tools/checks/run.sh gpuclk      # 只跑名字里有 gpuclk 的
 测试签名要打开（`bcdedit /set testsigning on`，然后重启）。RK3588 请先装 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip) 正式版的驱动包，GPU 固件由它带来。解压下载的文件，用管理员运行：
 
 ```
-certutil -addstore -f Root wddm-mali-g52-test.cer
-certutil -addstore -f TrustedPublisher wddm-mali-g52-test.cer
-pnputil /add-driver driver\maliwddm.inf /install
-shutdown /r /t 0
+install.cmd
 ```
+
+它先放好驱动再重启，新驱动随这次重启启动。不要用 `pnputil /add-driver ... /install`：那会在桌面运行时换掉驱动，下一次关机可能卡住。
 
 **黑屏了：**没有东西坏掉。长按电源关机，连续几次启动失败后 Windows 会进入自动修复。疑难解答 > 高级选项 > 命令提示符，找到 Windows 所在的盘（这里是 `C:`），关掉驱动：
 

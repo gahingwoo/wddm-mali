@@ -3,6 +3,8 @@ wddm-mali-g52: installing the driver package (ARM64)
 
 What is in this folder
 
+  install.cmd                installs the driver at the next restart, and
+                             restarts (with install-driver.ps1)
   driver\maliwddm.inf        the INF
   driver\maliwddm.sys        the kernel driver (WDDM 2.0 by default, 1.3 on
                              request; see "WDDM version" below)
@@ -52,24 +54,24 @@ Install, from an administrator command prompt in this folder
 
        bcdedit /set testsigning on
 
-  2. Trust the certificate. Each CI run makes a new one, so do this again
-     for every package from a different run:
+  2. Save your work, then install or update:
 
-       certutil -addstore -f Root wddm-mali-g52-test.cer
-       certutil -addstore -f TrustedPublisher wddm-mali-g52-test.cer
+       install.cmd
 
-     With test signing on, Windows loads the driver without this step. With
-     it, Windows installs the package without asking about the publisher,
-     and dxdiag and the file properties call the files signed.
+     It trusts this package's certificate (each CI run makes a new one),
+     puts the package into the driver store, marks the graphics device and
+     restarts Windows after 30 seconds. The new driver starts with that
+     restart; until then the old one runs. "install.cmd -NoRestart" leaves
+     the restart to you.
 
-  3. Install:
+     Do not use "pnputil /add-driver ... /install" or "/restart-device",
+     and do not disable or enable the graphics device before that restart:
+     Windows would swap the driver under the running desktop, and the next
+     shutdown can then hang. If "Restarting" stays on the screen for more
+     than ten minutes, press RESET or switch the power off and on.
 
-       pnputil /add-driver driver\maliwddm.inf /install
-
-     Over an older maliwddm this is an update. If dwm.exe has the old
-     maliumd.dll loaded, setup renames it and puts the new one in place;
-     the old copy is deleted at the next restart. Reboot afterwards in
-     either case.
+     An older package over a newer one is refused, as Windows would keep
+     the newer: remove that one first, install.cmd says how.
 
 Check
 
