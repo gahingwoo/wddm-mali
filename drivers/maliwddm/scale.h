@@ -187,6 +187,28 @@ MW_SCL_INLINE int MwSclWindow(unsigned W, unsigned H, unsigned Sw, unsigned Sh, 
     return 1;
 }
 
+/* What a commit of a W x H source makes of the path's scaling: the MW_SCL_*
+ * it is shown with, or MW_SCL_REFUSED. PathHow is the path's MW_SCL_*, any
+ * other value when it is not pinned. CanScale: the driver has a window to
+ * scale with (scanout.c MwScanCanScale); without one the screen's own size
+ * is all there is. IsSupportedVidPn and CommitVidPn both ask this, so that
+ * what one accepts the other sets: the RK3588 offered and accepted sizes
+ * its commit refused, and Windows took one (4M, 2026-12-24, 1024x768). */
+#define MW_SCL_REFUSED   0xFEu
+MW_SCL_INLINE unsigned MwSclCommitHow(int CanScale, unsigned W, unsigned H, unsigned Sw, unsigned Sh,
+                                      unsigned PathHow)
+{
+    MW_SCL_WIN win;
+
+    if (W == Sw && H == Sh)
+        return MW_SCL_IDENTITY;
+    if (!CanScale || PathHow == MW_SCL_IDENTITY)
+        return MW_SCL_REFUSED;
+    if (PathHow > MW_SCL_ASPECT)
+        PathHow = MwSclDefault(W, H, Sw, Sh);
+    return MwSclWindow(W, H, Sw, Sh, PathHow, &win) ? PathHow : MW_SCL_REFUSED;
+}
+
 /* ---- the list ---- */
 
 

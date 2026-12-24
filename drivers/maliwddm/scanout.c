@@ -746,6 +746,14 @@ static void WriteWindow(MW_ADAPTER *A, const MW_SCL_WIN *Win)
     A->ScanShowing = FALSE;
 }
 
+/* Can the window scale a smaller source mode up now: scan-out set up, and
+ * the window the RK3576's Esmart0, whose values scale.h has. The RK3566 and
+ * the RK3588 show the screen's own size only. */
+BOOLEAN MwScanCanScale(MW_ADAPTER *A)
+{
+    return A->ScanReady && A->VopVa != NULL && !A->Hdmi.Switch && !A->ScanR88 && !A->Hdmi.R68;
+}
+
 /* The window for the source mode just committed (display.c): Width x Height shown
  * with scaling How (MW_SCL_*) on the firmware's timing. The framebuffer is
  * cleared first: until the next flip or copy the window shows its top
@@ -760,7 +768,7 @@ BOOLEAN MwScanScale(MW_ADAPTER *A, UINT Width, UINT Height, UINT How)
 
     if (native)
         How = MW_SCL_IDENTITY;
-    if (!A->ScanReady || A->VopVa == NULL || A->Hdmi.Switch || A->ScanR88)
+    if (!MwScanCanScale(A))
         return native;
     if (native && !A->Scaled)
         return TRUE;

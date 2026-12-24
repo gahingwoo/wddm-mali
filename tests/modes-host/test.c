@@ -264,6 +264,35 @@ int main(void)
         }
     }
 
+    /* Every offered mode commits, on every chip: with a window that scales
+     * (the RK3576) and without (RK3588, RK3566, scan-out off), with and
+     * without an EDID, with the scaling display.c offers it and with none
+     * pinned. And what is refused at the commit was refused before. */
+    {
+        static const unsigned screens[][2] = { { 2560, 1440 }, { 1920, 1080 }, { 3840, 2160 }, { 800, 1280 }, { 1280, 720 } };
+        for (int can = 0; can <= 1; can++)
+            for (unsigned s = 0; s < 2 * sizeof(screens) / sizeof(screens[0]); s++) {
+                unsigned sw = screens[s / 2][0], sh = screens[s / 2][1];
+                n = MwSclModes(sw, sh, s & 1 ? edid : 0, s & 1 ? elen : 0, can, L, MW_SCL_MAX_MODES);
+                CHECK(can ? n > 1 : n == 1, "can scale %d, %ux%u: %u modes", can, sw, sh, n);
+                for (unsigned i = 0; i < n; i++) {
+                    unsigned def = MwSclDefault(L[i].W, L[i].H, sw, sh);
+                    CHECK(MwSclCommitHow(can, L[i].W, L[i].H, sw, sh, def) == def, "offered %ux%u on %ux%u commits",
+                          L[i].W, L[i].H, sw, sh);
+                    CHECK(MwSclCommitHow(can, L[i].W, L[i].H, sw, sh, 0xFF) == def &&
+                          MwSclCommitHow(can, L[i].W, L[i].H, sw, sh, ~0u) == def, "nothing pinned: the default");
+                    for (unsigned how = MW_SCL_IDENTITY; how <= MW_SCL_ASPECT; how++) {
+                        unsigned got = MwSclCommitHow(can, L[i].W, L[i].H, sw, sh, how);
+                        CHECK(got == MW_SCL_REFUSED || MwSclWindow(L[i].W, L[i].H, sw, sh, got, &o),
+                              "%ux%u how %u accepted and not set", L[i].W, L[i].H, how);
+                    }
+                }
+            }
+        CHECK(MwSclCommitHow(0, 1024, 768, 1920, 1080, 0xFF) == MW_SCL_REFUSED, "the 4M's 1024x768: refused when asked");
+        CHECK(MwSclCommitHow(1, 1024, 768, 1920, 1080, 0xFF) == MW_SCL_ASPECT, "the RK3576: shown");
+        CHECK(MwSclCommitHow(1, 1024, 768, 1920, 1080, MW_SCL_IDENTITY) == MW_SCL_REFUSED, "smaller, unscaled: refused");
+    }
+
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

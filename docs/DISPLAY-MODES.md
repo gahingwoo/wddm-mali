@@ -80,7 +80,7 @@ no EDID). Windows' 15 s revert is an ordinary mode set.
 
 Below `HdmiHpd` 3 the target has one mode, the firmware's timing, so the
 monitor never resyncs and the refresh rate cannot change. `ScaledModes`
-(on by default, used only when scan-out is set up) adds smaller source
+(on by default; RK3576 only, with scan-out set up) adds smaller source
 modes:
 
 1. The list (`MwSclModes`): the firmware's size, then every progressive
