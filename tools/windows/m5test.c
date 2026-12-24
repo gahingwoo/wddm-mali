@@ -781,6 +781,47 @@ static int temp(D3DKMT_HANDLE adapter, unsigned seconds)
     return shown ? 0 : 2;
 }
 
+/* What the user-mode drivers say they hold it for (MW_ESCAPE_UMDMEM). */
+static void umd_mem(D3DKMT_HANDLE adapter, const MW_ESCAPE_MEMORY_DATA *all)
+{
+    static MW_ESCAPE_UMDMEM_DATA u;
+
+    memset(&u, 0, sizeof(u));
+    u.Code = MW_ESCAPE_UMDMEM;
+    if (escape(adapter, 0, &u, sizeof(u)) < 0)
+        return;                 /* an older maliwddm.sys */
+    printf("\nWhat for, MiB/buffers, by the drivers' own last reports (one a second while they draw):\n");
+    for (unsigned i = 0; i < u.Procs && i < MW_UMDMEM_PROCS; i++) {
+        const MW_UMDMEM *m = &u.Proc[i].Mem;
+        double held = 0, sum = 0;
+        unsigned count = 0, n = 0;
+
+        for (unsigned k = 0; k < all->Procs && k < MW_MEM_PROCS; k++)
+            if (all->Proc[k].Pid == u.Proc[i].Pid) {
+                held = mib(all->Proc[k].Bytes);
+                count = all->Proc[k].Count;
+            }
+        if (count == 0)
+            continue;           /* it has gone */
+        for (unsigned k = 0; k < MW_UMDMEM_KINDS; k++) {
+            sum += mib(m->Bytes[k]);
+            n += m->Count[k];
+        }
+#define MW_MB(k) mib(m->Bytes[k]), m->Count[k]
+        printf("  pid %u report %u: cache %.1f/%u batch %.1f/%u small %.1f/%u big %.1f/%u runtime %.1f/%u"
+               " closed %.1f/%u | sum %.1f/%u of the driver's %.1f/%u\n", u.Proc[i].Pid, u.Proc[i].Reports,
+               MW_MB(MW_UMDMEM_CACHE), MW_MB(MW_UMDMEM_BATCH), MW_MB(MW_UMDMEM_SMALL), MW_MB(MW_UMDMEM_BIG),
+               MW_MB(MW_UMDMEM_RUNTIME), MW_MB(MW_UMDMEM_CLOSED), sum, n, held, count);
+#undef MW_MB
+        printf("    textures >= 1 MiB: %u alive %.1f MiB, %u made; most common size %.3f MiB x %u;"
+               " cache asked for >= 1 MiB: %u had, %u busy, %u none\n", m->Tex, mib(m->TexBytes), m->TexMade,
+               mib(m->Size), m->SizeCount, m->FetchHit, m->FetchBusy, m->FetchNone);
+        printf("    closed %u, destroyed %u, refused %u; submissions not known done %u (most %u),"
+               " events dropped %u; devices %u\n", m->Closed, m->Freed, m->FreeFails, m->Pending, m->PendingMax,
+               m->RingFull, m->Devices);
+    }
+}
+
 static int mem(D3DKMT_HANDLE adapter)
 {
     static MW_ESCAPE_MEMORY_DATA d;
@@ -849,6 +890,7 @@ static int mem(D3DKMT_HANDLE adapter)
         else
             printf(" %9s %9s\n", "-", "-");
     }
+    umd_mem(adapter, &d);
     return 0;
 }
 

@@ -1303,6 +1303,9 @@ struct _MW_ADAPTER {
     volatile LONG64 MemBytes, MemPeakBytes, MemResidentBytes;
     volatile LONG MemCount, MemResidentCount, MemCreates, MemDestroys, MemCreateFails, MemNoSlot;
     MW_MEM_SLOT MemProc[MW_MEM_PROCS];
+    /* What the UMDs say they hold it for (MW_ESCAPE_UMDMEM), under UmdLock. */
+    MW_UMDMEM_PROC UmdMem[MW_UMDMEM_PROCS];
+    ULONG UmdMemNext;
 
     /* Preemption (command.c), setting TimeSlice: the least a chain runs, in
      * ms, before a preemption request soft-stops it; 0 is off and the
@@ -1543,6 +1546,7 @@ DXGKDDI_BUILDPAGINGBUFFER MwBuildPagingBuffer;
 NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info);
 NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_ALLOC_INFO_DATA *D);
 void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D);
+NTSTATUS MwEscapeUmdMem(MW_ADAPTER *A, MW_ESCAPE_UMDMEM_DATA *D, ULONG Size);
 
 /* command.c: devices, contexts, render, submission, fences */
 DXGKDDI_CREATEDEVICE MwCreateDevice;

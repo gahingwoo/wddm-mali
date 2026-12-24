@@ -37,6 +37,7 @@ struct wbo {
    uint64_t listed, used;
    void *rt_resource;
    int released, primary;
+   uint8_t labelled, kind;
 };
 struct wdev {
    int used, lost;

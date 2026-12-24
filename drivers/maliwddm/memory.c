@@ -248,6 +248,38 @@ void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D)
     D->Procs = n;
 }
 
+NTSTATUS MwEscapeUmdMem(MW_ADAPTER *A, MW_ESCAPE_UMDMEM_DATA *D, ULONG Size)
+{
+    ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    ULONG i;
+
+    if (Size < MW_ESCAPE_UMDMEM_PUT_SIZE || (D->Put == 0 && Size < sizeof(*D)))
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&A->UmdLock);
+    if (D->Put != 0) {
+        for (i = 0; i < MW_UMDMEM_PROCS && A->UmdMem[i].Pid != pid; i++)
+            ;
+        if (i == MW_UMDMEM_PROCS) {
+            /* A new process takes the oldest entry. */
+            i = A->UmdMemNext;
+            A->UmdMemNext = (i + 1) % MW_UMDMEM_PROCS;
+            A->UmdMem[i].Pid = pid;
+            A->UmdMem[i].Reports = 0;
+        }
+        A->UmdMem[i].Reports++;
+        A->UmdMem[i].Mem = D->Now;
+    } else {
+        D->Procs = 0;
+        for (i = 0; i < MW_UMDMEM_PROCS; i++) {
+            if (A->UmdMem[i].Pid == 0)
+                continue;
+            D->Proc[D->Procs++] = A->UmdMem[i];
+        }
+    }
+    ExReleaseFastMutex(&A->UmdLock);
+    return STATUS_SUCCESS;
+}
+
 /* ---- allocations ---- */
 
 static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_ALLOCATIONINFO *Out)

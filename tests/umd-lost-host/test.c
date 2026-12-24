@@ -299,6 +299,8 @@ k_lock(uint32_t h, void **p)
    return 0;
 }
 
+static MW_UMDMEM k_mem;                 /* the last MW_ESCAPE_UMDMEM */
+
 /* GpuTimestamps: the G52's clock at each question, or no such parameters. */
 static uint64_t k_stamp;
 static int k_no_stamps;
@@ -345,6 +347,10 @@ k_escape(void *data, UINT size)
       return 0;
    case MW_ESCAPE_UMD:
       ((MW_ESCAPE_UMD_DATA *)data)->Flags = MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT;
+      return 0;
+   case MW_ESCAPE_UMDMEM:
+      CHECK(size == MW_ESCAPE_UMDMEM_PUT_SIZE && ((MW_ESCAPE_UMDMEM_DATA *)data)->Put == 1);
+      k_mem = ((MW_ESCAPE_UMDMEM_DATA *)data)->Now;
       return 0;
    case MW_ESCAPE_STATS:
       k_run();
@@ -1482,6 +1488,71 @@ t_closed_bytes(void)
    CHECK(wdead_n == 0 && wdead_bytes == 0);
 }
 
+static void
+label(struct dev *d, struct buf *b, const char *l)
+{
+   struct drm_panthor_bo_set_label a = {.handle = b->h, .label = (uintptr_t)l};
+   CHECK(io(d, DRM_IOCTL_PANTHOR_BO_SET_LABEL, &a) == 0);
+}
+
+/* What the shim says it holds memory for is what the kernel has, by kind. */
+static void
+t_mem_report(void)
+{
+   void *rt = RT_DEVICE(1);
+   struct dev d = {.fd = -1, .i = 1};
+   uint64_t held = 0, sum = 0;
+   unsigned n = 0, count = 0;
+
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, rt, &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   CHECK(buf_new(&d, &d.b[0], 8192) == 0 && buf_new(&d, &d.b[1], 65536) == 0);
+   for (int i = 2; i < 6; i++)
+      CHECK(buf_new(&d, &d.b[i], 3 << 20) == 0);
+   CHECK(buf_new(&d, &d.b[6], 5 << 20) == 0);
+   if (k.g610) {
+      label(&d, &d.b[1], "Batch pool");
+      label(&d, &d.b[2], "Unused (BO cache)");
+      label(&d, &d.b[3], "Unused (BO cache)");
+      label(&d, &d.b[3], "a texture");           /* taken out again */
+   }
+   k_run();
+   k_each_ms = 10;
+   CHECK(draw(&d) == 0);
+   buf_free(&d, &d.b[5]);
+   CHECK(draw(&d) == 0);
+   wlock(__func__);
+   wselect(&wdevs[1]);
+   wumd_report(1);
+   wunlock();
+   if (k.g610) {
+      CHECK(k_mem.Count[MW_UMDMEM_BATCH] == 1 && k_mem.Bytes[MW_UMDMEM_BATCH] == 65536);
+      CHECK(k_mem.Count[MW_UMDMEM_CACHE] == 1 && k_mem.Bytes[MW_UMDMEM_CACHE] == 3 << 20);
+   }
+   CHECK(k_mem.Count[MW_UMDMEM_BIG] == (k.g610 ? 3u : 4u));
+   CHECK(k_mem.Count[MW_UMDMEM_CLOSED] == 1 && k_mem.Bytes[MW_UMDMEM_CLOSED] == 3 << 20);
+   CHECK(k_mem.Size == 3 << 20 && k_mem.SizeCount == 3);
+   CHECK(k_mem.Devices == 1 && k_mem.Closed == 1 && k_mem.Freed == 0 && k_mem.FreeFails == 0);
+   CHECK(k_mem.Pending == k.nq && k_mem.Pending >= 2);
+   CHECK(k_mem.Tex == 7 && k_mem.TexMade == 9 && k_mem.TexBytes == 70 << 20);
+   CHECK(k_mem.FetchHit == 1 && k_mem.FetchBusy == 2 && k_mem.FetchNone == 3);
+   for (int i = 0; i < MW_UMDMEM_KINDS; i++) {
+      sum += k_mem.Bytes[i];
+      n += k_mem.Count[i];
+   }
+   for (int h = 1; h < KALLOCS; h++) {
+      held += k.a[h].used ? k.a[h].size : 0;
+      count += k.a[h].used;
+   }
+   CHECK(sum == held && n == count);
+   k_each_ms = 0;
+   k_run();
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+}
+
 /* The G52: a batch's vertex/tiler chain is kept for its fragment chain
  * (wmerge). Between the two another thread comes in with another device: the
  * kept chain stays with its own. It was rendered at once, through the first
@@ -1831,7 +1902,7 @@ main(int argc, char **argv)
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
-      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0},
+      {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0}, {"mem-report", t_mem_report, 0},
       {"vk-instance", t_vk_instance, 0},
       {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},

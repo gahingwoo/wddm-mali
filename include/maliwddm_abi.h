@@ -630,6 +630,48 @@ typedef struct _MW_ESCAPE_MEMORY_DATA {
     MW_MEM_PROC Proc[MW_MEM_PROCS];
 } MW_ESCAPE_MEMORY_DATA;
 
+/* What a process's user-mode driver holds GPU memory for, as it says itself
+ * (win32-compat/malikm_drm.c, about once a second while it submits): m5test
+ * mem prints it. MW_MEM_PROC has what the KMD holds for the process; what
+ * that has more than the sum here, dxgkrnl has been given back and has not
+ * destroyed yet. Put 1 stores the caller's Now, and may end after it; Put 0
+ * reads the last of every process. */
+#define MW_ESCAPE_UMDMEM        14
+#define MW_UMDMEM_CACHE         0       /* in Panfrost's BO cache, no one's */
+#define MW_UMDMEM_BATCH         1       /* the batches' own pools */
+#define MW_UMDMEM_SMALL         2       /* others below 1 MiB */
+#define MW_UMDMEM_BIG           3       /* others of 1 MiB and more: textures, large buffers */
+#define MW_UMDMEM_RUNTIME       4       /* shared surfaces and primaries, the runtime's allocations */
+#define MW_UMDMEM_CLOSED        5       /* closed, waiting to be destroyed */
+#define MW_UMDMEM_KINDS         6
+typedef struct _MW_UMDMEM {
+    mw_u64 Bytes[MW_UMDMEM_KINDS];
+    mw_u32 Count[MW_UMDMEM_KINDS];
+    mw_u32 SizeCount, Devices;          /* the BIG and CACHE buffers of Size; kernel devices */
+    mw_u64 Size;                        /* the size of 1 MiB and more most of them have */
+    mw_u64 TexBytes;                    /* textures of 1 MiB and more the application has now */
+    mw_u32 Tex, TexMade;                /* how many, and how many it ever made */
+    mw_u32 FetchHit, FetchBusy, FetchNone;      /* the BO cache asked for 1 MiB and more */
+    mw_u32 Closed, Freed, FreeFails;    /* allocations closed; destroyed; destroys refused */
+    mw_u32 Pending, PendingMax;         /* submissions not known done, now and the most ever */
+    mw_u32 RingFull;                    /* a submission's event dropped for want of room */
+    mw_u32 Reserved;
+} MW_UMDMEM;
+#define MW_UMDMEM_PROCS         16
+typedef struct _MW_UMDMEM_PROC {
+    mw_u32 Pid, Reports;
+    MW_UMDMEM Mem;
+} MW_UMDMEM_PROC;
+typedef struct _MW_ESCAPE_UMDMEM_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_UMDMEM */
+    mw_u32 Put;
+    MW_UMDMEM Now;
+    mw_u32 Procs, Reserved;             /* out: entries of Proc in use */
+    MW_UMDMEM_PROC Proc[MW_UMDMEM_PROCS];
+} MW_ESCAPE_UMDMEM_DATA;
+#define MW_ESCAPE_UMDMEM_PUT_SIZE (2 * sizeof(mw_u32) + sizeof(MW_UMDMEM))
+typedef char mw_umdmem_size[sizeof(MW_UMDMEM) == 144 ? 1 : -1];
+
 /* Where the time goes, in more detail than MW_ESCAPE_STATS (m5test prof,
  * docs/PERF.md). Everything is a running total since the driver started:
  * two readings a few seconds apart give rates and averages. Ticks are of

@@ -3019,6 +3019,8 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             return STATUS_INVALID_PARAMETER;
         MwEscapeMemory(a, (MW_ESCAPE_MEMORY_DATA *)Esc->pPrivateDriverData);
         return STATUS_SUCCESS;
+    case MW_ESCAPE_UMDMEM:
+        return MwEscapeUmdMem(a, (MW_ESCAPE_UMDMEM_DATA *)Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
     case MW_ESCAPE_SCANOUT: {
         MW_ESCAPE_SCANOUT_DATA *d = (MW_ESCAPE_SCANOUT_DATA *)Esc->pPrivateDriverData;
         NTSTATUS sst;

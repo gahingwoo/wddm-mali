@@ -448,6 +448,7 @@ static const struct { mw_u32 code; size_t size; } kinds[] = {
     { MW_ESCAPE_STATS, sizeof(MW_ESCAPE_STATS_DATA) },
     { MW_ESCAPE_SCANOUT, sizeof(MW_ESCAPE_SCANOUT_DATA) },
     { MW_ESCAPE_MEMORY, sizeof(MW_ESCAPE_MEMORY_DATA) },
+    { MW_ESCAPE_UMDMEM, sizeof(MW_ESCAPE_UMDMEM_DATA) },
     { MW_ESCAPE_GPUCLK, sizeof(MW_ESCAPE_GPUCLK_DATA) },
     { MW_ESCAPE_UMD, sizeof(MW_ESCAPE_UMD_DATA) },
     { MW_ESCAPE_WDDM, sizeof(MW_ESCAPE_WDDM_DATA) },

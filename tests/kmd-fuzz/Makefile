@@ -68,7 +68,7 @@ esc.inc: cut.py $(KMD)/adapter.c $(KMD)/command.c $(KMD)/memory.c $(KMD)/scanout
 	python3 cut.py $(KMD)/adapter.c '#defines' TicksToUs GpuClk GpuInfo UmdFlags UmdReport ScanState Stats \
 	    TempRead > $@.new
 	python3 cut.py $(KMD)/command.c type:MW_PERF_SNAP SyncPerf MwPerfSnapshot >> $@.new
-	python3 cut.py $(KMD)/memory.c MwEscapeMemory MwEscapeAllocInfo >> $@.new
+	python3 cut.py $(KMD)/memory.c MwEscapeMemory MwEscapeUmdMem MwEscapeAllocInfo >> $@.new
 	python3 cut.py $(KMD)/scanout.c '#defines' W R Entry WaitStatus MwScanSet >> $@.new
 	python3 cut.py $(KMD)/afbc.c SameWindow MwAfbcEscape >> $@.new
 	python3 cut.py $(KMD)/adapter.c EscapePerf MwEscape >> $@.new

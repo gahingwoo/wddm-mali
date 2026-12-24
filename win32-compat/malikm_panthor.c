@@ -2197,8 +2197,20 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       a->create_flags = 0;
       return 0;
    }
+   case MALIKM_NR_PANTHOR_BO_SET_LABEL: {
+      /* Panfrost names each buffer when it takes it into use and when it
+       * goes into its cache: what m5test mem tells apart. */
+      const struct drm_panthor_bo_set_label *a = (const void *)b;
+      struct wbo *bo = wddm_bo(a->handle);
+      const char *l = a->label && a->label < len ? (const char *)(b + a->label) : NULL;
+      if (bo) {
+         bo->labelled = l && (!strncmp(l, "Unused", 6) || !strcmp(l, "Batch pool") ||
+                              !strcmp(l, "CS chunk pool") || !strcmp(l, "Varyings"));
+         bo->kind = l && l[0] == 'U' ? MW_UMDMEM_CACHE : MW_UMDMEM_BATCH;
+      }
+      return 0;
+   }
    case MALIKM_NR_PANTHOR_BO_SYNC:
-   case MALIKM_NR_PANTHOR_BO_SET_LABEL:
    case MALIKM_NR_PANTHOR_SET_USER_MMIO_OFFSET:
       /* Allocations are write-combined for the CPU: nothing to clean. */
       return 0;

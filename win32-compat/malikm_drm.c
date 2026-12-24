@@ -1013,6 +1013,8 @@ struct wbo {
     * h names no allocation; 2, the allocation could not be locked any more
     * and only cpu is. */
    int dummy;
+   /* What Panfrost has it for: MW_UMDMEM_*, by the label it gave it. */
+   uint8_t labelled, kind;
    /* A Direct3D texture of this process opened on a Vulkan device
     * (malikm_shared_open): the kernel's resource, closed at GEM_CLOSE. The
     * allocation is the Direct3D device's. */
@@ -1142,6 +1144,11 @@ static struct wring {
    uint64_t done;
 } wring;
 
+/* For MW_ESCAPE_UMDMEM (wumd_mem), of the whole process. */
+static struct {
+   uint32_t closed, freed, free_fails, pending_max, ring_full;
+} wmem;
+
 static void
 wring_free(void)
 {
@@ -1167,6 +1174,7 @@ wring_push(uint64_t seq, HANDLE ev)
        * seen done any more, every buffer in Panfrost's cache stayed busy and
        * each batch made new ones. */
       uint32_t at = 1;
+      wmem.ring_full++;
       for (uint32_t i = 2; i < WRING - 1; i++)
          if (wring.seq[i + 1] - wring.seq[i - 1] < wring.seq[at + 1] - wring.seq[at - 1])
             at = i;
@@ -1946,14 +1954,20 @@ w_destroy(D3DKMT_HANDLE h)
       d.NumAllocations = 1;
       d.HandleList = &h;
       cb_begin("Deallocate", (unsigned)h);
-      cb_end("Deallocate", ddi.cb.pfnDeallocateCb(ddi.device, &d), (unsigned)h, 0);
+      if (cb_end("Deallocate", ddi.cb.pfnDeallocateCb(ddi.device, &d), (unsigned)h, 0) < 0)
+         wmem.free_fails++;
+      else
+         wmem.freed++;
       return;
    }
    D3DKMT_DESTROYALLOCATION da = {0};
    da.hDevice = wdevice;
    da.phAllocationList = &h;
    da.AllocationCount = 1;
-   kmt.DestroyAllocation(&da);
+   if (kmt.DestroyAllocation(&da) < 0)
+      wmem.free_fails++;
+   else
+      wmem.freed++;
 }
 
 /* Several allocations in one call: what wdead_flush hands back after an
@@ -2249,6 +2263,71 @@ typedef char wumd_flag_copy_batch[(MALI_COUNT_FLAG_COPY_BATCH == MW_UMD_FLAG_COP
 typedef char wumd_flag_gl_async[(MALI_COUNT_FLAG_GL_ASYNC == MW_UMD_FLAG_GL_ASYNC) ? 1 : -1];
 typedef char wumd_flag_valid[(MALI_COUNT_FLAG_VALID == MW_UMD_FLAG_VALID) ? 1 : -1];
 
+/* What this process holds GPU memory for, over all its devices, to maliwddm
+ * (MW_ESCAPE_UMDMEM, m5test mem). A KMD that does not know it refuses. */
+static void
+wumd_mem(void)
+{
+   MW_ESCAPE_UMDMEM_DATA d;
+   MW_UMDMEM *m = &d.Now;
+   struct mali_mem tex;
+   unsigned most = 0;
+
+   memset(&d, 0, MW_ESCAPE_UMDMEM_PUT_SIZE);
+   d.Code = MW_ESCAPE_UMDMEM;
+   d.Put = 1;
+   wsave(&wactive->st);
+   for (int i = 0; i < WDEV_MAX; i++) {
+      const struct wstate *s = &wdevs[i].st;
+      uint64_t done = s->ring.done > sdone[i] ? s->ring.done : sdone[i];
+
+      if (!wdevs[i].used || (!s->wbo_cap && !s->wseq))
+         continue;
+      m->Devices++;
+      m->Pending += (mw_u32)(s->wseq > done ? s->wseq - done : 0);
+      m->Count[MW_UMDMEM_CLOSED] += s->wdead_n;
+      m->Bytes[MW_UMDMEM_CLOSED] += s->wdead_bytes;
+      for (uint32_t k = 0; k < s->wbo_cap; k++) {
+         const struct wbo *bo = &s->wbo[k];
+         unsigned kind = bo->rt_resource || bo->kmt_resource ? MW_UMDMEM_RUNTIME :
+                         bo->labelled ? bo->kind :
+                         bo->size < (1u << 20) ? MW_UMDMEM_SMALL : MW_UMDMEM_BIG;
+
+         if (!bo->h || bo->dummy)
+            continue;
+         m->Count[kind]++;
+         m->Bytes[kind] += bo->size;
+         /* The size most of the large ones have: each against the rest of
+          * its device. */
+         if (bo->size >= (1u << 20) && kind <= MW_UMDMEM_BIG && bo->size != m->Size) {
+            unsigned n = 0;
+            for (uint32_t j = k; j < s->wbo_cap; j++)
+               n += s->wbo[j].h && s->wbo[j].size == bo->size && !s->wbo[j].rt_resource;
+            if (n > most) {
+               most = n;
+               m->Size = bo->size;
+               m->SizeCount = n;
+            }
+         }
+      }
+   }
+   if (m->Pending > wmem.pending_max)
+      wmem.pending_max = m->Pending;
+   mali_mem_get(&tex);
+   m->Tex = tex.tex;
+   m->TexMade = tex.tex_made;
+   m->TexBytes = tex.tex_bytes;
+   m->FetchHit = tex.fetch[MALI_MEM_HIT];
+   m->FetchBusy = tex.fetch[MALI_MEM_BUSY];
+   m->FetchNone = tex.fetch[MALI_MEM_NONE];
+   m->Closed = wmem.closed;
+   m->Freed = wmem.freed;
+   m->FreeFails = wmem.free_fails;
+   m->PendingMax = wmem.pending_max;
+   m->RingFull = wmem.ring_full;
+   (void)w_escape(&d, (UINT)MW_ESCAPE_UMDMEM_PUT_SIZE);
+}
+
 /* The UMD's counters (util/mali_count.h) to maliwddm, at most once a
  * second, and the switches it answers with. Under wddm_lock, from a
  * submission, so the device the escape goes through is a live one. A
@@ -2285,6 +2364,7 @@ wumd_report(int force)
    }
    if (d.Flags & MW_UMD_FLAG_VALID)
       mali_count_set_flags(d.Flags);
+   wumd_mem();
 }
 
 /* The buffers the next render is written into. The runtime answers S_OK to
@@ -2344,8 +2424,10 @@ wdead_free(uint32_t n)
          h[i] = wdead[at + i].h;
          wdead_bytes -= wdead[at + i].size;
       }
-      if (k > 1 && dead_batch() && w_destroy_n(h, k) >= 0)
-         continue;              /* all of them in one call */
+      if (k > 1 && dead_batch() && w_destroy_n(h, k) >= 0) {
+         wmem.freed += k;       /* all of them in one call */
+         continue;
+      }
       for (uint32_t i = 0; i < k; i++)
          w_destroy(h[i]);
    }
@@ -4610,6 +4692,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       }
       wdead[wdead_n++] = (struct wdead){bo->h, wseq, bo->size};
       wdead_bytes += bo->size;
+      wmem.closed++;
       memset(bo, 0, sizeof(*bo));
       wdead_trim();
       return 0;

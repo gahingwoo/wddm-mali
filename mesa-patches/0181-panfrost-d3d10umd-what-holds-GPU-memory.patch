@@ -1,0 +1,185 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost, d3d10umd: what holds GPU memory
+
+On the Mali-G610 Edge's GPU process gains a surface of the canvas's size
+about every 18 frames of a WebGL page that the GPU cannot keep up with, and
+gives none back. Whether the application holds these textures, a buffer
+outlives its texture, or the BO cache does not hand them out again cannot be
+told from outside.
+
+Counted per process: textures of 1 MiB and more the application has, and
+for buffers of that size whether the BO cache had one, had only a busy one or
+had none. The winsys hands them to maliwddm (MW_ESCAPE_UMDMEM); m5test mem
+prints them.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 021d0c5..b2c38a0 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -19,6 +19,7 @@
+ 
+ #include "util/u_inlines.h"
+ #include "util/u_math.h"
++#include "util/mali_count.h"
+ #include "util/mali_slow.h"
+ 
+ /* This file implements a userspace BO cache. Allocating and freeing
+@@ -213,6 +214,7 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+    pthread_mutex_lock(&dev->bo_cache.lock);
+    struct list_head *bucket = pan_bucket(dev, size);
+    struct panfrost_bo *bo = NULL;
++   unsigned how = MALI_MEM_NONE;
+ 
+    /* Iterate the bucket looking for something suitable */
+    list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+@@ -221,8 +223,10 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+ 
+       /* If the oldest BO in the cache is busy, likely so is
+        * everything newer, so bail. */
+-      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))
++      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true)) {
++         how = MALI_MEM_BUSY;
+          break;
++      }
+ 
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+@@ -234,9 +238,12 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+       }
+       /* Let's go! */
+       bo = entry;
++      how = MALI_MEM_HIT;
+       break;
+    }
+    pthread_mutex_unlock(&dev->bo_cache.lock);
++   if (size >= MALI_MEM_BIG)
++      mali_mem_fetch(how);
+ 
+    return bo;
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 6be2bd1..ca95c0e 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -816,6 +816,19 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+       return;
+    }
+ 
++   if (!pResource->buffer) {
++      struct pipe_box whole;
++      memset(&whole, 0, sizeof whole);
++      whole.width = templat.width0;
++      whole.height = templat.height0;
++      whole.depth = MAX2(templat.depth0, 1) * MAX2(templat.array_size, 1) * MAX2(templat.nr_samples, 1);
++      uint64_t bytes = countBytes(pResource->resource, &whole);
++      if (bytes >= MALI_MEM_BIG) {
++         pResource->counted = bytes;
++         mali_mem_texture(1, bytes);
++      }
++   }
++
+    if (nv12_zc) {
+       Nv12ZeroCopySetup(CastDevice(hDevice), pipe, pResource);
+       if (!pResource->nv12_zc)
+@@ -1078,6 +1091,11 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Resource *pResource = CastResource(hResource);
+ 
++   if (pResource->counted) {
++      mali_mem_texture(-1, pResource->counted);
++      pResource->counted = 0;
++   }
++
+    if (pResource->so_target) {
+       pipe_so_target_reference(&pResource->so_target, NULL);
+    }
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 1d17e4e..9fe344a 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -436,6 +436,7 @@ struct Resource
+    UINT MipLevels;
+    UINT NumSubResources;
+    bool buffer;
++   uint64_t counted;             /* bytes in mali_mem_texture(), 0: not counted */
+    unsigned byte_stride;         /* a structured buffer's, else 0 */
+    float min_lod;                /* SetResourceMinLOD's, with D3D11_FIX_FL11_REST */
+    struct pipe_resource *resource;
+diff --git a/src/util/mali_count.c b/src/util/mali_count.c
+index 7d38a4a..d95105b 100644
+--- a/src/util/mali_count.c
++++ b/src/util/mali_count.c
+@@ -52,6 +52,35 @@ mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS])
+    }
+ }
+ 
++static volatile LONG mem_tex, mem_tex_made, mem_fetch[3];
++static volatile LONG64 mem_tex_bytes;
++
++void
++mali_mem_texture(int n, uint64_t bytes)
++{
++   InterlockedExchangeAdd(&mem_tex, n);
++   if (n > 0)
++      InterlockedIncrement(&mem_tex_made);
++   InterlockedExchangeAdd64(&mem_tex_bytes, n > 0 ? (LONG64)bytes : -(LONG64)bytes);
++}
++
++void
++mali_mem_fetch(unsigned how)
++{
++   if (how < 3)
++      InterlockedIncrement(&mem_fetch[how]);
++}
++
++void
++mali_mem_get(struct mali_mem *out)
++{
++   out->tex = (uint32_t)mem_tex;
++   out->tex_made = (uint32_t)mem_tex_made;
++   out->tex_bytes = (uint64_t)mem_tex_bytes;
++   for (unsigned i = 0; i < 3; i++)
++      out->fetch[i] = (uint32_t)mem_fetch[i];
++}
++
+ uint32_t
+ mali_count_flags(void)
+ {
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index 93771c6..551578d 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -66,6 +66,20 @@ void mali_count_take(struct mali_count out[MALI_COUNT_KINDS]);
+ /* Back into the sums: a take whose report did not get through. */
+ void mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS]);
+ 
++/* What holds GPU memory, as far as the winsys cannot see it (m5test mem): the
++ * frontend's textures of 1 MiB and more, and how Panfrost's BO cache answered
++ * for buffers of that size. */
++#define MALI_MEM_BIG (1024 * 1024)
++struct mali_mem {
++   uint32_t tex, tex_made;      /* alive now; ever made */
++   uint64_t tex_bytes;          /* alive now, as the application asked */
++   uint32_t fetch[3];           /* MALI_MEM_* */
++};
++enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
++void mali_mem_texture(int n, uint64_t bytes);
++void mali_mem_fetch(unsigned how);
++void mali_mem_get(struct mali_mem *out);
++
+ /* The switches maliwddm handed out; every bit set until it has. */
+ uint32_t mali_count_flags(void);
+ void mali_count_set_flags(uint32_t flags);
+@@ -78,6 +92,10 @@ static inline void mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
+    (void)kind; (void)bytes; (void)t0;
+ }
+ static inline uint32_t mali_count_flags(void) { return ~0u; }
++#define MALI_MEM_BIG (1024 * 1024)
++enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
++static inline void mali_mem_texture(int n, uint64_t bytes) { (void)n; (void)bytes; }
++static inline void mali_mem_fetch(unsigned how) { (void)how; }
+ 
+ #endif
+ 
