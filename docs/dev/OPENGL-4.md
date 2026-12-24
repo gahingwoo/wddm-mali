@@ -80,9 +80,15 @@ list runs twice: with the renderer's own stages, then with ours.
 | piglit for 3.2 and 3.3 | 2456 | 2421, 36 need 4.0 | 0 |
 | piglit for 4.0 | 4363 | 4352, 12 need more than 4.0 | 0 |
 | piglit for doubles, in software | 1632 | 1632 | 0 |
-| Khronos' tests, all of piglit | `[wide]` in a commit message runs them | | |
+| all of piglit's programs | 6552 | 6505, 42 need more than 4.0 | 6, `known-40.txt` |
+| all of piglit's shader tests, less doubles | 18308 | 14486, 3823 need more than 4.0 | 0 |
+| Khronos' tests for 3.2 | 5658 | 5644, 13 not offered | 1, below |
+| Khronos' tests for 3.3 | 9603 | 9579, 22 not offered | 2, below |
+| Khronos' tests for 4.0 | 10499 | 10401, 23 not offered | 75, below |
 
 What passes with its own and not with ours, and why, is in `tests/gl/known-*.txt`.
+The 78 of Khronos have `#version 420` in a shader, which a 4.0 context refuses.
+`[wide]` in a commit message runs the last five lists, `[cts]` those of Khronos.
 
 On the emulated G52 and G610 the driver builds every shader and every job of
 3600 of these tests, one known crash apart (`known-noop.txt`), and reports the limits that the version

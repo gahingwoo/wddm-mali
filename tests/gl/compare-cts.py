@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0
 """Two deqp-runner results of the OpenGL conformance tests, compared.
 
-  compare-cts.py native.csv geom.csv [--known FILE]
+  compare-cts.py native.csv geom.csv [--known FILE --again again.csv]
 
 Exit 1 if a test passes natively, fails with u_geom, and FILE does not say why,
+if one that FILE names does not pass in again.csv, where its reason is gone,
 or if a tenth of the tests of a version have no result: then nothing was shown.
 """
 import argparse
@@ -23,6 +24,7 @@ p = argparse.ArgumentParser()
 p.add_argument("native")
 p.add_argument("geom")
 p.add_argument("--known")
+p.add_argument("--again")
 a = p.parse_args()
 native, geom = load(a.native), load(a.geom)
 known = set()
@@ -59,4 +61,11 @@ for title, items in (("regressions", new), ("known", [r for r in regressions if 
     print("\n%s: %d" % (title, len(items)))
     for name, now in items[:300]:
         print(("  %-8s %s" if title == "regressions" else "  - %-8s %s") % (now, name))
-raise SystemExit(1 if new or empty else 0)
+still = []
+if a.again:
+    again = load(a.again)
+    still = [(n, again.get(n, "Missing")) for n in sorted(known) if again.get(n) not in GOOD]
+    print("\nknown, and pass without the reason: %d of %d" % (len(known) - len(still), len(known)))
+    for name, now in still:
+        print("  %-8s %s" % (now, name))
+raise SystemExit(1 if new or empty or still else 0)
