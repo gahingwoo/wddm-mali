@@ -3,7 +3,9 @@
  * xamlcalls: the Direct3D 11, DXGI, DirectComposition and Direct2D calls a
  * XAML program (the touch keyboard, the Start menu) lives on, each of which
  * can make it wait for ever if the driver never says "done". Nothing here
- * looks at pixels, so it also runs where nothing executes the jobs.
+ * looks at pixels, so it also runs where nothing executes the jobs; but for
+ * two steps that only a real adapter gets to: what a shared surface holds
+ * after ReleaseSync, and what a window shows after a dirty rectangle.
  *
  *   xamlcalls <umd.dll | hw | warp> [frames=N] [wait=MS] [only=<text>]
  *
@@ -41,6 +43,7 @@
 #pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")      /* GetPixel */
 #pragma comment(lib, "ole32.lib")     /* CoInitializeEx */
 #endif
 
@@ -602,6 +605,67 @@ EventSecond(Step &s)
    return r;
 }
 
+/* ---------------------------------------------------------- timestamps */
+
+/* GetData until it has the data, a millisecond apart. */
+static int
+WaitData(Step &s, ID3D11Asynchronous *q, void *data, UINT size, const char *what)
+{
+   const ULONGLONG t0 = GetTickCount64();
+
+   for (;;) {
+      s.at = "ID3D11DeviceContext::GetData";
+      HRESULT hr = s.v.c->GetData(q, data, size, 0);
+      if (FAILED(hr))
+         return Say(s, FAIL, "%s: GetData 0x%08lx", what, (unsigned long)hr);
+      if (hr == S_OK)
+         return PASS;
+      if (GetTickCount64() - t0 > g_wait)
+         return Say(s, FAIL, "%s: no data in %lu ms", what, g_wait);
+      Sleep(1);
+   }
+}
+
+/*
+ * Two timestamps in a disjoint query, as a frame timer has them (ANGLE's
+ * Query11 for EXT_disjoint_timer_query). The frequency is what the caller
+ * divides by: 0 is an answer Direct3D does not have. Values that are not
+ * disjoint do not go backwards.
+ */
+static int
+Timestamps(Step &s)
+{
+   D3D11_QUERY_DESC dd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 }, dt = { D3D11_QUERY_TIMESTAMP, 0 };
+   ID3D11Query *qd, *q0, *q1;
+   CALL(s, s.v.d->CreateQuery(&dd, &qd));
+   CALL(s, s.v.d->CreateQuery(&dt, &q0));
+   CALL(s, s.v.d->CreateQuery(&dt, &q1));
+   s.v.c->OMSetRenderTargets(1, &s.v.rtv, NULL);
+   for (UINT f = 0; f < 8; f++) {
+      D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d = {};
+      UINT64 t0 = 0, t1 = 0;
+      int r;
+      s.v.c->Begin(qd);
+      s.v.c->End(q0);
+      Clear(s.v, f);
+      s.v.c->End(q1);
+      s.v.c->End(qd);
+      if ((r = WaitData(s, qd, &d, sizeof d, "the disjoint query")) != PASS ||
+          (r = WaitData(s, q0, &t0, sizeof t0, "the first timestamp")) != PASS ||
+          (r = WaitData(s, q1, &t1, sizeof t1, "the second timestamp")) != PASS)
+         return r;
+      if (!d.Frequency)
+         return Say(s, FAIL, "round %u: Frequency 0 (Disjoint %d)", f, (int)d.Disjoint);
+      if (!d.Disjoint && t1 < t0)
+         return Say(s, FAIL, "round %u: not disjoint, and %llu after %llu", f, (unsigned long long)t1,
+                    (unsigned long long)t0);
+   }
+   q1->Release();
+   q0->Release();
+   qd->Release();
+   return PASS;
+}
+
 /* ------------------------------------------- hidden and shown again */
 
 static int
@@ -695,6 +759,88 @@ Shared(Step &s, bool nt)
 
 static int SharedKeyed(Step &s) { return Shared(s, false); }
 static int SharedNt(Step &s) { return Shared(s, true); }
+
+/* The first pixel of a 2D texture of four bytes a pixel, by a staging copy. */
+static HRESULT
+FirstPixel(Dev &v, ID3D11Texture2D *t, UINT *px)
+{
+   D3D11_TEXTURE2D_DESC d;
+   D3D11_MAPPED_SUBRESOURCE m;
+   ID3D11Texture2D *st;
+   t->GetDesc(&d);
+   d.Usage = D3D11_USAGE_STAGING;
+   d.BindFlags = 0;
+   d.MiscFlags = 0;
+   d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   HRESULT hr = v.d->CreateTexture2D(&d, NULL, &st);
+   if (FAILED(hr))
+      return hr;
+   v.c->CopyResource(st, t);
+   hr = v.c->Map(st, 0, D3D11_MAP_READ, 0, &m);
+   if (SUCCEEDED(hr)) {
+      *px = *(const UINT *)m.pData;
+      v.c->Unmap(st, 0);
+   }
+   st->Release();
+   return hr;
+}
+
+/*
+ * What the second device finds in a shared surface the first one drew into
+ * and gave up with ReleaseSync, without a Flush of its own: ReleaseSync is
+ * what submits it (pfnResolveSharedResource, "the driver must flush any
+ * partially built command buffers that might modify the resource").
+ */
+static int
+SharedContents(Step &s)
+{
+   Dev o;
+   ID3D11Texture2D *a, *b;
+   IDXGIKeyedMutex *ma, *mb;
+   ID3D11RenderTargetView *ra;
+   IDXGIResource *r;
+   HANDLE h = NULL;
+   D3D11_TEXTURE2D_DESC t;
+   s.v.target->GetDesc(&t);
+   t.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+   CALL(s, MakeDevice(o));
+   NEED(s, s.v.d->CreateTexture2D(&t, NULL, &a));
+   CALL(s, a->QueryInterface(__uuidof(IDXGIResource), (void **)&r));
+   NEED(s, r->GetSharedHandle(&h));
+   NEED(s, o.d->OpenSharedResource(h, __uuidof(ID3D11Texture2D), (void **)&b));
+   r->Release();
+   CALL(s, a->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)&ma));
+   CALL(s, b->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)&mb));
+   CALL(s, s.v.d->CreateRenderTargetView(a, NULL, &ra));
+   for (UINT i = 0; i < 16; i++) {
+      /* B8G8R8A8: blue, green, red, alpha from the low byte up. */
+      const float c[4] = { (i & 1) ? 1.0f : 0.0f, (i & 2) ? 1.0f : 0.0f, (i & 4) ? 1.0f : 0.0f, 1.0f };
+      const UINT want = 0xff000000u | ((i & 1) ? 0xff0000u : 0) | ((i & 2) ? 0xff00u : 0) | ((i & 4) ? 0xffu : 0);
+      UINT got = 0x12345678;
+      s.at = "AcquireSync, the first device";
+      HRESULT hr = ma->AcquireSync(0, g_wait);
+      if (hr != S_OK)
+         return Say(s, FAIL, "round %u, first device: AcquireSync 0x%08lx", i, (unsigned long)hr);
+      s.v.c->ClearRenderTargetView(ra, c);
+      CALL(s, ma->ReleaseSync(1));          /* and no Flush */
+      s.at = "AcquireSync, the second device";
+      hr = mb->AcquireSync(1, g_wait);
+      if (hr != S_OK)
+         return Say(s, FAIL, "round %u, second device: AcquireSync 0x%08lx", i, (unsigned long)hr);
+      s.at = "reading the surface on the second device";
+      CALL(s, FirstPixel(o, b, &got));
+      CALL(s, mb->ReleaseSync(0));
+      if (got != want)
+         return Say(s, FAIL, "round %u: the second device reads 0x%08x, the first drew 0x%08x", i, got, want);
+   }
+   ra->Release();
+   ma->Release();
+   mb->Release();
+   b->Release();
+   a->Release();
+   FreeDevice(o);
+   return PASS;
+}
 
 /* ------------------------------------------------- threads, contexts */
 
@@ -974,6 +1120,87 @@ Surfaces(Step &s)
 
 /* --------------------------------------------------------------- main */
 
+/*
+ * A window's bitblt model swap chain that says what changed: the second
+ * frame is blue on the left and green on the right, and only a rectangle
+ * in the blue part is said to be dirty. The driver gets that as a source
+ * rectangle (pfnBlt1), and one that puts the whole frame there instead
+ * shows green in its right half. Nothing else is held against it: a window
+ * that cannot be read back is a SKIP.
+ */
+static int
+BltDirty(Step &s)
+{
+   IDXGIAdapter *ad;
+   IDXGIFactory2 *fac;
+   IDXGISwapChain1 *sc;
+   ID3D11Texture2D *back;
+   WNDCLASSW wc = {};
+   /* The runtime presents for a driver it loaded as a file, and where
+    * nothing executes the jobs there is nothing to show. */
+   if (g_sw)
+      return Say(s, SKIP, "a window is presented to by an adapter only");
+   wc.lpfnWndProc = DefWindowProcW;
+   wc.hInstance = GetModuleHandleW(NULL);
+   wc.lpszClassName = L"xamlcalls-blt";
+   RegisterClassW(&wc);
+   HWND w = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"xamlcalls-blt", L"xamlcalls", WS_POPUP | WS_VISIBLE,
+                            0, 0, 256, 256, NULL, NULL, wc.hInstance, NULL);
+   if (!w)
+      return Say(s, SKIP, "no window (%lu)", GetLastError());
+   Pump();
+   CALL(s, s.v.x->GetAdapter(&ad));
+   CALL(s, ad->GetParent(__uuidof(IDXGIFactory2), (void **)&fac));
+   DXGI_SWAP_CHAIN_DESC1 d = {};
+   d.Width = d.Height = 256;
+   d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   d.SampleDesc.Count = 1;
+   d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+   d.BufferCount = 1;
+   d.SwapEffect = DXGI_SWAP_EFFECT_SEQUENTIAL;
+   NEED(s, fac->CreateSwapChainForHwnd(s.v.d, w, &d, NULL, NULL, &sc));
+   CALL(s, sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&back));
+   UINT *px = (UINT *)malloc(256 * 256 * sizeof(UINT));
+   COLORREF got = CLR_INVALID;
+   HRESULT hr = S_OK;
+   for (UINT f = 0; f < 2 && SUCCEEDED(hr); f++) {
+      RECT dirty = { 0, 0, 64, 64 };
+      DXGI_PRESENT_PARAMETERS p = {};
+      for (UINT i = 0; i < 256 * 256; i++)
+         px[i] = !f ? 0xffff0000u : (i % 256) < 128 ? 0xff0000ffu : 0xff00ff00u;
+      s.v.c->UpdateSubresource(back, 0, NULL, px, 256 * sizeof(UINT), 0);
+      if (f) {
+         p.DirtyRectsCount = 1;
+         p.pDirtyRects = &dirty;
+      }
+      s.at = "IDXGISwapChain1::Present1 (bitblt model)";
+      hr = sc->Present1(0, 0, &p);
+      Pump();
+   }
+   if (SUCCEEDED(hr)) {
+      Sleep(200);                /* the compositor's turn */
+      Pump();
+      HDC dc = GetDC(w);
+      got = GetPixel(dc, 48, 32);
+      ReleaseDC(w, dc);
+   }
+   free(px);
+   back->Release();
+   sc->Release();
+   fac->Release();
+   ad->Release();
+   DestroyWindow(w);
+   if (FAILED(hr))
+      return FAILED(s.v.d->GetDeviceRemovedReason()) ? Say(s, FAIL, "Present1 0x%08lx, and the device is removed",
+                                                           (unsigned long)hr)
+                                                     : Say(s, SKIP, "Present1 0x%08lx", (unsigned long)hr);
+   if (got == RGB(0, 255, 0))
+      return Say(s, FAIL, "the dirty rectangle shows the whole frame in small (green at 48,32)");
+   if (got != RGB(0, 0, 255))
+      return Say(s, SKIP, "the window reads 0x%06lx at 48,32, neither frame's colour there", (unsigned long)got);
+   return PASS;
+}
+
 static const struct {
    const char *name;
    int (*run)(Step &s);
@@ -997,6 +1224,9 @@ static const struct {
    { "OfferResources, Trim, ReclaimResources", OfferReclaim },
    { "shared surface, keyed mutex", SharedKeyed },
    { "shared surface, NT handle", SharedNt },
+   { "shared surface, what ReleaseSync submits", SharedContents },
+   { "timestamps in a disjoint query", Timestamps },
+   { "window swap chain, bitblt model, a dirty rectangle", BltDirty },
    { "two threads, ID3D11Multithread", TwoThreads },
    { "deferred context", Deferred },
    { "eight devices", ManyDevices },
