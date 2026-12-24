@@ -10,7 +10,7 @@
 #include "host.h"
 #include "edid.h"
 
-#define VOP(o) (0x27D00000u + (o))
+#define VOP(o) ((HwBoot >= BOOT_R76_DSI ? 0x27D00000u : 0xFDD90000u) + (o))
 static UCHAR e1080[256], e1440[256];
 static const char *what = "";
 
@@ -334,6 +334,163 @@ static void three(void)
     AdapterStop(1);
 }
 
+/* ---- a stop with HDMI and USB-C (an HDMI boot) ----
+ *
+ * After it every window that is on reads memory that stays allocated, at its
+ * physical address (the IOMMU is off); DP is off; HDMI's picture is the one
+ * handed over; and the next start has both displays again, without new memory
+ * for the second one (there may be none). */
+static void windowsOwned(void)
+{
+    for (int e = 0; e < 4; e++) {
+        ULONG b = VOP(MW_ESMART_BASE(e)), act = HwRd(b + MW_ESMART_ACT_INFO);
+        ULONG64 n = (ULONG64)HwRd(b + MW_ESMART_VIR) * 4 * ((act >> 16) + 1);
+        if (HwRd(b + MW_ESMART_REGION0_CTRL) & 1)
+            CHECK(Owned(HwRd(b + MW_ESMART_YRGB_MST), n), "%s: Esmart%d reads %llx bytes at %x, not ours", what, e,
+                  (unsigned long long)n, HwRd(b + MW_ESMART_YRGB_MST));
+    }
+    CHECK(!(HwRd(VOP(0x7E04)) & 1) && !(HwRd(VOP(0x7F04)) & 1), "%s: the IOMMU is on", what);
+}
+
+static void stopped(unsigned W, unsigned H)
+{
+    AdapterStop(1);
+    windowsOwned();
+    whole(0, 0, W, H);
+    CHECK(shown(0).fb == post.PhysicAddress.LowPart && post.Width == W && post.Height == H && post.Pitch == W * 4,
+          "%s: handed over %ux%u at %x, HDMI shows %x", what, post.Width, post.Height, post.PhysicAddress.LowPart, shown(0).fb);
+    CHECK(!shown(1).on && !(HwRd(0x27E40300u) & 1u << 5), "%s: DP is still on", what);
+}
+
+static void hdmiAndDp(void)
+{
+    static const char *const names[] = { "HDMI 0, DP 1", "DP 0, HDMI 1", "HDMI alone", "DP alone", "DP alone after both",
+                                         "nothing", "DP alone after HDMI on source 0" };
+    TOPO both = T(2, 0, 0, 1, 1), swap = T(2, 0, 1, 1, 0), hdmi = T(1, 0, 0, 0, 0), dp = T(1, 0, 1, 0, 0), none = { 0 };
+
+    printf("== a stop with HDMI and USB-C\n");
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    ClearSettings();
+    SetSetting("UsbcDp", 1);
+    Bd.dp = 1; Bd.dpEdid = e1080;
+    HwReset(BOOT_R76_HDMI);
+    plug(e1440);
+    for (int round = 0; round < 21; round++) {
+        const int k = round % 7;
+        MW_ALLOCATION *a = NULL, *b = NULL, *c;
+        char name[80];
+
+        sprintf(name, "round %d, %s", round, names[k]);
+        what = name;
+        if (round == 1) Bd.ramMb = 80;          /* from here on no room for more than there was */
+        CHECK(AdapterStart() == 1, "%s: start", what);
+        Pump(8);
+        CHECK(Ad->Hdmi.Dp.On && Ad->Hdmi.Children == 2 && Ad->Hdmi.Switch, "%s: %u displays, DP memory %x", what,
+              Ad->Hdmi.Children, Trace("Dp_Reserve"));
+        if (k != 3 && k != 2) {
+            CHECK(Set(&swap) == 0, "%s", what);
+            a = draw(0, 1920, 1080, 1); b = draw(1, 2560, 1440, 2);
+            whole(0, 0, 2560, 1440); whole(1, 1, 1920, 1080);
+        }
+        if (k == 0 || k == 6) {
+            c = a; CHECK(Set(&both) == 0, "%s", what); Unprimary(c); Unprimary(b);
+            a = draw(0, 2560, 1440, 3); b = draw(1, 1920, 1080, 4);
+        }
+        if (k == 2) { CHECK(Set(&hdmi) == 0, "%s", what); a = draw(0, 2560, 1440, 5); }
+        if (k == 3 || k == 4 || k == 6) {
+            CHECK(Set(&dp) == 0, "%s", what);
+            if (a) Unprimary(a);
+            if (b) Unprimary(b);
+            b = NULL; a = draw(0, 1920, 1080, 6);
+            whole(1, 1, 1920, 1080);
+            CHECK(Owned(shown(0).fb, 1920 * 1080 * 4), "%s: HDMI without a path reads %x", what, shown(0).fb);
+        }
+        if (k == 5) CHECK(Set(&none) == 0, "%s", what);
+        stopped(round >= 3 || k != 3 ? 2560 : 1920, round >= 3 || k != 3 ? 1440 : 1080);
+        if (a) Unprimary(a);
+        if (b) Unprimary(b);
+    }
+    ForgetKept();
+}
+
+/* The next start after a driver without the rule above: DP's framebuffer
+ * handed over as the screen, VP1 on, HDMI's window at an IO address, HDMI's
+ * own buffer freed (board, 2026-12-24). ramMb: with memory for DP again, and
+ * without. */
+static void afterOld(ULONG ramMb, int sinkBack)
+{
+    TOPO dp = T(1, 0, 1, 0, 0), swap = T(2, 0, 1, 1, 0), hdmi = T(1, 0, 0, 0, 0);
+    DXGK_DISPLAY_INFORMATION d;
+    char name[80];
+
+    sprintf(name, "after an older driver, %u MB, DP %s", ramMb, sinkBack ? "there" : "gone");
+    what = name;
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    Bd.dp = 1; Bd.dpEdid = e1080;
+    HwReset(BOOT_R76_HDMI);
+    plug(e1440);
+    CHECK(AdapterStart() == 1, "%s", what);
+    Pump(8);
+    CHECK(Set(&hdmi) == 0 && Set(&dp) == 0, "%s", what);
+    whole(1, 1, 1920, 1080);
+    d = Ad->Fb;
+    HwPut(VOP(0x1814), 0x10000000u);
+    Ad->Hdmi.WinReg[0][1] = 0x10000000u;
+    Ad->Hdmi.KeepAll = FALSE;
+    MwAdapterStop(Ad);
+    post = d;
+    Bd.ramMb = ramMb;
+    Bd.dp = sinkBack;
+    CHECK(AdapterStart() == 1, "%s", what);
+    Pump(8);
+    CHECK(Trace("Fb_NotHdmi") == 1 && !(HwRd(VOP(0x1810)) & 1), "%s: HDMI's window is still on", what);
+    CHECK(!shown(1).on && Trace("Dp_LeftOn") == 1, "%s: VP1 is still on", what);
+    CHECK(Ad->Hdmi.Dp.On == sinkBack, "%s: DP %d", what, Ad->Hdmi.Dp.On);
+    CHECK(Set(sinkBack ? &swap : &hdmi) == 0, "%s", what);
+    whole(0, 0, 2560, 1440);
+    if (sinkBack) whole(1, 1, 1920, 1080);
+    CHECK(!sinkBack || shown(0).fb != shown(1).fb, "%s: both show one buffer", what);
+    stopped(2560, 1440);
+    CHECK(AdapterStart() == 1 && Ad->Hdmi.Switch, "%s: once more", what);
+    AdapterStop(1);
+}
+
+/* The same rule on the RK3588: HDMI and DP without a panel, and next to it. */
+static void rk3588(int boot)
+{
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    HwReset(boot);
+    Bd.hpd[0] = 1; Bd.edid[0] = e1440; Bd.edidBlocks[0] = 2; Bd.dp = 1; Bd.dpEdid = e1080;
+    HwPut(0xFD58C384u, 0x1Fu << 16);
+    for (int round = 0; round < 8; round++) {
+        TOPO t = { 0 };
+        ULONG n, dpT;
+        char name[60];
+
+        sprintf(name, "RK3588 %s, round %d", boot == BOOT_HDMI0 ? "HDMI and DP" : "panel, HDMI and DP", round);
+        what = name;
+        CHECK(AdapterStart() == 1, "%s: start", what);
+        Pump(8);
+        n = Ad->Hdmi.Children; dpT = n - 1;
+        CHECK(Ad->Hdmi.Dp.On && n == (boot == BOOT_HDMI0 ? 2u : 3u), "%s: %u displays", what, n);
+        if (round % 4 == 3) { t.n = 1; t.p[0].tgt = dpT; }
+        else for (ULONG i = 0; i < n; i++) { t.p[t.n].src = i; t.p[t.n++].tgt = (i + round) % n; }
+        CHECK(Set(&t) == 0, "%s", what);
+        CHECK(!(HwRd(VOP(0xD00)) >> 31), "%s: DP is not on", what);
+        AdapterStop(1);
+        windowsOwned();
+        CHECK(HwRd(VOP(0xD00)) >> 31, "%s: VP1 is still on", what);
+        CHECK(Owned(post.PhysicAddress.LowPart, (ULONG64)post.Pitch * post.Height), "%s: what is handed over", what);
+    }
+    ForgetKept();
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -354,6 +511,12 @@ int main(void)
     ways(e1080, 1920, 1080);
     ways(e1440, 2560, 1440);
     three();
+    hdmiAndDp();
+    printf("== a start after an older driver's stop\n");
+    afterOld(0, 1); afterOld(33, 1); afterOld(0, 0); afterOld(17, 0);
+    printf("== the RK3588\n");
+    rk3588(BOOT_HDMI0);
+    rk3588(BOOT_DSI_VP2);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -3,10 +3,10 @@ dsi-hdmi0                    2848ad7a1886e4f1
 dsi-hdmi1                    1cb7f79b71a1a7d8
 hdmi0                        cdba244064f908a5
 hdmi1                        0036f44469e9f165
-dsi-hdmi0-dp1                b9913bd0819f172b
-hdmi0-dp1                    b4f9f32fd7dcedfe
+dsi-hdmi0-dp1                eb6328768678a468
+hdmi0-dp1                    468acce01700686e
 dsi-dp2-late                 ce3d6c76e14575bf
-dsi-both-dp2                 baa2757a3d9dfe1f
-dsi-hdmi1-dp2-dup            44f6acd631407c8f
+dsi-both-dp2                 4899f29b4976ea10
+dsi-hdmi1-dp2-dup            0f4164f5f2ad8584
 dsi-hdmi0-exclusive          1fc04e07b8400b4c
 dsi-hdmi0-cursor-afbc        5ab26e5ac41ff493

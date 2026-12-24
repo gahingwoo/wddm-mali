@@ -533,6 +533,11 @@ typedef struct _MW_HDMI {
      * Why: MW_KEEP_SCREEN, HOLD or SPARE. */
     struct { MW_KEEP_BUF B; ULONG Why; } Keep[MW_KEEP_MAX];
     ULONG Keeps, KeepReused;
+    /* KeepAll: a stop leaves both framebuffers for the next start (UsbcDp).
+     * KeepTight: a spare one is not given up for a larger one.
+     * FbNotHdmi (RK3576): the screen dxgkrnl handed over is not the one
+     * HDMI's window was left on, but USB-C's (a driver before this rule). */
+    BOOLEAN KeepAll, KeepTight, FbNotHdmi;
     /* RK3576: what the driver last wrote to each Esmart window's
      * REGION0_CTRL and YRGB_MST (MwWinNote), as the VOP2 is not read there. */
     ULONG WinReg[4][2];
@@ -1704,6 +1709,7 @@ BOOLEAN MwHdmiVopReadable(MW_ADAPTER *A);
 /* fbkeep.c: the driver's own framebuffers across a restart */
 void MwFbKeepStart(MW_ADAPTER *A);
 PUCHAR MwFbKeepAlloc(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS Hi, PHYSICAL_ADDRESS *Pa);
+PUCHAR MwFbKeepScreen(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS *Pa);
 void MwFbKeepTrim(MW_ADAPTER *A);
 void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed);
 void MwLeftLoad(MW_ADAPTER *A);
@@ -1729,6 +1735,7 @@ BOOLEAN MwDpSinkThere(MW_ADAPTER *A);
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 BOOLEAN MwDpOtherSink(MW_ADAPTER *A);
 void MwDpPark(MW_ADAPTER *A);
+void MwDpVp1Off(MW_ADAPTER *A, ULONG Esmart);
 void MwDpUnmap(MW_ADAPTER *A);
 void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix);
 void MwDpReadbackLog(MW_ADAPTER *A);

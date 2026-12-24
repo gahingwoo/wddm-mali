@@ -23,6 +23,12 @@
  * Order, so that the list never names memory that is not ours: written
  * without a buffer first, the buffer freed after.
  *
+ * With UsbcDp (KeepAll) both framebuffers stay, also the one no window
+ * reads: freed, it was lost to the next start more than once (board
+ * 2026-12-24: no 16 MB in one piece for DP, then none for HDMI either).
+ * HDMI's is the one on the screen and the next start takes it as it is
+ * (MwFbKeepScreen), DP's is spare, so restarts need no new memory.
+ *
  * On the RK3576 which windows read what is not asked of the hardware
  * (KeepLook): 0.8.1 read no window register there, and neither does this.
  *
@@ -201,6 +207,9 @@ static void KeepWindows(MW_ADAPTER *A)
     H->WinReg[0][1] = A->Fb.PhysicAddress.LowPart;
     if (H->Keeps != 0)
         RtlCopyMemory(H->WinReg, KeepMark(&H->Keep[0].B)->Win, sizeof(H->WinReg));
+    H->FbNotHdmi = !H->R68 && !H->R88 && !H->Four &&
+                   (!(H->WinReg[0][0] & 1) || H->WinReg[0][1] != A->Fb.PhysicAddress.LowPart);
+    MwLog(A, L"Fb_NotHdmi", H->FbNotHdmi);
 }
 
 /* The spare ones freed. How many. */
@@ -260,6 +269,29 @@ void MwFbKeepStart(MW_ADAPTER *A)
     H->KeepReused = 0;
 }
 
+/* The remembered buffer that is on the screen, taken as one of this start's
+ * own: the picture in it stays until the first mode set. For when there is
+ * no other memory; with UsbcDp for HDMI at once, so that restarts go on with
+ * the same two buffers. */
+PUCHAR MwFbKeepScreen(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS *Pa)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    for (ULONG i = 0; i < H->Keeps; i++) {
+        MW_KEEP_BUF b = H->Keep[i].B;
+        if (H->Keep[i].Why != MW_KEEP_SCREEN || b.Bytes != Bytes || b.Pa < (ULONG64)Lo.QuadPart)
+            continue;
+        H->Keeps--;
+        for (ULONG k = i; k < H->Keeps; k++)
+            H->Keep[k] = H->Keep[k + 1];
+        H->KeepReused++;
+        Pa->QuadPart = (LONGLONG)b.Pa;
+        MwLog(A, L"Fb_ScreenPa", (ULONG)b.Pa);
+        return (PUCHAR)(ULONG_PTR)b.Va;
+    }
+    return NULL;
+}
+
 /* A framebuffer of the driver's own: a spare one of that size, or a new one. */
 PUCHAR MwFbKeepAlloc(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_ADDRESS Hi, PHYSICAL_ADDRESS *Pa)
 {
@@ -283,7 +315,7 @@ PUCHAR MwFbKeepAlloc(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL_
     }
     none.QuadPart = 0;
     va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Bytes + PAGE_SIZE, Lo, Hi, none, MmWriteCombined);
-    if (va == NULL && KeepFreeSpares(A) != 0)
+    if (va == NULL && !H->KeepTight && KeepFreeSpares(A) != 0)
         va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Bytes + PAGE_SIZE, Lo, Hi, none, MmWriteCombined);
     if (va == NULL)
         return NULL;
@@ -361,7 +393,7 @@ void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
                       MwKeepIn(&b[i], (ULONG64)H->FwFb.PhysicAddress.QuadPart);
         s[i].Paging = A->ScanPaging;
         s[i].Scanned = MwKeepScanned(&seen, &b[i]);
-        keep[i] = MwKeepAtStop(&s[i]) != 0;
+        keep[i] = MwKeepAtStop(&s[i]) != 0 || H->KeepAll;
         listed = listed || KeepMark(&b[i])->Recorded != 0;
         /* Also in one that is not kept: an old list may still name it below. */
         RtlCopyMemory(KeepMark(&b[i])->Win, H->WinReg, sizeof(H->WinReg));

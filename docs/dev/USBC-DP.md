@@ -169,6 +169,7 @@ Under `Device Parameters\maliwddm`:
 | `Dp_Vpll`, `Dp_VpllLock`, `Dp_Hold` | m \| p << 10 \| s << 16 \| div << 20; CON6; VP1 reached standby |
 | `Dp_TrainStep`, `Dp_TrainRate`, `Dp_TrainStatus`, `Dp_TrainDrive`, `Dp_Ropll` | training: 1 configure 2 CR 3 EQ 4 done; rate in MHz \| status << 16; DPCD 0x202..0x205; vs/pe per lane; the ROPLL's lock bits on failure |
 | `Dp_Video5`, `Dp_IfCtrl`, `Dp_GenInt`, `Dp_Status` | VIDEO_CONFIG5; DP0_IF_CTRL; GENERAL_INTERRUPT 40 ms after (bit 6 = FIFO overflow); result |
+| `Dual_HandBack`, `Fb_NotHdmi`, `Dp_LeftOn` | at a stop HDMI's picture is handed over and DP goes off: 0 done, 2 not needed or DP has the only monitor (RK3588); at a start 1: the screen handed over was not HDMI's; 1: VP1 was still on and went off |
 | `Dp_Changes`, `Dp_Indicate`, `Dp_ParkHold` | sink came or went; DxgkCbIndicateChildStatus; VP1 standby on park |
 
 ## Size

@@ -1217,6 +1217,10 @@ static void VpProgram(MW_HDMI *H, const MW_TIMING *T, BOOLEAN Dsi, ULONG FbAddr,
     VopW(H, ESMART0_ACT_INFO, ((ULONG)T->VDisplay - 1) << 16 | (((ULONG)T->HDisplay - 1) & 0xFFFF));
     VopW(H, ESMART0_DSP_INFO, ((ULONG)T->VDisplay - 1) << 16 | (((ULONG)T->HDisplay - 1) & 0xFFFF));
     VopW(H, ESMART0_DSP_ST, 0);
+    /* Off since the start when an earlier driver left it on an address of
+     * its own (scanout.c, FbNotHdmi); otherwise it always is on. */
+    if (H->FbNotHdmi && !(H->WinReg[0][0] & 1))
+        VopW(H, MW_ESMART_BASE(0) + MW_ESMART_REGION0_CTRL, 1);
     VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP0);
     /* POST_BUF_EMPTY cleared now, so that the one read of the raw status
      * after the mode set (MwHdmiVpRawStatus) says whether VP0 ever ran out

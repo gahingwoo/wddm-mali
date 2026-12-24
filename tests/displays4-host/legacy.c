@@ -5,7 +5,8 @@
  * the driver before Displays4 and DisplayOffSignal (next-integration
  * 3fd04ff; make golden). dsi-hdmi0-exclusive is newer: its last start finds
  * HDMI lit through a window that is not on the firmware's framebuffer, which
- * hot plug now takes over (R88_AnyWin).
+ * hot plug now takes over (R88_AnyWin). So are the four with DP: it goes off
+ * before a stop, and a sink is woken before its EDID is read.
  */
 #include "host.h"
 #include "edid.h"

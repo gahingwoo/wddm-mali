@@ -500,6 +500,11 @@ BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
     MW_TIMING m[MW_HDMI_MODES];
     ULONG n;
 
+    /* A park put the sink to sleep (D3), where only the DPCD must answer. */
+    if (!D->Live) {
+        (void)DpcdW1(D, MW_DPCD_SET_POWER, 1);
+        Ms(1);
+    }
     st = EdidBlock(D, 0, e);
     if (NT_SUCCESS(st) && EdidOk(e)) {
         len = 128;
@@ -704,6 +709,30 @@ static NTSTATUS Vp1Clock(MW_ADAPTER *A, const MW_VPLL *V)
     return STATUS_SUCCESS;
 }
 
+/* RK3576: DP0 off its port, VP1 to standby, Esmart's window and VP1's layer
+ * off, and the stream if DP0 is reachable. For a VP1 an earlier driver left on where DP does not
+ * come up (hpd.c), and for MwDpPark. HwLock held. */
+void MwDpVp1Off(MW_ADAPTER *A, ULONG Esmart)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_REGW w[MW_OVL_WRITES], en;
+    ULONG n;
+
+    if (H->R88 || H->R68 || H->Vop == NULL || !MwHdmiPowered(A))
+        return;
+    if (H->Dp.Ctl != NULL && Powered(A))        /* a start that got no answer mapped it */
+        Rmw(H->Dp.Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
+    MwLog(A, L"Dp_ParkHold", Vp1Standby(H));
+    en = MwEsmartEnable(Esmart, FALSE);
+    Wr(H->Vop, en.Off, en.Val);
+    MwWinNote(H, en.Off, en.Val);
+    n = MwOvlWrites(1, 0xF, w);
+    for (ULONG i = 0; i < n; i++)
+        Wr(H->Vop, w[i].Off, w[i].Val);
+    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+}
+
 /* DP off and VP1 let go of: the stream, the sink to D3 (best effort), the
  * transmitters, DP0 off its port, VP1 to standby, Esmart1 and VP1's layer
  * off. VPLL and the PHY stay as they are. */
@@ -711,8 +740,6 @@ void MwDpPark(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
     MW_DP *D = &H->Dp;
-    MW_REGW w[MW_OVL_WRITES], en;
-    ULONG n;
 
     if (!D->Present || !Powered(A) || !MwHdmiPowered(A))
         return;
@@ -724,14 +751,7 @@ void MwDpPark(MW_ADAPTER *A)
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
     (void)DpcdW1(D, MW_DPCD_SET_POWER, 2);
     Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
-    MwLog(A, L"Dp_ParkHold", Vp1Standby(H));
-    en = MwEsmartEnable(D->Esmart, FALSE);
-    Wr(H->Vop, en.Off, en.Val);
-    MwWinNote(H, en.Off, en.Val);
-    n = MwOvlWrites(1, 0xF, w);
-    for (ULONG i = 0; i < n; i++)
-        Wr(H->Vop, w[i].Off, w[i].Val);
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    MwDpVp1Off(A, D->Esmart);
     D->Live = FALSE;
     D->Rate = 0;
     RtlZeroMemory(&D->Wire, sizeof(D->Wire));

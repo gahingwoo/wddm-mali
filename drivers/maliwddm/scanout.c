@@ -497,6 +497,18 @@ void MwScanStart(MW_ADAPTER *A)
      * with it for every start of 2026-12-17. */
     A->ScanSetting = MwSetting(A, L"ScanOut", 1) != 0;
     MwLog(A, L"ScanOutSetting", A->ScanSetting);
+    /* HDMI's window was left on something that is not entered here (fbkeep.c
+     * FbNotHdmi): off until the first mode set, or its first read stops the
+     * IOMMU, and with it every window on that bus. */
+    if (A->Hdmi.FbNotHdmi && A->Hdmi.Level >= 3) {
+        W(A, MW_ESMART_BASE(0) + MW_ESMART_REGION0_CTRL, 0);
+        CfgDone(A, MwCfgDone(0));
+        {
+            LARGE_INTEGER frame;
+            frame.QuadPart = -500000;           /* the frame it is in */
+            KeDelayExecutionThread(KernelMode, FALSE, &frame);
+        }
+    }
     if (A->ScanSetting && R68GuardSet(A)) {
         MW_ESCAPE_SCANOUT_DATA d = {0};
         d.Mode = 1;
