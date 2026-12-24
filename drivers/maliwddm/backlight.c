@@ -486,6 +486,29 @@ void MwBacklightStop(MW_ADAPTER *A)
     MmUnmapIoSpace(va, A->BlMapSize);
 }
 
+/* PowerResume: after a hibernation the PWM is the firmware's again, at the
+ * firmware's level. The duty Windows last had is written again, or none if
+ * Windows has the panel's child powered down; the period and the enable are
+ * the firmware's, as at a start. Called from the adapter's D0. */
+void MwBacklightRestore(MW_ADAPTER *A)
+{
+    KIRQL irql;
+
+    if (A->BlVa == NULL)
+        return;
+    KeAcquireSpinLock(&A->BlLock, &irql);
+    if (A->BlVa != NULL) {
+        ULONG duty = A->BlOff ? 0 : BlLevelDuty(A, A->BlLevel);
+
+        KeCancelTimer(&A->BlTimer);
+        A->BlTick = BL_RAMP_TICKS;
+        A->BlTarget = duty;
+        A->BlDuty = ~duty;              /* what the register holds is not known */
+        BlSetDuty(A, duty);
+    }
+    KeReleaseSpinLock(&A->BlLock, irql);
+}
+
 /* The panel's power, from SetPowerState on the child: off when Windows
  * turns the display off (idle timeout, the power button set to "turn off
  * the display"), so a blank screen is a dark one; back at the level set

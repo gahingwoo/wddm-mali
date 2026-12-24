@@ -1006,6 +1006,22 @@ struct _MW_ADAPTER {
     BOOLEAN GpuLost;
     ULONG GpuLostTries, GpuLosses, GpuRevived;
     ULONG64 GpuLostTryAt;       /* interrupt time of the last try */
+    /* PowerResume (power.c, docs/dev/POWER.md), all 0 without the setting.
+     * PwDown: the adapter is out of D0 and the GPU's registers are not to
+     * be touched; the queue waits (command.c GpuThere). PwDead: the GPU had
+     * no power when the adapter came back; nothing tries it again until
+     * the next start, submissions complete without running. Interrupt
+     * level. */
+    ULONG PwSetting;            /* MW_PW_* */
+    BOOLEAN PwDown, PwDead;
+    BOOLEAN PwAdapterD3;        /* passive level: between the adapter's D3 and D0 */
+    UCHAR PwAction;             /* the POWER_ACTION of the last D3 (D0's is not to be relied on) */
+    ULONG PwClk;                /* RK3576: GpuClk when the adapter left D0 */
+    ULONG PwDowns, PwUps, PwCut, PwGpuFails, PwFbChanged, PwNoFb, PwRelit, PwRelitFails;
+    ULONG PwSteps;              /* two display steps since the start (hpd.c DualStep) */
+    ULONG PwReplugMs;           /* PowerResumeReplugMs */
+    ULONG64 PwPlugHold;         /* no plug of HDMI is reported before this (hpd.c) */
+    DXGK_DISPLAY_INFORMATION PwFb;      /* what DxgkCbAcquirePostDisplayOwnership said at the last D0 */
     /* The Mali-G610 (CSF, MK_SOC_CAP_CSF; docs/G610-M4.md): the malicsf core
      * behind csfgpu.h runs the GPU, not Gpu above (whose VA allocator alone
      * is used). NULL on a job-manager Mali, and while the GPU is off. */
@@ -1502,6 +1518,19 @@ void MwEnter(MW_ADAPTER *A, PCWSTR Name);
  * StopDeviceAndReleasePostDisplayOwnership; once per start. */
 void MwAdapterStop(MW_ADAPTER *A);
 
+/* PowerResume (power.c): the setting, default 0. Bit 0 (MW_PW_GPU,
+ * power_calc.h) the GPU, stopped at D3 and brought up again at D0; bit 1
+ * (MW_PW_DISPLAY) the display: what the firmware left is looked at, and
+ * outputs the driver had set are set again. */
+void MwPowerSettings(MW_ADAPTER *A);
+NTSTATUS MwPowerState(MW_ADAPTER *A, ULONG Uid, DEVICE_POWER_STATE State, POWER_ACTION Action);
+/* adapter.c, for power.c: the GPU and its clock. PASSIVE_LEVEL. */
+void MwGpuPowerDown(MW_ADAPTER *A);
+void MwGpuPowerUp(MW_ADAPTER *A);
+/* command.c: the job manager's half of them. */
+void MwJmPowerDown(MW_ADAPTER *A);
+BOOLEAN MwJmPowerUp(MW_ADAPTER *A, BOOLEAN Powered);
+
 /* display.c: VidPN and the POST framebuffer */
 NTSTATUS MwDisplayStart(MW_ADAPTER *A);
 void MwDisplayStop(MW_ADAPTER *A);
@@ -1526,6 +1555,7 @@ void MwBacklightStart(MW_ADAPTER *A);
 BOOLEAN MwBacklightPresent(MW_ADAPTER *A);
 void MwBacklightStop(MW_ADAPTER *A);
 void MwBacklightPower(MW_ADAPTER *A, BOOLEAN On);
+void MwBacklightRestore(MW_ADAPTER *A);     /* PowerResume: the PWM has the firmware's duty again */
 NTSTATUS MwBacklightQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);
 
 /* memory.c: allocations and the aperture segment */
@@ -1629,6 +1659,10 @@ void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
  * no lock held. */
 BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
 void MwHpdSourceVisible(MW_ADAPTER *A, ULONG Src);
+/* PowerResume (hpd.c): the adapter is back in D0 and the outputs may have
+ * lost what the driver set. Changed: the firmware's screen is not the one
+ * the driver started with. The number of outputs set again. */
+ULONG MwHpdPowerBack(MW_ADAPTER *A, BOOLEAN Changed);
 /* HdmiDuplicate (hpd.c): the second display's copy of a source-0 flip
  * (command.c, CopyLock held), and a rotation changed without a commit
  * (display.c). */
@@ -1640,6 +1674,7 @@ ULONG MwScanWhy(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanCheck(MW_ADAPTER *A);
 void MwScanPoll(MW_ADAPTER *A);
 void MwScanPower(MW_ADAPTER *A, BOOLEAN On);
+void MwScanPowerLost(MW_ADAPTER *A);        /* PowerResume: translation as the hardware has it now */
 ULONG MwScanMmuStatus(MW_ADAPTER *A, ULONG Which, ULONG *FaultAddr);
 ULONG MwScanDiag(MW_ADAPTER *A, ULONG Iova, ULONG *Dte0, ULONG *Dte1);
 BOOLEAN MwScanFlip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
@@ -1718,6 +1753,7 @@ NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch);
  * HDMI's port and PHY off. HwLock held for the second. */
 BOOLEAN MwHdmiCanSet(MW_ADAPTER *A, const MW_TIMING *T);
 NTSTATUS MwHdmiSignalOff(MW_ADAPTER *A);
+void MwHdmiPowerLost(MW_ADAPTER *A);        /* PowerResume: once-only state as the registers have it */
 BOOLEAN MwR68CanSet(MW_ADAPTER *A, const MW_TIMING *T);
 NTSTATUS MwR68SignalOff(MW_ADAPTER *A);
 NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN FromVp0);

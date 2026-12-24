@@ -441,6 +441,7 @@ static void ReadEdid(MW_ADAPTER *A)
 
 static void SigPoll(MW_ADAPTER *A);
 static NTSTATUS SigOn(MW_ADAPTER *A, ULONG K);
+static void SigOff(MW_ADAPTER *A, ULONG K);
 static BOOLEAN SigKeep(MW_ADAPTER *A, BOOLEAN Hpd);
 
 static void IndicateOne(MW_ADAPTER *A, ULONG Child, BOOLEAN Connected, PCWSTR Name)
@@ -1025,6 +1026,13 @@ static VOID HpdThread(PVOID Context)
         }
         if (KeQueryInterruptTime() - H->LastEdge < (ULONG64)H->DebounceMs * 10000)
             continue;
+        /* PowerResume: a monitor reported gone at D0 is not reported back
+         * before Windows has committed without it (MwHpdPowerBack). */
+        if (hpd && !H->Connected && a->PwPlugHold != 0) {
+            if (KeQueryInterruptTime() < a->PwPlugHold)
+                continue;
+            a->PwPlugHold = 0;
+        }
         if (hpd && H->R88Assumed) {
             (void)R88FirstPlug(a);
             continue;
@@ -2637,6 +2645,8 @@ static NTSTATUS DualStep(MW_ADAPTER *A, ULONG Step, const MW_TIMING *Hdmi, ULONG
     MW_HDMI *H = &A->Hdmi;
     NTSTATUS st = STATUS_SUCCESS;
 
+    A->PwSteps++;               /* PowerResume: the arrangement is no longer the firmware's */
+
     switch (Step) {
     case MW_DSTEP_BL_OFF:
         MwBacklightPower(A, FALSE);
@@ -4193,6 +4203,97 @@ BOOLEAN MwHpdOutputPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On)
         SigOff(A, k);
     }
     return TRUE;
+}
+
+/* PowerResume (power.c): the adapter is back in D0, and after a hibernation
+ * the VOP2's ports and layers, the HDMI controller and PHY and DisplayPort
+ * are what the firmware made of them at this boot, or nothing. What the
+ * driver believes of them (the panel's port, the timing on the wire, which
+ * window shows which source) is what it had set before.
+ *
+ * Nothing is rewritten here from that belief: with two displays the panel
+ * is on another port than the firmware's, and a mode set of HDMI alone
+ * would land on the port the firmware has just lit the panel on. Instead
+ * HDMI is taken through the one path that sets everything from any state,
+ * a monitor that goes and comes back: its signal counts as off (no register
+ * is written for that: it is not on the wire), Windows is told it is gone,
+ * and commits what is left, whose steps put the panel where the firmware
+ * has it; the poll thread then finds hot plug high, reads the EDID again
+ * (it may be another monitor) and reports it, not before PwPlugHold, so
+ * that Windows has acted on the first before it hears the second; the
+ * commit that follows sets the mode whole. If no monitor is there any
+ * more, nothing more is reported. Windows moves its windows to the display
+ * that is left and back.
+ *
+ * Only if the driver set something itself since the start (a mode, or a
+ * step of the two display arrangement), or the firmware's screen changed:
+ * an output that still has the firmware's own mode has just been set by
+ * the firmware. DisplayPort is switched off as a display timeout does it
+ * and set again whole (its mode set has its port and its window). An
+ * output Windows has powered down (DisplayOffSignal) stays off and comes
+ * back with its child's D0.
+ *
+ * Not with Displays4, whose ports have their own state (hdmiport.c). */
+ULONG MwHpdPowerBack(MW_ADAPTER *A, BOOLEAN Changed)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_SIG *S = &H->Sig[MW_SIG_HDMI];
+    BOOLEAN touched = Changed || H->ModeSets != 0 || A->PwSteps != 0 || H->Dp.ModeSets != 0;
+    ULONG n = 0;
+
+    if (!H->Switch || H->Four)
+        return 0;
+    Lock(&H->HwLock);
+    MwHdmiPowerLost(A);
+    Unlock(&H->HwLock);
+    if (!touched) {
+        /* Still the firmware's mode, which the firmware has set again: is
+         * it the same monitor? The poll thread reads its EDID once
+         * (SigKeep), and reports one that is gone as any unplug. */
+        if (H->Connected && !S->Off) {
+            S->Lost = 1;
+            S->NextLook = 0;
+        }
+        return 0;
+    }
+    if (H->Connected) {
+        MW_TIMING back;
+
+        Lock(&H->HwLock);
+        if (!S->Off && H->WireKind == MW_WIRE_HDMI && H->Wire.Clock != 0 &&
+            WireAgain(A, &H->Wire, SigRes(A, SigSrc(A, MW_SIG_HDMI)), &back) && MwHdmiCanSet(A, &back)) {
+            S->Off = 1;
+            S->D3 = 0;
+            S->Tries = 0;
+            S->NextTry = 0;
+            S->OnAt = 0;
+            S->Lost = 0;
+        }
+        Unlock(&H->HwLock);
+        A->PwPlugHold = KeQueryInterruptTime() + (ULONG64)A->PwReplugMs * 10000;
+        H->Connected = FALSE;
+        H->Changes++;
+        MwLog(A, L"Hpd_Changes", H->Changes);
+        MwLog(A, L"Hpd_State", 2);              /* 2: gone for PowerResume */
+        Indicate(A, FALSE);
+        n++;
+    }
+    if (H->Dp.On && H->Dp.Live && !H->Sig[MW_SIG_DP].Off) {
+        MW_SIG *D = &H->Sig[MW_SIG_DP];
+
+        SigOff(A, MW_SIG_DP);
+        if (D->Off) {
+            D->D3 = 0;
+            D->Tries = 0;
+            D->NextTry = 0;
+            D->OnAt = 0;
+            if (NT_SUCCESS(SigOn(A, MW_SIG_DP)))
+                n++;
+            else
+                A->PwRelitFails++;
+        }
+    }
+    return n;
 }
 
 /* A source is to be seen: its output must have a signal, whether or not

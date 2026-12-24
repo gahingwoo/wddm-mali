@@ -178,6 +178,9 @@ void MwCsfForget(MW_CSF *C, ULONG64 Va);
 /* A TDR: what is queued and running is dropped, the GPU brought back
  * (group, or MCU). Returns the reset generation. */
 ULONG MwCsfReset(MW_CSF *C);
+/* PowerResume: the adapter out of D0 and back (csfgpu.c). */
+void MwCsfPowerDown(MW_CSF *C);
+NTSTATUS MwCsfPowerUp(MW_CSF *C, BOOLEAN Powered);
 
 /* CsfIsolate's DxgkDdiResetEngine: the group is ended and made again, the
  * firmware kept, everything queued dropped (dxgkrnl resubmits). Success and

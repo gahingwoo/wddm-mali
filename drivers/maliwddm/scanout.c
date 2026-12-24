@@ -1008,6 +1008,23 @@ void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
     }
 }
 
+/* PowerResume, the adapter back in D0 before MwScanPower: after a
+ * hibernation the IOMMU is as the firmware leaves it, whatever MwScanSet's
+ * switch-off made of it. ScanPaging follows the status register, so that
+ * MwScanSet writes the directory and enables translation again. Nothing is
+ * written here. PASSIVE_LEVEL. */
+void MwScanPowerLost(MW_ADAPTER *A)
+{
+    if (!A->ScanReady || A->VopVa == NULL || A->Hdmi.R68)
+        return;                         /* RK3566: MwR68MmuOn looks for itself */
+    ExAcquireFastMutex(&A->MmuLock);
+    if (A->ScanPaging && !(R(A, VOP_MMU0 + VMMU_STATUS) & R(A, VOP_MMU1 + VMMU_STATUS) & VMMU_STATUS_PAGING)) {
+        A->ScanPaging = FALSE;
+        A->ScanResume = TRUE;           /* it was on: on again */
+    }
+    ExReleaseFastMutex(&A->MmuLock);
+}
+
 /* A flip: point the window at the primary. Called at the level
  * SetVidPnSourceAddress is. */
 BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)

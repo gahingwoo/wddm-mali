@@ -171,11 +171,18 @@ static void lit(int vp, int esm, UINT w, UINT h, UINT ht, UINT hs, UINT hst, UIN
 
 static DXGK_DISPLAY_INFORMATION post;
 
+static int cycle;               /* HwPowerCycle: the registers alone */
 void HwReset(int boot)
 {
     static const UCHAR caps[16] = { 0x12, 0x14, 0xC4, 0x81, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     if (base == NULL)
         base = mmap(NULL, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    else if (cycle)
+        /* The RK3576's and the RK3588's register blocks; memory (the
+         * framebuffers, the IOMMU's tables) is what the hibernation file
+         * brought back. */
+        NEED(madvise(base + 0x20000000u, 0x10000000u, MADV_DONTNEED) == 0 &&
+             madvise(base + 0xF0000000u, 0x10000000u, MADV_DONTNEED) == 0);
     else
         NEED(madvise(base, 1ull << 32, MADV_DONTNEED) == 0);
     NEED(base != MAP_FAILED);
@@ -242,6 +249,10 @@ void HwReset(int boot)
 }
 
 void HwScreen(UINT w, UINT h) { post.Width = w; post.Height = h; post.Pitch = w * 4; }
+/* The board was without power and the firmware has run again: every
+ * register is what HwReset(boot) makes it, memory is kept. */
+int HwNoPost;
+void HwPowerCycle(int boot) { cycle = 1; HwReset(boot); cycle = 0; }
 
 /* ---- time, locks, threads ---- */
 void (*HwOnDelay)(void);
@@ -507,13 +518,23 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwBacklightStop(A);
 }
 extern NTSTATUS MwCopyThreadStart(MW_ADAPTER *A);
+/* adapter.c's and r88dvfs.c's part of PowerResume (power.c): counted. */
+unsigned GpuDowns, GpuUps, DvfsD0 = 1;
+void MwGpuPowerDown(MW_ADAPTER *A) { GpuDowns++; }
+void MwGpuPowerUp(MW_ADAPTER *A) { GpuUps++; }
+void MwR88DvfsPower(MW_ADAPTER *A, BOOLEAN D0) { DvfsD0 = D0; }
 
 /* ---- dxgkrnl ---- */
 unsigned VsyncBy[8], Indicates;
 ULONG64 VsyncAddr[8];
 int Told[8];
 
-static NTSTATUS cbAcquire(HANDLE h, DXGK_DISPLAY_INFORMATION *d) { *d = post; return 0; }
+static NTSTATUS cbAcquire(HANDLE h, DXGK_DISPLAY_INFORMATION *d)
+{
+    if (HwNoPost) { memset(d, 0, sizeof(*d)); return HwNoPost == 2 ? STATUS_UNSUCCESSFUL : 0; }
+    *d = post;
+    return 0;
+}
 static NTSTATUS cbAcpi(HANDLE h, ULONG u, ACPI_EVAL_INPUT_BUFFER_COMPLEX *i, ULONG n, ACPI_EVAL_OUTPUT_BUFFER *o, ULONG m) { return STATUS_OBJECT_NAME_NOT_FOUND; }
 static CM_RESOURCE_LIST res;
 static NTSTATUS cbInfo(HANDLE h, DXGK_DEVICE_INFO *i)

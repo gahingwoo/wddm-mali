@@ -31,6 +31,9 @@ extern BOARD Bd;
 #define BOOT_R76_DSI    6       /* the RK3576 with the TaishanPi 3M's panel */
 void HwReset(int boot);         /* what the firmware left */
 void HwScreen(UINT w, UINT h);  /* the size of the firmware's framebuffer, after HwReset */
+void HwPowerCycle(int boot);    /* a hibernation: the registers as HwReset leaves them, memory kept */
+extern int HwNoPost;            /* DxgkCbAcquirePostDisplayOwnership: 1 Width 0, 2 fails */
+extern unsigned GpuDowns, GpuUps, DvfsD0;
 ULONG HwRd(ULONG pa);
 void HwPut(ULONG pa, ULONG v);  /* behind the driver's back */
 extern int HwBoot;

@@ -25,7 +25,8 @@ drv.inc: $(KMD)/command.c $(KMD)/memory.c ../kmd-fuzz/cut.py
 	    Synchronize SyncSpaceCall SpaceSync MwSpacesStart MwSpacesStop MwDeviceSpace SpaceJoin SyncSpaceDrop SpaceLeave \
 	    MwCreateDevice MwDestroyDevice MwCreateContext MwDestroyContext MwAllocLive MwAllocDead MwAllocPinLive \
 	    MwAllocUnpin NotifyCompleted FenceBefore FinishPreempt GpuGone GpuThere Kick MaybeStop Reap MwJobInterrupt HitchSubmitted \
-	    SyncSubmit SyncPoll SyncReset > $@.new
+	    SyncSubmit SyncPoll SyncReset \
+	    SyncPowerDown type:MW_PW_UP SyncPowerUp MwJmPowerDown MwJmPowerUp > $@.new
 	$(CUT) $(KMD)/memory.c '#defines' NewAllocation FreeAllocation SpaceOpen MwOpenAllocation MwCloseAllocation \
 	    PagesGone BuildPaging1x >> $@.new
 	mv $@.new $@

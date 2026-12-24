@@ -21,6 +21,9 @@ void sim_reset(void);
 /* The GPU of a SoC (MK_SOC_RK3576, MK_SOC_RK3566): sim_reset with its
  * feature registers. */
 void sim_reset_soc(ULONG soc);
+/* A hibernation: the registers as after sim_reset_soc, the statistics kept. */
+void sim_power_cycle(void);
+extern unsigned sim_reset_fails;        /* 1: a soft or hard reset never completes */
 void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);     /* AS 0 */
 void *sim_walk(unsigned as, ULONG64 va, int write, ULONG64 *leaf);
 /* 1: jobs may run in other address spaces than AS 0. */

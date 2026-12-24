@@ -24,6 +24,7 @@ static ULONG job_raw, mmu_raw, gpu_raw;
 static int as_locked[16];
 static ULONG64 as_root[16];                    /* TRANSTAB at the last UPDATE */
 int sim_spaces;
+unsigned sim_reset_fails;       /* 1: no reset completes */
 ULONG sim_tile_budget;
 
 /* A slot's chain while it is on the "GPU". A chain runs synchronously when
@@ -86,6 +87,23 @@ void sim_reset(void)
     R(GPU_SHADER_PRESENT_LO) = 0x7;
     R(GPU_TILER_PRESENT_LO) = 0x1;
     R(GPU_L2_PRESENT_LO) = 0x1;
+}
+
+/* The GPU was without power (a hibernation): every register has its reset
+ * value, nothing runs, no interrupt is unmasked, no core is on, no address
+ * space has tables. Not a reset the driver asked for: the statistics and
+ * the memory the page tables are in stay. */
+void sim_power_cycle(void)
+{
+    struct sim_stats keep = sim;
+    ULONG shader = R(GPU_SHADER_PRESENT_LO), budget = sim_tile_budget;
+
+    pthread_mutex_lock(&lock);
+    sim_reset();
+    R(GPU_SHADER_PRESENT_LO) = shader;
+    sim = keep;
+    sim_tile_budget = budget;
+    pthread_mutex_unlock(&lock);
 }
 
 /* RK3576: the values above, read on the board at M3. RK3566:
@@ -359,7 +377,9 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     pthread_mutex_lock(&lock);
     switch (off) {
     case GPU_CMD:
-        if (v == GPU_CMD_SOFT_RESET || v == GPU_CMD_HARD_RESET) {
+        if ((v == GPU_CMD_SOFT_RESET || v == GPU_CMD_HARD_RESET) && sim_reset_fails) {
+            /* a GPU that does not answer: the reset never completes */
+        } else if (v == GPU_CMD_SOFT_RESET || v == GPU_CMD_HARD_RESET) {
             gpu_raw |= GPU_IRQ_RESET_COMPLETED;
             job_raw = mmu_raw = 0;
             memset(slot_state, 0, sizeof(slot_state));

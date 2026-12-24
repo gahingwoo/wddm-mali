@@ -77,6 +77,7 @@ void MwRing(ULONG c, ULONG64 a, ULONG64 b) { }
 void MwLog(MW_ADAPTER *a, PCWSTR n, ULONG v) { }
 ULONG MwSetting(MW_ADAPTER *a, PCWSTR n, ULONG d) { return setting(n) ? setting(n) : d; }
 void MwGpuClkBetweenChains(MW_ADAPTER *a) { }
+void MwArmPoll(MW_ADAPTER *a) { }
 void MwGpuClkFallback(MW_ADAPTER *a) { }
 void MwGpuClkResetFault(MW_ADAPTER *a) { }
 BOOLEAN MwAfbcAllocOk(MW_ADAPTER *a, const MW_ALLOCATION_INFO *i) { return FALSE; }
@@ -475,10 +476,159 @@ static void sliced(void)
     free(A);
 }
 
+/* PowerResume (command.c, docs/dev/POWER.md): the adapter's D3 and D0 on
+ * the job manager, with a hibernation between them: the GPU's registers are
+ * all gone, the page tables and the queue are memory and are there. */
+static void hibernate(BOOLEAN powered, BOOLEAN expect)
+{
+    MwJmPowerDown(A);
+    CHECK(A->PwDown && !A->Gpu.Ready && !A->Running, "down");
+    sim_power_cycle();
+    CHECK(MwJmPowerUp(A, powered) == expect && !A->PwDown, "up");
+    irq();
+}
+
+static void power(ULONG as, ULONG soc)
+{
+    prog a, b;
+    D3DKMT_HANDLE ta, tb;
+    ULONG *pa, *pb, downs;
+    LONG64 pages;
+    static ULONG regs[sizeof(sim_regs) / sizeof(sim_regs[0])];
+
+    printf("== D3, a hibernation and D0: G52ProcessAs %u, SoC %u\n", as, soc);
+    start(as);
+    if (soc != MK_SOC_RK3576) {
+        /* the other G52 (RK3566): one shader core */
+        stop();
+        sim_reset_soc(soc);
+        sim_spaces = (int)as;
+        A->Gpu.Soc = MkSocById(soc);
+        CHECK(MkMmuInit(&A->Gpu) == 0 && MkGpuInit(&A->Gpu) == 0, "the GPU");
+        A->GpuUp = TRUE;
+        MwSpacesStart(A);
+    }
+    a = begin(1);
+    b = begin(2);
+    ta = create();
+    tb = create();
+    CHECK(open_in(a.dev, ta) == 0 && page_in(ta) == 0 && open_in(b.dev, tb) == 0 && page_in(tb) == 0, "targets");
+    pa = mem[ta]; pb = mem[tb];
+    CHECK(writes(&a, ta, 0, 1) && writes(&b, tb, 0, 2), "before");
+
+    /* Idle, as dxgkrnl calls it. A submission that comes while the adapter
+     * is down waits, and no register is touched for it. */
+    MwJmPowerDown(A);
+    CHECK(A->PwDown && A->PwDowns == 1 && A->PwCut == 0 && !A->Gpu.Ready && sim_regs[JOB_INT_MASK / 4] == 0, "down");
+    memcpy(regs, sim_regs, sizeof(regs));
+    submit(&a, allocs[ta]->GpuVa + 4, 3, 0);
+    irq();
+    poll();
+    CHECK(done + 1 == A->LastSubmittedFence && A->QCount == 1 && !A->Running && pa[1] == 0, "it waits");
+    CHECK(memcmp(regs, sim_regs, sizeof(regs)) == 0, "a register written out of D0");
+    sim_power_cycle();
+    CHECK(MwJmPowerUp(A, TRUE) && A->PwUps == 1 && A->Gpu.Ready && !A->GpuLost, "up");
+    irq();
+    CHECK(done == A->LastSubmittedFence && A->QCount == 0 && pa[1] == 3, "what waited ran: fence %u of %u", done,
+          A->LastSubmittedFence);
+    CHECK(sim_regs[JOB_INT_MASK / 4] == 0x00070007 && sim_regs[MMU_INT_MASK / 4] == 0xffffffff, "interrupts");
+    CHECK(writes(&a, ta, 0, 4) && writes(&b, tb, 0, 5), "both processes, in their address spaces again");
+    CHECK(writes(&a, tb, 8, 9) == !as, "and only in their own");
+
+    /* What Windows evicted for the hibernation comes back at other pages. */
+    page_out(ta);
+    hibernate(TRUE, TRUE);
+    {
+        void *was = mem[ta];
+        mem[ta] = aligned_alloc(4096, 8192);
+        memset(mem[ta], 0, 8192);
+        CHECK(page_in(ta) == 0 && writes(&a, ta, 0, 6), "paged in again");
+        CHECK(*(ULONG *)was != 6, "the old page");
+        free(was);
+    }
+
+    /* Not idle after all: the chain that runs is ended, its fence and the
+     * next one's are not lost, and the next one runs. */
+    sim_tile_budget = 10;
+    submit(&a, allocs[ta]->GpuVa, 0, 50);
+    CHECK(A->Running, "running");
+    submit(&b, allocs[tb]->GpuVa + 12, 7, 0);
+    MwJmPowerDown(A);
+    CHECK(A->PwCut == 1 && !A->Running && A->PwDown && A->QCount == 2, "cut");
+    sim_tile_budget = 0;
+    sim_power_cycle();
+    CHECK(MwJmPowerUp(A, TRUE), "up");
+    irq();
+    CHECK(done == A->LastSubmittedFence && A->QCount == 0 && !A->Running && ((ULONG *)mem[tb])[3] == 7, "fence %u of %u", done,
+          A->LastSubmittedFence);
+    CHECK(writes(&a, ta, 0, 8) && writes(&b, tb, 0, 9), "after it");
+
+    /* 50 hibernations: nothing left behind, everything still runs. */
+    pages = MkPagesLive;
+    downs = A->PwDowns;
+    for (ULONG i = 0; i < 50; i++) {
+        hibernate(TRUE, TRUE);
+        CHECK(writes(&a, ta, 0, 100 + i) && writes(&b, tb, 0, 200 + i), "round %u", i);
+    }
+    CHECK(MkPagesLive == pages && A->PwDowns == downs + 50 && A->PwUps == A->PwDowns && A->PwGpuFails == 0,
+          "pages %lld, were %lld; downs %u ups %u", (long long)MkPagesLive, (long long)pages, A->PwDowns, A->PwUps);
+    CHECK(A->Spaces.Count == (as ? 2u : 0u) && A->SpaceLeaks == 0, "spaces %u", A->Spaces.Count);
+    CHECK(A->GpuLosses == 0 && A->JobsTimedOut == 0, "losses %u", A->GpuLosses);
+
+    /* The GPU does not answer after one (its reset never completes): tried
+     * again as after a reset that failed, nothing waits for it for good. */
+    MwJmPowerDown(A);
+    sim_power_cycle();
+    {
+        ULONG lost = A->GpuLosses;
+        sim_reset_fails = 1;
+        CHECK(!MwJmPowerUp(A, TRUE) && A->GpuLost && A->GpuLosses == lost + 1 && A->PwGpuFails == 1, "a reset that fails");
+        sim_reset_fails = 0;
+        mock_later += 30000000;
+        poll();
+        submit(&a, allocs[ta]->GpuVa, 31, 0);
+        mock_later += 30000000;
+        poll();
+        irq();
+        CHECK(!A->GpuLost && done == A->LastSubmittedFence, "it came back at a later try");
+        CHECK(writes(&a, ta, 0, 32), "and runs");
+    }
+
+    /* PD_GPU is off after one: no register is touched again, submissions
+     * complete without running, the adapter stops as always. */
+    MwJmPowerDown(A);
+    sim_power_cycle();
+    memcpy(regs, sim_regs, sizeof(regs));
+    CHECK(!MwJmPowerUp(A, FALSE) && A->PwDead && A->GpuUp && !A->Gpu.Ready, "no power");
+    pb[0] = 0;
+    submit(&b, allocs[tb]->GpuVa, 41, 0);
+    irq();
+    for (int i = 0; i < 50; i++) {
+        mock_later += 20000000;
+        poll();
+    }
+    CHECK(done == A->LastSubmittedFence && A->QCount == 0 && pb[0] == 0, "completed, not run");
+    page_out(tb);
+    CHECK(page_in(tb) == 0, "paging goes on");
+    CHECK(memcmp(regs, sim_regs, sizeof(regs)) == 0, "a register written without power");
+    MwJmPowerDown(A);
+    CHECK(!A->PwDown, "a dead GPU is not taken down again");
+
+    destroy(ta);
+    destroy(tb);
+    end(&a); end(&b);
+    CHECK(A->Spaces.Count == 0 && A->SpaceLeaks == 0, "spaces %u, leaks %u", A->Spaces.Count, A->SpaceLeaks);
+    stop();
+    free(A);
+}
+
 int main(void)
 {
     isolation(0);
     isolation(1);
+    power(0, MK_SOC_RK3576);
+    power(1, MK_SOC_RK3576);
+    power(0, MK_SOC_RK3566);
     leaving();
     sliced();
     CHECK(sim.bad_config == 0 && sim.flush_without_lock == 0 && sim.started_while_locked == 0 &&

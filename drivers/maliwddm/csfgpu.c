@@ -60,6 +60,7 @@ struct _MW_CSF {
     MW_CSF_HOOKS Hooks;
     volatile UCHAR *Regs;
     SIZE_T RegsLength;
+    volatile LONG Dark;                 /* PowerResume: the registers are not to be touched */
 
     /* What the ISR (or a poll of the raw status) saw, for the waits. */
     volatile LONG JobBits, GpuBits, MmuBits;
@@ -247,14 +248,16 @@ static void PlatMsg(void *Ctx, const char *Text)
 
 static u32 Rd(MW_CSF *c, u32 Off)
 {
-    if (c->Regs == NULL || Off + 4 > c->RegsLength)
+    /* Dark (PowerResume): out of D0, or PD_GPU off, where an access is an
+     * SError: nothing is read or written. 0 without the setting. */
+    if (c->Regs == NULL || Off + 4 > c->RegsLength || c->Dark)
         return 0;
     return READ_REGISTER_ULONG((volatile ULONG *)(c->Regs + Off));
 }
 
 static void Wr(MW_CSF *c, u32 Off, u32 Val)
 {
-    if (c->Regs == NULL || Off + 4 > c->RegsLength)
+    if (c->Regs == NULL || Off + 4 > c->RegsLength || c->Dark)
         return;
     WRITE_REGISTER_ULONG((volatile ULONG *)(c->Regs + Off), Val);
 }
@@ -1655,6 +1658,47 @@ ULONG MwCsfReset(MW_CSF *c)
     Log(c, L"CsfResetResult", (ULONG)r);
     MwCsfPublish(c);
     return gen;
+}
+
+/* PowerResume (power.c, docs/dev/POWER.md): the adapter leaves D0. The MCU
+ * stops, the GPU's interrupts are masked, and no register is touched until
+ * MwCsfPowerUp: the bus driver may take PD_GPU away after this
+ * (Microsoft Learn, DxgkDdiSetPowerState). PASSIVE_LEVEL. */
+void MwCsfPowerDown(MW_CSF *c)
+{
+    if (c == NULL)
+        return;
+    LockFor(c, MW_HXO_RESET);
+    (void)csf_wddm_power_down(&c->W);
+    OsUnlock(c);
+    MwCsfQuiesce(c);
+    InterlockedExchange(&c->Dark, 1);
+    Log(c, L"CsfPowerDowns", c->W.power_downs);
+    Log(c, L"CsfPowerBusy", c->W.power_busy);
+}
+
+/* Back in D0. Powered: PD_GPU is on and GPU_ID answers (the caller looked):
+ * the firmware is loaded and booted again and everything mapped is mapped
+ * again. Not powered, or the MCU does not boot: an error, and the caller
+ * lets go of the GPU as StartDevice does when it does not start. */
+NTSTATUS MwCsfPowerUp(MW_CSF *c, BOOLEAN Powered)
+{
+    int r;
+
+    if (c == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (Powered)
+        InterlockedExchange(&c->Dark, 0);
+    LockFor(c, MW_HXO_RESET);
+    r = csf_wddm_power_up(&c->W, Powered ? 1 : 0);
+    OsUnlock(c);
+    c->HoldMaxUs = 0;           /* bringing the firmware up is no hitch */
+    Log(c, L"CsfPowerUps", c->W.power_ups);
+    Log(c, L"CsfPowerUpResult", (ULONG)r);
+    Log(c, L"CsfPowerKept", c->W.power_kept);
+    MwCsfPublish(c);
+    KeSetEvent(&c->WorkEvent, IO_NO_INCREMENT, FALSE);
+    return r == 0 ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 NTSTATUS MwCsfResetEngine(MW_CSF *c, ULONG *AbortedFence)

@@ -1664,6 +1664,19 @@ NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pi
 
 /* ---- DisplayOffSignal: the signal away while Windows has the display off ---- */
 
+/* PowerResume (power.c): after a hibernation the overlay is the firmware's
+ * again. What is done once and remembered is asked of the registers: the
+ * RK3588's mix with HDMI's window on VP0 (R88Overlay). Nothing is written.
+ * HwLock held or the HPD thread not in a mode set; PASSIVE_LEVEL. */
+void MwHdmiPowerLost(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    if (H->R88 && H->Vop != NULL && H->R88MixOn)
+        H->R88MixOn = Rd(H->Vop, R88H_OVL_PORT_SEL) == H->R88MixPortSel &&
+                      Rd(H->Vop, R88H_OVL_LAYER_SEL) == H->R88MixLayerSel;
+}
+
 /* Is T one MwHdmiModeSet can set: asked before the signal is given up, as
  * the way back is a mode set. HdmiSetup's and the mode sets' own checks. */
 BOOLEAN MwHdmiCanSet(MW_ADAPTER *A, const MW_TIMING *T)

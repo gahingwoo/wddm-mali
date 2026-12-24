@@ -904,7 +904,9 @@ static void ClkApply(MW_ADAPTER *A)
 static BOOLEAN ClkRequest(MW_ADAPTER *A, ULONG Val)
 {
     A->ClkPending = MW_CLK_PENDING | (Val & 0xFFu);
-    if (A->Running) {
+    /* PwDown (PowerResume): out of D0 nothing is written; Kick writes it
+     * before the first chain after (MwGpuClkBetweenChains). */
+    if (A->Running || A->PwDown) {
         A->ClkDeferred++;
         return FALSE;
     }
@@ -1642,6 +1644,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
             MwLog(a, L"HitchRecorder", (ULONG)MwHitchSet(ms));
     }
     MwCommandSettings(a);
+    MwPowerSettings(a);         /* PowerResume, 0 by default (power.c) */
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
 #if !MW_RENDER_ONLY
@@ -1919,39 +1922,105 @@ static NTSTATUS APIENTRY MwDispatchIoRequest(IN_CONST_PVOID Context, IN_ULONG So
     return STATUS_NOT_SUPPORTED;
 }
 
-/* The child's power is the panel's: its backlight goes off with it
- * (backlight.c; nothing happens on HDMI). The adapter itself leaving D0
- * for a shutdown, a restart or sleep: scan-out off and the IOMMU no longer
- * translating, so the firmware, the bugcheck screen or the next driver
- * finds the VOP2 reading the framebuffer at its physical address
- * (scanout.c). */
+/* power.c: what it was before PowerResume without the setting, and with
+ * it the GPU and the outputs across a hibernation. */
 static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
                                          IN_DEVICE_POWER_STATE State, IN_POWER_ACTION Action)
 {
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    UNREFERENCED_PARAMETER(Action);
-    /* DisplayOffSignal: the output's own signal (hpd.c). */
-    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && MwHpdOutputPower(a, Uid, State == PowerDeviceD0))
-        return STATUS_SUCCESS;
-    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.R88 && MwDualOn(a))
-        MwHpdChildPower(a, Uid, State == PowerDeviceD0);    /* RK3588 HdmiExtend: the panel's child only */
-    else if (Uid != DISPLAY_ADAPTER_HW_ID)
-        MwBacklightPower(a, State == PowerDeviceD0);
-    else if (a != NULL) {
-        if (State != PowerDeviceD0) {
-            MwR68IrqStop(a);            /* RK3566: the VOP2's interrupt (rk356x.c) */
-            MwVxStop(a);                /* cursor windows and LUTs off first */
-        }
-        /* No clock switch while the adapter is out of D0 (r88dvfs.c). */
-        MwR88DvfsPower(a, State == PowerDeviceD0);
-        MwScanPower(a, State == PowerDeviceD0);
-        if (State == PowerDeviceD0) {
-            MwR68IrqStart(a);
-            MwVxCommitted(a);
-        }
-        MwLog(a, L"AdapterPowerState", (ULONG)State);
+    return MwPowerState((MW_ADAPTER *)Context, Uid, State, Action);
+}
+
+/* ---- PowerResume: the GPU out of D0 and back (power.c, docs/dev/POWER.md) ----
+ *
+ * Down: the job manager's queue held and its interrupts masked (command.c),
+ * or the MCU stopped (csfgpu.c); the RK3576's clock remembered. Nothing of
+ * the GPU's is touched after this: the firmware's power resource, or the
+ * board's power, takes PD_GPU away.
+ *
+ * Up, in the order a start has: PD_GPU on (the PMU says; the firmware and
+ * acpi.sys's _PS0 did it, the driver has no power domain of its own to
+ * switch), GPU_ID the SoC's, then on the RK3588 the clock before the MCU
+ * boots and the firmware loaded again, on a job manager the soft reset,
+ * the cores and the address spaces, then the RK3576's clock. A GPU that
+ * does not come back is let go of as at a start where it did not come up:
+ * the adapter displays, submissions complete without running, nothing
+ * waits for it. */
+void MwGpuPowerDown(MW_ADAPTER *A)
+{
+    if (!A->GpuUp || A->PwDown || A->PwDead)
+        return;
+    A->PwClk = A->GpuClk;
+    if (MwSocHas(A, MK_SOC_CAP_CSF)) {
+        MW_CSF *c = MwCsfGet(A);
+
+        if (c == NULL)
+            return;
+        MwCsfPowerDown(c);
+        MwCsfPut(A, c);
+        A->PwDown = TRUE;
+        A->PwDowns++;
+    } else {
+        MwJmPowerDown(A);
     }
-    return STATUS_SUCCESS;
+    MwLog(A, L"Pw_GpuDowns", A->PwDowns);
+    if (A->PwCut != 0)
+        MwLog(A, L"Pw_GpuCut", A->PwCut);
+}
+
+void MwGpuPowerUp(MW_ADAPTER *A)
+{
+    BOOLEAN powered, up = FALSE;
+    ULONG id = 0;
+
+    if (!A->PwDown)
+        return;
+    powered = A->Gpu.Regs != NULL && (MkSocGpuPowered(A->Gpu.Soc) || MwSetting(A, L"IgnorePmu", 0) != 0);
+    if (powered) {
+        id = MK_RD(&A->Gpu, GPU_ID);
+        powered = MkSocGpuIdOk(A->Gpu.Soc, id);
+    }
+    MwLog(A, L"Pw_GpuId", id);
+    if (MwSocHas(A, MK_SOC_CAP_CSF)) {
+        MW_CSF *c = MwCsfGet(A);
+        NTSTATUS st = STATUS_DEVICE_NOT_READY;
+
+        A->PwDown = FALSE;
+        A->PwUps++;
+        if (c != NULL) {
+            if (powered)
+                R88GpuClock(A);         /* before the MCU boots, as StartCsf */
+            st = MwCsfPowerUp(c, powered);
+            MwCsfPut(A, c);
+        }
+        up = NT_SUCCESS(st);
+        if (!up) {
+            /* As a start whose MCU did not boot: no GPU. With no power the
+             * backend is dark, and its stop writes nothing. */
+            A->PwGpuFails++;
+            A->PwDead = TRUE;
+            CsfDetach(A);
+        }
+    } else {
+        up = MwJmPowerUp(A, powered);
+        /* The firmware's clock is back (198 MHz): the one the adapter left
+         * D0 with, through every check GpuClkWrite has; one above 600 MHz
+         * as 594 MHz, since the rail and the guard are a start's to look
+         * at. GpuDvfs moves it from there. */
+        if (up && A->PwClk != 0 && A->CruClkVa != NULL && MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK)) {
+            ULONG parent = (A->PwClk >> 8) & 7u, div = A->PwClk & 0xFFu;
+
+            if (div == 0 || MwGpuPll[parent] == 0 || MwGpuPll[parent] / div > MW_GPU_MAX_HZ) {
+                parent = 0;
+                div = 2;
+            }
+            MwLog(A, L"Pw_GpuClk", (ULONG)GpuClkWrite(A, parent, div));
+        }
+    }
+    MwLog(A, L"Pw_GpuUps", A->PwUps);
+    MwLog(A, L"Pw_GpuUp", up ? 1 : 0);
+    MwLog(A, L"Pw_GpuFails", A->PwGpuFails);
+    if (!up)
+        MwLog(A, L"GpuUp", A->GpuUp ? 2 : 0);   /* 2: a job manager that is tried again or left alone */
 }
 
 static VOID APIENTRY MwResetDevice(IN_CONST_PVOID Context)

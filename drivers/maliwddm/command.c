@@ -1378,6 +1378,12 @@ static BOOLEAN GpuThere(MW_ADAPTER *A, BOOLEAN *Hold)
     BOOLEAN late;
 
     *Hold = FALSE;
+    /* PowerResume: out of D0 the queue waits and no register is touched;
+     * a GPU that had no power at D0 is not tried again (SyncPowerUp). */
+    if (A->PwDown || A->PwDead) {
+        *Hold = A->PwDown;
+        return FALSE;
+    }
     if (!A->GpuLost)
         return TRUE;
     now = KeQueryInterruptTime();
@@ -1396,6 +1402,102 @@ static BOOLEAN GpuThere(MW_ADAPTER *A, BOOLEAN *Hold)
     }
     *Hold = A->GpuLostTries < MW_LOST_TRIES;
     return FALSE;
+}
+
+/* ---- PowerResume: the job manager across D3 (power.c, docs/dev/POWER.md) ----
+ *
+ * DxgkDdiSetPowerState is called with the hardware idle and nothing in the
+ * scheduler (Microsoft Learn, "Threading and Synchronization Level Three":
+ * https://learn.microsoft.com/windows-hardware/drivers/display/threading-and-synchronization-third-level).
+ * A chain that runs all the same is ended, and the rest of its submission
+ * dropped as after a fault: its fence completes when the adapter is back,
+ * in its order. Everything still queued waits (GpuThere) and runs then.
+ * After a hibernation the GPU has been without power: a soft reset, the
+ * cores on, AS 0 on its tables again and every process's address space
+ * bound anew (MkGpuBringup, MkSpacesLost), the interrupts unmasked. The
+ * page tables are memory and came back with it. */
+static void Kick(MW_ADAPTER *A);
+
+static BOOLEAN SyncPowerDown(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+
+    if (a->Gpu.Regs == NULL || !a->GpuUp || a->PwDown || a->PwDead || MwSocHas(a, MK_SOC_CAP_CSF))
+        return FALSE;
+    if (a->Running) {
+        if (a->Gpu.Ready)
+            MkJobHardStop(&a->Gpu, a->RunningSlot);
+        a->Running = FALSE;
+        a->StopAsked = FALSE;
+        a->Queue[a->QHead].Next = a->Queue[a->QHead].Count;
+        a->Queue[a->QHead].ResumeTail = 0;
+        a->PwCut++;
+    }
+    /* A point saved in a context refers to GPU state that goes. A
+     * preemption request that waits is answered by Kick as always. */
+    a->ResetGen++;
+    MkGpuStop(&a->Gpu);                 /* interrupts masked, Ready FALSE */
+    a->PwDown = TRUE;
+    a->PwDowns++;
+    return TRUE;
+}
+
+typedef struct {
+    MW_ADAPTER *A;
+    BOOLEAN Powered;
+} MW_PW_UP;
+
+static BOOLEAN SyncPowerUp(PVOID Context)
+{
+    MW_PW_UP *u = (MW_PW_UP *)Context;
+    MW_ADAPTER *a = u->A;
+    BOOLEAN up = FALSE;
+
+    if (!a->PwDown)
+        return FALSE;
+    a->PwDown = FALSE;
+    a->PwUps++;
+    if (!u->Powered) {
+        /* PD_GPU is off: a register access would not return. */
+        a->PwDead = TRUE;
+        a->PwGpuFails++;
+    } else if (MkGpuBringup(&a->Gpu)) {
+        a->Gpu.Ready = TRUE;
+        a->GpuLost = FALSE;
+        up = TRUE;
+    } else {
+        a->PwGpuFails++;
+        GpuGone(a);                     /* tried again as after a reset that failed */
+    }
+    Kick(a);
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return up;
+}
+
+void MwJmPowerDown(MW_ADAPTER *A)
+{
+    /* What dxgkrnl says is idle gets a moment to be: 200 ms. */
+    for (ULONG i = 0; i < 20 && (A->Running || A->QCount != 0); i++) {
+        LARGE_INTEGER d;
+        d.QuadPart = -10LL * 10000;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+    }
+    (void)Synchronize(A, SyncPowerDown, A);
+}
+
+/* TRUE: the GPU runs again. FALSE: it does not, and submissions complete
+ * without running, as with a GPU that never started. */
+BOOLEAN MwJmPowerUp(MW_ADAPTER *A, BOOLEAN Powered)
+{
+    MW_PW_UP u = { A, Powered };
+    BOOLEAN up = Synchronize(A, SyncPowerUp, &u);
+
+    if (A->QCount != 0 && InterlockedExchange(&A->PollArmed, 1) == 0)
+        MwArmPoll(A);
+    return up;
 }
 
 /* Start the next job chain, completing every submission that has none left
