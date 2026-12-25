@@ -1,0 +1,222 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: compiled shaders from a cache on disk on Windows
+
+Mesa's disk cache does not build for Windows, so every start of a program
+compiles all its shaders again, which the slow cores show as stutter.
+Panfrost already asks its disk cache before it compiles a variant and stores
+what it compiled; on Windows these two places now go to
+win32-compat/mali_shader_cache.c, which keeps one file per binary below
+%LOCALAPPDATA%\maliwddm\shader-cache and never waits on a file.
+
+This is below every front end: wgl, Direct3D 10/11 and OpenCL all end in
+panfrost_shader_get(). The key is the Linux one, the serialized NIR and the
+variant's key, so a front end's settings that change a shader are in it. The
+salt names the GPU, the debug flags and this build of the DLL.
+
+Off unless MALI_SHADER_CACHE is 1 (2: with counters to the debugger).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+ src/gallium/drivers/panfrost/pan_disk_cache.c | 169 ++++++++++++++++++
+ 1 file changed, 169 insertions(+)
+
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -25,6 +25,113 @@
+ extern int midgard_debug;
+ extern int bifrost_debug;
+ 
++#if defined(_WIN32) && !defined(ENABLE_SHADER_CACHE)
++/*
++ * Windows: util/disk_cache does not build there, so the compiled binaries go into
++ * win32-compat/mali_shader_cache.c, which never waits on a file. One cache for the process,
++ * opened by the first screen and only when MALI_SHADER_CACHE is 1 (2: with a line of counters
++ * to the debugger at each power of two of lookups). The key is the one of the Linux cache: the
++ * serialized NIR and the variant's key, so whatever a front end's settings change in a shader
++ * (UmdD3D11Fixes for one) is in it; the salt adds the GPU, the debug flags and this DLL.
++ */
++#define MALI_HAVE_SHADER_CACHE 1
++#include <windows.h>
++#include "util/os_time.h"
++#include "win32-compat/mali_shader_cache.h"
++#include "win32-compat/mali_shader_cache.c"
++
++static struct mali_shader_cache *mali_cache;
++static int mali_cache_mode;
++static __declspec(thread) int64_t mali_cache_miss_ns;
++
++static void
++mali_cache_key(const struct panfrost_uncompiled_shader *uncompiled,
++               const struct panfrost_shader_key *shader_key,
++               uint8_t out[MALI_SHADER_CACHE_KEY_SIZE])
++{
++   uint8_t data[sizeof(uncompiled->nir_blake3) + sizeof(*shader_key)];
++   blake3_hash hash;
++
++   memcpy(data, uncompiled->nir_blake3, sizeof(uncompiled->nir_blake3));
++   memcpy(data + sizeof(uncompiled->nir_blake3), shader_key, sizeof(*shader_key));
++   _mesa_blake3_compute(data, sizeof(data), hash);
++   STATIC_ASSERT(sizeof(hash) >= MALI_SHADER_CACHE_KEY_SIZE);
++   memcpy(out, hash, MALI_SHADER_CACHE_KEY_SIZE);
++}
++
++static void
++mali_cache_report(void)
++{
++   struct mali_shader_cache_stats st;
++   char line[200];
++
++   if (mali_cache_mode < 2)
++      return;
++   mali_shader_cache_get_stats(mali_cache, &st);
++   if ((st.hits + st.misses) & (st.hits + st.misses - 1))
++      return;
++   snprintf(line, sizeof(line),
++            "mali shader cache: %llu hits, %llu misses, %llu stored, %llu not stored, "
++            "%llu damaged, %llu removed, %llu ms saved\n",
++            (unsigned long long)st.hits, (unsigned long long)st.misses,
++            (unsigned long long)st.stores, (unsigned long long)st.store_failures,
++            (unsigned long long)st.corrupt, (unsigned long long)st.evicted,
++            (unsigned long long)(st.saved_us / 1000));
++   OutputDebugStringA(line);
++}
++
++static void
++mali_cache_init(struct panfrost_screen *screen)
++{
++   static LONG once;
++   struct {
++      char renderer[64];
++      uint64_t flags;
++      uint32_t stamp, image_size, checksum, file_size;
++      uint64_t file_time;
++      uint32_t layout;
++   } salt;
++   const char *mode = getenv("MALI_SHADER_CACHE");
++   HMODULE module = NULL;
++   WCHAR path[MAX_PATH];
++   WIN32_FILE_ATTRIBUTE_DATA fa;
++
++   if (!mode || mode[0] < '1' || mode[0] > '2' || InterlockedExchange(&once, 1))
++      return;
++
++   memset(&salt, 0, sizeof(salt));
++   snprintf(salt.renderer, sizeof(salt.renderer), "%s", screen->base.get_name(&screen->base));
++   salt.flags = screen->dev.debug | ((uint64_t)(midgard_debug | bifrost_debug) << 32);
++   salt.layout = sizeof(struct panfrost_shader_binary) ^ (sizeof(struct panfrost_shader_key) << 16);
++
++   /* Which build of the driver this is: there is no build id in a PE file, so the header's
++    * stamp, size and checksum, and the file's size and time for a linker that leaves the
++    * former alone. Without any of it there is no cache: a stale binary is worse than a
++    * compile. */
++   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                           (LPCWSTR)(void *)mali_cache_init, &module) || !module)
++      return;
++   {
++      const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)module;
++      const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)module + dos->e_lfanew);
++      DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
++
++      salt.stamp = nt->FileHeader.TimeDateStamp;
++      salt.image_size = nt->OptionalHeader.SizeOfImage;
++      salt.checksum = nt->OptionalHeader.CheckSum;
++      if (!n || n >= MAX_PATH || !GetFileAttributesExW(path, GetFileExInfoStandard, &fa))
++         return;
++      salt.file_size = fa.nFileSizeLow;
++      salt.file_time = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) |
++                       fa.ftLastWriteTime.dwLowDateTime;
++   }
++
++   mali_cache_mode = mode[0] - '0';
++   mali_cache = mali_shader_cache_open(&salt, sizeof(salt), NULL, 0);
++}
++#endif
++
+ /**
+  * Compute a disk cache key for the given uncompiled shader and shader key.
+  */
+@@ -54,6 +161,26 @@
+                           const struct panfrost_shader_key *key,
+                           const struct panfrost_shader_binary *binary)
+ {
++#ifdef MALI_HAVE_SHADER_CACHE
++   if (mali_cache) {
++      uint8_t mali_key[MALI_SHADER_CACHE_KEY_SIZE];
++      int64_t ns = mali_cache_miss_ns ? os_time_get_nano() - mali_cache_miss_ns : 0;
++      struct blob blob;
++
++      (void)cache;
++      mali_cache_miss_ns = 0;
++      mali_cache_key(uncompiled, key, mali_key);
++      blob_init(&blob);
++      blob_write_uint32(&blob, binary->binary.size);
++      blob_write_bytes(&blob, binary->binary.data, binary->binary.size);
++      blob_write_bytes(&blob, &binary->info, sizeof(binary->info));
++      blob_write_bytes(&blob, &binary->sysvals, sizeof(binary->sysvals));
++      if (!blob.out_of_memory)
++         mali_shader_cache_put(mali_cache, mali_key, blob.data, blob.size,
++                               ns > 0 ? (uint32_t)MIN2(ns / 1000, UINT32_MAX) : 0);
++      blob_finish(&blob);
++   }
++#endif
+ #ifdef ENABLE_SHADER_CACHE
+    if (!cache)
+       return;
+@@ -98,6 +225,45 @@
+                              const struct panfrost_shader_key *key,
+                              struct panfrost_shader_binary *binary)
+ {
++#ifdef MALI_HAVE_SHADER_CACHE
++   if (mali_cache) {
++      uint8_t mali_key[MALI_SHADER_CACHE_KEY_SIZE];
++      size_t size = 0;
++      uint8_t *buffer;
++
++      (void)cache;
++      mali_cache_key(uncompiled, key, mali_key);
++      buffer = mali_shader_cache_get(mali_cache, mali_key, &size);
++      mali_cache_report();
++      if (buffer) {
++         uint32_t binary_size = 0;
++
++         /* The entry's checksum was right, so this is what some process of this build wrote;
++          * the sizes are still checked before anything is copied. */
++         if (size >= sizeof(binary_size))
++            memcpy(&binary_size, buffer, sizeof(binary_size));
++         if (size >= sizeof(binary_size) &&
++             binary_size <= size - sizeof(binary_size) &&
++             size - sizeof(binary_size) - binary_size ==
++                sizeof(binary->info) + sizeof(binary->sysvals)) {
++            const uint8_t *p = buffer + sizeof(binary_size);
++            void *ptr;
++
++            binary->binary = UTIL_DYNARRAY_INIT;
++            ptr = util_dynarray_resize_bytes(&binary->binary, binary_size, 1);
++            memcpy(ptr, p, binary_size);
++            memcpy(&binary->info, p + binary_size, sizeof(binary->info));
++            memcpy(&binary->sysvals, p + binary_size + sizeof(binary->info),
++                   sizeof(binary->sysvals));
++            free(buffer);
++            return true;
++         }
++         free(buffer);
++      }
++      mali_cache_miss_ns = os_time_get_nano();
++      return false;
++   }
++#endif
+ #ifdef ENABLE_SHADER_CACHE
+    if (!cache)
+       return false;
+@@ -148,6 +314,9 @@
+ void
+ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ {
++#ifdef MALI_HAVE_SHADER_CACHE
++   mali_cache_init(screen);
++#endif
+ #ifdef ENABLE_SHADER_CACHE
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
