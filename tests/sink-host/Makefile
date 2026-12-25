@@ -6,8 +6,12 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Werror
 sink-host: test.c ../../drivers/maliwddm/sink_calc.h ../../drivers/maliwddm/hdmi_calc.h
 	$(CC) $(CFLAGS) -o $@ test.c
 
-run: sink-host
+contract: contract.c wdk.h ../../drivers/maliwddm/rk_hdmi_sink.h
+	$(CC) $(CFLAGS) -o $@ contract.c
+
+run: sink-host contract
 	./sink-host
+	./contract
 
 clean:
-	rm -f sink-host
+	rm -f sink-host contract
