@@ -4,6 +4,7 @@
  * escapes, and the registry trace that found every M5.1 bug.
  */
 #include "maliwddm.h"
+#include "segment_calc.h"
 #include "../common/malisoc_km.h"
 #include "wddm2.h"
 #include "deferwork.h"
@@ -1635,6 +1636,14 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
     MwTraceFlush = MwSetting(a, L"TraceFlush", 1);
     TraceClearStale(a);
+    /* GpuSegmentMB (default 0: 1024 MB): before dxgkrnl asks for the segment. */
+    {
+        ULONG ram = MwRamMb(), mb = MwSegmentMb(MwSetting(a, L"GpuSegmentMB", 0), ram);
+
+        a->SegmentBytes = (ULONG64)mb << 20;
+        MwLog(a, L"RamMb", ram);
+        MwLog(a, L"SegmentMb", mb);
+    }
     /* HitchMs (default 0, off): the hitch recorder's threshold (hitch.h). */
     {
         ULONG ms = MwSetting(a, L"HitchMs", 0);

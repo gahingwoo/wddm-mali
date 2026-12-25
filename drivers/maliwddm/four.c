@@ -176,7 +176,8 @@ void MwFourSettings(MW_ADAPTER *A)
     MwLog(A, L"D4_BudgetMHz", H->FourBudget / 1000);
 }
 
-static ULONG RamMb(void)
+/* The RAM Windows has, in MB; 0 if it does not say. */
+ULONG MwRamMb(void)
 {
     PPHYSICAL_MEMORY_RANGE r = MmGetPhysicalMemoryRanges();
     ULONG64 n = 0;
@@ -199,7 +200,7 @@ NTSTATUS MwFourReserve(MW_ADAPTER *A)
     static const PCWSTR name[MW_OUTS] = { L"D4_Fb0", L"D4_Fb1", L"D4_Fb2", L"D4_Fb3" };
     MW_HDMI *H = &A->Hdmi;
     PHYSICAL_ADDRESS lo, hi;
-    ULONG order[3], n = 0, ram = RamMb(), raw, got = 0;
+    ULONG order[3], n = 0, ram = MwRamMb(), raw, got = 0;
     MW_OUT *p = &H->Out[MW_OUT_PANEL];
 
     lo.QuadPart = 0;

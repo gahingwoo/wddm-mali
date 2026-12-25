@@ -146,7 +146,7 @@ external-memory type backed by a runtime resource, and it is not small.
 
 ## 5. Memory types
 
-maliwddm has one aperture segment (1 GB, `MW_SEGMENT_SIZE`), every
+maliwddm has one aperture segment (1 GB, `GpuSegmentMB`), every
 allocation `CpuVisible`, `Cached` not set, `CacheCoherent` FALSE
 (`memory.c`). VidMm therefore maps a `Lock` write-combined, and the shim
 keeps that lock for the BO's life (`IOCTL_MALIKM_MAP`). The Mali on the

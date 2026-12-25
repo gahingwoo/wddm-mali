@@ -134,6 +134,7 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `TimeSlice` | 0 | Time slice in ms with soft-stop preemption, at most 1000. 0: preempt only between DMA buffers. |
 | `PollMs` | 1 | Job status poll period while work is in flight, 1 to 50. |
 | `VsyncTimer` | 1 | The emulated vsync keeps the mode's own refresh period on a high-resolution timer. 0: a 16 ms timer, as before 2026-11-28. |
+| `GpuSegmentMB` | 0 | How much memory all programs together may hold for the GPU. 0: 1024 MB. 1: by the RAM, 1536 MB on a 4 GB board and 3072 MB from 8 GB on; not run on a board. Any other number: that many MB, 256 to 3584. Windows allows half of the RAM at most, whatever this says. Vulkan and OpenCL keep a limit of 1024 MB of their own. `SegmentMb` in the trace has the size in effect. |
 | `HitchMs` | 0 | Not 0: record what goes on around every wait of dwm's of this many ms (5 to 5000) or more, in 768 KB of memory; read with `m5test hitch` ([PERF.md](PERF.md#hitches)). 0: off. |
 | `TraceFlush` | 1 | How the driver's periodic trace values reach the disk. 0: Windows writes them out when it does. 1: one flush for each batch. 2: one flush for every value and one a second, as before 2026-12-22; only to compare, it makes the disk and the registry busy ([PERF.md](PERF.md#hitches)). |
 | `PreemptAnswer` | 1 | 0: ignore node-0 preemption requests at `TimeSlice` 0. For A/B tests only; it causes TDRs. |

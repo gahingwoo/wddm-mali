@@ -141,6 +141,7 @@ static void start(ULONG as)
     ExInitializeFastMutex(&A->MmuLock);
     InitializeListHead(&A->LiveAllocs);
     A->PerfHz = 10000000;
+    A->SegmentBytes = 1ull << 30;
     A->Dxgk.DxgkCbSynchronizeExecution = cb_sync;
     A->Dxgk.DxgkCbQueueDpc = cb_dpc;
     A->Dxgk.DxgkCbNotifyInterrupt = cb_notify;
