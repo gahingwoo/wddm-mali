@@ -1306,6 +1306,7 @@ struct _MW_ADAPTER {
     /* What the UMDs say they hold it for (MW_ESCAPE_UMDMEM), under UmdLock. */
     MW_UMDMEM_PROC UmdMem[MW_UMDMEM_PROCS];
     ULONG UmdMemNext;
+    MW_UMDMEM_KEPT UmdMemKept;                  /* its AgoMs: when, in ms of interrupt time */
 
     /* Preemption (command.c), setting TimeSlice: the least a chain runs, in
      * ms, before a preemption request soft-stops it; 0 is off and the

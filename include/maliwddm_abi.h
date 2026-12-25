@@ -661,21 +661,32 @@ typedef struct _MW_UMDMEM {
      * QueryGetData; and pfnPerformAmortizedProcessingCb, the driver's. */
     mw_u32 DestroyRes, DestroyBig, DestroySrv, DestroyRtv, Flushes, QueryData, Amortized;
     mw_u32 NoRoom;                      /* buffers refused because the segment was full */
+    mw_u32 Errors, LastError;           /* errors told the Direct3D runtime, the last HRESULT */
+    mw_u64 NoRoomBytes;                 /* the size of the last one refused */
 } MW_UMDMEM;
 #define MW_UMDMEM_PROCS         16
 typedef struct _MW_UMDMEM_PROC {
     mw_u32 Pid, Reports;
     MW_UMDMEM Mem;
 } MW_UMDMEM_PROC;
+/* Since the driver started, of every process, those that have ended too. */
+typedef struct _MW_UMDMEM_KEPT {
+    mw_u32 NoRoom, NoRoomPid;           /* how many in all; whose the last was */
+    mw_u64 NoRoomBytes, NoRoomAgoMs;    /* its size; how long ago */
+    mw_u32 Errors, ErrorPid;
+    mw_u32 LastError, Reserved;
+    mw_u64 ErrorAgoMs;
+} MW_UMDMEM_KEPT;
 typedef struct _MW_ESCAPE_UMDMEM_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_UMDMEM */
     mw_u32 Put;
     MW_UMDMEM Now;
     mw_u32 Procs, Reserved;             /* out: entries of Proc in use */
     MW_UMDMEM_PROC Proc[MW_UMDMEM_PROCS];
+    MW_UMDMEM_KEPT Kept;                /* out */
 } MW_ESCAPE_UMDMEM_DATA;
 #define MW_ESCAPE_UMDMEM_PUT_SIZE (2 * sizeof(mw_u32) + sizeof(MW_UMDMEM))
-typedef char mw_umdmem_size[sizeof(MW_UMDMEM) == 176 ? 1 : -1];
+typedef char mw_umdmem_size[sizeof(MW_UMDMEM) == 192 ? 1 : -1];
 
 /* Where the time goes, in more detail than MW_ESCAPE_STATS (m5test prof,
  * docs/PERF.md). Everything is a running total since the driver started:

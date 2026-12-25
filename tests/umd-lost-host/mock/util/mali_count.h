@@ -16,8 +16,10 @@ extern uint32_t mock_count_flags;
 enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
 enum { MALI_DDI_DESTROY_RESOURCE, MALI_DDI_DESTROY_BIG, MALI_DDI_DESTROY_SRV, MALI_DDI_DESTROY_RTV,
        MALI_DDI_FLUSH, MALI_DDI_QUERY_DATA, MALI_DDI_AMORTIZED };
-struct mali_mem { uint32_t tex, tex_made; uint64_t tex_bytes; uint32_t fetch[3], ddi[7], flush_flags; };
-static inline void mali_mem_get(struct mali_mem *m) { *m = (struct mali_mem){7, 9, 70 << 20, {1, 2, 3}, {11, 12, 13, 14, 15, 16, 17}, 3}; }
+struct mali_mem { uint32_t tex, tex_made; uint64_t tex_bytes; uint32_t fetch[3], ddi[7], flush_flags, errors, last_error; };
+static void (*mock_on_error)(void *);
+static inline void mali_mem_on_error(void (*fn)(void *)) { mock_on_error = fn; }
+static inline void mali_mem_get(struct mali_mem *m) { *m = (struct mali_mem){7, 9, 70 << 20, {1, 2, 3}, {11, 12, 13, 14, 15, 16, 17}, 3, 5, 0x8007000e}; }
 static inline uint64_t mali_count_now(void) { return 0; }
 static inline void mali_count_add(unsigned k, uint64_t b, uint64_t t) { (void)k; (void)b; (void)t; }
 static inline void mali_count_take(struct mali_count *c) { memset(c, 0, MALI_COUNT_KINDS * sizeof(*c)); }

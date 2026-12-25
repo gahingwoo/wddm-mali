@@ -790,7 +790,15 @@ static void umd_mem(D3DKMT_HANDLE adapter, const MW_ESCAPE_MEMORY_DATA *all)
     u.Code = MW_ESCAPE_UMDMEM;
     if (escape(adapter, 0, &u, sizeof(u)) < 0)
         return;                 /* an older maliwddm.sys */
-    printf("\nWhat for, MiB/buffers, by the drivers' own last reports (one a second while they draw):\n");
+    printf("\nSince the driver started: no room for a buffer %u time(s)", u.Kept.NoRoom);
+    if (u.Kept.NoRoom != 0)
+        printf(", the last for pid %u, %.1f MiB, %.1f s ago", u.Kept.NoRoomPid, mib(u.Kept.NoRoomBytes),
+               (double)u.Kept.NoRoomAgoMs / 1000);
+    printf("; errors told Direct3D %u", u.Kept.Errors);
+    if (u.Kept.Errors != 0)
+        printf(", the last 0x%08x for pid %u, %.1f s ago", u.Kept.LastError, u.Kept.ErrorPid,
+               (double)u.Kept.ErrorAgoMs / 1000);
+    printf("\n\nWhat for, MiB/buffers, by the drivers' own last reports (one a second while they draw):\n");
     for (unsigned i = 0; i < u.Procs && i < MW_UMDMEM_PROCS; i++) {
         const MW_UMDMEM *m = &u.Proc[i].Mem;
         double held = 0, sum = 0;

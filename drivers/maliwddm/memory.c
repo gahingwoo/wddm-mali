@@ -251,10 +251,14 @@ void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D)
 NTSTATUS MwEscapeUmdMem(MW_ADAPTER *A, MW_ESCAPE_UMDMEM_DATA *D, ULONG Size)
 {
     ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    const ULONG64 ms = KeQueryInterruptTime() / 10000;
+    MW_UMDMEM_KEPT *k = &A->UmdMemKept;
+    MW_UMDMEM now;
     ULONG i;
 
     if (Size < MW_ESCAPE_UMDMEM_PUT_SIZE || (D->Put == 0 && Size < sizeof(*D)))
         return STATUS_INVALID_PARAMETER;
+    now = D->Now;               /* the caller's buffer, read once */
     ExAcquireFastMutex(&A->UmdLock);
     if (D->Put != 0) {
         for (i = 0; i < MW_UMDMEM_PROCS && A->UmdMem[i].Pid != pid; i++)
@@ -264,10 +268,25 @@ NTSTATUS MwEscapeUmdMem(MW_ADAPTER *A, MW_ESCAPE_UMDMEM_DATA *D, ULONG Size)
             i = A->UmdMemNext;
             A->UmdMemNext = (i + 1) % MW_UMDMEM_PROCS;
             A->UmdMem[i].Pid = pid;
+            RtlZeroMemory(&A->UmdMem[i].Mem, sizeof(A->UmdMem[i].Mem));
             A->UmdMem[i].Reports = 0;
         }
+        /* Kept for when the process has ended: a browser ends its GPU
+         * process over just these. */
+        if (now.NoRoom > A->UmdMem[i].Mem.NoRoom) {
+            k->NoRoom += now.NoRoom - A->UmdMem[i].Mem.NoRoom;
+            k->NoRoomPid = pid;
+            k->NoRoomBytes = now.NoRoomBytes;
+            k->NoRoomAgoMs = ms;
+        }
+        if (now.Errors > A->UmdMem[i].Mem.Errors) {
+            k->Errors += now.Errors - A->UmdMem[i].Mem.Errors;
+            k->ErrorPid = pid;
+            k->LastError = now.LastError;
+            k->ErrorAgoMs = ms;
+        }
         A->UmdMem[i].Reports++;
-        A->UmdMem[i].Mem = D->Now;
+        A->UmdMem[i].Mem = now;
     } else {
         D->Procs = 0;
         for (i = 0; i < MW_UMDMEM_PROCS; i++) {
@@ -275,6 +294,9 @@ NTSTATUS MwEscapeUmdMem(MW_ADAPTER *A, MW_ESCAPE_UMDMEM_DATA *D, ULONG Size)
                 continue;
             D->Proc[D->Procs++] = A->UmdMem[i];
         }
+        D->Kept = *k;
+        D->Kept.NoRoomAgoMs = k->NoRoom != 0 ? ms - k->NoRoomAgoMs : 0;
+        D->Kept.ErrorAgoMs = k->Errors != 0 ? ms - k->ErrorAgoMs : 0;
     }
     ExReleaseFastMutex(&A->UmdLock);
     return STATUS_SUCCESS;

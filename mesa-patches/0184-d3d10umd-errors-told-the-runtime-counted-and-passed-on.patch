@@ -1,0 +1,99 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: errors told the runtime, counted and passed on at once
+
+With the GPU's memory full Edge ends its GPU process and starts another.
+What the driver had answered went with the process. The number of errors and
+the last one now go to the kernel driver when they happen (m5test mem).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 11b03ce..e15bffa 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -358,6 +358,8 @@ SetErrorAt(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *ddi)
+             DebugPrintf("ddi-error%s: %s 0x%08lx\n", n == 1 && !still ? " (first)" : "", ddi,
+                         (unsigned long)hr);
+       }
++      if (!still)
++         mali_mem_error(pDevice->hDevice, (uint32_t)reported);
+       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, reported);
+    }
+ }
+diff --git a/src/util/mali_count.c b/src/util/mali_count.c
+index fb49ff8..59489e9 100644
+--- a/src/util/mali_count.c
++++ b/src/util/mali_count.c
+@@ -54,7 +54,8 @@ mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS])
+ 
+ static volatile LONG mem_tex, mem_tex_made, mem_fetch[3];
+ static volatile LONG64 mem_tex_bytes;
+-static volatile LONG mem_ddi[7], mem_flush_flags;
++static volatile LONG mem_ddi[7], mem_flush_flags, mem_errors, mem_last_error;
++static void (*volatile mem_on_error)(void *);
+ 
+ void
+ mali_mem_texture(int n, uint64_t bytes)
+@@ -86,6 +87,22 @@ mali_mem_flush_flags(uint32_t f)
+       InterlockedOr(&mem_flush_flags, (LONG)f);
+ }
+ 
++void
++mali_mem_on_error(void (*fn)(void *hRTDevice))
++{
++   mem_on_error = fn;
++}
++
++void
++mali_mem_error(void *hRTDevice, uint32_t hr)
++{
++   void (*fn)(void *) = mem_on_error;
++
++   InterlockedExchange(&mem_last_error, (LONG)hr);
++   if (InterlockedIncrement(&mem_errors) <= 64 && fn)
++      fn(hRTDevice);
++}
++
+ void
+ mali_mem_get(struct mali_mem *out)
+ {
+@@ -97,6 +114,8 @@ mali_mem_get(struct mali_mem *out)
+    for (unsigned i = 0; i < 7; i++)
+       out->ddi[i] = (uint32_t)mem_ddi[i];
+    out->flush_flags = (uint32_t)mem_flush_flags;
++   out->errors = (uint32_t)mem_errors;
++   out->last_error = (uint32_t)mem_last_error;
+ }
+ 
+ uint32_t
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index aeafa88..66439ae 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -76,6 +76,7 @@ struct mali_mem {
+    uint32_t fetch[3];           /* MALI_MEM_* */
+    uint32_t ddi[7];             /* MALI_DDI_* */
+    uint32_t flush_flags;        /* every flag a Flush came with */
++   uint32_t errors, last_error; /* told the runtime (HRESULT), but "still drawing" */
+ };
+ enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
+ /* Calls of the runtime, and into it: textures of MALI_MEM_BIG and up apart. */
+@@ -85,6 +86,10 @@ void mali_mem_texture(int n, uint64_t bytes);
+ void mali_mem_fetch(unsigned how);
+ void mali_mem_ddi(unsigned what);
+ void mali_mem_flush_flags(uint32_t flags);
++/* An error for the runtime, on its device hRTDevice. A browser's GPU process
++ * may end right after one, so the winsys passes it on at once: ON_ERROR. */
++void mali_mem_error(void *hRTDevice, uint32_t hr);
++void mali_mem_on_error(void (*fn)(void *hRTDevice));
+ void mali_mem_get(struct mali_mem *out);
+ 
+ /* The switches maliwddm handed out; every bit set until it has. */
+@@ -108,6 +113,7 @@ static inline void mali_mem_texture(int n, uint64_t bytes) { (void)n; (void)byte
+ static inline void mali_mem_fetch(unsigned how) { (void)how; }
+ static inline void mali_mem_ddi(unsigned what) { (void)what; }
+ static inline void mali_mem_flush_flags(uint32_t flags) { (void)flags; }
++static inline void mali_mem_error(void *hRTDevice, uint32_t hr) { (void)hRTDevice; (void)hr; }
+ 
+ #endif
+ 

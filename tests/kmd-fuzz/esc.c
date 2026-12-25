@@ -511,6 +511,31 @@ int main(void)
             admin = 0;
             NEED(NT_SUCCESS(escape(b, len, 0)));
         }
+        /* What a process reported before it ended is still there, and another
+         * in its place starts from nothing. */
+        {
+            static MW_ESCAPE_UMDMEM_DATA u;
+
+            memset(&A.UmdMem, 0, sizeof(A.UmdMem));
+            memset(&A.UmdMemKept, 0, sizeof(A.UmdMemKept));
+            for (pid = 1; pid < 40; pid++) {
+                memset(&u, 0, sizeof(u));
+                u.Code = MW_ESCAPE_UMDMEM;
+                u.Put = 1;
+                u.Now.NoRoom = pid == 1 ? 3 : 0;
+                u.Now.NoRoomBytes = 4096;
+                u.Now.Errors = pid == 2;
+                u.Now.LastError = 0x8007000e;
+                NEED(NT_SUCCESS(escape(&u, MW_ESCAPE_UMDMEM_PUT_SIZE, 0)));
+                NEED(NT_SUCCESS(escape(&u, MW_ESCAPE_UMDMEM_PUT_SIZE, 0)));     /* the same again: no more */
+            }
+            pid = 1;
+            u.Put = 0;
+            NEED(NT_SUCCESS(MwEscapeUmdMem(&A, &u, sizeof(u))));    /* escape() keeps its answer */
+            NEED(u.Procs == MW_UMDMEM_PROCS && u.Kept.NoRoom == 3 && u.Kept.NoRoomPid == 1);
+            NEED(u.Kept.NoRoomBytes == 4096 && u.Kept.Errors == 1 && u.Kept.ErrorPid == 2);
+            NEED(u.Kept.LastError == 0x8007000e);
+        }
         world_end();
     }
     printf("%lu escapes of every kind and length: no fault\n", n);

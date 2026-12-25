@@ -1147,6 +1147,7 @@ static struct wring {
 /* For MW_ESCAPE_UMDMEM (wumd_mem), of the whole process. */
 static struct {
    uint32_t closed, freed, free_fails, pending_max, ring_full, no_room;
+   uint64_t no_room_bytes;
 } wmem;
 
 static void
@@ -2326,6 +2327,9 @@ wumd_mem(void)
    m->PendingMax = wmem.pending_max;
    m->RingFull = wmem.ring_full;
    m->NoRoom = wmem.no_room;
+   m->NoRoomBytes = wmem.no_room_bytes;
+   m->Errors = tex.errors;
+   m->LastError = tex.last_error;
    m->FlushFlags = tex.flush_flags;
    m->DestroyRes = tex.ddi[MALI_DDI_DESTROY_RESOURCE];
    m->DestroyBig = tex.ddi[MALI_DDI_DESTROY_BIG];
@@ -2335,6 +2339,17 @@ wumd_mem(void)
    m->QueryData = tex.ddi[MALI_DDI_QUERY_DATA];
    m->Amortized = tex.ddi[MALI_DDI_AMORTIZED];
    (void)w_escape(&d, (UINT)MW_ESCAPE_UMDMEM_PUT_SIZE);
+}
+
+/* The frontend tells the runtime of an error (mali_mem_error), inside a DDI
+ * of this device: told maliwddm at once, the process may end over it. */
+static void
+wumd_error(void *hRTDevice)
+{
+   wlock(__func__);
+   if (wselect_rt(hRTDevice) && !wactive->lost)
+      wumd_mem();
+   wunlock();
 }
 
 /* The UMD's counters (util/mali_count.h) to maliwddm, at most once a
@@ -3412,6 +3427,7 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
                    const void *pDXGIBaseCallbacks)
 {
    const D3DDDI_DEVICECALLBACKS *cb = pKTCallbacks;
+   mali_mem_on_error(wumd_error);
    MW_ESCAPE_GPU_INFO_DATA g = {0};
    int ret = -1;
 
@@ -4471,6 +4487,9 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
           * fails too the program is told. Taken for a buffer all the same,
           * the next submission failed and the device was lost. */
          wmem.no_room++;
+         wmem.no_room_bytes = sz;
+         if (wmem.no_room <= 64 || !(wmem.no_room & 63))
+            wumd_mem();         /* now: the process may end over it */
          DebugPrintf("residency: no room for %llu bytes\n", (unsigned long long)sz);
          if (!shared || shared == SHARED_PRESENT) {
             w_destroy(ai.hAllocation);

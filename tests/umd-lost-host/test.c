@@ -1538,6 +1538,7 @@ t_no_room(void)
    CHECK(buf_new(&d, &d.b[6], big) != 0);
    memset(&d.b[6], 0, sizeof(d.b[6]));
    CHECK(wmem.no_room == 1);
+   CHECK(k_mem.NoRoom == 1 && k_mem.NoRoomBytes == big);        /* told at once */
    for (int h = 1; h < KALLOCS; h++)
       now += k.a[h].used;
    CHECK(now == count);
@@ -1607,6 +1608,12 @@ t_mem_report(void)
    CHECK(k_mem.Tex == 7 && k_mem.TexMade == 9 && k_mem.TexBytes == 70 << 20);
    CHECK(k_mem.DestroyRes == 11 && k_mem.DestroyBig == 12 && k_mem.DestroySrv == 13 && k_mem.DestroyRtv == 14);
    CHECK(k_mem.Flushes == 15 && k_mem.QueryData == 16 && k_mem.Amortized == 17 && k_mem.FlushFlags == 3);
+   CHECK(k_mem.Errors == 5 && k_mem.LastError == 0x8007000e);
+   memset(&k_mem, 0, sizeof(k_mem));
+   mock_on_error(RT_DEVICE(7));                  /* no such device */
+   CHECK(k_mem.Errors == 0);
+   mock_on_error(rt);
+   CHECK(k_mem.Errors == 5 && !wddm_lock.held);
    CHECK(k_mem.FetchHit == 1 && k_mem.FetchBusy == 2 && k_mem.FetchNone == 3);
    for (int i = 0; i < MW_UMDMEM_KINDS; i++) {
       sum += k_mem.Bytes[i];
