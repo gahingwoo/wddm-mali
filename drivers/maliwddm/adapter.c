@@ -4,6 +4,7 @@
  * escapes, and the registry trace that found every M5.1 bug.
  */
 #include "maliwddm.h"
+#include <acpiioct.h>
 #include "../common/malisoc_km.h"
 #include "wddm2.h"
 #include "deferwork.h"
@@ -1038,6 +1039,36 @@ static BOOLEAN SyncThermDrop(PVOID Context)
     return GpuClkSafe((MW_ADAPTER *)Context);
 }
 
+/* ---- the firmware's GPU clock limit (gpufw_calc.h) ----
+ * PASSIVE_LEVEL, from StartDevice: the _DSD of GPU0, its two integer
+ * properties. One reader for every SoC; what the values are worth is the
+ * SoC's table to say (MwFwGpuLimit). Registry trace: FwGpuDsd (the status
+ * of the evaluation), FwGpuMaxMhz, FwGpuRailUv. */
+static void MwFwGpuRead(MW_ADAPTER *A)
+{
+    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
+    UCHAR buf[512];
+    PACPI_EVAL_OUTPUT_BUFFER out = (PACPI_EVAL_OUTPUT_BUFFER)buf;
+    ACPI_EVAL_INPUT_BUFFER in;
+    unsigned long mhz = MW_FW_GPU_ABSENT, uv = MW_FW_GPU_ABSENT;
+    NTSTATUS st;
+
+    RtlZeroMemory(&in, sizeof(in));
+    in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    in.MethodNameAsUlong = (ULONG)'DSD_';       /* "_DSD" */
+    RtlZeroMemory(buf, sizeof(buf));
+    st = A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID,
+                                      (PACPI_EVAL_INPUT_BUFFER_COMPLEX)&in, sizeof(in), out, sizeof(buf));
+    MwLog(A, L"FwGpuDsd", (ULONG)st);
+    if (NT_SUCCESS(st) && out->Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE && out->Count >= 2 &&
+        out->Length <= sizeof(buf) && out->Length > head)
+        MwFwGpuParse(buf + head, out->Length - head, &mhz, &uv);
+    A->FwGpuMaxMhz = (ULONG)mhz;
+    A->FwGpuRailUv = (ULONG)uv;
+    MwLog(A, L"FwGpuMaxMhz", A->FwGpuMaxMhz);
+    MwLog(A, L"FwGpuRailUv", A->FwGpuRailUv);
+}
+
 /* ---- GpuDvfs 1 on the RK3576: the G52's clock by load ----
  * The governor of the RK3588 (gpugov_calc.h, GpuDvfsPreset) every 8 ms
  * from a timer, on the busy time of the job slots (SlotTicks, and the
@@ -1161,6 +1192,18 @@ static void G52DvfsStart(MW_ADAPTER *A)
     }
     /* Above 600 MHz only what GpuClkWrite would allow now. */
     allowed = A->ThermOn ? GpuAllowedHz(A) : MW_GPU_MAX_HZ;
+    /* And no more than the firmware's limit, when it names one that holds
+     * together (gpufw_calc.h); it lowers only, the rail above decides. */
+    {
+        unsigned long top, rail;
+
+        if (MwFwGpuLimit(&MwFwG52Soc, A->FwGpuMaxMhz, A->FwGpuRailUv, &top, &rail)) {
+            top = MwFwG52TopHz(A->FwGpuMaxMhz, A->FwGpuRailUv, 0);
+            if (allowed > top)
+                allowed = top;
+            MwLog(A, L"GpuDvfsFwTopMHz", (ULONG)(top / 1000000u));
+        }
+    }
     g->N = MwDvBuildStepsRk3576((const unsigned long *)MwGpuPll, allowed, g->Steps);
     /* And nothing the firmware's rail does not cover by the table in use. */
     while (g->N != 0 && A->RailUv != 0 && GpuRequiredUv(A, (ULONG)g->Steps[g->N - 1].Hz) > A->RailUv)
@@ -1202,9 +1245,14 @@ static void G52DvfsStop(MW_ADAPTER *A)
     MW_G52DVFS *g = &A->G52Dvfs;
 
     if (g->On) {
+        BOOLEAN ret = FALSE;
+
         InterlockedExchange(&g->On, 0);
         KeCancelTimer(&g->Timer);
         KeFlushQueuedDpcs();
+        /* The safe clock for whatever comes next (another driver, a reset
+         * that keeps the CRU): GPLL / 2 when it was above 600 MHz. */
+        (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncThermDrop, A, 0, &ret);
         MwLog(A, L"GpuDvfsSwitches", g->Switches);
         MwLog(A, L"GpuDvfsCapped", g->Capped);
     }
@@ -1674,6 +1722,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #endif
     PublishIdentity(a);
     GpuRailInit(a);
+    MwFwGpuRead(a);
     /* GpuDvfs (r88dvfs.c): after the TSADC is mapped, with the MCU up. */
     MwR88DvfsStart(a);
     {
@@ -1941,6 +1990,13 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
         if (State != PowerDeviceD0) {
             MwR68IrqStop(a);            /* RK3566: the VOP2's interrupt (rk356x.c) */
             MwVxStop(a);                /* cursor windows and LUTs off first */
+        }
+        /* The RK3576 leaves D0 at the safe clock; the governor raises it
+         * again by load once work comes. */
+        if (State != PowerDeviceD0 && a->G52Dvfs.On) {
+            BOOLEAN ret = FALSE;
+
+            (void)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncThermDrop, a, 0, &ret);
         }
         /* No clock switch while the adapter is out of D0 (r88dvfs.c). */
         MwR88DvfsPower(a, State == PowerDeviceD0);
