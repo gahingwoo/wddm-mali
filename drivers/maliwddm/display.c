@@ -1267,3 +1267,50 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
     MwTickAdd(&dev->FlipCallTicks, &dev->FlipCallMaxTicks, t0);
     return STATUS_SUCCESS;
 }
+
+/* A source's plane off: its window leaves the primary and shows the
+ * framebuffer until the next flip or until the source is made visible.
+ * Dxgkrnl has flushed the source's flips and is about to let go of the
+ * primary. ScanAlloc stays, as over an invisible source: MwCopyForget and
+ * MwScanLeave drop it when it goes. Registers only, at the flip's level. */
+static void PlaneOff(MW_ADAPTER *A, ULONG VidPnSourceId)
+{
+    ULONG src = MwSrcIn(A, VidPnSourceId);
+
+    InterlockedIncrement(&A->PlaneOffs);
+    if (src == 0) {
+        A->Hdmi.ToFbFrom = 9;
+        MwScanToFb(A);
+    } else if (MwDualSrcOk(A, src)) {
+        MwScanXToFb(A, MwDualSrc(A, src));
+    }
+}
+
+/* In the DDI table from a reported 2.3 on (wddm2plan.h, Mw2HasPlaneOffDdi),
+ * for the flip that switches plane 0 off; no overlay plane is claimed. Each
+ * source has the one plane. One that is enabled would be a plain flip. Runs
+ * at device level under the interrupt's lock. Always STATUS_SUCCESS:
+ * dxgmms2 bugchecks on anything else. */
+NTSTATUS APIENTRY MwSetVidPnSourceAddressWithMultiPlaneOverlay(
+    IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *Arg)
+{
+    for (UINT i = 0; i < Arg->PlaneCount; i++) {
+        const DXGK_MULTIPLANE_OVERLAY_PLANE *p = &Arg->pPlanes[i];
+
+        if (p->LayerIndex != 0)
+            continue;
+        if (p->Enabled) {
+            DXGKARG_SETVIDPNSOURCEADDRESS flip = {0};
+
+            flip.VidPnSourceId = Arg->VidPnSourceId;
+            flip.PrimarySegment = p->AllocationSegment;
+            flip.PrimaryAddress = p->AllocationAddress;
+            flip.hAllocation = p->hAllocation;
+            flip.Flags = Arg->Flags;
+            (void)MwSetVidPnSourceAddress(hAdapter, &flip);
+        } else {
+            PlaneOff((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId);
+        }
+    }
+    return STATUS_SUCCESS;
+}

@@ -496,7 +496,7 @@ typedef struct _MW_HDMI {
     /* Who moved the window onto A->Fb last (MwScanToFb's callers): 1
      * visibility off, 2 a blt present to the primary, 3 the copy thread, 4
      * a primary unmapped, 5 an IOMMU fault, 6 scan-out switched off, 7 the
-     * bugcheck screen. */
+     * bugcheck screen, 9 dxgkrnl switched the plane off. */
     volatile LONG ToFbFrom;
     /* Primaries and presents, for the snapshots. */
     volatile LONG PrimCreates, LastPrimWH, LastPrimPitch, Describes, LastDescWH, LastDescRef;
@@ -1278,6 +1278,7 @@ struct _MW_ADAPTER {
     ULONG CommitsPinned, CommitsUnpinned, CommitsNoPath, CommitsNotOurs;
     ULONG PresentFlips;
     ULONG VisibleOn, VisibleOff, FlipsNullAlloc, FlipsInvisible, LastFlipFlags, LastFlipContexts;
+    volatile LONG PlaneOffs;    /* a source's plane switched off by dxgkrnl (display.c) */
 
     /* Counters for the trace. */
     ULONG Renders, Presents, Submits;
@@ -1524,6 +1525,7 @@ DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH MwUpdateActiveVidPnPresentPath;
 DXGKDDI_RECOMMENDMONITORMODES MwRecommendMonitorModes;
 DXGKDDI_QUERYVIDPNHWCAPABILITY MwQueryVidPnHWCapability;
 DXGKDDI_SETVIDPNSOURCEADDRESS MwSetVidPnSourceAddress;
+DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY MwSetVidPnSourceAddressWithMultiPlaneOverlay;
 DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP MwStopDeviceAndReleasePostDisplayOwnership;
 DXGKDDI_SYSTEM_DISPLAY_ENABLE MwSystemDisplayEnable;
 DXGKDDI_SYSTEM_DISPLAY_WRITE MwSystemDisplayWrite;

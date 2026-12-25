@@ -168,6 +168,8 @@ The driver reports WDDM 2.0. By Microsoft's pages ([support][mpo],
   (2.0), their `3` forms (2.1). `GetMultiPlaneOverlayCaps` is required from
   2.2. **Not known:** whether DWM on Windows 11 still uses the 2.0 forms;
   the one open driver found reports 3.2.
+  From a reported 2.3 on, the 1.3 form is needed without any overlay cap
+  too, to switch a source's plane off ([WDDM2.md](WDDM2.md) section 3.3).
 - **UMD:** `pfnGetMultiplaneOverlayCaps`,
   `pfnCheckMultiplaneOverlaySupport`, `pfnPresentMultiplaneOverlay`. Ours
   answer "none".

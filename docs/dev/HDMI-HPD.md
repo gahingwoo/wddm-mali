@@ -275,7 +275,7 @@ two-path VidPN refused, (source << 8 \| target) of each path);
 `_LastPrimPitch`, `_Describes`, `_LastDesc`, `_LastDescRef`, `_Ref`,
 `_SharedRef`; `_ToFbFrom` (1 visibility off, 2 a blt present to the
 primary, 3 the copy thread, 4 a primary unmapped, 5 an IOMMU fault,
-6 scan-out off, 7 the bugcheck screen); `_FbSkips`; `_Mmu0`, `_Mmu1`,
+6 scan-out off, 7 the bugcheck screen, 9 the plane switched off by Windows); `_FbSkips`; `_Mmu0`, `_Mmu1`,
 `_Fault`, `_Ms`.
 
 ### HdmiDiag

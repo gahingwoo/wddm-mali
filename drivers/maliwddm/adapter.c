@@ -3080,6 +3080,7 @@ static void StatsTrace(MW_ADAPTER *a)
     MwLog(a, L"T_PathActive", a->PathActive);
     MwLog(a, L"T_Flips", a->Flips);
     MwLog(a, L"T_FlipsNullAlloc", a->FlipsNullAlloc);
+    MwLog(a, L"T_PlaneOffs", (ULONG)a->PlaneOffs);
     MwLog(a, L"T_FlipsInvisible", a->FlipsInvisible);
     MwLog(a, L"T_LastFlipFlags", a->LastFlipFlags);
     MwLog(a, L"T_LastFlipContexts", a->LastFlipContexts);
@@ -3291,6 +3292,7 @@ TRACE_ADAPTER(UpdateActiveVidPnPresentPath, (IN_CONST_HANDLE hAdapter, const DXG
 TRACE_ADAPTER(RecommendMonitorModes, (IN_CONST_HANDLE hAdapter, const DXGKARG_RECOMMENDMONITORMODES *a), (hAdapter, a))
 TRACE_ADAPTER(QueryVidPnHWCapability, (IN_CONST_HANDLE hAdapter, DXGKARG_QUERYVIDPNHWCAPABILITY *a), (hAdapter, a))
 TRACE_ADAPTER_P(SetVidPnSourceAddress, (IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *a), (hAdapter, a), MW_DDI_SET_SOURCE)
+TRACE_ADAPTER(SetVidPnSourceAddressWithMultiPlaneOverlay, (IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *a), (hAdapter, a))
 TRACE_ADAPTER(ResetFromTimeout, (IN_CONST_HANDLE hAdapter), (hAdapter))
 TRACE_ADAPTER(RestartFromTimeout, (IN_CONST_HANDLE hAdapter), (hAdapter))
 TRACE_ADAPTER(ResetEngine, (IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *a), (hAdapter, a))
@@ -3440,6 +3442,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * reported 2.4 (wddm2plan.h, Mw2LinkInfoAccepted). */
     if (Mw2HasLinkInfoDdi(MwDdiInterface))
         init.DxgkDdiUpdateMonitorLinkInfo = T_UpdateMonitorLinkInfo;
+    /* From a reported 2.3 dxgkrnl switches a source's plane off through it,
+     * overlay caps or not, and does not test for NULL (wddm2plan.h,
+     * Mw2HasPlaneOffDdi). */
+    if (Mw2HasPlaneOffDdi(MwDdiInterface))
+        init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = T_SetVidPnSourceAddressWithMultiPlaneOverlay;
     /* GpuMmu (Wddm2Shape 1, wddm2x.c). Left NULL otherwise: a DDI in the
      * table is itself a claim. */
     if (MwGpuMmu()) {

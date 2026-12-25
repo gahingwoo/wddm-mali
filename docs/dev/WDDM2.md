@@ -217,7 +217,29 @@ at 2.5.
 |---|---|---|---|
 | `DISPLAYID_DESCRIPTOR` (QAI 20) | [QAI types][qai]; no word on "none" | `STATUS_MONITOR_NO_DESCRIPTOR`, dxgkrnl's own answer below 2.3 | |
 | A 3x4 colour matrix cap needs `DxgkDdiSetTargetGamma` | dxgkrnl, `DXGADAPTER::Initialize` | not claimed | |
-| Display state synchronization: when a source loses its owner dxgkrnl flushes the presents of that source, not the scheduler | dxgkrnl, `IsLegacyDisplayStateSynchronization` | nothing to answer | not on a board yet |
+| `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay` (the 1.3 form) must be there and return `STATUS_SUCCESS`, overlay caps or not: see below | dxgkrnl, `IsLegacyDisplayStateSynchronization`; dxgmms2, `VidSchiSubmitDisablePlanesFlip` | was missing: bugcheck 0xD1 on the TaishanPi 4M at 2.4, at the first stop of the adapter | closed, not on a board yet |
+
+From a reported 2.3 on, dxgkrnl no longer flushes the whole scheduler when a
+source goes away. At a stop of the adapter, a mode set, a source made
+invisible or without an owner it flushes that source and sends one flip
+that switches plane 0 off. The switch is the reported version only; no cap
+turns it off. What the flip needs (26100.9711 and 22621.2428, amd64):
+
+- **Which form:** without `SupportMultiPlaneOverlay`, the 1.3 form, with one
+  plane: layer 0, `Enabled` 0, no allocation.
+- **NULL:** not tested. The call goes to address 0.
+- **Status:** anything but `STATUS_SUCCESS` is bugcheck 0x119, P1 0xB.
+- **Vsync:** none needed. The scheduler completes this flip itself, so the
+  overlay forms of the vsync interrupt are not needed.
+- **Not the 2.1 form:** if that entry is there, dxgmms2 sends every flip
+  through it, and the post-present call and the plane vsync come with it.
+- **The rest of the overlay DDIs** are behind the cap and stay out.
+
+The other entries that are NULL at 2.4 are safe on 26100.9711. Dxgkrnl fills
+in a default for `ControlModeBehavior`, `UpdateMonitorLinkInfo`,
+`SetTargetGamma`, `SetTargetContentType`, `SetTargetAnalogCopyProtection` and
+the two diagnostic ones, tests the pointer, or calls only behind a cap this
+driver does not claim. `tests/dditable-host` holds the table to that.
 
 **2.4** (interface 0x9006)
 

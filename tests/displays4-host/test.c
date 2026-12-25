@@ -457,6 +457,71 @@ static void flips(void)
     what = "";
 }
 
+/* Dxgkrnl from a reported 2.3 on switches a source's plane off before it
+ * lets go of the primary: at a stop, a mode set, a source made invisible or
+ * without an owner (wddm2plan.h, Mw2HasPlaneOffDdi). */
+static ULONG fbOf(int s) { return s ? Ad->Hdmi.X[s - 1].FbPa.LowPart : Ad->Fb.PhysicAddress.LowPart; }
+static void planeOff(void)
+{
+    TOPO t = set(15, 0);
+    MW_ALLOCATION *a[4], *b[4];
+    what = "plane off";
+    if (!start(BOOT_DSI_VP3, 1, 1, 1)) return;
+    CHECK(go(t) == 0, "four on");
+    for (int s = 0; s < 4; s++) { a[s] = Primary(s, W(s), H(s)); b[s] = Primary(s, W(s), H(s)); Flip(s, a[s]); }
+    /* a source without its owner: its primary freed, then dwm's flips */
+    for (int s = 0; s < 4; s++) {
+        CHECK(PlaneOffFlip(s) == 0, "source %d: a status dxgmms2 bugchecks on", s);
+        CHECK(winOf(s) == fbOf(s), "source %d still reads %x", s, winOf(s));
+        for (int o = 0; o < 4; o++) if (o != s) CHECK(winOf(o) == (o < s ? b : a)[o]->ScanIova, "source %d with source %d's plane off", o, s);
+        CHECK(PlaneOffFlip(s) == 0 && winOf(s) == fbOf(s), "source %d twice", s);
+        RunVsync(50);
+        CHECK(winOf(s) == fbOf(s), "source %d: the vsync put it back", s);
+        Unprimary(a[s]);
+        Flip(s, b[s]);
+        CHECK(winOf(s) == b[s]->ScanIova, "source %d: the next flip", s);
+        a[s] = Primary(s, W(s), H(s));
+        judge("plane off");
+    }
+    /* a source made invisible and visible again, no flip in between */
+    for (int s = 0; s < 4; s++) {
+        DXGKARG_SETVIDPNSOURCEVISIBILITY v = { s, FALSE };
+        CHECK(PlaneOffFlip(s) == 0, "source %d", s);
+        MwSetVidPnSourceVisibility(Ad, &v);
+        CHECK(PlaneOffFlip(s) == 0 && winOf(s) == fbOf(s), "source %d invisible", s);
+        v.Visible = TRUE;
+        MwSetVidPnSourceVisibility(Ad, &v);
+        CHECK(winOf(s) == b[s]->ScanIova, "source %d visible again", s);
+    }
+    /* a source there is not, no plane, another layer, an enabled plane */
+    CHECK(PlaneOffFlip(7) == 0, "a source there is not: a status dxgmms2 bugchecks on");
+    {
+        DXGK_MULTIPLANE_OVERLAY_PLANE p = { 0 };
+        DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY f = { 0 };
+        f.VidPnSourceId = 1;
+        CHECK(MwSetVidPnSourceAddressWithMultiPlaneOverlay(Ad, &f) == 0 && winOf(1) == b[1]->ScanIova, "no plane");
+        f.PlaneCount = 1; f.pPlanes = &p; p.LayerIndex = 1;
+        CHECK(MwSetVidPnSourceAddressWithMultiPlaneOverlay(Ad, &f) == 0 && winOf(1) == b[1]->ScanIova, "layer 1");
+        p.LayerIndex = 0; p.Enabled = 1; p.hAllocation = a[1];
+        CHECK(MwSetVidPnSourceAddressWithMultiPlaneOverlay(Ad, &f) == 0 && winOf(1) == a[1]->ScanIova, "an enabled plane is a flip");
+    }
+    /* mode set, then the stop of the adapter, 20 times */
+    CHECK(PlaneOffFlip(2) == 0 && go(set(7, 0)) == 0, "DP off");
+    for (int s = 0; s < 4; s++) { Unprimary(a[s]); Unprimary(b[s]); }
+    AdapterStop(0);
+    for (int i = 0; i < 20; i++) {
+        if (!start(BOOT_DSI_VP3, 1, 1, 1)) return;
+        CHECK(go(t) == 0, "start %d", i);
+        for (int s = 0; s < 4; s++) { a[s] = Primary(s, W(s), H(s)); Flip(s, a[s]); }
+        for (int s = 0; s < 4; s++) { CHECK(PlaneOffFlip(s) == 0 && winOf(s) == fbOf(s), "stop %d source %d", i, s); }
+        for (int s = 0; s < 4; s++) Unprimary(a[s]);
+        judge("stop with the planes off");
+        AdapterStop(i & 1);
+        judge("stopped");
+    }
+    what = "";
+}
+
 static void memory(void)
 {
     TOPO t = set(15, 0);
@@ -595,7 +660,7 @@ int main(void)
     subsets(BOOT_F_HDMI0, "HDMI1 boot, four display firmware");
     subsets(BOOT_F_HDMI1, "HDMI2 boot, four display firmware");
     mismatch();
-    quiet(); plugOrders(); failing(); limits(); restart(); flips(); memory(); swap(); signalOff();
+    quiet(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); memory(); swap(); signalOff();
     printf("displays4-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

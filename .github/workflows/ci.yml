@@ -180,6 +180,8 @@ jobs:
         run: make -C tests/hdmi-host run
       - name: maliwddm's WDDM 2.x answers and one-shot fallback (wddm2plan.h)
         run: make -C tests/wddm2-host run
+      - name: maliwddm's DDI table at every version, against what dxgkrnl calls without a test
+        run: make -C tests/dditable-host run
       - name: maliwddm's GPU temperature fallback (hold at 85 C, back below 75 C)
         run: make -C tests/thermal-host run
       - name: maliwddm's defaults for the Direct3D 11 corrections (umdfix_calc.h)

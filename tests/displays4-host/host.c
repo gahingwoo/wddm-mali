@@ -803,6 +803,16 @@ void Flip(ULONG src, MW_ALLOCATION *a)
     f.PrimaryAddress.QuadPart = 0x700000000ll + (a - pr) * 0x10000000ll;
     MwSetVidPnSourceAddress(Ad, &f);
 }
+NTSTATUS PlaneOffFlip(ULONG src)
+{
+    DXGK_MULTIPLANE_OVERLAY_PLANE p = { 0 };
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY f = { 0 };
+    f.VidPnSourceId = src;
+    f.Flags.Value = 4;          /* FlipOnNextVSync */
+    f.PlaneCount = 1;
+    f.pPlanes = &p;
+    return MwSetVidPnSourceAddressWithMultiPlaneOverlay(Ad, &f);
+}
 
 MW_HITCH *volatile MwHitchOn;
 volatile unsigned char MwStage[MW_ST_COUNT];

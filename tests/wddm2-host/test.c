@@ -570,6 +570,8 @@ static void check_link_info(void)
     for (unsigned i = 0; i < sizeof(levels) / sizeof(levels[0]); i++)
         CHECK(Mw2LinkInfoAccepted(levels[i].Wddm, levels[i].Ddi, Mw2HasLinkInfoDdi(levels[i].Ddi),
                                   MW2_LINK_CAPABILITIES), "0x%x: the monitor is accepted", levels[i].Wddm);
+    CHECK(!Mw2HasPlaneOffDdi(0x5023u) && !Mw2HasPlaneOffDdi(0x700Au), "below 2.3: no overlay entry");
+    CHECK(Mw2HasPlaneOffDdi(0x8001u) && Mw2HasPlaneOffDdi(0x9006u), "2.3 and 2.4: the plane can be switched off");
     CHECK(!Mw2HasLinkInfoDdi(0x4002u) && !Mw2HasLinkInfoDdi(0x5023u), "1.3 and 2.0: the DDI table as it was");
     CHECK(!Mw2LinkInfoAccepted(MW2_WDDM_2_4, 0x9006u, 1, 0x400u), "a 2.5 capability at 2.4 is refused");
     CHECK(!Mw2LinkInfoAccepted(MW2_WDDM_2_4, 0x9006u, 1, 0x100u), "SyncLockIdentical outside a panel is refused");

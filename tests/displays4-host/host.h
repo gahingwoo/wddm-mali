@@ -89,3 +89,6 @@ int Supported(const TOPO *t);
 MW_ALLOCATION *Primary(ULONG src, UINT w, UINT h);      /* created, mapped */
 void Unprimary(MW_ALLOCATION *a);
 void Flip(ULONG src, MW_ALLOCATION *a);
+/* As dxgmms2 switches a source's plane off from a reported 2.3 on (layer 0,
+ * not enabled, no allocation); the DDI's status. */
+NTSTATUS PlaneOffFlip(ULONG src);
