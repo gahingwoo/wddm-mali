@@ -1,0 +1,67 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: GetData of an occlusion query does not wait
+
+Where the corrections do not apply (the desktop's own processes, and every
+process on a chip whose UmdD3D11Fixes is 0) GetData of an occlusion query
+stopped until the GPU had drawn everything before it. Direct3D's GetData
+never waits: data that is not there yet is S_FALSE, DXGI_DDI_ERR_WASSTILLDRAWING
+from the driver, and the program asks again. Two things made it wait:
+
+- Panfrost did not look at "wait" and waited for the counter's buffer with
+  no end. It now answers "not yet" where the caller does not want to wait.
+  OpenGL's result with wait is as before.
+- QueryGetData read wait = DO_NOT_FLUSH, the wrong way round.
+
+A GPU that never finishes must not leave the program asking for ever, so a
+query whose End is 3 s old is waited for after all. That wait is the shim's,
+which ends with a lost device, a reset, or after ten seconds.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index d630b3f..9aab66b 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -938,7 +938,10 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+       panfrost_flush_writer(ctx, rsrc, "Occlusion query");
+-      panfrost_bo_wait(rsrc->bo, INT64_MAX, false);
++      /* Without wait the caller asks again: the answer is "not yet", not a
++       * stop until the GPU is done. */
++      if (!panfrost_bo_wait(rsrc->bo, wait ? INT64_MAX : 0, false) && !wait)
++         return false;
+ 
+       /* Read back the query results */
+       uint64_t *result = (uint64_t *)rsrc->bo->ptr.cpu;
+@@ -964,7 +967,8 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+          if (panfrost_bo_mmap(shared->bo))
+             continue;
+          panfrost_flush_writer(ctx, shared, "Shared occlusion query");
+-         panfrost_bo_wait(shared->bo, INT64_MAX, false);
++         if (!panfrost_bo_wait(shared->bo, wait ? INT64_MAX : 0, false) && !wait)
++            return false;
+          result = (uint64_t *)shared->bo->ptr.cpu;
+          for (int i = 0; i < dev->core_id_range; ++i)
+             both += result[i];
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 0e534e3..de6538c 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -492,7 +492,15 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+       return;
+    }
+ 
+-   bool wait = !!(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
++   /*
++    * GetData never stops for the GPU: no data yet is WASSTILLDRAWING and the
++    * program asks again. (This read wait = DO_NOT_FLUSH, the wrong way
++    * round, and Panfrost waited whatever it was told.) A query whose End is
++    * QUERY_LOOK_NS old is waited for after all, so that a GPU that never
++    * finishes does not leave the program asking for ever: that wait is the
++    * shim's, which ends with a lost device, a reset, or its ten seconds.
++    */
++   bool wait = os_time_get_nano() - (int64_t)pQuery->cpu_time >= QUERY_LOOK_NS;
+    union pipe_query_result result;
+ 
+    memset(&result, 0, sizeof result);
