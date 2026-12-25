@@ -1100,6 +1100,7 @@ struct _MW_ADAPTER {
     ULONG ScanTablesUsed, ScanTablesTotal, ScanSlotBytes;
     struct _MW_ALLOCATION *ScanSlot[MW_SCAN_SLOTS_MAX];
     ULONG ScanSlotCount;        /* MW_SCAN_SLOTS, or MW_SCAN_SLOTS_MAX with HdmiExtend */
+    BOOLEAN UsbcPort;           /* a USB-C port rkusbcpd runs: UsbcDp on by default (adapter.c) */
     /* Source 0's window: its YRGB_MST register and its port's CFG_DONE.
      * Esmart0 on VP0 always, unless HdmiExtend has the panel on VP2 and
      * source 0 is the panel's (Esmart1). */

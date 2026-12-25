@@ -55,6 +55,30 @@ void MwSetSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
  * registry trace is the same. */
 volatile LONG MwKdPrintOn;
 
+static BOOLEAN KeyThere(PCWSTR Path)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+
+    RtlInitUnicodeString(&name, Path);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa)))
+        return FALSE;
+    ZwClose(key);
+    return TRUE;
+}
+
+/* Whether this board has a USB-C port controller for woa-rockchip's rkusbcpd
+ * (RKCP0302) and that driver is installed. Only then is UsbcDp on by default
+ * (hpd.c): elsewhere nobody would ever say that a monitor is there. */
+static BOOLEAN UsbcPortThere(void)
+{
+    return KeGetCurrentIrql() == PASSIVE_LEVEL &&
+           KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ACPI\\RKCP0302") &&
+           KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\rkusbcpd");
+}
+
 /* The values of the previous start that describe a run, not the device:
  * the CSF core's counters and reports (Csf*), the present trace (Pt*), the
  * write probe (Probe*), TDR snapshots (Tdr*, T_*), the VOP peek (Vop*) and
@@ -1635,6 +1659,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
     MwTraceFlush = MwSetting(a, L"TraceFlush", 1);
     TraceClearStale(a);
+    a->UsbcPort = UsbcPortThere();
     /* HitchMs (default 0, off): the hitch recorder's threshold (hitch.h). */
     {
         ULONG ms = MwSetting(a, L"HitchMs", 0);

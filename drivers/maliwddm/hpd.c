@@ -76,6 +76,7 @@ static void Unlock(PKMUTEX M)
 void MwHpdSettings(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
+    ULONG dp;
 
     /* An explicit HdmiHpd wins (0 or 1 to go back); without one, 3 on an
      * HDMI boot and 0 when the firmware handed over a DSI panel (hdmi_calc.h
@@ -170,14 +171,16 @@ void MwHpdSettings(MW_ADAPTER *A)
     if (H->SigHoldMs > 60000)
         H->SigHoldMs = 60000;
     MwLog(A, L"Sig_Setting", H->SigSetting);
-    /* UsbcDp (dp.c, docs/USBC-DP.md), off by default: on an HDMI boot whose
+    /* UsbcDp (dp.c, docs/USBC-DP.md): 2 by default on an RK3588 with a USB-C
+     * port that rkusbcpd runs (the TaishanPi 4M), else off. On an HDMI boot whose
      * firmware entered DisplayPort Alt Mode, DP on VP1 as a second source;
      * on the RK3588 also a third one next to HdmiExtend's two. Like
      * HdmiExtend it needs the driver's own mode sets (level 3). */
-    H->Dp.Setting = !H->R68 && MwSetting(A, L"UsbcDp", 0) != 0;
+    dp = MwSetting(A, L"UsbcDp", H->R88 && A->UsbcPort ? 2 : 0);
+    H->Dp.Setting = !H->R68 && dp != 0;
     /* UsbcDp 2 (RK3588, usbcport.c): hot-plug with woa-rockchip's rkusbcpd,
      * the DP child kept even when nothing was plugged in at start. */
-    H->Dp.HotPlug = H->Dp.Setting && H->R88 && MwSetting(A, L"UsbcDp", 0) == 2;
+    H->Dp.HotPlug = H->Dp.Setting && H->R88 && dp == 2;
     MwLog(A, L"Dp_Setting", H->Dp.Setting | (ULONG)H->Dp.HotPlug << 1);
     /* HdmiScrambling (default 1): TMDS above 340 MHz with scrambling, for a
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */

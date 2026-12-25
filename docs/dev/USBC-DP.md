@@ -197,7 +197,7 @@ the RTC's runtime service has to be settled first.
 
 ## RK3588 (JLCLab (LCKFB) TaishanPi 4M)
 
-Board-tested on the TaishanPi 4M (2026-12-20), off by default (`UsbcDp` 1). Plug the adapter in before power-on; after replugging it, reboot. Firmware: edk2-rk3588 fork `master`
+Board-tested on the TaishanPi 4M (2026-12-20). On by default there since 0.9.0 (`UsbcDp` 2, with `rkusbcpd`), off elsewhere; `UsbcDp` 0 turns it off. Plug the adapter in before power-on; after replugging it, reboot. Firmware: edk2-rk3588 fork `master`
 (v1.1-tspi4m.1 and later) enters the alt mode at boot and keeps it at
 ExitBootServices (`UsbDpPhyDxe/USBC-DP.md`). Code: `rk3588_dp_calc.h`
 (checked by `tests/dp-host`), the RK3588 part at the end of `dp.c`.
