@@ -16,6 +16,7 @@
 
 ULONG sim_regs[0x20000 / 4];
 unsigned sim_delay_us;
+int sim_l2_dead;
 ULONG64 sim_timestamp;
 int sim_timestamp_on;
 struct sim_stats sim;
@@ -376,7 +377,7 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     case GPU_INT_CLEAR: gpu_raw &= ~v; break;
     case JOB_INT_CLEAR: job_raw &= ~v; break;
     case MMU_INT_CLEAR: mmu_raw &= ~v; break;
-    case L2_PWRON_LO:     R(L2_READY_LO) |= v; break;
+    case L2_PWRON_LO:     if (!sim_l2_dead) R(L2_READY_LO) |= v; break;
     case SHADER_PWRON_LO: R(SHADER_READY_LO) |= v; break;
     case TILER_PWRON_LO:  R(TILER_READY_LO) |= v; break;
     default:
