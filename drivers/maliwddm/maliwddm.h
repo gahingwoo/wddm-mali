@@ -1045,6 +1045,15 @@ struct _MW_ADAPTER {
     ULONG RunningSlot;
     ULONG64 JobStart;           /* interrupt time the running chain started */
     ULONG LastSubmittedFence, LastCompletedFence;
+    /* G52Isolate (default 0, a job-manager Mali): DxgkDdiResetEngine names
+     * the submission that was on the GPU as the aborted one, as CsfIsolate
+     * does on a CSF Mali, so that dxgkrnl puts only its device in error.
+     * ResetHadJob and ResetFence are what SyncReset found (JmAborted). */
+    BOOLEAN JmIsolate, ResetHadJob;
+    ULONG ResetFence, JmIsolated;
+    /* The driver's own job timeout, ms. 0 means MW_JOB_TIMEOUT_MS; the
+     * setting G52HangTest makes it 10 s (MwCommandSettings). */
+    ULONG JobTimeoutMs;
     ULONG JobsDone, JobsFailed, JobsTimedOut, ChainFlag;
     ULONG LastJsStatus, LastFaultStatus;
     ULONG64 LastFaultAddress;

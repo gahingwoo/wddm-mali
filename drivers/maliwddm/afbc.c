@@ -34,6 +34,7 @@
  * HIGH_LEVEL under a lock of its own (a few microseconds). */
 
 #include "maliwddm.h"
+#include "afbc76_calc.h"
 
 static __inline void VW(MW_ADAPTER *A, ULONG Off, ULONG V)
 {
@@ -90,6 +91,31 @@ void MwAfbcSettings(MW_ADAPTER *A)
     MwLog(A, L"Afbc_Setting", F->Setting);
 }
 
+/* The RK3576, reads only (afbc76_calc.h), behind Afbc76Probe: what the
+ * firmware left, for a board to tell us. Nothing is written and no primary
+ * is offered. Trace: Afbc76_LayerSel, Afbc76_PortSel (Cluster0's low half |
+ * Cluster1's << 16), Afbc76_Why (MW_AFBC76_*), Afbc76_Place (as Afbc_Place
+ * | the port << 16). PASSIVE_LEVEL. */
+static void Probe76(MW_ADAPTER *A)
+{
+    ULONG sel, p0, p1, why;
+    unsigned e = 4, vp = 0, c = 0, lc = 0, le = 0;
+
+    if (A->VopVa == NULL || A->ScanR88 || A->Hdmi.R68 || !MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY))
+        return;
+    if (MwSetting(A, L"Afbc76Probe", 0) != 1 || !MwVxWinOf(A->Win0Mst, A->Win0Cfg, &e, &vp) || vp > 2)
+        return;
+    sel = VR(A, R76A_OVL_LAYER_SEL(vp));
+    p0 = VR(A, R76A_CLUSTER(0) + R76A_CLUSTER_PORT_SEL);
+    p1 = VR(A, R76A_CLUSTER(1) + R76A_CLUSTER_PORT_SEL);
+    why = MwAfbc76Place(vp, sel, p0, p1, e, &c, &lc, &le);
+    MwLog(A, L"Afbc76_LayerSel", sel);
+    MwLog(A, L"Afbc76_PortSel", (p0 & 0xFFFF) | p1 << 16);
+    MwLog(A, L"Afbc76_Why", why);
+    if (why == MW_AFBC76_OK)
+        MwLog(A, L"Afbc76_Place", c | lc << 4 | e << 8 | le << 12 | vp << 16);
+}
+
 /* After MwScanStart has mapped the VOP2 and knows the window: is there a
  * Cluster window for it. Reads only. Trace: Afbc_Why (MW_AFBC_*),
  * Afbc_Place (Cluster | its layer << 4 | the Esmart << 8 | its layer
@@ -100,6 +126,7 @@ void MwAfbcStart(MW_ADAPTER *A)
     ULONG pd, why;
     unsigned e = 4, vp = 0;
 
+    Probe76(A);
     if (F->Setting == 0 || !A->ScanR88 || A->VopVa == NULL)
         return;
     if (!MwVxWinOf(A->Win0Mst, A->Win0Cfg, &e, &vp))

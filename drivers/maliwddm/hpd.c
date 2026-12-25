@@ -1291,6 +1291,15 @@ children:
         Lock(&H->HwLock);
         MwR88PanelAlone(A);
         Unlock(&H->HwLock);
+    } else if (!H->R88 && !H->R68) {
+        /* Rk3576LateHdmi 0: as before, a monitor plugged in after the start
+         * is not noticed (Connected is TRUE already). 1: the first HPD high
+         * goes the RK3588's way (R88FirstPlug), with its two flags. */
+        ULONG late = MwSetting(A, L"Rk3576LateHdmi", 0);
+        MwLog(A, L"R76_LateSetting", late);
+        if (MwR76LatePlug(hpd, H->Dsi, H->Switch, late))
+            H->R88Assumed = H->R88Late = TRUE;
+        MwLog(A, L"R76_Late", H->R88Late);
     }
     if (hpd)
         ReadEdid(A);

@@ -86,6 +86,22 @@ MW_HC_INLINE mwh_u32 MwHpdLevelFor(mwh_u32 Setting, int DsiPanel)
     return Setting > 3 ? 3u : Setting;
 }
 
+/* Rk3576LateHdmi (hpd.c MwHpdStart), RK3576 with HDMI alone: does the
+ * first monitor after the start count as a late one? HDMI counts as
+ * connected from the start whatever HPD says, so a monitor that comes
+ * later was never read: its EDID is unknown and the firmware's timing,
+ * which no commit sets again, stays the only mode. 1: at the first HPD
+ * high Windows is told unplugged, the next poll plugs it in with its EDID
+ * and the next commit is a full mode set (hpd.c R88FirstPlug). Only
+ * without a monitor at the start, with the setting, where the driver sets
+ * modes itself (Switch) and no DSI panel has the picture. Whether the
+ * firmware lit HDMI is not read on the RK3576 and is not an input: the
+ * timing on the wire is forgotten either way. tests/hdmi-host. */
+MW_HC_INLINE int MwR76LatePlug(int HpdAtStart, int Dsi, int Switch, mwh_u32 Setting)
+{
+    return Setting != 0 && !HpdAtStart && !Dsi && Switch;
+}
+
 MW_HC_INLINE int MwTimingEqual(const MW_TIMING *A, const MW_TIMING *B)
 {
     return A->Clock == B->Clock && A->HDisplay == B->HDisplay && A->VDisplay == B->VDisplay &&

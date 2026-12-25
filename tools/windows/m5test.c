@@ -1848,6 +1848,9 @@ int main(int argc, char **argv)
         }
         printf("hang: %u GPU resets after %llu ms, the GPU is %s\n", now - resets0, GetTickCount64() - t0,
                up ? "up" : "down");
+        /* The line tools/windows/board-test.ps1 (Step-hang) looks for. */
+        if (now != resets0 && up)
+            printf("reset %u about %llu ms later: PASS\n", now, GetTickCount64() - t0);
         printf("%s\n", now == resets0 ? "FAIL: no reset in 15 s (or the chain ended by itself: m5test stats, jobs done)"
                        : up ? "PASS: the GPU came back" : "FAIL: the GPU did not come back");
         return now != resets0 && up ? 0 : 2;    /* the process ends: Windows takes back what it has */

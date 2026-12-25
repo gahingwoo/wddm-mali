@@ -475,8 +475,108 @@ static void sliced(void)
     free(A);
 }
 
+/* G52Isolate: DxgkDdiResetEngine's part for the job manager (SyncReset,
+ * then JmAborted). The chain on the GPU is the aborted fence and becomes
+ * the last completed one; the other program's work runs after the reset.
+ * Off, or with nothing on the GPU, nothing is named. */
+static void hung(ULONG on)
+{
+    prog a, b;
+    D3DKMT_HANDLE t;
+    ULONG f = 0, was;
+
+    printf("== a chain that never ends, G52Isolate %u\n", on);
+    start(0);
+    A->JmIsolate = (BOOLEAN)on;
+    a = begin(1);
+    b = begin(2);
+    t = create();
+    CHECK(open_in(a.dev, t) == 0 && page_in(t) == 0 && open_in(b.dev, t) == 0, "target");
+    CHECK(writes(&b, t, 0, 1), "before");
+    was = A->LastCompletedFence;
+    sim_tile_budget = 1;
+    submit(&a, allocs[t]->GpuVa, 0, 50);
+    CHECK(A->Running && A->QCount == 1, "running");
+    CHECK(Synchronize(A, SyncReset, A), "reset");
+    sim_tile_budget = 0;
+    CHECK(!A->Running && A->QCount == 0 && A->ResetHadJob && A->ResetFence == A->LastSubmittedFence, "found");
+    if (on) {
+        CHECK(JmAborted(A, &f) && f == A->LastSubmittedFence && A->LastCompletedFence == f && A->JmIsolated == 1,
+              "aborted %u of %u", f, A->LastSubmittedFence);
+    } else {
+        CHECK(!JmAborted(A, &f) && A->LastCompletedFence == was && A->JmIsolated == 0, "as before");
+    }
+    /* dxgkrnl's view from here: a's fence is over (aborted), or it resets
+     * the adapter; either way the queue takes the next number. */
+    A->LastCompletedFence = A->LastSubmittedFence;
+    done = A->LastSubmittedFence;
+    CHECK(writes(&b, t, 0, 2), "the other goes on");
+    /* A second reset with nothing on the GPU names nothing. */
+    CHECK(Synchronize(A, SyncReset, A) && !A->ResetHadJob && !JmAborted(A, &f), "idle");
+    /* A fence outside (completed, submitted] is not reported. */
+    A->ResetHadJob = TRUE;
+    A->ResetFence = A->LastSubmittedFence + 1;
+    CHECK(!JmAborted(A, &f), "after the last submitted");
+    A->ResetFence = A->LastCompletedFence;
+    CHECK(!JmAborted(A, &f), "not after the last completed");
+    /* A GPU that did not come back is the adapter's. */
+    A->ResetFence = A->LastSubmittedFence;
+    A->LastCompletedFence = A->LastSubmittedFence - 1;
+    A->GpuLost = TRUE;
+    CHECK(!JmAborted(A, &f), "lost");
+    A->GpuLost = FALSE;
+    A->LastCompletedFence = A->LastSubmittedFence;
+    A->ResetHadJob = FALSE;
+    close_in(a.dev, t);
+    close_in(b.dev, t);
+    destroy(t);
+    end(&a); end(&b);
+    stop();
+    free(A);
+}
+
+/* G52HangTest: with the driver's own timeout at 10 s a chain that never
+ * ends is still on the GPU after 3 s (Windows' TDR comes first) and is
+ * stopped after 11 s. */
+static void slow_timeout(void)
+{
+    prog a;
+    D3DKMT_HANDLE t;
+    ULONG was;
+
+    printf("== a chain that never ends, G52HangTest\n");
+    start(0);
+    A->JobTimeoutMs = 10000;
+    a = begin(1);
+    t = create();
+    CHECK(open_in(a.dev, t) == 0 && page_in(t) == 0, "target");
+    was = A->JobsTimedOut;
+    sim_tile_budget = 1;
+    submit(&a, allocs[t]->GpuVa, 0, 50);
+    CHECK(A->Running, "running");
+    mock_later += 3000 * 10000ull;
+    poll();
+    CHECK(A->Running && A->JobsTimedOut == was, "not after 3 s");
+    mock_later += 8000 * 10000ull;
+    poll();
+    CHECK(A->JobsTimedOut == was + 1, "after 11 s");
+    CHECK(Synchronize(A, SyncReset, A), "reset");
+    sim_tile_budget = 0;
+    A->ResetHadJob = FALSE;
+    A->LastCompletedFence = A->LastSubmittedFence;
+    done = A->LastSubmittedFence;
+    close_in(a.dev, t);
+    destroy(t);
+    end(&a);
+    stop();
+    free(A);
+}
+
 int main(void)
 {
+    hung(0);
+    hung(1);
+    slow_timeout();
     isolation(0);
     isolation(1);
     leaving();
