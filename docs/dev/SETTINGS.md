@@ -150,6 +150,8 @@ Read at adapter start. Details in [G610-M4.md](G610-M4.md).
 | `G610Vulkan` | 0 | 1: a Vulkan program may have a CS group of its own with several queues, at most four at once ([VULKAN.md](VULKAN.md) section 11). 0: panvk finds no device on the G610. Has no effect with `G610Csg` 2. |
 | `IgnorePmu` | 0 | 1: start the GPU even when the PMU says PD_GPU is off. |
 | `G610Csg` | 1 | 0: one CS group for everyone, as before 2026-12-23. 1: dwm's work runs in a CS group of its own at a higher priority, everything else in the shared one (board-tested). 2: that, and preemption by suspending CS groups (set `EnablePreemption` 1 too): failed on the board, do not use. 3: 1, and that group behind a third (3D) node, so dwm's fences complete apart from other programs'; WDDM 2.x only, board-tested (no desktop hitches under FurMark, FurMark 6 % lower). |
+| `CsfFaultLog` | 0 | 1: every GPU memory fault is looked up (which allocation, resident or not, whose job) and written to the trace as `CsfFl_*` ([G610-FAULTS.md](G610-FAULTS.md)). RK3588 only. |
+| `AllocListSize` | 256 | How many buffers one render can name, 256 to 4096. For the test in [G610-FAULTS.md](G610-FAULTS.md). |
 | `G610ProcessAs` | 0 | 1: each process has a GPU address space of its own: it cannot reach another's GPU memory, and its MMU fault ends only its own work. Turns `CsfIsolate` on; no effect with `G610Csg` 2. Not board-tested ([GPU-PROCESS-AS.md](GPU-PROCESS-AS.md)). |
 | `CsfWorkerPrio` | 16 | The priority of the thread that hands work to the GPU and reports it done. 8: an ordinary program's, as before 2026-12-22, to compare. |
 | `GpuClkR88` | 750 | The GPU clock in MHz set before the MCU boots, at most 750 (CPLL / 2); up to 600 a GPLL division. 0 leaves the firmware's clock (and `GpuDvfs` off). With `GpuDvfs` it is the top step. Not set and no GPU temperature readable (the firmware did not start the TSADC): the firmware's clock stays (`GpuClkR88NoTemp` 1). A value set here applies even then. If the temperature stops reading later, the clock drops to 198 MHz (`GpuClkR88SensorLost` 1). |
@@ -235,6 +237,7 @@ variables are not read.
 | `C:\mali\dealloc-one` | Closed allocations are freed one `pfnDeallocateCb` each instead of all in one call. Slow; to compare. |
 | `C:\mali\present-readback` | A window's blt present reads the frame back on the CPU instead of copying it on the GPU ([EDGE-PRESENT.md](EDGE-PRESENT.md)). Slow; to compare. |
 | `C:\mali\open-write` | Surfaces opened from another process are listed as written. Freezes the session at the first flip model present; to compare. |
+| `C:\mali\csf-no-shared-list` | RK3588 at WDDM 1.3: window surfaces and primaries are left out of a render's allocation list, as before 2026-12-24. GPU memory faults on the desktop; to compare ([G610-FAULTS.md](G610-FAULTS.md)). |
 | `MALI_WGL_PRESENT` | Per-process override of `UmdGlPresent`: `async` or `map` (the old way). |
 | `C:\mali\glstats` | A directory: each OpenGL program writes a line of present times into it every 5 s ([PERF.md](PERF.md#opengl)). |
 | `MALI_VK_PRESENT=flip` | A Vulkan program's frames go to the window through Direct3D 11 instead of GDI ([VULKAN.md](VULKAN.md), "Getting a frame to the window"). Off by default, not run on a board yet. |

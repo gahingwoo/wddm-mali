@@ -89,7 +89,22 @@ static void DebugPrintf(const char *fmt, ...)
 
 static int w_escape(void *d, uint32_t n) { return kmd_escape(d, n); }
 
-static int w_render(uint32_t bytes, uint32_t allocs) { return kmd_render(wcmd, bytes); }
+/* The last render's allocation list, as dxgkrnl would get it. */
+static WALLOC wlisted[256];
+static uint32_t wlisted_n;
+static int w_render(uint32_t bytes, uint32_t allocs)
+{
+   wlisted_n = allocs;
+   memcpy(wlisted, walloc, allocs * sizeof(walloc[0]));
+   return kmd_render(wcmd, bytes);
+}
+
+/* 1 at WDDM 2.x (malikm_drm.c: every allocation is made resident when it
+ * is created), 0 at 1.3, -1 not asked yet. */
+static int wneeds_residency = -1;
+/* No switch file is there. */
+#define INVALID_FILE_ATTRIBUTES 0xffffffffu
+static uint32_t GetFileAttributesA(const char *path) { return INVALID_FILE_ATTRIBUTES; }
 
 static int w_have_buffers(void) { return 1; }
 static uint64_t wdummy_va(uint64_t size) { return 0x2000000; }
@@ -727,6 +742,72 @@ static void test_small(void)
       }
 }
 
+/* How a handle is listed in the last render: -1 not at all, else its
+ * WriteOperation; *at: where. */
+static int listed_as(uint32_t h, uint32_t *at)
+{
+   for (uint32_t i = 0; i < wlisted_n; i++)
+      if (wlisted[i].hAllocation == wddm_bo(h)->h) {
+         *at = i;
+         return (int)wlisted[i].WriteOperation;
+      }
+   return -1;
+}
+
+/* The board, 2026-12-24 (TaishanPi 4M at WDDM 1.3): the runtime's resources
+ * and the primaries were in no render's list, so VidMm paged them in only
+ * for a present, and the GPU's reads and writes of them were MMU faults. */
+static void test_list(void)
+{
+   struct drm_panthor_queue_submit q[1];
+   struct bo own = bo_new(4096, 0), shared = bo_new(4096, 0), prim = bo_new(4096, 0), gone = bo_new(4096, 0);
+   uint32_t at_own = 0, at_shared = 0, at_prim = 0, at = 0;
+   struct strm c;
+
+   wddm_bo(shared.h)->rt_resource = &shared;
+   wddm_bo(prim.h)->primary = 1;
+   wddm_bo(gone.h)->rt_resource = &gone;
+   wddm_bo(gone.h)->released = 1;
+   kmd_depth = 2;
+   for (int mode = 0; mode < 3; mode++) {
+      static const int needs[] = {0, -1, 1};
+
+      puts(mode == 0 ? "== WDDM 1.3: a render lists runtime resources and primaries too, as reads, first"
+           : mode == 1 ? "== not known yet: the same"
+           : "== WDDM 2.x: the list is as it was, without them");
+      wneeds_residency = needs[mode];
+      cs_next = 0;
+      c = strm_new();
+      e_store(&c, 0, 7 + mode);
+      q[0] = qs_stream(2, &c);
+      CHECK_EQ(vk_submit(0, NULL, 1, q, 0, NULL), 0);
+      for (int j = 0; j < 20; j++)
+         kmd_run();
+      CHECK_EQ(data.cpu[0], 7 + mode);
+      CHECK_EQ(listed_as(own.h, &at_own), 1);
+      CHECK_EQ(listed_as(cs.h, &at), 1);
+      CHECK_EQ(listed_as(gone.h, &at), -1);
+      if (mode < 2) {
+         CHECK_EQ(listed_as(shared.h, &at_shared), 0);
+         CHECK_EQ(listed_as(prim.h, &at_prim), 0);
+         CHECK(at_shared < at_own && at_prim < at_own);
+         CHECK(at_shared < 2 && at_prim < 2);
+      } else {
+         CHECK_EQ(listed_as(shared.h, &at), -1);
+         CHECK_EQ(listed_as(prim.h, &at), -1);
+      }
+      /* Busy with the render: the process's own buffer, not the others. */
+      CHECK_EQ(wddm_bo(own.h)->used, wseq);
+      CHECK_EQ(wddm_bo(shared.h)->used, 0);
+      CHECK_EQ(wddm_bo(prim.h)->used, 0);
+   }
+   wneeds_residency = -1;
+   wddm_bo(shared.h)->rt_resource = NULL;
+   wddm_bo(prim.h)->primary = 0;
+   wddm_bo(gone.h)->rt_resource = NULL;
+   wddm_bo(gone.h)->released = 0;
+}
+
 /* Work that did not run, whose fence is signalled all the same: the group is
  * lost (panvk: VK_ERROR_DEVICE_LOST) and takes no more. */
 static void test_lost(void)
@@ -789,6 +870,7 @@ int main(int argc, char **argv)
    test_moved();
    test_panvk();
    test_small();
+   test_list();
    test_lost();
    kmd_stop();
    for (uint32_t i = 0; i < ptw_so_cap; i++)

@@ -329,6 +329,16 @@ static int pages_in(struct csf_wddm *w, const struct csf_wddm_map *m)
 
 static void map_drop(struct csf_wddm *w, u32 i)
 {
+    if (w->fault_log) {
+        struct csf_wddm_gone *g = &w->gone[w->gone_next];
+
+        g->va = w->maps[i].va;
+        g->pages = w->maps[i].pages;
+        g->at_us = csf_now_us(w->d);
+        w->gone_next = (w->gone_next + 1) % CSF_WDDM_FAULT_GONE;
+        if (w->gone_n < CSF_WDDM_FAULT_GONE)
+            w->gone_n++;
+    }
     pages_out(w, w->maps[i].va, w->maps[i].pages);
     csf_free(w->d, w->maps[i].pa);
     memmove(&w->maps[i], &w->maps[i + 1], (usize)(w->nmaps - i - 1) * sizeof(w->maps[0]));
@@ -372,6 +382,7 @@ int csf_wddm_map(struct csf_wddm *w, u64 va, const u64 *pa, u64 pages, u32 flags
     e.va = va;
     e.pages = pages;
     e.flags = flags;
+    e.at_us = w->fault_log ? csf_now_us(w->d) : 0;
     e.pa = csf_zalloc(w->d, (usize)pages * sizeof(u64));
     if (!e.pa)
         return -MK_ENOMEM;
@@ -1106,6 +1117,93 @@ static void space_reboot(struct csf_wddm *w)
     csf_log(w->d, "CsfSpaceReboots", w->space_reboots);
 }
 
+/* The fault log: the last MMU fault's address against what is mapped and
+ * what was. Called with the ended groups' queues as the fault left them,
+ * before any recovery. Several faults in one round count as their last. */
+static void fault_note(struct csf_wddm *w)
+{
+    struct csf_dev *d = w->d;
+    struct csf_vm *vm = w->process_as ? NULL : csf_wddm_vm(w);
+    struct csf_wddm_fault f;
+    u64 addr = d->last_mmu_addr, now = csf_now_us(d);
+    u32 i, l, k;
+
+    w->fault_noted = d->mmu_faults;
+    memset(&f, 0, sizeof(f));
+    f.addr = addr;
+    f.at_us = now;
+    f.status = d->last_mmu_status;
+    f.where = CSF_FAULT_UNKNOWN;
+    i = map_find(w, addr);
+    if (i < w->nmaps && w->maps[i].va == addr)
+        i++;
+    /* maps[i - 1] is the last one that starts at or below addr. */
+    if (i > 0) {
+        const struct csf_wddm_map *m = &w->maps[i - 1];
+        u64 end = m->va + m->pages * 4096;
+
+        if (addr < end) {
+            f.where = CSF_FAULT_RESIDENT;
+            f.va = m->va;
+            f.pages = m->pages;
+            f.age_us = now - m->at_us;
+        } else if (addr - end < CSF_WDDM_FAULT_NEAR * 4096ull) {
+            f.past = addr - end + 1;
+        }
+    }
+    if (f.where != CSF_FAULT_RESIDENT) {
+        /* The newest unmap that held it. */
+        for (k = 0; k < w->gone_n; k++) {
+            const struct csf_wddm_gone *g =
+                &w->gone[(w->gone_next + CSF_WDDM_FAULT_GONE - 1 - k) % CSF_WDDM_FAULT_GONE];
+
+            if (addr >= g->va && addr - g->va < g->pages * 4096) {
+                f.where = CSF_FAULT_GONE;
+                f.va = g->va;
+                f.pages = g->pages;
+                f.age_us = now - g->at_us;
+                break;
+            }
+        }
+    }
+    if (f.where == CSF_FAULT_UNKNOWN && vm && (addr < vm->user_start || addr >= vm->user_end))
+        f.where = CSF_FAULT_OUTSIDE;
+    if (vm)
+        f.pte = csf_vm_lookup(d, vm, addr);
+    for (l = 0; l < w->lanes; l++) {
+        struct csf_group *g = lgroup(w, l);
+        const void *owner = NULL;
+        int first, running;
+        u64 done;
+
+        if (!g || !g->state)
+            continue;
+        f.lanes |= 1u << l;
+        (void)find_running(w, l, &done, &first, &running, &owner);
+        if (running < 0 || f.owner)
+            continue;
+        f.owner = owner;
+        f.lane = l;
+        {
+            const struct csf_wddm_sub *e = &w->q[(w->head + (u32)running) % CSF_WDDM_DEPTH];
+
+            if (e->ncmds)
+                f.stream = e->cmds[0].stream_addr;
+            for (k = 0; k < e->ncmds; k++)
+                if (addr >= e->cmds[k].stream_addr && addr - e->cmds[k].stream_addr < e->cmds[k].stream_size)
+                    f.in_stream = 1;
+        }
+    }
+    w->fault_where[f.where]++;
+    w->fault_access[(f.status >> 8) & 3]++;
+    if (f.past)
+        w->fault_past++;
+    if (w->fault_n < CSF_WDDM_FAULT_RECS)
+        w->faults[w->fault_n] = f;
+    w->fault_last = f;
+    w->fault_n++;
+}
+
 static void mmu_check(struct csf_wddm *w)
 {
     if (w->process_as && w->d->mmu_failed)
@@ -1121,6 +1219,10 @@ int csf_wddm_poll(struct csf_wddm *w, u32 *fence)
     if (!(w->state & CSF_WDDM_UP))
         return 0;
     csf_service(w->d);
+    if (w->d->mmu_faults < w->fault_noted)
+        w->fault_noted = w->d->mmu_faults;      /* the core started over */
+    if (w->fault_log && w->d->mmu_faults != w->fault_noted)
+        fault_note(w);
     mmu_check(w);
     /* First: a give-up may end a lane, and this round should see it. */
     lanes_resume(w);
