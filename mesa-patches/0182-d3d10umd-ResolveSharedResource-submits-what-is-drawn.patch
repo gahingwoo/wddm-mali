@@ -1,0 +1,53 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: ResolveSharedResource submits what is drawn
+
+DXGI calls pfnResolveSharedResource when a synchronized shared surface
+changes hands (IDXGIKeyedMutex::ReleaseSync) and before GDI draws into one
+(IDXGISurface1::GetDC), and the driver "must flush any partially built
+command buffers that might modify the resource". The D3D11.1 interface's
+answer was S_OK with nothing submitted: what this device had drawn into the
+surface was still in its batch when the next owner looked at it, unless the
+application had flushed by itself, which ReleaseSync exists to spare it.
+Chromium shares its images by keyed mutex where a driver has no ID3D11Fence.
+
+It now submits what is drawn. It still answers S_OK whatever became of the
+adapter; the calls that draw report that.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -925,9 +925,31 @@ D3D11FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f, const D3D11DeviceStatics *s)
+ 
+ /* DXGI 1.2: the 1.0 entry points, and the new ones in their plainest form. */
+ 
++/*
++ * The runtime calls this when a shared surface changes hands
++ * (IDXGIKeyedMutex::ReleaseSync) and before GDI draws into one
++ * (IDXGISurface1::GetDC): "The driver must flush any partially built
++ * command buffers that might modify the resource." Until now it was
++ * answered S_OK with nothing submitted, so what this device had drawn into
++ * the surface was still in its batch when the next owner read it. No
++ * resolve: a shared surface has one sample here.
++ *
++ * S_OK whatever became of the adapter: the calls that draw say that.
++ */
+ static HRESULT __stdcall
+-ResolveSharedResource12(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *)
++ResolveSharedResource12(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *p)
+ {
++   Device *pDevice = p ? CastDevice(p->hDevice) : NULL;
++
++   if (!pDevice || !pDevice->pipe)
++      return S_OK;
++   {
++      static volatile LONG said = 0;
++      if (InterlockedIncrement(&said) <= 4)
++         DebugPrintf("ResolveSharedResource: submitting what is drawn\n");
++   }
++   pDevice->flush_count++;       /* Query.cpp */
++   pDevice->pipe->flush(pDevice->pipe, NULL, 0);
+    return S_OK;
+ }
+ 

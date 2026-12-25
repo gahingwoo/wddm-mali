@@ -1,0 +1,96 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: Blt1 from its source rectangle
+
+DXGI_DDI_ARG_BLT1 has a source rectangle, which "is typically a dirty
+subrectangle". Blt1 left it out and put the whole source into the
+destination rectangle: a present of a dirty rectangle then showed the whole
+frame, in small, where only that part of it belonged.
+
+The rectangle is now what is copied or stretched. One that is empty or not
+within the source is not followed, and the whole source taken as before.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -956,8 +956,10 @@ ResolveSharedResource12(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *p)
+ static HRESULT __stdcall
+ Blt1_12(DXGI_DDI_ARG_BLT1 *p)
+ {
+-   /* A whole-source blit is the 1.0 Blt; a source rectangle is not
+-    * carried out. */
++   /* The 1.0 Blt from the source rectangle. Until 0183 the whole source
++    * was put into the destination rectangle instead: a dirty rectangle
++    * then showed the frame in small. */
++   const UINT src[4] = { p->SrcLeft, p->SrcTop, p->SrcRight, p->SrcBottom };
+    DXGI_DDI_ARG_BLT b;
+    memset(&b, 0, sizeof b);
+    b.hDevice = p->hDevice;
+@@ -971,7 +973,7 @@ Blt1_12(DXGI_DDI_ARG_BLT1 *p)
+    b.SrcSubresource = p->SrcSubresource;
+    b.Flags = p->Flags;
+    b.Rotate = p->Rotate;
+-   return _Blt(&b);
++   return BltFrom(&b, src);
+ }
+ 
+ static HRESULT __stdcall
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -590,6 +590,16 @@ RotateResourceIdentitiesImpl( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateRes
+ 
+ HRESULT APIENTRY
+ _Blt(DXGI_DDI_ARG_BLT *Blt)
++{
++   return BltFrom(Blt, NULL);
++}
++
++/*
++ * pFrom: the part of the source to take, left, top, right, bottom (Blt1,
++ * where it "is typically a dirty subrectangle"), or NULL for all of it.
++ */
++HRESULT
++BltFrom(DXGI_DDI_ARG_BLT *Blt, const UINT *pFrom)
+ {
+    LOG_ENTRYPOINT();
+    /* Counted (m5test perf): DXGI uses it for a present between surfaces of
+@@ -629,6 +639,15 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
+    info.src.box.width = u_minify(src->width0, src_level);
+    info.src.box.height = u_minify(src->height0, src_level);
+    info.src.box.depth = 1;
++   /* A rectangle that is none, or not within the source, is not followed:
++    * the whole source then, as before 0183 for every Blt1. */
++   if (pFrom && pFrom[0] < pFrom[2] && pFrom[1] < pFrom[3] &&
++       pFrom[2] <= (UINT)info.src.box.width && pFrom[3] <= (UINT)info.src.box.height) {
++      info.src.box.x = (int)pFrom[0];
++      info.src.box.y = (int)pFrom[1];
++      info.src.box.width = (int)(pFrom[2] - pFrom[0]);
++      info.src.box.height = (int)(pFrom[3] - pFrom[1]);
++   }
+    info.dst.resource = dst;
+    info.dst.level = dst_level;
+    info.dst.format = dst->format;
+@@ -644,8 +663,9 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
+                                                               : PIPE_TEX_FILTER_NEAREST;
+ 
+    if (say)
+-      DebugPrintf("Blt: flags 0x%x rotate %u, src %ux%u fmt %u samples %u -> dst %d,%d %dx%d"
++      DebugPrintf("Blt: flags 0x%x rotate %u, src %d,%d %ux%u fmt %u samples %u -> dst %d,%d %dx%d"
+                   " fmt %u\n", (unsigned)Blt->Flags.Value, (unsigned)Blt->Rotate,
++                  info.src.box.x, info.src.box.y,
+                   info.src.box.width, info.src.box.height, (unsigned)src->format,
+                   (unsigned)src->nr_samples, info.dst.box.x, info.dst.box.y,
+                   info.dst.box.width, info.dst.box.height, (unsigned)dst->format);
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.h b/src/gallium/frontends/d3d10umd/DxgiFns.h
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.h
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.h
+@@ -42,5 +42,7 @@ HRESULT APIENTRY _SetResourcePriority( DXGI_DDI_ARG_SETRESOURCEPRIORITY * );
+ HRESULT APIENTRY _QueryResourceResidency( DXGI_DDI_ARG_QUERYRESOURCERESIDENCY * );
+ HRESULT APIENTRY _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES * );
+ HRESULT APIENTRY _Blt( DXGI_DDI_ARG_BLT * );
++/* The same from a part of the source: left, top, right, bottom; or NULL. */
++HRESULT BltFrom( DXGI_DDI_ARG_BLT *, const UINT *pFrom );
+ 
+ #endif
