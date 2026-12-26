@@ -236,9 +236,10 @@ On the board: an adapter plugged in after boot gives a picture without a
 reboot; a DP cable replug and an adapter flip recover it. Needs
 woa-rockchip's `rk3xi2c` from main eeffc33 or newer (older builds could
 corrupt kernel memory under rkusbcpd traffic, MEMORY_MANAGEMENT 0x1A) and
-the edk2 firmware with the "USB-C DisplayPort" option. Known issue: panel,
-HDMI and DP all extended at once leaves HDMI and DP dark and the panel
-flickers; use two displays at a time.
+the edk2 firmware with the "USB-C DisplayPort" option. The panel, HDMI and
+DP work extended all at once, also over a restart (2026-12-26: panel
+1280x800, DP 2560x1440, HDMI into a capture box). HDMI and DP on two inputs
+of one monitor are no test: Windows sees one monitor twice and uses one.
 
 ## Board test plan
 
@@ -298,8 +299,7 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
 - `MwHdmiModes` builds the DP mode list, so a mode the HDMI PHY could not
   make is left out of DP's list too (few in practice).
 - Three displays (the panel, HDMI and DP) are an arrangement of ours: no
-  Linux ran it on this board. On the RK3588 the same three left HDMI and DP
-  dark; the cause is not known.
+  Linux ran it on this board. On the RK3588 the same three work.
 - A primary's refresh rate is looked up by its size (`MwDualSourceOf`, as
   HdmiExtend does): with HDMI and DP at the same resolution, source 1's
   primaries report source 0's rate.
