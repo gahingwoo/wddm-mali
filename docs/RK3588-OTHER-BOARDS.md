@@ -3,7 +3,7 @@
 English | [简体中文](RK3588-OTHER-BOARDS.zh-CN.md)
 
 For owners of an RK3588 or RK3588S board (Orange Pi 5, ROCK 5B, NanoPC-T6
-and so on) who can build EDK2. RK3588 support is a work in progress. We
+and so on) who can build EDK2. The driver supports the RK3588's GPU; we
 test it only on the TaishanPi 4M (Windows 11 26H2). The Orange Pi 5 Pro was
 added to the firmware by a contributor, who reports it working on Windows 11
 25H2. Keep a backup and a way to reflash the firmware.
@@ -22,7 +22,7 @@ On every board edk2-rk3588 builds:
 | NVMe, SATA, USB 3 | Windows itself |
 | USB 2.0 ports | step 3, Windows 11 24H2 and later; before that, worproject's |
 | SD, eMMC, GPIO, I2C | [worproject's](https://github.com/worproject/Rockchip-Windows-Drivers) |
-| GPU | step 3, work in progress |
+| GPU | step 3 |
 | Video decoder, NPU | step 3, work in progress, after a firmware change (step 2) |
 | HDMI sound | the firmware offers it on the Orange Pi 5 Pro and TaishanPi 4M only |
 | Wi-Fi, Bluetooth | the card maker's ARM64 driver, if there is one |

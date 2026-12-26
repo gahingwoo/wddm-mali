@@ -4,7 +4,7 @@
 switch and its default: [SETTINGS.md](SETTINGS.md). The table for users is
 woa-rockchip's [what works](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/status.md).
 
-## RK3588 (Mali-G610), work in progress
+## RK3588 (Mali-G610)
 
 JLCLab (LCKFB) TaishanPi 4M, Windows 11 26H2, ACPI `RKCP7410`. For other
 boards see [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md).
@@ -17,7 +17,7 @@ boards see [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md).
 | DSI screen and HDMI as an extended desktop, touch on the screen | board-tested | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
 | Screen rotation, also with a second display on | board-tested | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
 | Duplicate with the screen (`HdmiDuplicate` 1) | board-tested, off by default | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
-| DisplayPort over USB-C (`UsbcDp`), hot-plug with woa-rockchip's `rkusbcpd` | board-tested, off by default; use two displays at most | [USBC-DP.md](USBC-DP.md) |
+| DisplayPort over USB-C (`UsbcDp`), hot-plug with woa-rockchip's `rkusbcpd` | board-tested, on by default; also as a third display | [USBC-DP.md](USBC-DP.md) |
 | Video decode in Edge, Chrome and ffmpeg: H.264, HEVC, VP9, AV1 | board-tested; needs the firmware option "Video decoder (experimental)", and for AV1 firmware newer than v1.1-tspi4m.1 | [VIDEO-DECODE.md](VIDEO-DECODE.md) |
 | 10-bit video: HEVC Main 10, VP9 profile 2, AV1 (`UmdVideo10Bit` 1) | board-tested, off by default | [VIDEO-DECODE.md](VIDEO-DECODE.md) |
 | A GPU hang or fault resets only the program that caused it (`CsfIsolate`) | board-tested, on by default | [G610-M4.md](G610-M4.md) |
@@ -83,7 +83,7 @@ the firmware; the RK3566 column of [RK3566.md](RK3566.md) has the rest.
 Development started on the RK3576 Mali-G52 in October 2026. Mali-G610
 (RK3588) support has been developed in this repository since December
 2026: the first G610 code reached main on 2026-12-15 and the driver ran
-on the G610 from 2026-12-16. G610 support is a work in progress.
+on the G610 from 2026-12-16.
 
 ## Oldest firmware and driver package
 
@@ -99,7 +99,7 @@ in this driver, fixed in 0.8.1.
 
 ## Milestones
 
-2026-12-22: the Mali-G610 on the TaishanPi 4M (work in progress)
+2026-12-22: the Mali-G610 on the TaishanPi 4M
 
 ![TaishanPi 4M: the WebGL Aquarium in Edge at 60 fps, 500 fish, next to Task Manager's GPU page](../imgs/tspi4m-2026-12-22-edge-webgl.png)
 

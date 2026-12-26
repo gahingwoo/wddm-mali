@@ -2,7 +2,7 @@
 
 [English](RK3588-OTHER-BOARDS.md) | 简体中文
 
-写给手上有 RK3588 或 RK3588S 板子（Orange Pi 5、ROCK 5B、NanoPC-T6 等）、会编译 EDK2 的人。RK3588 支持仍在开发中。我们只在 TaishanPi 4M（Windows 11 26H2）上测试；Orange Pi 5 Pro 的固件由一位贡献者加入，他反馈在 Windows 11 25H2 上能正常使用。动手前先备份，并确认自己能重新刷固件。
+写给手上有 RK3588 或 RK3588S 板子（Orange Pi 5、ROCK 5B、NanoPC-T6 等）、会编译 EDK2 的人。驱动已支持 RK3588 的 GPU，我们只在 TaishanPi 4M（Windows 11 26H2）上测试；Orange Pi 5 Pro 的固件由一位贡献者加入，他反馈在 Windows 11 25H2 上能正常使用。动手前先备份，并确认自己能重新刷固件。
 
 ## 你的板子上大概能用什么
 
@@ -15,7 +15,7 @@ edk2-rk3588 能编译的板子都一样的部分：
 | NVMe、SATA、USB 3 | Windows 自带 |
 | USB 2.0 口 | 第 3 步，Windows 11 24H2 起；更早的版本用 worproject 的 |
 | SD、eMMC、GPIO、I2C | [worproject 的驱动](https://github.com/worproject/Rockchip-Windows-Drivers) |
-| GPU | 第 3 步，仍在开发中 |
+| GPU | 第 3 步 |
 | 视频解码、NPU | 第 3 步，仍在开发中，要先改固件（第 2 步） |
 | HDMI 声音 | 固件只在 Orange Pi 5 Pro 和 TaishanPi 4M 上提供 |
 | Wi-Fi、蓝牙 | 网卡厂商的 ARM64 驱动（如果有） |
