@@ -598,6 +598,46 @@ static void identity(void)
     CHECK(MmLive() == 0, "HdmiHpd 0: %u blocks stay", MmLive());
 }
 
+/* No panel and no monitor at the start: the firmware's 1920x1080 counts as
+ * connected. The first monitor plugged in is told to Windows as a new one,
+ * with its own modes. */
+static void late(void)
+{
+    TOPO t = T(1, 0, 0, 0, 0);
+
+    what = "HDMI later";
+    for (int commit = 0; commit < 2; commit++) {
+        ForgetKept();
+        if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+        memset(&Bd, 0, sizeof(Bd));
+        ClearSettings();
+        HwReset(BOOT_R76_HDMI);
+        plug(NULL);
+        CHECK(AdapterStart() == 1, "start");
+        Pump(10);
+        CHECK(Ad->Hdmi.Connected && Ad->Hdmi.Level == 3, "%s: connected %d, level %u", what, Ad->Hdmi.Connected, Ad->Hdmi.Level);
+        if (commit)                         /* Windows sets a mode without a monitor */
+            CHECK(Set(&t) == 0, "%s: the commit without a monitor", what);
+        CHECK(!Offered(&t, 0, 2560, 1440, 0), "%s: 2560x1440 without a monitor", what);
+        Indicates = 0;
+        plug(e1440);
+        Pump(20);
+        CHECK(Told[0] == 1 && Indicates >= 2, "%s: told %d, %u times", what, Told[0], Indicates);
+        CHECK(Ad->Hdmi.EdidSize == 256, "%s: EDID %u bytes", what, Ad->Hdmi.EdidSize);
+        CHECK(Offered(&t, 0, 2560, 1440, 0), "%s: no 2560x1440", what);
+        t.p[0].w = 2560; t.p[0].h = 1440;
+        CHECK(Set(&t) == 0 && Ad->Hdmi.Wire.HDisplay == 2560, "%s: the wire has %u", what, Ad->Hdmi.Wire.HDisplay);
+        t.p[0].w = t.p[0].h = 0;
+        plug(NULL);
+        Pump(20);
+        CHECK(Told[0] == 0, "%s: the unplug is not told", what);
+        plug(e1080);
+        Pump(20);
+        CHECK(Told[0] == 1 && !Offered(&t, 0, 2560, 1440, 0), "%s: another monitor", what);
+        AdapterStop(1);
+    }
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -631,6 +671,8 @@ int main(void)
     restarts(BOOT_R76_DSI, "RK3576 panel", 0, 0);
     restarts(BOOT_R76_HDMI, "RK3576 HDMI", 1, 0);
     identity();
+    printf("== RK3576, HDMI plugged in after the start\n");
+    late();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

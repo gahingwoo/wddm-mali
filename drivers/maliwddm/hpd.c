@@ -973,7 +973,7 @@ static void R88Select(MW_ADAPTER *A)
     Unlock(&H->HwLock);
 }
 
-/* RK3588, the first monitor since the start, on an output that counted as
+/* RK3588 and RK3576, the first monitor since the start, on an output that counted as
  * connected without one (R88Assumed): the firmware, or a commit since, set
  * a timing nobody asked this monitor about. Unplugged for Windows, and the
  * next poll plugs it in with its EDID; the timing on the wire is forgotten,
@@ -1294,6 +1294,13 @@ children:
         Lock(&H->HwLock);
         MwR88PanelAlone(A);
         Unlock(&H->HwLock);
+    } else if (!H->R88 && !H->R68 && H->Switch && !H->Dsi) {
+        /* RK3576: the same without the outputs. Started without a monitor,
+         * the first one plugged in was taken for the one that counted as
+         * there already: its EDID was never read and Windows had the
+         * firmware's 1920x1080 at most (TaishanPi 3M, 2026-12-26). */
+        H->R88Assumed = H->R88Late = !hpd;
+        MwLog(A, L"Hpd_Assumed", !hpd);
     }
     if (hpd)
         ReadEdid(A);
