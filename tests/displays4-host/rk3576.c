@@ -760,6 +760,24 @@ static void usbcHotplug(void)
         CHECK(Ad->Hdmi.Dp.Pad[0] == (flip ? 0 : 2), "%s %d: lane 0 on pad %u", what, n, Ad->Hdmi.Dp.Pad[0]);
         CHECK(Set(&both) == 0, "%s %d", what, n);
         whole(0, 0, 1920, 1080); whole(1, 1, 2560, 1440);
+        if (n == 3) {
+            /* Turned round while Windows keeps the path: the lanes are on the
+             * other pads, and so must the drive levels be. */
+            for (int p = 0; p < 4; p++) HwPut(0x2B018810u + 0x800 * p, 0xEE);
+            Bd.dp = 0;
+            UsbC(0);
+            Pump(20);
+            HwPut(0x2B018288u, 0xCC);
+            HwPut(0x26036000u, 0xC40);
+            Bd.dp = 1;
+            UsbC(1);
+            Pump(40);
+            CHECK(Ad->Hdmi.Dp.Live && Ad->Hdmi.Dp.Pad[0] == 2 && Ad->Hdmi.Dp.Pad[1] == 3, "%s: turned with the path kept: pads %u, %u",
+                  what, Ad->Hdmi.Dp.Pad[0], Ad->Hdmi.Dp.Pad[1]);
+            for (int p = 0; p < 4; p++)
+                CHECK((HwRd(0x2B018810u + 0x800 * p) == 0xEE) == (p < 2), "%s: pad %d's drive %x", what, p, HwRd(0x2B018810u + 0x800 * p));
+            whole(1, 1, 2560, 1440);
+        }
         Bd.dp = 0;
         UsbC(0);
         Pump(20);

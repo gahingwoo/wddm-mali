@@ -270,6 +270,7 @@ typedef struct _MW_DP {
     ULONG PollNt, PollPow;      /* the presence poll's AUX status, MwDpPowerBits */
     ULONG LastGoneAux, LastGoneNt, LastGonePow, LastGoneGrf, LastGoneHpd;
     ULONG Trace;                /* RK3576, DpTrace: 1 a readback after a mode set, 2 the VOP2's registers too */
+    ULONG PadMoves;             /* DP lanes found on other PHY pads at a mode set (Dp_PadMoves) */
     ULONG VideoLost;            /* mode sets whose video registers did not take (Dp_VideoLost) */
     /* The last readback (MwDpReadback, HwLock), RbN values with
      * RbPrefix, until MwDpReadbackLog writes them out; RbN 0 none. */

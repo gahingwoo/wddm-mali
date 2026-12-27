@@ -213,6 +213,30 @@ static void quiet(void)
 }
 
 static void plug(int o, int in) { if (o == 3) { Bd.dp = in; Bd.usbcpd = 1; UsbC(in); } else { Bd.hpd[o - 1] = in; hpdPins(); } }
+/* The USB-C plug turned round while Windows keeps the path: the retraining
+ * drives the pads the lanes are on now. */
+static void turned(void)
+{
+    static const ULONG grf[2] = { 0xC00 | 0xE4, 0xF00 | 0x1B };     /* lane 0 on pad 0, on pad 3 */
+
+    what = "USB-C turned round";
+    if (!start(BOOT_DSI_VP2, 0, 0, 0)) return;
+    HwPut(0xFD5A6000u, grf[0]);
+    plug(3, 1);
+    Pump(40);
+    CHECK(go(set(9, 0)) == 0 && Ad->Hdmi.Dp.Live && Ad->Hdmi.Dp.Pad[0] == 0, "%s: at first on pad %u", what, Ad->Hdmi.Dp.Pad[0]);
+    for (int k = 1; k < 4; k++) {
+        plug(3, 0);
+        Pump(40);
+        HwPut(0xFD5A6000u, grf[k & 1]);
+        plug(3, 1);
+        Pump(40);
+        CHECK(Ad->Hdmi.Dp.Live && Ad->Hdmi.Dp.Pad[0] == (k & 1 ? 3 : 0) && Ad->Hdmi.Dp.Pad[3] == (k & 1 ? 0 : 3),
+              "%s, %d: live %d, lanes on pads %u..%u", what, k, Ad->Hdmi.Dp.Live, Ad->Hdmi.Dp.Pad[0], Ad->Hdmi.Dp.Pad[3]);
+    }
+    AdapterStop(0);
+    what = "";
+}
 static void plugOrders(void)
 {
     static const int ord[6][3] = { {1,2,3},{1,3,2},{2,1,3},{2,3,1},{3,1,2},{3,2,1} };
@@ -660,7 +684,7 @@ int main(void)
     subsets(BOOT_F_HDMI0, "HDMI1 boot, four display firmware");
     subsets(BOOT_F_HDMI1, "HDMI2 boot, four display firmware");
     mismatch();
-    quiet(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); memory(); swap(); signalOff();
+    quiet(); turned(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); memory(); swap(); signalOff();
     printf("displays4-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

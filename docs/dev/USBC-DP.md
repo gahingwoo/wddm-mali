@@ -220,7 +220,8 @@ nothing.
 | `GenInt2` bit 6 | 0 | video FIFO overflow in the DP controller: pixel clock or TU |
 | `Dpcd200` bits 31:16 | 0x7777 | lanes lost after training |
 | `Dpcd204` bits 7:0, 8 | 0x81, 1 | not aligned; bit 8 clear: the sink is not in sync with the stream |
-| `Dpcd210` | 0x80008000 | symbol errors per lane since the last read |
+| `Dpcd210b` | 0x80008000 | symbol errors per lane in one second (`Dpcd210`: before that, training included) |
+| `PmaDrv0` to `PmaDrv3` | the two DP pads (`Dp_Pads`) alike | the drive levels went to other pads |
 | `Dpcd600` | 1 | the sink is asleep |
 | `Vcfg1` | active width << 16 \| blanking << 2 | 0x02800280 (640x480): the video registers did not take |
 | `Vsample` bit 5 | 1 | the stream is off |
