@@ -1201,21 +1201,15 @@ VOID APIENTRY MwSystemDisplayWrite(IN_CONST_PVOID MiniportDeviceContext, IN_CONS
  * and the copy thread copies the pixels before the next emulated vsync
  * reports the flip done (command.c). Which way it went, and why, is
  * counted for the stats escape. */
-NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg)
+static NTSTATUS FlipTo(MW_ADAPTER *dev, ULONG VidPnSourceId, MW_ALLOCATION *p, PHYSICAL_ADDRESS Addr, ULONG Flags,
+                       ULONG Contexts)
 {
-    MW_ADAPTER *dev = (MW_ADAPTER *)hAdapter;
-    MW_ALLOCATION *p = (MW_ALLOCATION *)Arg->hAllocation;
     ULONG64 t0 = MwTick();
-    DXGKARG_SETVIDPNSOURCEADDRESS sw;
+    ULONG src = MwSrcIn(dev, VidPnSourceId);        /* the panel's VidPN source is the driver's 0 */
 
-    if (MwSrcIn(dev, Arg->VidPnSourceId) != Arg->VidPnSourceId) {
-        sw = *Arg;                  /* the panel's VidPN source is the driver's 0 */
-        sw.VidPnSourceId = MwSrcIn(dev, Arg->VidPnSourceId);
-        Arg = &sw;
-    }
-    if (Arg->VidPnSourceId != 0) {
-        if (MwDualSrcOk(dev, Arg->VidPnSourceId))
-            return MwDualSetAddress(dev, Arg);
+    if (src != 0) {
+        if (MwDualSrcOk(dev, src))
+            return MwDualSetAddress(dev, src, p, Addr);
         return STATUS_INVALID_PARAMETER;
     }
     /* The gap since the previous flip: with FlipIntervals, the flip rate. */
@@ -1226,8 +1220,8 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
             dev->FlipIntervalMaxTicks = gap;
         dev->FlipIntervals++;
     }
-    MwHx(MW_HX_FLIP, 0, 0, Arg->PrimaryAddress.QuadPart);
-    dev->ScanAddr = Arg->PrimaryAddress;
+    MwHx(MW_HX_FLIP, 0, 0, Addr.QuadPart);
+    dev->ScanAddr = Addr;
     dev->ScanAlloc = p;
     dev->Flips++;
     dev->FlipTick = t0;
@@ -1242,7 +1236,7 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
         if (!dev->SourceVisible) {
             dev->WhyInvisible++;
         } else if (why == 0 && MwScanFlip(dev, p)) {
-            dev->ShownAddr = Arg->PrimaryAddress;
+            dev->ShownAddr = Addr;
             dev->ShownFlipTick = t0;
             dev->ShownSeq = seq;
             dev->FlipsScanned++;
@@ -1260,12 +1254,18 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
         dev->Hdmi.LastFlipWH = p != NULL ? (LONG)(p->Width << 16 | (p->Height & 0xFFFF)) : 0;
         dev->Hdmi.LastFlipWhy = (LONG)(dev->SourceVisible ? MwScanWhy(dev, p) : 9);
     }
-    if (Arg->hAllocation == NULL) dev->FlipsNullAlloc++;
+    if (p == NULL) dev->FlipsNullAlloc++;
     if (!dev->SourceVisible) dev->FlipsInvisible++;
-    dev->LastFlipFlags = Arg->Flags.Value;
-    dev->LastFlipContexts = Arg->ContextCount;
+    dev->LastFlipFlags = Flags;
+    dev->LastFlipContexts = Contexts;
     MwTickAdd(&dev->FlipCallTicks, &dev->FlipCallMaxTicks, t0);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg)
+{
+    return FlipTo((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId, (MW_ALLOCATION *)Arg->hAllocation, Arg->PrimaryAddress,
+                  Arg->Flags.Value, Arg->ContextCount);
 }
 
 /* A source's plane off: its window leaves the primary and shows the
@@ -1299,18 +1299,11 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddressWithMultiPlaneOverlay(
 
         if (p->LayerIndex != 0)
             continue;
-        if (p->Enabled) {
-            DXGKARG_SETVIDPNSOURCEADDRESS flip = {0};
-
-            flip.VidPnSourceId = Arg->VidPnSourceId;
-            flip.PrimarySegment = p->AllocationSegment;
-            flip.PrimaryAddress = p->AllocationAddress;
-            flip.hAllocation = p->hAllocation;
-            flip.Flags = Arg->Flags;
-            (void)MwSetVidPnSourceAddress(hAdapter, &flip);
-        } else {
+        if (p->Enabled)
+            (void)FlipTo((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId, (MW_ALLOCATION *)p->hAllocation,
+                         p->AllocationAddress, Arg->Flags.Value, 0);
+        else
             PlaneOff((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId);
-        }
     }
     return STATUS_SUCCESS;
 }

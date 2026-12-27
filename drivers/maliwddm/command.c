@@ -172,10 +172,14 @@ typedef struct {
     void *Ctx;
 } MW_SPACE_SYNC;
 
+static KSYNCHRONIZE_ROUTINE SyncSpaceCall;
+
 static BOOLEAN SyncSpaceCall(PVOID Context)
 {
     MW_SPACE_SYNC *s = (MW_SPACE_SYNC *)Context;
 
+    if (s == NULL)
+        return FALSE;
     s->Fn(s->Ctx);
     return TRUE;
 }
@@ -236,13 +240,18 @@ typedef struct {
     BOOLEAN Busy;
 } MW_SPACE_DROP;
 
+static KSYNCHRONIZE_ROUTINE SyncSpaceDrop;
+
 /* Nothing of the space starts any more; what waits is completed without
  * running. Busy: a chain of it is on the GPU. */
 static BOOLEAN SyncSpaceDrop(PVOID Context)
 {
     MW_SPACE_DROP *d = (MW_SPACE_DROP *)Context;
-    MW_ADAPTER *a = d->A;
+    MW_ADAPTER *a;
 
+    if (d == NULL)
+        return FALSE;
+    a = d->A;
     d->Busy = FALSE;
     for (ULONG i = 0; i < a->QCount; i++) {
         MW_SUBMISSION *s = &a->Queue[(a->QHead + i) % MW_QUEUE_DEPTH];

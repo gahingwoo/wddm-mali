@@ -3589,21 +3589,20 @@ static void HandBackHdmi(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
 /* SetVidPnSourceAddress for source 1 (or 2, RK3588 UsbcDp): scanned out at
  * once if it can be, else left to the copy thread at the next vsync. Any
  * IRQL. */
-NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg)
+NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, MW_ALLOCATION *p, PHYSICAL_ADDRESS Addr)
 {
-    MW_SRC2 *s = MwDualSrc(A, Arg->VidPnSourceId);
-    MW_ALLOCATION *p = (MW_ALLOCATION *)Arg->hAllocation;
+    MW_SRC2 *s = MwDualSrc(A, Src);
     LONG seq;
 
-    MwHx(MW_HX_FLIP, 0, Arg->VidPnSourceId, Arg->PrimaryAddress.QuadPart);
-    s->ScanAddr = Arg->PrimaryAddress;
+    MwHx(MW_HX_FLIP, 0, Src, Addr.QuadPart);
+    s->ScanAddr = Addr;
     s->ScanAlloc = p;
     s->Flips++;
     seq = InterlockedIncrement(&s->FlipSeq);
     if (!s->Visible) {
         s->Invisible++;
     } else if (MwScanXFlip(A, s, p)) {
-        s->ShownAddr = Arg->PrimaryAddress;
+        s->ShownAddr = Addr;
         InterlockedExchange(&s->ShownSeq, seq);
     } else {
         s->NotMapped++;

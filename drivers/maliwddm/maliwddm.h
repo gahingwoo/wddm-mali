@@ -1875,7 +1875,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
 NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg);
 NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITORMODES *Arg);
 /* hpd.c, HdmiExtend's source 1 (display.c, command.c, memory.c) */
-NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg);
+NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, struct _MW_ALLOCATION *P, PHYSICAL_ADDRESS Addr);
 NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible);
 MW_SRC2 *MwDualSrc(MW_ADAPTER *A, ULONG Src);
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
