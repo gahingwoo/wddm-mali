@@ -171,12 +171,13 @@ void MwHpdSettings(MW_ADAPTER *A)
     if (H->SigHoldMs > 60000)
         H->SigHoldMs = 60000;
     MwLog(A, L"Sig_Setting", H->SigSetting);
-    /* UsbcDp (dp.c, docs/USBC-DP.md): 2 by default on an RK3588 with a USB-C
-     * port that rkusbcpd runs (the TaishanPi 4M), else off. On an HDMI boot whose
+    /* UsbcDp (dp.c, docs/USBC-DP.md): 2 by default on a board with a USB-C
+     * DisplayPort that rkusbcpd runs (the TaishanPi 4M and 3M, the CM5-IO),
+     * else off. On an HDMI boot whose
      * firmware entered DisplayPort Alt Mode, DP on VP1 as a second source;
      * on the RK3588 also a third one next to HdmiExtend's two. Like
      * HdmiExtend it needs the driver's own mode sets (level 3). */
-    dp = MwSetting(A, L"UsbcDp", H->R88 && A->UsbcPort ? 2 : 0);
+    dp = MwSetting(A, L"UsbcDp", A->UsbcPort ? 2 : 0);
     H->Dp.Setting = !H->R68 && dp != 0;
     /* UsbcDp 2 (usbcport.c): hot-plug with woa-rockchip's rkusbcpd, the DP
      * child kept even when nothing was plugged in at start. */

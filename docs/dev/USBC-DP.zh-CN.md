@@ -2,7 +2,7 @@
 
 [English](USBC-DP.md) | 简体中文
 
-2026-11-26 起在本仓库和 edk2-rk3576 的 `main` 上。RK3576 的 DisplayPort 控制器通过 USB-C 口（DisplayPort Alt Mode）驱动一台显示器，在 Windows 11 23H2 下作为 HDMI 旁边的第二块屏。两边默认都关闭。RK3576 上只板测过一种情况：TaishanPi 3M，一台显示器（AOC Q27B3S2，2560x1440 60 Hz），一根 USB-C 转 DP 线，只试了一个插入方向，开机前插好。RK3576 的其他情况，包括热插拔（`UsbcDp` 2），都没有板测；RK3588 部分（见下）已板测。
+2026-11-26 起在本仓库和 edk2-rk3576 的 `main` 上。RK3576 的 DisplayPort 控制器通过 USB-C 口（DisplayPort Alt Mode）驱动一台显示器，在 Windows 11 23H2 下作为 HDMI 旁边的第二块屏。只要 `rkusbcpd` 管着带 DisplayPort 的口（需要固件选项），驱动就默认打开（`UsbcDp` 2）。RK3576 上只板测过一种情况：TaishanPi 3M，一台显示器（AOC Q27B3S2，2560x1440 60 Hz），一根 USB-C 转 DP 线，只试了一个插入方向，开机前插好。RK3576 的其他情况，包括热插拔（`UsbcDp` 2），都没有板测；RK3588 部分（见下）已板测。
 
 代码：`drivers/maliwddm/dp_calc.h`（算术部分，由 `tests/dp-host` 检查）、`dp.c`（硬件操作）、`hpd.c`（设置里的 `UsbcDp`、子设备、VidPN、`DpDualCommit`、`DpPoll`）、`scanout.c`（把 DP 的帧缓冲加进 VOP2 IOMMU）。固件部分见 edk2-rk3576 的 `docs/usbc-dp.md`。
 
@@ -93,9 +93,9 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 
 | `UsbcDp` | 作用 |
 |---|---|
-| 0 或不存在 | 关闭。不映射任何寄存器、不预留内存，驱动和以前一样。 |
+| 0 | 关闭。不映射任何寄存器、不预留内存，驱动和以前一样。 |
 | 1 | 启动时，在 HDMI 启动且 `HdmiHpd` 为 3（HDMI 的默认值）的情况下：预留 DP 的帧缓冲（16 MiB，VP1 最大模式），如果固件进入了 alt mode 且接收端有应答，DP 就是第二块屏。DSI 启动且 `HdmiExtend` 为 1 时，它是第三块屏（屏 VP2 用 Esmart1，HDMI VP0 用 Esmart0，DP VP1 用 Esmart3）；没有 `HdmiExtend` 时在 DSI 启动下忽略。 |
-| 2 | 同 1，另加热插拔：只要固件给 PD_VO1 上了电，没插东西也报告 DP 子设备，插拔由 `rkusbcpd` 通知。 |
+| 2 | 同 1，另加热插拔：只要固件给 PD_VO1 上了电，没插东西也报告 DP 子设备，插拔由 `rkusbcpd` 通知。`rkusbcpd` 上次启动时管着带 DisplayPort 的口（`Enum\ACPI\RKCP7302\0` 下 `Pd_HostOnly` 为 0），这就是默认值，否则默认 0。 |
 
 固件那一半是设置选项"USB-C DisplayPort (experimental)"（设备管理器，RK3576 设置）。两边都要打开。
 
