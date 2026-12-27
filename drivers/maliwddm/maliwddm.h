@@ -269,7 +269,9 @@ typedef struct _MW_DP {
     ULONG AuxLast;              /* AUX_STATUS of the last transfer; bit 31: no reply event (GENERAL_INTERRUPT) */
     ULONG PollNt, PollPow;      /* the presence poll's AUX status, MwDpPowerBits */
     ULONG LastGoneAux, LastGoneNt, LastGonePow, LastGoneGrf, LastGoneHpd;
-    /* RK3588: the last readback (MwDpReadback, HwLock), RbN values with
+    ULONG Trace;                /* RK3576, DpTrace: 1 a readback after a mode set, 2 the VOP2's registers too */
+    ULONG VideoLost;            /* mode sets whose video registers did not take (Dp_VideoLost) */
+    /* The last readback (MwDpReadback, HwLock), RbN values with
      * RbPrefix, until MwDpReadbackLog writes them out; RbN 0 none. */
     MW_DP_RBV Rb[MW_DP_RB_MAX];
     ULONG RbN;

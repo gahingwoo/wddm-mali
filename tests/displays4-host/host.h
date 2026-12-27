@@ -64,6 +64,7 @@ void Pump(int polls);           /* the poll thread, that many periods; the copy 
 extern ULONG64 Now;
 extern unsigned VsyncBy[8];     /* vsyncs notified, by target */
 extern ULONG64 VsyncAddr[8];
+extern int DpDrop;               /* RK3576: lose DP0's video registers until VIDEO_CONFIG1 was written so often */
 extern int Told[8];             /* connection last indicated, by child; -1 never */
 extern unsigned Indicates;
 extern int fails, checks;

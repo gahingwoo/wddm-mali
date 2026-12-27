@@ -67,6 +67,16 @@ static SHOWN shown(int vp)
     s.fac = HwRd(b + MW_ESMART_SCL_FACTOR);
     return s;
 }
+/* DP's controller has the mode that is on the wire, and sends it. */
+static int dpHolds(void)
+{
+    const MW_DP *D = &Ad->Hdmi.Dp;
+    MW_DP_VIDEO v;
+
+    MwDpVideo(&D->Wire, D->Rate, MW_DP_LANES, &v);
+    return HwRd(0x27E40300u) >> 5 & 1 && HwRd(0x27E40310u) == v.Cfg1 && HwRd(0x27E40314u) == v.Cfg2 &&
+           HwRd(0x27E40320u) == v.Cfg5 && HwRd(0x27E40324u) == v.Msa1 && HwRd(0x27E40330u) == v.Hblank;
+}
 /* A whole screen of w x h, one to one. */
 static void whole(int vp, int esm, unsigned w, unsigned h)
 {
@@ -74,6 +84,9 @@ static void whole(int vp, int esm, unsigned w, unsigned h)
     CHECK(s.on && s.esm == esm && s.aw == w && s.ah == h && s.w == w && s.h == h && !s.x && !s.y && s.pitch == w * 4 &&
           (s.scl & 0x33) == 0, "%s: VP%d Esmart%d %ux%u at %u,%u %ux%u pitch %u scl %x", what, vp, s.esm, s.aw, s.ah, s.x, s.y,
           s.w, s.h, s.pitch, s.scl);
+    if (vp == 1)
+        CHECK(dpHolds() && Trace("Dp_VideoTries") == 1 && Trace("Dp_Status") == 0, "%s: DP has %x, tries %u, status %x", what,
+              HwRd(0x27E40310u), Trace("Dp_VideoTries"), Trace("Dp_Status"));
 }
 /* The dw x dh desktop on a W x H screen: as large as it goes, its shape
  * kept, in the middle, from the buffer Duplicate copies into. */
@@ -313,6 +326,23 @@ static void three(void)
         CHECK((HwLog[i].pa & ~0xFFu) != VOP(0xD00) && (HwLog[i].pa & ~0xFFu) != VOP(0xE00) &&
               (HwLog[i].pa & ~0xFFFu) != 0x27E40000u, "%s: %x = %x", what, HwLog[i].pa, HwLog[i].v);
     whole(2, 1, 800, 1280); whole(0, 0, 1280, 720); whole(1, 3, 1920, 1080);
+
+    /* The video registers lose their writes: once, and for good. The mode set
+     * says so and goes on either way. */
+    for (int drop = 1; drop < 4; drop++) {
+        what = "DP's video registers do not take";
+        CHECK(Set(&panel) == 0, "%s", what);
+        HwPut(0x27E40310u, 0x02800280);
+        DpDrop = drop;
+        CHECK(Set(&all) == 0, "%s", what);
+        CHECK(Trace("Dp_VideoTries") == 2 && dpHolds() == (drop == 1) && Trace("Dp_VideoLost") == (drop == 1 ? 0xDEADDEAD : (ULONG)drop - 1) &&
+              (Trace("Dp_Status") == 0) == (drop == 1), "%s: %d, tries %u, lost %u, status %x", what, drop,
+              Trace("Dp_VideoTries"), Trace("Dp_VideoLost"), Trace("Dp_Status"));
+        DpDrop = 0;
+    }
+    what = "and take again";
+    CHECK(Set(&panel) == 0 && Set(&all) == 0, "%s", what);
+    whole(1, 3, 1920, 1080);
 
     what = "handed back with three";
     AdapterStop(1);
@@ -651,7 +681,6 @@ static void usbcBegin(ULONG setting, int sinkThere, int screen)
     HwReset(BOOT_R76_HDMI);
     plug(NULL);
     if (screen) HwPut(VOP(MW_VOP_DP0_IF_CTRL), 0x80000033u);
-    SetSetting("DpVp1First", setting == 2);
     /* With the picture on USB-C rkusbcpd has not looked at the port yet. */
     Bd.usbcpd = setting == 2;
     UsbC(sinkThere);

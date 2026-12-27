@@ -5,9 +5,10 @@
 On `main` since 2026-11-26, in this repo and in edk2-rk3576. The RK3576's DisplayPort
 controller drives a monitor on the USB-C port (DisplayPort Alt Mode) as a
 second display next to HDMI, under Windows 11 23H2. Both halves are off by
-default. On the TaishanPi 3M an adapter plugged in before power-on has given
-an extended desktop; hot-plug (`UsbcDp` 2) and the CM5-IO have not run on a
-board. The RK3588 part (below) is board-tested.
+default. Board-tested on the RK3576 once: a TaishanPi 3M with one monitor
+(AOC Q27B3S2, 2560x1440 at 60 Hz) on one USB-C to DP cable, plugged in one way
+round before power-on. Everything else on the RK3576, hot-plug (`UsbcDp` 2)
+included, is not. The RK3588 part (below) is board-tested.
 
 Code: `drivers/maliwddm/dp_calc.h` (the arithmetic, checked by
 `tests/dp-host`), `dp.c` (the hardware), `hpd.c` (`UsbcDp` in settings,
@@ -126,13 +127,18 @@ Mode set (`MwDpModeSet`, from `DpDualCommit`):
 3. Overlay (Esmart1 as VP1's layer 2, the three mixers, BG_DLY 16) and
    Esmart1 on DP's own framebuffer.
 4. VP1 timing with STANDBY set, VP_DSP_CTRL written whole once (AAAA);
-   DP0_IF_CTRL with MUX 1, PCLK_DIV, polarity, without EN.
+   DP0_IF_CTRL with MUX 1, PCLK_DIV, polarity, without EN. Then
+   DP0_IF_CTRL EN and VP1 out of standby, as mainline enables the CRTC before
+   the bridge: the controller's video registers (0x300 to 0x330) take
+   writes only while VP1's pixel clock reaches DP0.
 5. The link: sink to D0, the PHY's link rate (DP_CMN_RSTN, TX_LINK_BW,
    ROPLL lock), two lanes, clock recovery (TPS1) and channel equalisation
    (TPS4, TPS3 or TPS2) with the sink's swing and pre-emphasis requests
    written to the PHY's drive registers; rate steps down HBR2, HBR, RBR.
 6. Video: timing, MSA, TU and init threshold (dual pixel), HBLANK interval.
-7. VP1 out of standby, DP0_IF_CTRL EN, stream on; `Dp_GenInt` shows a video
+   VIDEO_CONFIG1 is read back; if it is not what was written, all of them are
+   written once more, and if that fails too `Dp_Status` is an error.
+7. Stream on; `Dp_GenInt` shows a video
    FIFO overflow if the TU or the pixel clock is wrong.
 
 Rates: at most HBR2 (5.4 Gb/s). Two lanes of HBR2 carry 8.64 Gb/s, more
@@ -187,13 +193,35 @@ Under `Device Parameters\maliwddm`:
 | `Dp_CapsStatus`, `Dp_Caps0`, `Dp_Caps5` | DPCD read status; bytes 0..3; bytes 5, 6, 0x0E |
 | `Dp_EdidSize`, `Dp_EdidStatus`, `Dp_Modes`, `Dp_Mode0` | the EDID and the modes from it |
 | `Dp_Commits`, `Dp_Commit`, `Dp_CommitStatus`, `Dp_ModeSet` | commits (source 0's target << 24 \| source 1's << 16) |
-| `Dp_Step` | mode set stage: 1 standby, 2 clock, 3 window, 4 timing, 5 link, 6 video, 7 released |
+| `Dp_Step` | mode set stage: 1 standby, 2 clock, 3 window, 4 timing, 5 link, 6 video, 7 stream on |
 | `Dp_Vpll`, `Dp_VpllLock`, `Dp_Hold` | m \| p << 10 \| s << 16 \| div << 20; CON6; VP1 reached standby |
 | `Dp_VpllK`, `Dp_VpllUsers` | the fraction k (16 bits, two's complement; 0 for a whole setting); who else runs from VPLL: 1 VP0, 2 VP2, 4 the DSI host (not 0: refused) |
 | `Dp_TrainStep`, `Dp_TrainRate`, `Dp_TrainStatus`, `Dp_TrainDrive`, `Dp_Ropll` | training: 1 configure 2 CR 3 EQ 4 done; rate in MHz \| status << 16; DPCD 0x202..0x205; vs/pe per lane; the ROPLL's lock bits on failure |
 | `Dp_Video5`, `Dp_IfCtrl`, `Dp_GenInt`, `Dp_Status` | VIDEO_CONFIG5; DP0_IF_CTRL; GENERAL_INTERRUPT 40 ms after (bit 6 = FIFO overflow); result |
+| `Dp_VideoTries`, `Dp_VideoLost`, `Dp_VideoRb` | writes of the video registers it took (1; 2: only the second time); mode sets where neither took (missing: none); what VIDEO_CONFIG1 then read. `Dp_Status` is 0xC000003E and the monitor has no signal |
 | `Dual_HandBack`, `Fb_NotHdmi`, `Dp_LeftOn` | at a stop HDMI's picture is handed over and DP goes off: 0 done, 2 not needed or DP has the only monitor (RK3588); at a start 1: the screen handed over was not HDMI's; 1: VP1 was still on and went off |
 | `Dp_Changes`, `Dp_Indicate`, `Dp_ParkHold` | sink came or went; DxgkCbIndicateChildStatus; VP1 standby on park |
+
+### No signal although every step says 0
+
+RK3576 only. Set `DpTrace` to 1 in Device Parameters and restart the driver: it
+reads the hardware back once, about 2 s after each mode set, into
+`DpRb2_*`. 2 also reads DP0_IF_CTRL and VP1's timing registers; 0 (default)
+nothing.
+
+| Name | Good | Else |
+|---|---|---|
+| `Vp1Frames` | half the refresh rate (about 30) | 0: VP1 does not run (clock, standby); another number: the wrong clock |
+| `Vp1Under`, `Vp1Bus` | 0 | VP1 runs out of pixels; bus errors |
+| `Vp0Frames` | any | 0: HDMI's port has no clock |
+| `GenInt2` bit 6 | 0 | video FIFO overflow in the DP controller: pixel clock or TU |
+| `Dpcd200` bits 31:16 | 0x7777 | lanes lost after training |
+| `Dpcd204` bits 7:0, 8 | 0x81, 1 | not aligned; bit 8 clear: the sink is not in sync with the stream |
+| `Dpcd210` | 0x80008000 | symbol errors per lane since the last read |
+| `Dpcd600` | 1 | the sink is asleep |
+| `Vcfg1` | active width << 16 \| blanking << 2 | 0x02800280 (640x480): the video registers did not take |
+| `Vsample` bit 5 | 1 | the stream is off |
+| `N`, `Ms` | grow | the readback does not run |
 
 ## Size
 
@@ -299,6 +327,8 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
 
 ## Risks
 
+- On the RK3576 one monitor, cable and plug orientation have run. Docks,
+  HDMI adapters, the other orientation, hot-plug and the CM5-IO have not.
 - Pin assignment C with only two lanes used: the partner's lanes 2 and 3
   get the USB3 transmitter. They are not trained (lane count 2), but a
   sink that insists on four lanes would not show a picture.

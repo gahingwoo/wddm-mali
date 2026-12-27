@@ -2,7 +2,7 @@
 
 [English](USBC-DP.md) | 简体中文
 
-2026-11-26 起在本仓库和 edk2-rk3576 的 `main` 上。RK3576 的 DisplayPort 控制器通过 USB-C 口（DisplayPort Alt Mode）驱动一台显示器，在 Windows 11 23H2 下作为 HDMI 旁边的第二块屏。两边默认都关闭。TaishanPi 3M 上，开机前插好的转接器已能给出扩展桌面；热插拔（`UsbcDp` 2）和 CM5-IO 还没有上过板。RK3588 部分（见下）已板测。
+2026-11-26 起在本仓库和 edk2-rk3576 的 `main` 上。RK3576 的 DisplayPort 控制器通过 USB-C 口（DisplayPort Alt Mode）驱动一台显示器，在 Windows 11 23H2 下作为 HDMI 旁边的第二块屏。两边默认都关闭。RK3576 上只板测过一种情况：TaishanPi 3M，一台显示器（AOC Q27B3S2，2560x1440 60 Hz），一根 USB-C 转 DP 线，只试了一个插入方向，开机前插好。RK3576 的其他情况，包括热插拔（`UsbcDp` 2），都没有板测；RK3588 部分（见下）已板测。
 
 代码：`drivers/maliwddm/dp_calc.h`（算术部分，由 `tests/dp-host` 检查）、`dp.c`（硬件操作）、`hpd.c`（设置里的 `UsbcDp`、子设备、VidPN、`DpDualCommit`、`DpPoll`）、`scanout.c`（把 DP 的帧缓冲加进 VOP2 IOMMU）。固件部分见 edk2-rk3576 的 `docs/usbc-dp.md`。
 
@@ -78,10 +78,10 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 1. 关视频流，DP0 离开它的 port，VP1 进入 standby（DSP_HOLD_VALID）。
 2. VPLL 设为像素时钟的偶数倍（`MwVpllFor`：有整数设置就用整数，没有就用 PLL 的 16 位小数，误差不到 0.1 ppm），dclk_vp1_src = VPLL / Div。如果别的输出也在用 VPLL（`MwVpllOthers`），就拒绝这次设置，什么都不改。
 3. 叠加层（Esmart1 作为 VP1 的第 2 层、三个混合器、BG_DLY 16），Esmart1 指向 DP 自己的帧缓冲。
-4. 在 STANDBY 置位的情况下写 VP1 时序，VP_DSP_CTRL 整个只写一次（AAAA）；DP0_IF_CTRL 写 MUX 1、PCLK_DIV、极性，不写 EN。
+4. 在 STANDBY 置位的情况下写 VP1 时序，VP_DSP_CTRL 整个只写一次（AAAA）；DP0_IF_CTRL 写 MUX 1、PCLK_DIV、极性，不写 EN。然后 DP0_IF_CTRL 置 EN，VP1 退出 standby，与主线先开 CRTC 再开 bridge 的顺序相同：只有 VP1 的像素时钟送到 DP0 时，控制器的视频寄存器（0x300 到 0x330）才写得进去。
 5. 链路：接收端进 D0，设置 PHY 的链路速率（DP_CMN_RSTN、TX_LINK_BW、ROPLL 锁定），两条 lane，时钟恢复（TPS1）和通道均衡（TPS4、TPS3 或 TPS2），把接收端要求的摆幅和预加重写进 PHY 的驱动寄存器；速率按 HBR2、HBR、RBR 逐级下降。
-6. 视频：时序、MSA、TU 和初始阈值（dual pixel）、HBLANK 间隔。
-7. VP1 退出 standby，DP0_IF_CTRL 置 EN，打开视频流；如果 TU 或像素时钟不对，`Dp_GenInt` 会显示视频 FIFO 溢出。
+6. 视频：时序、MSA、TU 和初始阈值（dual pixel）、HBLANK 间隔。写完回读 VIDEO_CONFIG1；和写入的不一致就全部再写一次，仍不一致时 `Dp_Status` 为错误。
+7. 打开视频流；如果 TU 或像素时钟不对，`Dp_GenInt` 会显示视频 FIFO 溢出。
 
 速率：最高 HBR2（5.4 Gb/s）。两条 HBR2 lane 是 8.64 Gb/s，超过 VP1 最大模式的需要（2560x1600 60 Hz 缩减消隐：268.5 MHz，6.44 Gb/s）。lane：不管引脚分配是什么，总是两条；为什么优先 D、以及 C 为什么同样可行，见 edk2 文档。
 
@@ -122,13 +122,32 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 | `Dp_CapsStatus`、`Dp_Caps0`、`Dp_Caps5` | DPCD 读取状态；第 0..3 字节；第 5、6、0x0E 字节 |
 | `Dp_EdidSize`、`Dp_EdidStatus`、`Dp_Modes`、`Dp_Mode0` | EDID 和由它得到的模式 |
 | `Dp_Commits`、`Dp_Commit`、`Dp_CommitStatus`、`Dp_ModeSet` | commit 次数（source 0 的目标 << 24 \| source 1 的 << 16） |
-| `Dp_Step` | 模式设置进行到哪一步：1 standby、2 时钟、3 窗口、4 时序、5 链路、6 视频、7 放开 |
+| `Dp_Step` | 模式设置进行到哪一步：1 standby、2 时钟、3 窗口、4 时序、5 链路、6 视频、7 打开视频流 |
 | `Dp_Vpll`、`Dp_VpllLock`、`Dp_Hold` | m \| p << 10 \| s << 16 \| div << 20；CON6；VP1 是否进了 standby |
 | `Dp_VpllK`、`Dp_VpllUsers` | 小数 k（16 位补码，整数设置时为 0）；还有谁在用 VPLL：1 VP0，2 VP2，4 DSI 主机（不为 0 就拒绝） |
 | `Dp_TrainStep`、`Dp_TrainRate`、`Dp_TrainStatus`、`Dp_TrainDrive`、`Dp_Ropll` | 训练：1 配置 2 CR 3 EQ 4 完成；速率（MHz）\| 状态 << 16；DPCD 0x202..0x205；每条 lane 的 vs/pe；失败时 ROPLL 的锁定位 |
 | `Dp_Video5`、`Dp_IfCtrl`、`Dp_GenInt`、`Dp_Status` | VIDEO_CONFIG5；DP0_IF_CTRL；40 ms 后的 GENERAL_INTERRUPT（bit 6 = FIFO 溢出）；结果 |
+| `Dp_VideoTries`、`Dp_VideoLost`、`Dp_VideoRb` | 视频寄存器写了几次才写进去（1；2 表示第二次才成功）；两次都没写进去的模式设置次数（没有这个值：没发生过）；当时 VIDEO_CONFIG1 的读数。此时 `Dp_Status` 为 0xC000003E，显示器没有信号 |
 | `Dual_HandBack`、`Fb_NotHdmi`、`Dp_LeftOn` | 停止时交出 HDMI 的画面并关掉 DP：0 完成，2 不需要，或只有 DP 接着显示器（RK3588）；启动时 1：交来的画面不是 HDMI 的；1：VP1 还开着，已关掉 |
 | `Dp_Changes`、`Dp_Indicate`、`Dp_ParkHold` | 接收端出现或消失；DxgkCbIndicateChildStatus；停用时 VP1 是否进了 standby |
+
+### 每一步都返回 0，但显示器没有信号
+
+只用于 RK3576。在 Device Parameters 里把 `DpTrace` 设为 1，重启驱动：每次设置模式约 2 秒后回读一次硬件，写到 `DpRb2_*`。2 还读 DP0_IF_CTRL 和 VP1 的时序寄存器；0（默认）不读。
+
+| 名称 | 正常 | 否则 |
+|---|---|---|
+| `Vp1Frames` | 刷新率的一半（约 30） | 0：VP1 没在跑（时钟、standby）；别的数：时钟不对 |
+| `Vp1Under`、`Vp1Bus` | 0 | VP1 缺像素；总线错误 |
+| `Vp0Frames` | 任意 | 0：HDMI 的端口没有时钟 |
+| `GenInt2` 位 6 | 0 | DP 控制器视频 FIFO 溢出：像素时钟或 TU 不对 |
+| `Dpcd200` 位 31:16 | 0x7777 | 训练之后又丢了 lane |
+| `Dpcd204` 位 7:0、位 8 | 0x81、1 | 没对齐；位 8 为 0：显示器没有和视频流同步 |
+| `Dpcd210` | 0x80008000 | 上次读取以来每条 lane 的符号错误数 |
+| `Dpcd600` | 1 | 显示器在睡眠 |
+| `Vcfg1` | 有效宽度 << 16 \| 消隐 << 2 | 0x02800280（640x480）：视频寄存器没有写进去 |
+| `Vsample` 位 5 | 1 | 视频流关着 |
+| `N`、`Ms` | 递增 | 回读没有运行 |
 
 ## 规模
 
@@ -166,6 +185,7 @@ HDMI 启动时是第二个源；DSI 启动且 HdmiExtend 时是第三个源（�
 
 ## 风险
 
+- RK3576 上只跑过一台显示器、一根线、一个插入方向。扩展坞、HDMI 转接头、另一个方向、热插拔和 CM5-IO 都没有跑过。
 - 引脚分配 C 只用两条 lane：对方的 lane 2 和 3 收到的是 USB3 发送端的信号。它们不参与训练（lane 数为 2），但坚持要四条 lane 的接收端不会出画面。
 - 扩展坞如果在 Configure 之后发需要应答的 PD 消息，在 Windows 下没有 `rkusbcpd` 时就会复位 alt mode。
 - DP 的模式列表由 `MwHdmiModes` 生成，所以 HDMI PHY 做不出的模式在 DP 列表里也没有（实际上很少）。

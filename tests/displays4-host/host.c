@@ -109,6 +109,12 @@ static void aux(ULONG cmd)
 ULONG (*HwOnRead)(ULONG pa, ULONG v);
 ULONG READ_REGISTER_ULONG(volatile ULONG *p) { ULONG pa = paOf(p), v = HwRd(pa); return HwOnRead ? HwOnRead(pa, v) : v; }
 
+int DpDrop;
+static int DpClocked(void)
+{
+    ULONG c = HwRd(VOP(0x18C));
+    return (c & 1) && !(HwRd(VOP(0xC00) + ((c >> 2) & 3) * 0x100) >> 31);
+}
 void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
 {
     ULONG pa = paOf(p), old = HwRd(pa), n = v;
@@ -137,6 +143,13 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     }
     if (pa == DP + 0xD00)
         n = old & ~v;
+    /* The RK3576's DP controller has no clock for its video registers unless
+     * a port runs with DP0 on it: such a write is lost (TaishanPi 3M,
+     * 2026-12-27). */
+    if (R76 && pa >= DP + 0x300 && pa <= DP + 0x330 && (!DpClocked() || DpDrop > 0)) {
+        DpDrop -= DpDrop > 0 && pa == DP + 0x310;
+        n = old;
+    }
     if (pa == 0xFDE80000u + 0x3028 || pa == 0xFDEA0000u + 0x3028 || pa == 0x27DA0000u + 0x3028)
         HwPut(pa - 8, HwRd(pa - 8) & ~v);
     HwPut(pa, n);
@@ -190,6 +203,9 @@ void HwReset(int boot)
         HwPut(0x27200178u, 1u << 15);                   /* VPLL locks */
         /* USB-C, the alt mode entered: lanes on pads 2 and 3, HPD high */
         HwPut(0x2B018288u, 0xCC); HwPut(0x2B01838Cu, 0x8); HwPut(0x2B018354u, 3); HwPut(0x26036000u, 0xC40);
+        /* DP0's video registers as reset leaves them: 640x480 */
+        HwPut(0x27E40300u, 0); HwPut(0x27E40310u, 0x02800280); HwPut(0x27E40314u, 0x002D01E0);
+        HwPut(0x27E40320u, 0x00030796); HwPut(0x27E40324u, 0x00230090);
         HwPut(0x26032080u, 0xF);                        /* the HDPTX PHY locks and gets ready */
         HwPut(0x2ADD0000u, 4u << 24); HwPut(0x2ADD0004u, 0x3); HwPut(0x2ADD0010u, 1000); HwPut(0x2ADD0014u, 800);
         memset(&post, 0, sizeof(post));

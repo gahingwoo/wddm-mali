@@ -118,6 +118,8 @@
 #define MW_VOP_DP0_IF_CTRL      0x18Cu
 #define MW_VP1_BASE             0xD00u
 #define MW_VOP_LINE_FLAG1       0x074u
+#define MW_VOP_VP0_INT_CLR      0x0A4u
+#define MW_VOP_VP0_INT_RAW      0x0ACu
 #define MW_VOP_VP1_INT_CLR      0x0B4u
 #define MW_VOP_VP1_INT_RAW      0x0BCu
 #define MW_DP_ESMART            1u              /* Esmart1: AXI bus 0, on VP1 as layer 2 */
@@ -659,10 +661,10 @@ MW_HC_INLINE void MwDpVideo(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 Lanes, MW_
  * hdmi_calc.h MwVpRegsPort(T, 0, 1, &r) has everything for VP1: AAAA
  * output (VP1 is 10-bit capable), CLK_CTRL 0 (one pixel per clock),
  * IF_CTRL EN | DCLK_OUT_EN | MUX 1 | PIN_POL | PCLK_DIV | CFG_DONE_IMD,
- * which is what rk3576_set_intf_mux writes for DP0 on VP1. The vendor
- * kernel enables the interface in two steps: clock out and mux with the
- * port, EN only once the DP encoder is up (rockchip_drm_vop2.c
- * vop2_crtc_atomic_enable, output_post_enable); dp.c does the same. */
+ * which is what rk3576_set_intf_mux writes for DP0 on VP1. dp.c writes it
+ * without EN with VP1's timing, and with EN right before VP1 leaves
+ * standby, before the link is trained: the controller's video registers need
+ * the pixel clock. */
 MW_HC_INLINE mwh_u32 MwDp0IfStaged(mwh_u32 IfCtrl)
 {
     return IfCtrl & ~MW_IF_EN;
