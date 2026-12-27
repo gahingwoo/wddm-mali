@@ -1,14 +1,15 @@
 /*
- * usbcport.c - UsbcDp 2 on the RK3588: DisplayPort hot-plug with
- * woa-rockchip's USB-C port driver (rkusbcpd), through the callback
- * object \Callback\RkUsbcPort0 (rk_usbc_port.h, docs/USBC-DP.md).
+ * usbcport.c - UsbcDp 2 on the RK3588 and the RK3576: DisplayPort hot-plug
+ * with woa-rockchip's USB-C port driver (rkusbcpd), through the callback
+ * object \Callback\RkUsbcPort0 (rk_usbc_port.h, docs/dev/USBC-DP.md).
  *
  * rkusbcpd negotiates PD and the alt mode, sets the USBDP PHY up for the
- * plug and pin assignment and forces HPD high in the VO0 GRF; this file
+ * plug and pin assignment and forces HPD high in the VO0 GRF (RK3576: VO1
+ * GRF); this file
  * only listens. The callback runs in rkusbcpd's worker thread: it copies
  * the state and wakes nothing; DpPoll (hpd.c) acts on it in the poll
  * thread through MwUsbcPortPoll. Around a PHY set-up (PHY_PREPARE ..
- * PHY_DONE) PhyHeld keeps every PMA access out (dp.c R88Powered), and
+ * PHY_DONE) PhyHeld keeps every PMA access out (dp.c Powered), and
  * PHY_PREPARE waits for HwLock so an access in progress ends first.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
@@ -154,6 +155,11 @@ ULONG MwUsbcPortPoll(MW_ADAPTER *A)
         MwLog(A, L"Usbc_PhyPrepares", D->PhyPrepares);
         MwLog(A, L"Usbc_PhyBusy", D->PhyBusy);
     }
+    /* Generation 0: rkusbcpd has started and not looked at the port yet. A
+     * monitor the firmware lit is still there until it says otherwise: it may
+     * be the only screen. */
+    if (s.Generation == 0)
+        return MW_USBC_NONE;
     if (!s.DpConfigured) {
         D->PortPhyGen = s.PhyGeneration;
         return pending ? MW_USBC_GONE : MW_USBC_NONE;

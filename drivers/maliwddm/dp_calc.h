@@ -106,6 +106,10 @@
 #define MW_UDPHY_TX_DRV(pad, i) (0x810u + (mwh_u32)(pad) * 0x800u + (mwh_u32)(i) * 4u)
 
 /* VO1 GRF */
+/* PMU1CRU SOFTRST_CON00 bit 12, SRST_P_USBDPPHY: the PMA held in reset. */
+#define MW_PMU1CRU_PA           0x27220000u
+#define MW_PMU1CRU_SOFTRST0     0xA00u
+#define MW_PMU1CRU_RST_PMA      (1u << 12)
 #define MW_VO1_GRF_SOC_CON0     0x000u
 #define MW_VO1_HPD_SEL          (1u << 10)
 #define MW_VO1_HPD_CFG          (1u << 11)
@@ -662,6 +666,14 @@ MW_HC_INLINE void MwDpVideo(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 Lanes, MW_
 MW_HC_INLINE mwh_u32 MwDp0IfStaged(mwh_u32 IfCtrl)
 {
     return IfCtrl & ~MW_IF_EN;
+}
+
+/* At a start, from DP0_IF_CTRL: is the screen handed over DP's? The firmware
+ * shows its picture on DP0 from VP0; this driver from VP1, and then the
+ * framebuffer handed over is not HDMI's (Fb_NotHdmi). */
+MW_HC_INLINE int MwDp0IsScreen(mwh_u32 IfCtrl, int FbNotHdmi)
+{
+    return (IfCtrl & MW_IF_EN) != 0 && ((IfCtrl & MW_IF_MUX(3)) == 0 || FbNotHdmi);
 }
 
 /* What hpd.c shows each DP-extend target through: HDMI (target 0) Esmart0

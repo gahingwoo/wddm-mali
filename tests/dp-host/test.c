@@ -388,6 +388,18 @@ static void test_vop(void)
 }
 
 
+/* Which display had the screen when the driver starts. */
+static void test_dp0_screen(void)
+{
+    const mwh_u32 on = MW_IF_EN | MW_IF_CLK_OUT_EN | MW_IF_CFG_DONE_IMD;
+
+    CHECK(!MwDp0IsScreen(0, 0) && !MwDp0IsScreen(0, 1), "off");
+    CHECK(MwDp0IsScreen(on | MW_IF_MUX(0) | MW_IF_PIN_POL(3), 0), "the firmware, on VP0");
+    CHECK(!MwDp0IsScreen(on | MW_IF_MUX(1), 0), "second display of an earlier driver");
+    CHECK(MwDp0IsScreen(on | MW_IF_MUX(1), 1), "the only display of an earlier driver");
+    CHECK(!MwDp0IsScreen(MwDp0IfStaged(on), 0), "staged");
+}
+
 static void test_r88_clocks(void)
 {
     MW_R88DP_DCLK d;
@@ -564,6 +576,7 @@ int main(void)
     test_train();
     test_caps_and_modes();
     test_vop();
+    test_dp0_screen();
     test_r88_clocks();
     test_r88_vop();
     test_r88_lanes();

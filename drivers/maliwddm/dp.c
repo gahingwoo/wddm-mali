@@ -2,18 +2,20 @@
 /*
  * DisplayPort over USB-C (UsbcDp, docs/USBC-DP.md): the DW DP controller
  * (DP0), the DP half of the USBDP PHY and VOP2 VP1, for a second display
- * next to HDMI on VP0. Off unless the UsbcDp Device Parameter is 1, and
- * then only on an HDMI boot whose firmware entered DisplayPort Alt Mode
- * (edk2-rk3576 docs/usbc-dp.md, setup option "USB-C DisplayPort"); the
- * firmware leaves PD_VO1 up, the controller's clocks on, two DP lanes
- * muxed and enabled in the PHY and the controller's HPD forced high.
+ * next to HDMI on VP0. Off unless the UsbcDp Device Parameter is 1 or 2.
+ * The firmware (edk2-rk3576 docs/usbc-dp.md, setup option "USB-C
+ * DisplayPort") leaves PD_VO1 up and the controller's clocks on; two DP lanes
+ * muxed and enabled in the PHY and the controller's HPD forced high say that
+ * DisplayPort Alt Mode is entered: the firmware does that for a monitor
+ * plugged in before the start, and with UsbcDp 2 woa-rockchip's rkusbcpd for
+ * one that comes later (usbcport.c).
  *
  * What runs here is what mainline Linux runs in dw-dp.c and in
  * phy-rockchip-usbdp.c's DP phy_configure, polled: AUX (native and I2C over
  * AUX for the EDID), link training (clock recovery, channel equalisation,
  * rate fallback), the video stream; and VP1 with Esmart1, dclk_vp1 from
  * VPLL. Every register value comes from dp_calc.h, which tests/dp-host
- * checks. NOT RUN ON HARDWARE.
+ * checks.
  *
  * The RK3588 (D->R88, rk3588_dp_calc.h, at the end of this file): DP0 at
  * 0xFDE50000 in quad pixel mode, PHY0's PMA and VO0 GRF, the lanes the
@@ -77,6 +79,11 @@ static BOOLEAN Powered(MW_ADAPTER *A)
     if (H->Dp.R88)
         return R88Powered(A);
     if (H->Pmu == NULL || H->Cru == NULL)
+        return FALSE;
+    /* rkusbcpd is setting the PHY up (usbcport.c): the PMA may be in reset. */
+    if (H->Dp.PhyHeld)
+        return FALSE;
+    if (H->Dp.PhyCru != NULL && (Rd(H->Dp.PhyCru, MW_PMU1CRU_SOFTRST0) & MW_PMU1CRU_RST_PMA))
         return FALSE;
     if (!(Rd(H->Pmu, PA_DP_PMU_REPAIR) & PD_VO1_ON))
         return FALSE;
@@ -413,11 +420,37 @@ void MwDpUnmap(MW_ADAPTER *A)
             *va = NULL;
         }
     }
+    if (D->PhyCru != NULL) {
+        MmUnmapIoSpace(D->PhyCru, PAGE_SIZE);
+        D->PhyCru = NULL;
+    }
 }
 
 static BOOLEAN R88DpStart(MW_ADAPTER *A);
 static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 static void R88DpPark(MW_ADAPTER *A);
+
+/* UsbcDp 2 on the RK3576: can a monitor come later? Only if the firmware
+ * powered PD_VO1 and the controller (its option is on); else the DP child
+ * would never have one. */
+BOOLEAN MwDpCanHotPlug(MW_ADAPTER *A)
+{
+    return !A->Hdmi.R88 && !A->Hdmi.R68 && Powered(A);
+}
+
+/* RK3576: was DP the screen this start was handed (MwDp0IsScreen)? A read of
+ * the VOP2 only. HwLock not needed: before the poll thread runs. */
+BOOLEAN MwDpWasScreen(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG v;
+
+    if (H->R88 || H->R68 || H->Vop == NULL || !MwHdmiPowered(A))
+        return FALSE;
+    v = Rd(H->Vop, MW_VOP_DP0_IF_CTRL);
+    MwLog(A, L"Dp_IfAtStart", v);
+    return MwDp0IsScreen(v, H->FbNotHdmi) != 0;
+}
 
 /* What the firmware left (Dp_Fw: LANE_MUX_EN << 16 | VO1_GRF_SOC_CON0's
  * low 16 bits), the lanes found (Dp_Pads), the controller's HPD state
@@ -437,8 +470,10 @@ BOOLEAN MwDpStart(MW_ADAPTER *A)
     D->R88 = H->R88;
     if (D->R88)
         return R88DpStart(A);
+    if (D->PhyCru == NULL)
+        D->PhyCru = MapOne(MW_PMU1CRU_PA, PAGE_SIZE);
     if (!Powered(A)) {
-        MwLog(A, L"Dp_Off", 1);                 /* the firmware did not power PD_VO1 */
+        MwLog(A, L"Dp_Off", 1);                 /* the firmware did not power PD_VO1, or the PHY is in reset */
         return FALSE;
     }
     for (ULONG i = 0; i < ARRAYSIZE(DpRegions); i++) {
@@ -484,6 +519,7 @@ BOOLEAN MwDpStart(MW_ADAPTER *A)
         MwLog(A, L"Dp_Off", 4);                 /* a one-lane sink */
         return FALSE;
     }
+    MwLog(A, L"Dp_Off", 0);                     /* a value left by an earlier start is stale */
     D->Present = TRUE;
     (void)MwDpReadEdid(A);
     return TRUE;
@@ -590,22 +626,22 @@ ULONG MwDpPowerBits(MW_ADAPTER *A)
     return v;
 }
 
-/* RK3588, the sink gone, for the trace: VO0_GRF_CON0 (lanes, AUX polarity,
- * the forced HPD) and DP0's HPD_STATUS, 0xFFFFFFFF when they cannot be
+/* The sink gone, for the trace: VO0_GRF_CON0 (RK3576: VO1_GRF_SOC_CON0;
+ * lanes, AUX polarity, the forced HPD) and DP0's HPD_STATUS, 0xFFFFFFFF when they cannot be
  * read. HwLock held. */
 ULONG MwDpGoneState(MW_ADAPTER *A, ULONG *Hpd)
 {
     MW_DP *D = &A->Hdmi.Dp;
 
     *Hpd = 0xFFFFFFFFu;
-    if (!D->R88 || !D->Present || !Powered(A))
+    if (!D->Present || !Powered(A))
         return 0xFFFFFFFFu;
     *Hpd = Rd(D->Ctl, MW_DP_HPD_STATUS);
-    return Rd(D->Grf, R88D_VO0_GRF_CON0) & 0xFFFF;
+    return Rd(D->Grf, D->R88 ? R88D_VO0_GRF_CON0 : MW_VO1_GRF_SOC_CON0) & 0xFFFF;
 }
 
-/* RK3588, for a sink that stopped answering (the DP cable behind the
- * adapter pulled): DP0's gates opened again, then with DP parked the whole
+/* For a sink that stopped answering (the DP cable behind the adapter
+ * pulled): on the RK3588 DP0's gates opened again, then with DP parked the whole
  * controller reset (DW_DP_SOFT_RESET_CTRL CONTROLLER_RESET, as mainline's
  * dw_dp_reset), else only its AUX block; fast link training off and the
  * AUX reply event on again. The mode set programs the rest. HwLock held. */
@@ -616,11 +652,13 @@ void MwDpAuxRecover(MW_ADAPTER *A)
     MW_HDMI *H = &A->Hdmi;
     ULONG bit;
 
-    if (!D->R88 || !D->Present || H->Cru == NULL)
+    if (!D->Present || H->Cru == NULL)
         return;
     /* Gates closed by someone since start: open them again. */
-    Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_VO0), R88D_GATE_VO0_MASK << 16);
-    Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_DP0), R88D_GATE_DP0_MASK << 16);
+    if (D->R88) {
+        Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_VO0), R88D_GATE_VO0_MASK << 16);
+        Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_DP0), R88D_GATE_DP0_MASK << 16);
+    }
     if (!Powered(A))
         return;
     /* Parked (no stream): the whole controller, as mainline's dw_dp_reset

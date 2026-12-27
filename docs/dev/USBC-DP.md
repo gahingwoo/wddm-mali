@@ -5,7 +5,9 @@
 On `main` since 2026-11-26, in this repo and in edk2-rk3576. The RK3576's DisplayPort
 controller drives a monitor on the USB-C port (DisplayPort Alt Mode) as a
 second display next to HDMI, under Windows 11 23H2. Both halves are off by
-default. **Not run on an RK3576 board yet**; the RK3588 part (below) is board-tested.
+default. On the TaishanPi 3M an adapter plugged in before power-on has given
+an extended desktop; hot-plug (`UsbcDp` 2) and the CM5-IO have not run on a
+board. The RK3588 part (below) is board-tested.
 
 Code: `drivers/maliwddm/dp_calc.h` (the arithmetic, checked by
 `tests/dp-host`), `dp.c` (the hardware), `hpd.c` (`UsbcDp` in settings,
@@ -21,9 +23,11 @@ in the VOP2 IOMMU). Firmware: edk2-rk3576 `docs/usbc-dp.md`.
 - A monitor that is switched off and on again, or the cable behind an
   adapter unplugged and replugged, is seen again within about two seconds
   (the driver asks the sink over AUX, see "HPD" below).
-- Not yet: plugging the USB-C cable in after boot, a monitor that charges
-  the board through the port, DP
-  audio, DP in the firmware's boot screen.
+- With `UsbcDp` 2 and woa-rockchip's `rkusbcpd`: a monitor plugged in or
+  pulled at any time, in either orientation ("Hot-plug on the RK3576" below).
+- The firmware's screens on USB-C when nothing is on HDMI: Windows then starts
+  on that monitor, and HDMI counts as unplugged until a monitor comes.
+- Not: a monitor that powers the board through the port, DP audio.
 
 ## Boards
 
@@ -90,13 +94,8 @@ Why the firmware path holds up after boot:
   sink behind it). That covers a monitor switched off and on and an
   adapter's far side being replugged.
 
-What it cannot do, and why phase 2 exists:
-
-- A cable plugged in after boot gets no VBUS, no PD, no alt mode.
-- A partner request that wants an answer (a new Request, Soft_Reset) goes
-  unanswered; the partner then sends Hard Reset, which takes the alt mode
-  down. Most monitors and adapters are silent after Configure; docks may not
-  be.
+Without `rkusbcpd` a cable plugged in after boot gets no 5 V, no PD and no
+alt mode, and a partner request that wants an answer goes unanswered.
 
 ## How the two halves meet
 
@@ -154,8 +153,25 @@ are left out there.
 | 0 or missing | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
 | 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. On a DSI boot with `HdmiExtend` 1 it is the third display, next to the panel (VP2, Esmart1) and HDMI (VP0, Esmart0), through Esmart3 on VP1; without `HdmiExtend` it is ignored there. |
 
+| 2 | As 1, plus hot-plug: the DP child is reported also with nothing plugged in, if the firmware powered PD_VO1, and `rkusbcpd` says what comes and goes. |
+
 The firmware's half is the setup option "USB-C DisplayPort (experimental)"
 (Device Manager, RK3576 settings). Both are needed.
+
+### Hot-plug on the RK3576 (`UsbcDp` 2)
+
+Needs the edk2-rk3576 firmware with that option (it declares the port as
+`RKCP7302` with three `GpioIo`) and `rkusbcpd` from woa-rockchip
+(`docs/dev/usbc-pd.md` there). Not run on a board. `usbcport.c` works as on the
+RK3588 (below); what differs:
+
+- PD_VO1 off (option off): no DP child, `Dp_Off` 1.
+- While `rkusbcpd` sets the PHY up, and whenever the PMA is held in reset
+  (PMU1CRU SOFTRST_CON00 bit 12), nothing here reads the PMA.
+- `Dp_WasScreen` 1: the firmware's picture was on the USB-C monitor
+  (`Dp_IfAtStart`, DP0_IF_CTRL). Without a monitor on HDMI, HDMI is then
+  reported unplugged.
+- Next to the DSI panel DP needs `HdmiExtend` 1, as with `UsbcDp` 1.
 
 ## Trace values
 
@@ -190,10 +206,6 @@ Under `Device Parameters\maliwddm`:
 
 Firmware side (edk2): PD and alt mode ~760, PHY/clock/power ~150, setup
 option and boards ~200.
-
-Phase 2 (hot-plug, a UcmTcpciCx client over `rk3xi2c` and `rk3xgpio`):
-estimated 1500 to 2500 lines plus ACPI, and the TaishanPi's I2C2 shared with
-the RTC's runtime service has to be settled first.
 
 ## RK3588 (JLCLab (LCKFB) TaishanPi 4M)
 
@@ -254,7 +266,7 @@ Set-up, in this order:
    `cm5io-firmware` CI artifact). Flash only the firmware range so
    Windows and the UEFI variables survive.
 2. In setup, RK3576 settings: "USB-C DisplayPort (experimental)" Enabled.
-   The USB-C monitor must be plugged in before power-on (no hot-plug).
+   With `UsbcDp` 1 the USB-C monitor must be plugged in before power-on.
 3. Driver: the `wddm-mali-g52-driver-arm64` artifact from `main`,
    installed as usual. Then:
 
@@ -287,15 +299,11 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
 
 ## Risks
 
-- None of the register sequences has run. The least certain parts:
-  setting DP_INIT_RSTN in the USB3 bring-up (mainline does it in the same
-  place for DP+USB mode), PD_VO1's power-up from the firmware, VPLL being
-  free under Windows, the dual pixel TU values.
 - Pin assignment C with only two lanes used: the partner's lanes 2 and 3
   get the USB3 transmitter. They are not trained (lane count 2), but a
   sink that insists on four lanes would not show a picture.
 - A dock that sends PD messages after Configure that need an answer will
-  reset the alt mode under Windows (phase 1 has no port driver).
+  reset the alt mode under Windows without `rkusbcpd`.
 - `MwHdmiModes` builds the DP mode list, so a mode the HDMI PHY could not
   make is left out of DP's list too (few in practice).
 - Three displays (the panel, HDMI and DP) are an arrangement of ours: no

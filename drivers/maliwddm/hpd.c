@@ -178,9 +178,9 @@ void MwHpdSettings(MW_ADAPTER *A)
      * HdmiExtend it needs the driver's own mode sets (level 3). */
     dp = MwSetting(A, L"UsbcDp", H->R88 && A->UsbcPort ? 2 : 0);
     H->Dp.Setting = !H->R68 && dp != 0;
-    /* UsbcDp 2 (RK3588, usbcport.c): hot-plug with woa-rockchip's rkusbcpd,
-     * the DP child kept even when nothing was plugged in at start. */
-    H->Dp.HotPlug = H->Dp.Setting && H->R88 && dp == 2;
+    /* UsbcDp 2 (usbcport.c): hot-plug with woa-rockchip's rkusbcpd, the DP
+     * child kept even when nothing was plugged in at start. */
+    H->Dp.HotPlug = H->Dp.Setting && dp == 2;
     MwLog(A, L"Dp_Setting", H->Dp.Setting | (ULONG)H->Dp.HotPlug << 1);
     /* HdmiScrambling (default 1): TMDS above 340 MHz with scrambling, for a
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */
@@ -832,14 +832,14 @@ static void DpPoll(MW_ADAPTER *A)
     }
     if (there == D->Connected) {
         D->Misses = 0;
-        /* RK3588, the sink gone: every 5 s without an AUX answer DP0 is
-         * reset (MwDpAuxRecover), in case it, not the sink, stopped
+        /* RK3588 and UsbcDp 2, the sink gone: every 5 s without an AUX
+         * answer DP0 is reset (MwDpAuxRecover), in case it, not the sink, stopped
          * answering. A pulled adapter (no alt mode any more) just stays
          * gone. Trace, each when it changes: Dp_GoneAux (AuxLast),
          * Dp_GoneNt (the poll's status), Dp_GonePow (MwDpPowerBits),
          * Dp_GoneGrf (VO0_GRF_CON0), Dp_GoneHpd (HPD_STATUS); every 10th
          * poll Dp_GonePolls; Dp_AuxResets at each reset. */
-        if (!there && D->R88) {
+        if (!there && (D->R88 || D->HotPlug)) {
             ULONG grf, hpd;
             ++D->GoneMisses;
             Lock(&H->HwLock);
@@ -1191,10 +1191,20 @@ void MwHpdStart(MW_ADAPTER *A)
         if (H->Dp.On && H->Dp.HotPlug)
             MwUsbcPortOpen(A);
     } else {
+        BOOLEAN can = H->Dp.Setting && H->Switch && !H->Dsi == !MwDualOn(A) && H->Dp.ResVa != NULL;
         H->Dp.Esmart = H->Dsi ? MW_DP_ESMART_PANEL : MW_DP_ESMART;
-        if (H->Dp.Setting && H->Switch && !H->Dsi == !MwDualOn(A) && H->Dp.ResVa != NULL && MwDpStart(A)) {
+        /* rkusbcpd asked first, and HwLock: it does not set the PHY up
+         * while MwDpStart reads it. */
+        if (can && H->Dp.HotPlug)
+            MwUsbcPortOpen(A);
+        Lock(&H->HwLock);
+        can = can && (MwDpStart(A) || (H->Dp.HotPlug && MwDpCanHotPlug(A)));
+        H->Dp.Connected = can && MwDpSinkThere(A);
+        Unlock(&H->HwLock);
+        if (!can)
+            MwUsbcPortClose(A);
+        if (can) {
             H->Dp.On = TRUE;
-            H->Dp.Connected = MwDpSinkThere(A);
             H->Out[MW_OUT_DP].Present = TRUE;
             H->Out[MW_OUT_DP].Child = H->Children;
             H->Children++;
@@ -1300,7 +1310,17 @@ children:
          * there already: its EDID was never read and Windows had the
          * firmware's 1920x1080 at most (TaishanPi 3M, 2026-12-26). */
         H->R88Assumed = H->R88Late = !hpd;
-        MwLog(A, L"Hpd_Assumed", !hpd);
+        if (!hpd && H->Dp.On && H->Dp.Connected && MwDpWasScreen(A)) {
+            /* No monitor on HDMI, and the picture handed over is on the
+             * USB-C one: HDMI was never lit, so its first commit sets a mode,
+             * and it is not connected, or the desktop would start on a
+             * display nobody sees. Only asked without an HDMI monitor: the
+             * answer is a register of the VOP2's (scanout.c). */
+            RtlZeroMemory(&H->Wire, sizeof(H->Wire));
+            H->R88Assumed = H->Connected = FALSE;
+            MwLog(A, L"Dp_WasScreen", 1);
+        }
+        MwLog(A, L"Hpd_Assumed", H->R88Assumed);
     }
     if (hpd)
         ReadEdid(A);

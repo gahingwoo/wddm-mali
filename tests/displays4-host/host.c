@@ -495,6 +495,8 @@ void ExUnregisterCallback(PVOID r) { cbF = NULL; }
 static RK_USBC_PORT_STATE usbc;
 void ExNotifyCallback(PVOID cb, PVOID a, PVOID b)
 { if (a == RK_USBC_PORT_QUERY && Bd.usbcpd) { RK_USBC_PORT_STATE *s = b; *s = usbc; s->Size = sizeof(*s); s->Version = 1; } }
+/* rkusbcpd started, the port not looked at yet. */
+void UsbcUndecided(void) { memset(&usbc, 0, sizeof(usbc)); }
 /* rkusbcpd: an adapter plugged in or pulled out. */
 void UsbC(int in)
 {

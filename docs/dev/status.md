@@ -49,7 +49,7 @@ milestones ran on the ArmSoM CM5-IO. ACPI `RKCP7402`.
 | Direct3D 11 corrections and compute shaders (`UmdD3D11Fixes`) | board-tested on the G610 with the test programs, on by default on the RK3588; off on the others. Applications stay at 10_1 | [D3D11-FL11.md](D3D11-FL11.md) |
 | OpenCL (rusticl) | board-tested | [OPENCL.md](OPENCL.md) |
 | Vulkan 1.0 (panvk, not conformant, opt-in) | board-tested, windows at about 6 frames a second | [VULKAN.md](VULKAN.md) |
-| DisplayPort over USB-C as a second display (`UsbcDp`) | off by default, not run on the RK3576 | [USBC-DP.md](USBC-DP.md) |
+| DisplayPort over USB-C as a second display (`UsbcDp`) | off by default; 1 has run on the TaishanPi 3M, hot-plug (2) not yet | [USBC-DP.md](USBC-DP.md) |
 
 ## RK3566 (Mali-G52 2EE)
 

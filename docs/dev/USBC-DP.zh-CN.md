@@ -2,7 +2,7 @@
 
 [English](USBC-DP.md) | 简体中文
 
-2026-11-26 起在本仓库和 edk2-rk3576 的 `main` 上。RK3576 的 DisplayPort 控制器通过 USB-C 口（DisplayPort Alt Mode）驱动一台显示器，在 Windows 11 23H2 下作为 HDMI 旁边的第二块屏。两边默认都关闭。**RK3576 上还没有在板子上跑过**；RK3588 部分（见下）已板测。
+2026-11-26 起在本仓库和 edk2-rk3576 的 `main` 上。RK3576 的 DisplayPort 控制器通过 USB-C 口（DisplayPort Alt Mode）驱动一台显示器，在 Windows 11 23H2 下作为 HDMI 旁边的第二块屏。两边默认都关闭。TaishanPi 3M 上，开机前插好的转接器已能给出扩展桌面；热插拔（`UsbcDp` 2）和 CM5-IO 还没有上过板。RK3588 部分（见下）已板测。
 
 代码：`drivers/maliwddm/dp_calc.h`（算术部分，由 `tests/dp-host` 检查）、`dp.c`（硬件操作）、`hpd.c`（设置里的 `UsbcDp`、子设备、VidPN、`DpDualCommit`、`DpPoll`）、`scanout.c`（把 DP 的帧缓冲加进 VOP2 IOMMU）。固件部分见 edk2-rk3576 的 `docs/usbc-dp.md`。
 
@@ -10,7 +10,9 @@
 
 - **开机前**插好的 USB-C 显示器、带 DP 或 HDMI 输出的 USB-C 扩展坞、USB-C 转 DP/HDMI 转接头，会作为 HDMI 旁边的扩展桌面出现。Windows 可以按它的 EDID 设置分辨率和刷新率，最高 2560x1600 60 Hz。
 - 显示器关了再开，或者转接头后面的线拔了再插，大约两秒内会重新被认出来（驱动通过 AUX 询问接收端，见下面的"HPD"）。
-- 暂时还不行：开机后再插 USB-C 线；通过这个口给板子充电的显示器；DSI 启动（JLCLab (LCKFB) TaishanPi 3M 的屏）时同时用 DP；DP 音频；固件开机画面显示在 DP 上。
+- `UsbcDp` 设为 2 并装上 woa-rockchip 的 `rkusbcpd`：显示器可以随时插拔，正反都行（见下面"RK3576 的热插拔"）。
+- 没接 HDMI 时固件画面显示在 USB-C 上：Windows 就从这台显示器启动，HDMI 在接上显示器之前算未连接。
+- 不支持：通过这个口给板子供电的显示器，DP 音频。
 
 ## 板子
 
@@ -54,10 +56,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 - 合约和模式建立后，PD 不需要周期性的消息；对方发来的东西 FUSB302 会继续确认（自动 GoodCRC）。
 - 只要对方接受了配置，固件就把 HPD 强制拉高，本驱动改为通过 AUX 检查接收端是否存在（`MwDpSinkThere`：DPCD 有应答，而且转接头这类分支设备报告后面有接收端）。显示器关了再开、转接头另一头重新插拔，都能覆盖到。
 
-它做不到的事，也就是需要第二阶段的原因：
-
-- 开机后插上的线拿不到 VBUS、PD 和 alt mode。
-- 对方需要应答的请求（新的 Request、Soft_Reset）没人回；对方随后会发 Hard Reset，alt mode 就断了。大多数显示器和转接头在 Configure 之后就不再说话；扩展坞不一定。
+没有 `rkusbcpd` 时，开机后插上的线拿不到 5 V、PD 和 alt mode，对方要求应答的请求也没人回。
 
 ## 两边怎么衔接
 
@@ -96,8 +95,18 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 |---|---|
 | 0 或不存在 | 关闭。不映射任何寄存器、不预留内存，驱动和以前一样。 |
 | 1 | 启动时，在 HDMI 启动且 `HdmiHpd` 为 3（HDMI 的默认值）的情况下：预留 DP 的帧缓冲（16 MiB，VP1 最大模式），如果固件进入了 alt mode 且接收端有应答，DP 就是第二块屏。DSI 启动且 `HdmiExtend` 为 1 时，它是第三块屏（屏 VP2 用 Esmart1，HDMI VP0 用 Esmart0，DP VP1 用 Esmart3）；没有 `HdmiExtend` 时在 DSI 启动下忽略。 |
+| 2 | 同 1，另加热插拔：只要固件给 PD_VO1 上了电，没插东西也报告 DP 子设备，插拔由 `rkusbcpd` 通知。 |
 
 固件那一半是设置选项"USB-C DisplayPort (experimental)"（设备管理器，RK3576 设置）。两边都要打开。
+
+### RK3576 的热插拔（`UsbcDp` 2）
+
+需要打开了该选项的 edk2-rk3576 固件（它用三个 `GpioIo` 把接口声明为 `RKCP7302`），以及 woa-rockchip 的 `rkusbcpd`（见其 `docs/dev/usbc-pd.md`）。还没有上过板。`usbcport.c` 的做法和 RK3588 一样（见下），不同之处：
+
+- PD_VO1 没上电（选项关着）：没有 DP 子设备，`Dp_Off` 为 1。
+- `rkusbcpd` 设置 PHY 期间，以及 PMA 处于复位时（PMU1CRU SOFTRST_CON00 位 12），这里不读 PMA。
+- `Dp_WasScreen` 为 1：固件画面原来在 USB-C 显示器上（`Dp_IfAtStart`，DP0_IF_CTRL）。这时 HDMI 上没有显示器，就报告为未连接。
+- 和 DSI 屏一起用时，DP 需要 `HdmiExtend` 1，与 `UsbcDp` 1 相同。
 
 ## 跟踪值
 
@@ -132,8 +141,6 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 
 固件部分（edk2）：PD 和 alt mode 约 760 行，PHY/时钟/电源约 150 行，选项和板级约 200 行。
 
-第二阶段（热插拔，基于 `rk3xi2c` 和 `rk3xgpio` 的 UcmTcpciCx 客户端）：估计 1500 到 2500 行外加 ACPI，而且要先解决 TaishanPi 上 I2C2 和 RTC 运行时服务共用的问题。
-
 ## RK3588（JLCLab (LCKFB) TaishanPi 4M）
 
 2026-12-20 在 TaishanPi 4M 上板测通过，默认关闭（`UsbcDp` 1）。开机前插好转接器，开机后重新插拔需要重启。固件：edk2-rk3588 fork 的 `master`（v1.1-tspi4m.1 起）开机进入 alt mode 并在 ExitBootServices 保留。
@@ -159,9 +166,8 @@ HDMI 启动时是第二个源；DSI 启动且 HdmiExtend 时是第三个源（�
 
 ## 风险
 
-- 所有寄存器序列都还没跑过。最没把握的几处：在 USB3 初始化里放开 DP_INIT_RSTN（主线在 DP+USB 模式下也在同一位置这么做）、由固件打开 PD_VO1、Windows 下 VPLL 是否真的空闲、dual pixel 的 TU 值。
 - 引脚分配 C 只用两条 lane：对方的 lane 2 和 3 收到的是 USB3 发送端的信号。它们不参与训练（lane 数为 2），但坚持要四条 lane 的接收端不会出画面。
-- 扩展坞如果在 Configure 之后发需要应答的 PD 消息，在 Windows 下就会复位 alt mode（第一阶段没有端口驱动）。
+- 扩展坞如果在 Configure 之后发需要应答的 PD 消息，在 Windows 下没有 `rkusbcpd` 时就会复位 alt mode。
 - DP 的模式列表由 `MwHdmiModes` 生成，所以 HDMI PHY 做不出的模式在 DP 列表里也没有（实际上很少）。
 - 三块屏同时用（屏、HDMI、DP）是我们自己排的，这块板子上没有 Linux 这样跑过。RK3588 上同样三块时 HDMI 和 DP 是黑的，原因还不知道。
 - primary 的刷新率按尺寸查（`MwDualSourceOf`，和 HdmiExtend 一样）：HDMI 和 DP 分辨率相同时，source 1 的 primary 报告的是 source 0 的刷新率。

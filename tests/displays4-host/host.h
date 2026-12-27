@@ -51,6 +51,7 @@ extern DXGK_DISPLAY_INFORMATION post;          /* what dxgkrnl gives the next st
 void RunVsync(ULONG Ms);
 void ForgetKept(void);
 void UsbC(int in);
+void UsbcUndecided(void);
 
 /* ---- dxgkrnl and the rest ---- */
 extern MW_ADAPTER *Ad;

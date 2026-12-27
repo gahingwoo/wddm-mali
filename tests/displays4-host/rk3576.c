@@ -638,6 +638,109 @@ static void late(void)
     }
 }
 
+/* An HDMI boot with nothing on HDMI. Screen: the firmware's picture is on the
+ * USB-C monitor (DP0 from VP0). */
+static void usbcBegin(ULONG setting, int sinkThere, int screen)
+{
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    ClearSettings();
+    SetSetting("UsbcDp", setting);
+    Bd.dp = sinkThere; Bd.dpEdid = e1440;
+    HwReset(BOOT_R76_HDMI);
+    plug(NULL);
+    if (screen) HwPut(VOP(MW_VOP_DP0_IF_CTRL), 0x80000033u);
+    SetSetting("DpVp1First", setting == 2);
+    /* With the picture on USB-C rkusbcpd has not looked at the port yet. */
+    Bd.usbcpd = setting == 2;
+    UsbC(sinkThere);
+    if (screen) UsbcUndecided();
+    if (!sinkThere) { HwPut(0x2B018288u, 0xC0); HwPut(0x26036000u, 0); }
+}
+
+/* The only screen is on USB-C: Windows gets that one, and HDMI as unplugged,
+ * until a monitor comes there. Without the firmware's picture on DP HDMI
+ * counts as connected, as it always did. */
+static void usbcScreen(void)
+{
+    TOPO dp = T(1, 0, 1, 0, 0), swap = T(2, 0, 1, 1, 0);
+
+    for (ULONG setting = 1; setting <= 2; setting++)
+        for (int screen = 0; screen < 2; screen++) {
+            what = screen ? "the picture was on USB-C" : "USB-C next to an empty HDMI";
+            usbcBegin(setting, 1, screen);
+            CHECK(AdapterStart() == 1, "%s: start", what);
+            Pump(10);
+            CHECK(Ad->Hdmi.Dp.On && Ad->Hdmi.Dp.Connected, "%s: DP %d", what, Ad->Hdmi.Dp.On);
+            CHECK(Ad->Hdmi.Connected == !screen, "%s: HDMI connected %d", what, Ad->Hdmi.Connected);
+            CHECK(Set(&dp) == 0, "%s", what);
+            whole(1, 1, 2560, 1440);
+            CHECK(((HwRd(VOP(MW_VOP_DP0_IF_CTRL)) >> 2) & 3) == 1, "%s: DP0 is not on VP1", what);
+            plug(e1080);
+            Pump(20);
+            CHECK(Told[0] == 1 && Ad->Hdmi.EdidSize == 256, "%s: HDMI later, told %d", what, Told[0]);
+            CHECK(Set(&swap) == 0 && Ad->Hdmi.Wire.HDisplay == 1920 && !Ad->Hdmi.Wire.Fw, "%s: HDMI's mode is not set", what);
+            whole(0, 0, 1920, 1080); whole(1, 1, 2560, 1440);
+            AdapterStop(1);
+        }
+}
+
+/* UsbcDp 2 with nothing on USB-C: a DP child without a monitor, but only if
+ * the firmware powered the controller; HDMI is what it is without it. */
+static void usbcEmpty(void)
+{
+    TOPO hdmi = T(1, 0, 0, 0, 0);
+
+    for (int powered = 0; powered < 2; powered++) {
+        what = powered ? "nothing on USB-C" : "PD_VO1 off";
+        usbcBegin(2, 0, 0);
+        if (!powered) HwPut(0x27380570u, HwRd(0x27380570u) & ~(1u << 14));
+        plug(e1440);
+        CHECK(AdapterStart() == 1, "%s: start", what);
+        Pump(10);
+        CHECK(Ad->Hdmi.Dp.On == powered && !Ad->Hdmi.Dp.Connected && Ad->Hdmi.Children == 1u + (ULONG)powered,
+              "%s: DP %d, %u children", what, Ad->Hdmi.Dp.On, Ad->Hdmi.Children);
+        CHECK(Ad->Hdmi.Connected && Set(&hdmi) == 0, "%s: HDMI", what);
+        whole(0, 0, 2560, 1440);
+        CHECK(!shown(1).on, "%s: VP1 is on", what);
+        AdapterStop(1);
+    }
+}
+
+/* A monitor plugged in and pulled out under Windows, by rkusbcpd's word. */
+static void usbcHotplug(void)
+{
+    TOPO hdmi = T(1, 0, 0, 0, 0), both = T(2, 0, 0, 1, 1);
+
+    what = "USB-C hot-plug";
+    usbcBegin(2, 0, 0);
+    plug(e1080);
+    CHECK(AdapterStart() == 1, "%s: start", what);
+    Pump(10);
+    CHECK(Set(&hdmi) == 0, "%s", what);
+    for (int n = 0; n < 4; n++) {
+        ULONG flip = n & 1;
+
+        HwPut(0x2B018288u, flip ? 0x33 : 0xCC);
+        HwPut(0x26036000u, flip ? 0xF04 : 0xC40);
+        Bd.dp = 1;
+        UsbC(1);
+        Pump(20);
+        CHECK(Told[1] == 1 && Ad->Hdmi.Dp.Connected, "%s %d: told %d", what, n, Told[1]);
+        CHECK(Ad->Hdmi.Dp.Pad[0] == (flip ? 0 : 2), "%s %d: lane 0 on pad %u", what, n, Ad->Hdmi.Dp.Pad[0]);
+        CHECK(Set(&both) == 0, "%s %d", what, n);
+        whole(0, 0, 1920, 1080); whole(1, 1, 2560, 1440);
+        Bd.dp = 0;
+        UsbC(0);
+        Pump(20);
+        CHECK(Told[1] == 0 && Told[0] != 0, "%s %d: unplug told %d", what, n, Told[1]);
+        CHECK(Set(&hdmi) == 0 && !shown(1).on, "%s %d: VP1 is still on", what, n);
+        whole(0, 0, 1920, 1080);
+    }
+    AdapterStop(1);
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -673,6 +776,10 @@ int main(void)
     identity();
     printf("== RK3576, HDMI plugged in after the start\n");
     late();
+    printf("== RK3576, USB-C without HDMI, and an empty USB-C port\n");
+    usbcScreen();
+    usbcEmpty();
+    usbcHotplug();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
