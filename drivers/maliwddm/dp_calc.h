@@ -81,11 +81,13 @@
 #define MW_DP_AUX_STATUS        0xB04u
 #define MW_DP_AUX_DATA0         0xB08u
 #define MW_DP_GEN_INT           0xD00u
+#define MW_DP_GEN_INT_HPD       (1u << 0)
 #define MW_DP_GEN_INT_AUX_REPLY (1u << 1)
 #define MW_DP_GEN_INT_AUX_INVAL (1u << 3)
 #define MW_DP_GEN_INT_VFIFO_OVF (1u << 6)
 #define MW_DP_GEN_INT_EN        0xD04u
 #define MW_DP_HPD_STATUS        0xD08u
+#define MW_DP_HPD_PLUG          (1u << 1)       /* plug event, written 1 to clear */
 
 /* PHYIF_CTRL fields */
 #define MW_DP_PHYIF_TPS(x)      ((mwh_u32)(x) & 0xFu)

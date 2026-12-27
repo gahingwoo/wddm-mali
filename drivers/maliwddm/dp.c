@@ -744,6 +744,33 @@ static BOOLEAN Vp1Standby(MW_HDMI *H)
     return FALSE;
 }
 
+/* RK3576: the whole DP controller reset, as mainline's dw_dp_reset does at the
+ * end of every disable, and set up as MwDpStart has it. Before a mode set,
+ * with the stream off, DP0 off its port and the transmitters off: nothing of
+ * an old stream is left. HPD is forced high, so its plug event comes again
+ * (at most 200 ms). Trace: Dp_ResetHpd (HPD_STATUS then). */
+static void CtlReset(MW_ADAPTER *A)
+{
+    MW_DP *D = &A->Hdmi.Dp;
+    ULONG v = 0;
+
+    Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
+    Rmw(D->Ctl, MW_DP_SOFT_RESET, 1u << 4, 1u << 4);
+    Us(10);
+    Rmw(D->Ctl, MW_DP_SOFT_RESET, 1u << 4, 0);
+    Rmw(D->Ctl, MW_DP_CCTL, MW_DP_CCTL_FAST_LT, 0);
+    Rmw(D->Ctl, MW_DP_GEN_INT_EN, 0, MW_DP_GEN_INT_AUX_REPLY);
+    for (ULONG i = 0; i < 100; i++) {
+        v = Rd(D->Ctl, MW_DP_HPD_STATUS);
+        if (v & MW_DP_HPD_PLUG)
+            break;
+        Us(2000);
+    }
+    MwLog(A, L"Dp_ResetHpd", v);
+    Wr(D->Ctl, MW_DP_HPD_STATUS, MW_DP_HPD_PLUG);
+    Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_HPD | MW_DP_GEN_INT_AUX_REPLY | MW_DP_GEN_INT_AUX_INVAL);
+}
+
 /* The video stream off. Read back, so that the controller has it before the
  * port under it stops and takes the pixel clock away. */
 static void StreamOff(MW_DP *D)
@@ -929,6 +956,7 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
     MwLog(A, L"Dp_Step", 1);
     MwLog(A, L"Dp_Hold", Vp1Standby(H));
+    CtlReset(A);
 
     MwLog(A, L"Dp_Step", 2);
     st = Vp1Clock(A, &v);

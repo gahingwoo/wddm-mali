@@ -109,7 +109,7 @@ static void aux(ULONG cmd)
 ULONG (*HwOnRead)(ULONG pa, ULONG v);
 ULONG READ_REGISTER_ULONG(volatile ULONG *p) { ULONG pa = paOf(p), v = HwRd(pa); return HwOnRead ? HwOnRead(pa, v) : v; }
 
-int DpDrop, DpPhase, DpLines;
+int DpDrop, DpPhase, DpLines, DpDirty;
 static int DpClocked(void)
 {
     ULONG c = HwRd(VOP(0x18C));
@@ -143,6 +143,17 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     }
     if (pa == DP + 0xD00)
         n = old & ~v;
+    /* The DP controller's reset: its video registers as at power-on, the
+     * stream off, a plug event from the forced HPD, and what a PHY reset under a
+     * running stream left (DpDirty) gone. */
+    if (R76 && pa == DP + 0x204 && (old & 0x10) && !(v & 0x10)) {
+        HwPut(DP + 0x300, 0); HwPut(DP + 0x310, 0x02800280); HwPut(DP + 0x314, 0x002D01E0);
+        HwPut(DP + 0x320, 0x00030796); HwPut(DP + 0x324, 0x00230090);
+        HwPut(DP + 0xD08, 0xE02);
+        DpDirty = 0;
+    }
+    if (R76 && pa == DP + 0xD08)
+        n = old & ~(v & 7);
     /* The RK3576's DP controller has no clock for its video registers unless
      * a port runs with DP0 on it: such a write is lost (TaishanPi 3M,
      * 2026-12-27). */
@@ -523,6 +534,15 @@ void ExNotifyCallback(PVOID cb, PVOID a, PVOID b)
 /* rkusbcpd started, the port not looked at yet. */
 void UsbcUndecided(void) { memset(&usbc, 0, sizeof(usbc)); }
 /* rkusbcpd: an adapter plugged in or pulled out. */
+/* rkusbcpd about to reset the PHY: 1, it may. */
+int UsbcPrepare(void)
+{
+    RK_USBC_PHY_PREPARE p = { 0 };
+    p.State = usbc;
+    if (cbF) cbF(cbC, RK_USBC_PORT_PHY_PREPARE, &p);
+    if (p.Acks >= p.Listeners && (HwRd(DP + 0x300) >> 5 & 1)) DpDirty++;
+    return p.Acks >= p.Listeners;
+}
 void UsbC(int in)
 {
     memset(&usbc.Attached, 0, sizeof(usbc) - offsetof(RK_USBC_PORT_STATE, Attached));

@@ -48,6 +48,15 @@ static VOID PortCallback(PVOID Context, PVOID Code, PVOID Arg)
             InterlockedIncrement(&p->Listeners);
         /* No new PMA access from here; then wait for one in progress. */
         InterlockedExchange(&D->PhyHeld, 1);
+        /* RK3576: never under a running stream. DpPoll stops it after an
+         * unplug; rkusbcpd asks again at its next poll. */
+        if (D->Live && !D->R88) {
+            InterlockedExchange(&D->PhyHeld, 0);
+            D->PhyBusy++;
+            D->PhyPrepares++;
+            MwAt(MW_ST_USBC, MW_AT_OUT);
+            return;
+        }
         t.QuadPart = -500ll * 10000;
         if (KeWaitForSingleObject(&A->Hdmi.HwLock, Executive, KernelMode, FALSE, &t) == STATUS_SUCCESS) {
             KeReleaseMutex(&A->Hdmi.HwLock, FALSE);

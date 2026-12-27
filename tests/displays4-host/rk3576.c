@@ -764,9 +764,17 @@ static void usbcHotplug(void)
             /* Turned round while Windows keeps the path: the lanes are on the
              * other pads, and so must the drive levels be. */
             for (int p = 0; p < 4; p++) HwPut(0x2B018810u + 0x800 * p, 0xEE);
+            unsigned v0;
             Bd.dp = 0;
+            CHECK(!UsbcPrepare(), "%s: the PHY given away under a running stream", what);
             UsbC(0);
-            Pump(20);
+            Pump(3);
+            CHECK(!Ad->Hdmi.Dp.Live && !(HwRd(0x27E40300u) >> 5 & 1), "%s: the stream runs on after the unplug", what);
+            CHECK(Set(&both) == 0, "%s: Windows commits the path it keeps", what);
+            v0 = VsyncBy[1];
+            Unprimary(draw(1, 2560, 1440, 3));
+            CHECK(VsyncBy[1] > v0, "%s: no vsync for the path while unplugged", what);
+            CHECK(UsbcPrepare() && !DpDirty, "%s: the PHY is not given", what);
             HwPut(0x2B018288u, 0xCC);
             HwPut(0x26036000u, 0xC40);
             Bd.dp = 1;
@@ -777,6 +785,11 @@ static void usbcHotplug(void)
             for (int p = 0; p < 4; p++)
                 CHECK((HwRd(0x2B018810u + 0x800 * p) == 0xEE) == (p < 2), "%s: pad %d's drive %x", what, p, HwRd(0x2B018810u + 0x800 * p));
             whole(1, 1, 2560, 1440);
+            /* However it came about, a mode set leaves nothing of the old stream. */
+            DpDirty = 1;
+            both.p[1].w = 1920; both.p[1].h = 1080;
+            CHECK(Set(&both) == 0 && !DpDirty, "%s: the controller was not reset", what);
+            both.p[1].w = both.p[1].h = 0;
         }
         Bd.dp = 0;
         UsbC(0);

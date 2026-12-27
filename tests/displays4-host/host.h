@@ -51,6 +51,8 @@ extern DXGK_DISPLAY_INFORMATION post;          /* what dxgkrnl gives the next st
 void RunVsync(ULONG Ms);
 void ForgetKept(void);
 void UsbC(int in);
+int UsbcPrepare(void);          /* rkusbcpd asks for the PHY: 1 if it gets it */
+extern int DpDirty;             /* RK3576: the PHY was reset under a running stream, and the controller not since */
 void UsbcUndecided(void);
 
 /* ---- dxgkrnl and the rest ---- */
