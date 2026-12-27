@@ -109,6 +109,12 @@ static void aux(ULONG cmd)
 ULONG (*HwOnRead)(ULONG pa, ULONG v);
 ULONG READ_REGISTER_ULONG(volatile ULONG *p) { ULONG pa = paOf(p), v = HwRd(pa); return HwOnRead ? HwOnRead(pa, v) : v; }
 
+int DpDrop, DpPhase, DpLines, DpDirty;
+static int DpClocked(void)
+{
+    ULONG c = HwRd(VOP(0x18C));
+    return (c & 1) && !(HwRd(VOP(0xC00) + ((c >> 2) & 3) * 0x100) >> 31);
+}
 void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
 {
     ULONG pa = paOf(p), old = HwRd(pa), n = v;
@@ -137,6 +143,33 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     }
     if (pa == DP + 0xD00)
         n = old & ~v;
+    /* The DP controller's reset: its video registers as at power-on, the
+     * stream off, a plug event from the forced HPD, and what a PHY reset under a
+     * running stream left (DpDirty) gone. */
+    if (R76 && pa == DP + 0x204 && (old & 0x10) && !(v & 0x10)) {
+        HwPut(DP + 0x300, 0); HwPut(DP + 0x310, 0x02800280); HwPut(DP + 0x314, 0x002D01E0);
+        HwPut(DP + 0x320, 0x00030796); HwPut(DP + 0x324, 0x00230090);
+        HwPut(DP + 0xD08, 0xE02);
+        DpDirty = 0;
+    }
+    if (R76 && pa == DP + 0xD08)
+        n = old & ~(v & 7);
+    /* The RK3576's DP controller has no clock for its video registers unless
+     * a port runs with DP0 on it: such a write is lost (TaishanPi 3M,
+     * 2026-12-27). */
+    if (R76 && pa >= DP + 0x300 && pa <= DP + 0x330 && (!DpClocked() || DpDrop > 0)) {
+        DpDrop -= DpDrop > 0 && pa == DP + 0x310;
+        n = old;
+    }
+    /* DP0's phase to its port: put on it, it may come up wrong (here always);
+     * the reset of VP1's pixel clock domain with both running sets it right.
+     * A stream started in the wrong one: DpLines. */
+    if (R76 && pa == VOP(0x18C) && (v & 1) && !(old & 1))
+        DpPhase = 1;
+    if (R76 && pa == 0x27200AF8u && (old & 1) && !(n & 1) && DpClocked() && !(HwRd(DP + 0x300) >> 5 & 1))
+        DpPhase = 0;
+    if (R76 && pa == DP + 0x300 && (n >> 5 & 1) && !(old >> 5 & 1))
+        DpLines += DpPhase;
     if (pa == 0xFDE80000u + 0x3028 || pa == 0xFDEA0000u + 0x3028 || pa == 0x27DA0000u + 0x3028)
         HwPut(pa - 8, HwRd(pa - 8) & ~v);
     HwPut(pa, n);
@@ -190,6 +223,9 @@ void HwReset(int boot)
         HwPut(0x27200178u, 1u << 15);                   /* VPLL locks */
         /* USB-C, the alt mode entered: lanes on pads 2 and 3, HPD high */
         HwPut(0x2B018288u, 0xCC); HwPut(0x2B01838Cu, 0x8); HwPut(0x2B018354u, 3); HwPut(0x26036000u, 0xC40);
+        /* DP0's video registers as reset leaves them: 640x480 */
+        HwPut(0x27E40300u, 0); HwPut(0x27E40310u, 0x02800280); HwPut(0x27E40314u, 0x002D01E0);
+        HwPut(0x27E40320u, 0x00030796); HwPut(0x27E40324u, 0x00230090);
         HwPut(0x26032080u, 0xF);                        /* the HDPTX PHY locks and gets ready */
         HwPut(0x2ADD0000u, 4u << 24); HwPut(0x2ADD0004u, 0x3); HwPut(0x2ADD0010u, 1000); HwPut(0x2ADD0014u, 800);
         memset(&post, 0, sizeof(post));
@@ -496,7 +532,18 @@ void ExUnregisterCallback(PVOID r) { cbF = NULL; }
 static RK_USBC_PORT_STATE usbc;
 void ExNotifyCallback(PVOID cb, PVOID a, PVOID b)
 { if (a == RK_USBC_PORT_QUERY && Bd.usbcpd) { RK_USBC_PORT_STATE *s = b; *s = usbc; s->Size = sizeof(*s); s->Version = 1; } }
+/* rkusbcpd started, the port not looked at yet. */
+void UsbcUndecided(void) { memset(&usbc, 0, sizeof(usbc)); }
 /* rkusbcpd: an adapter plugged in or pulled out. */
+/* rkusbcpd about to reset the PHY: 1, it may. */
+int UsbcPrepare(void)
+{
+    RK_USBC_PHY_PREPARE p = { 0 };
+    p.State = usbc;
+    if (cbF) cbF(cbC, RK_USBC_PORT_PHY_PREPARE, &p);
+    if (p.Acks >= p.Listeners && (HwRd(DP + 0x300) >> 5 & 1)) DpDirty++;
+    return p.Acks >= p.Listeners;
+}
 void UsbC(int in)
 {
     memset(&usbc.Attached, 0, sizeof(usbc) - offsetof(RK_USBC_PORT_STATE, Attached));

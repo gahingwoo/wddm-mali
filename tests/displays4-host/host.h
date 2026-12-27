@@ -53,6 +53,9 @@ void RunVsync(ULONG Ms);
 extern int SteadyClock;         /* RunVsync's threads take no time */
 void ForgetKept(void);
 void UsbC(int in);
+int UsbcPrepare(void);          /* rkusbcpd asks for the PHY: 1 if it gets it */
+extern int DpDirty;             /* RK3576: the PHY was reset under a running stream, and the controller not since */
+void UsbcUndecided(void);
 
 /* ---- dxgkrnl and the rest ---- */
 extern MW_ADAPTER *Ad;
@@ -66,6 +69,8 @@ void Pump(int polls);           /* the poll thread, that many periods; the copy 
 extern ULONG64 Now;
 extern unsigned VsyncBy[8];     /* vsyncs notified, by target */
 extern ULONG64 VsyncAddr[8];
+extern int DpPhase, DpLines;    /* RK3576: DP0 in the wrong phase to VP1; streams started so */
+extern int DpDrop;               /* RK3576: lose DP0's video registers until VIDEO_CONFIG1 was written so often */
 extern int Told[8];             /* connection last indicated, by child; -1 never */
 extern unsigned Indicates;
 extern int fails, checks;

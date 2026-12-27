@@ -255,6 +255,7 @@ typedef struct _MW_DP {
     BOOLEAN Connected;          /* what Windows was last told */
     BOOLEAN Live;               /* VP1 and the link are running */
     PUCHAR Ctl, Pma, Grf;
+    PUCHAR PhyCru;              /* RK3576: PMU1CRU, read for the PHY's reset */
     mwh_u8 Pad[4];              /* the PHY pads of DP lanes 0..3 (the RK3576 uses 0 and 1) */
     ULONG Lanes;                /* lanes trained: MW_DP_LANES on the RK3576; RK3588 2 or 4 (rk3588_dp_calc.h) */
     ULONG Esmart;               /* RK3576: its window on VP1, MW_DP_ESMART or MW_DP_ESMART_PANEL */
@@ -264,11 +265,16 @@ typedef struct _MW_DP {
     ULONG FwLanes, GpllKhz, CpllKhz, R88PortSel, R88LayerSel;
     ULONG DclkKhz;
     ULONG Starts, RbPending;    /* MwDpStart calls (RK3588); poll-thread readbacks left (DpRb2) */
-    ULONG AuxResets, GoneMisses; /* RK3588: AUX block resets while the sink was gone, polls without it */
+    ULONG AuxResets, GoneMisses; /* RK3588, and UsbcDp 2: AUX block resets while the sink was gone, polls without it */
     ULONG AuxLast;              /* AUX_STATUS of the last transfer; bit 31: no reply event (GENERAL_INTERRUPT) */
     ULONG PollNt, PollPow;      /* the presence poll's AUX status, MwDpPowerBits */
     ULONG LastGoneAux, LastGoneNt, LastGonePow, LastGoneGrf, LastGoneHpd;
-    /* RK3588: the last readback (MwDpReadback, HwLock), RbN values with
+    ULONG Trace;                /* RK3576, DpTrace: 1 a readback after a mode set, 2 the VOP2's registers too */
+    BOOLEAN ParkWant;           /* RK3576: unplugged with a stream on (rkusbcpd): stop it before the PHY changes */
+    ULONG GoneParks;            /* unplugs that stopped a running stream (Dp_GoneParks) */
+    ULONG PadMoves;             /* DP lanes found on other PHY pads at a mode set (Dp_PadMoves) */
+    ULONG VideoLost;            /* mode sets whose video registers did not take (Dp_VideoLost) */
+    /* The last readback (MwDpReadback, HwLock), RbN values with
      * RbPrefix, until MwDpReadbackLog writes them out; RbN 0 none. */
     MW_DP_RBV Rb[MW_DP_RB_MAX];
     ULONG RbN;
@@ -1772,6 +1778,8 @@ NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN From
 void MwHdmiVp2Park(MW_ADAPTER *A);
 /* dp.c (UsbcDp) */
 BOOLEAN MwDpStart(MW_ADAPTER *A);
+BOOLEAN MwDpCanHotPlug(MW_ADAPTER *A);
+BOOLEAN MwDpWasScreen(MW_ADAPTER *A);
 BOOLEAN MwDpReadEdid(MW_ADAPTER *A);
 BOOLEAN MwDpSinkThere(MW_ADAPTER *A);
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);

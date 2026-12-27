@@ -4,8 +4,12 @@
 
 On `main` since 2026-11-26, in this repo and in edk2-rk3576. The RK3576's DisplayPort
 controller drives a monitor on the USB-C port (DisplayPort Alt Mode) as a
-second display next to HDMI, under Windows 11 23H2. Both halves are off by
-default. **Not run on an RK3576 board yet**; the RK3588 part (below) is board-tested.
+second display next to HDMI, under Windows 11 23H2. The driver turns it on
+(`UsbcDp` 2) where `rkusbcpd` runs a port with DisplayPort, which takes the
+firmware option. Board-tested on the RK3576 once: a TaishanPi 3M with one monitor
+(AOC Q27B3S2, 2560x1440 at 60 Hz) on one USB-C to DP cable, plugged in one way
+round before power-on. Everything else on the RK3576, hot-plug (`UsbcDp` 2)
+included, is not. The RK3588 part (below) is board-tested.
 
 Code: `drivers/maliwddm/dp_calc.h` (the arithmetic, checked by
 `tests/dp-host`), `dp.c` (the hardware), `hpd.c` (`UsbcDp` in settings,
@@ -21,9 +25,11 @@ in the VOP2 IOMMU). Firmware: edk2-rk3576 `docs/usbc-dp.md`.
 - A monitor that is switched off and on again, or the cable behind an
   adapter unplugged and replugged, is seen again within about two seconds
   (the driver asks the sink over AUX, see "HPD" below).
-- Not yet: plugging the USB-C cable in after boot, a monitor that charges
-  the board through the port, DP
-  audio, DP in the firmware's boot screen.
+- With `UsbcDp` 2 and woa-rockchip's `rkusbcpd`: a monitor plugged in or
+  pulled at any time, in either orientation ("Hot-plug on the RK3576" below).
+- The firmware's screens on USB-C when nothing is on HDMI: Windows then starts
+  on that monitor, and HDMI counts as unplugged until a monitor comes.
+- Not: a monitor that powers the board through the port, DP audio.
 
 ## Boards
 
@@ -90,13 +96,8 @@ Why the firmware path holds up after boot:
   sink behind it). That covers a monitor switched off and on and an
   adapter's far side being replugged.
 
-What it cannot do, and why phase 2 exists:
-
-- A cable plugged in after boot gets no VBUS, no PD, no alt mode.
-- A partner request that wants an answer (a new Request, Soft_Reset) goes
-  unanswered; the partner then sends Hard Reset, which takes the alt mode
-  down. Most monitors and adapters are silent after Configure; docks may not
-  be.
+Without `rkusbcpd` a cable plugged in after boot gets no 5 V, no PD and no
+alt mode, and a partner request that wants an answer goes unanswered.
 
 ## How the two halves meet
 
@@ -119,7 +120,8 @@ reported: child 0 HDMI, child 1 DisplayPort (`D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`)
 
 Mode set (`MwDpModeSet`, from `DpDualCommit`):
 
-1. Stream off, DP0 off its port, VP1 to standby (DSP_HOLD_VALID).
+1. Stream off, DP0 off its port, VP1 to standby (DSP_HOLD_VALID), the DP
+   controller reset as mainline does at each disable (`Dp_ResetHpd`).
 2. VPLL to an even multiple of the pixel clock (`MwVpllFor`: a whole
    setting if there is one, else the PLL's 16-bit fraction, under 0.1 ppm
    off), dclk_vp1_src = VPLL / Div. If another output runs from VPLL
@@ -127,13 +129,21 @@ Mode set (`MwDpModeSet`, from `DpDualCommit`):
 3. Overlay (Esmart1 as VP1's layer 2, the three mixers, BG_DLY 16) and
    Esmart1 on DP's own framebuffer.
 4. VP1 timing with STANDBY set, VP_DSP_CTRL written whole once (AAAA);
-   DP0_IF_CTRL with MUX 1, PCLK_DIV, polarity, without EN.
+   DP0_IF_CTRL with MUX 1, PCLK_DIV, polarity, without EN. Then
+   DP0_IF_CTRL EN and VP1 out of standby, as mainline enables the CRTC before
+   the bridge: the controller's video registers (0x300 to 0x330) take
+   writes only while VP1's pixel clock reaches DP0.
 5. The link: sink to D0, the PHY's link rate (DP_CMN_RSTN, TX_LINK_BW,
    ROPLL lock), two lanes, clock recovery (TPS1) and channel equalisation
    (TPS4, TPS3 or TPS2) with the sink's swing and pre-emphasis requests
    written to the PHY's drive registers; rate steps down HBR2, HBR, RBR.
-6. Video: timing, MSA, TU and init threshold (dual pixel), HBLANK interval.
-7. VP1 out of standby, DP0_IF_CTRL EN, stream on; `Dp_GenInt` shows a video
+6. VP1's pixel clock domain reset (SRST_D_VP1). DP0 takes two pixels at half
+   VP1's clock, and the reset sets the phase between them: in the wrong one
+   a colour of some pixels is wrong (thin vertical lines).
+   Video: timing, MSA, TU and init threshold (dual pixel), HBLANK interval.
+   VIDEO_CONFIG1 is read back; if it is not what was written, all of them are
+   written once more, and if that fails too `Dp_Status` is an error.
+7. Stream on; `Dp_GenInt` shows a video
    FIFO overflow if the TU or the pixel clock is wrong.
 
 Rates: at most HBR2 (5.4 Gb/s). Two lanes of HBR2 carry 8.64 Gb/s, more
@@ -151,11 +161,31 @@ are left out there.
 
 | `UsbcDp` | What it does |
 |---|---|
-| 0 or missing | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
+| 0 | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
 | 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. On a DSI boot with `HdmiExtend` 1 it is the third display, next to the panel (VP2, Esmart1) and HDMI (VP0, Esmart0), through Esmart3 on VP1; without `HdmiExtend` it is ignored there. |
+
+| 2 | As 1, plus hot-plug: the DP child is reported also with nothing plugged in, if the firmware powered PD_VO1, and `rkusbcpd` says what comes and goes. The default where `rkusbcpd` ran the port with DisplayPort at its last start (`Pd_HostOnly` 0 under `Enum\ACPI\RKCP7302\0`), else 0. |
 
 The firmware's half is the setup option "USB-C DisplayPort (experimental)"
 (Device Manager, RK3576 settings). Both are needed.
+
+### Hot-plug on the RK3576 (`UsbcDp` 2)
+
+Needs the edk2-rk3576 firmware with that option (it declares the port as
+`RKCP7302` with three `GpioIo`) and `rkusbcpd` from woa-rockchip
+(`docs/dev/usbc-pd.md` there). Not run on a board. `usbcport.c` works as on the
+RK3588 (below); what differs:
+
+- An unplug stops the stream at once, also when Windows keeps the path
+  (`Dp_GoneParks`), and `rkusbcpd` does not get the PHY before that. The mode
+  comes back with the monitor.
+- PD_VO1 off (option off): no DP child, `Dp_Off` 1.
+- While `rkusbcpd` sets the PHY up, and whenever the PMA is held in reset
+  (PMU1CRU SOFTRST_CON00 bit 12), nothing here reads the PMA.
+- `Dp_WasScreen` 1: the firmware's picture was on the USB-C monitor
+  (`Dp_IfAtStart`, DP0_IF_CTRL). Without a monitor on HDMI, HDMI is then
+  reported unplugged.
+- Next to the DSI panel DP needs `HdmiExtend` 1, as with `UsbcDp` 1.
 
 ## Trace values
 
@@ -171,13 +201,36 @@ Under `Device Parameters\maliwddm`:
 | `Dp_CapsStatus`, `Dp_Caps0`, `Dp_Caps5` | DPCD read status; bytes 0..3; bytes 5, 6, 0x0E |
 | `Dp_EdidSize`, `Dp_EdidStatus`, `Dp_Modes`, `Dp_Mode0` | the EDID and the modes from it |
 | `Dp_Commits`, `Dp_Commit`, `Dp_CommitStatus`, `Dp_ModeSet` | commits (source 0's target << 24 \| source 1's << 16) |
-| `Dp_Step` | mode set stage: 1 standby, 2 clock, 3 window, 4 timing, 5 link, 6 video, 7 released |
+| `Dp_Step` | mode set stage: 1 standby, 2 clock, 3 window, 4 timing, 5 link, 6 video, 7 stream on |
 | `Dp_Vpll`, `Dp_VpllLock`, `Dp_Hold` | m \| p << 10 \| s << 16 \| div << 20; CON6; VP1 reached standby |
 | `Dp_VpllK`, `Dp_VpllUsers` | the fraction k (16 bits, two's complement; 0 for a whole setting); who else runs from VPLL: 1 VP0, 2 VP2, 4 the DSI host (not 0: refused) |
 | `Dp_TrainStep`, `Dp_TrainRate`, `Dp_TrainStatus`, `Dp_TrainDrive`, `Dp_Ropll` | training: 1 configure 2 CR 3 EQ 4 done; rate in MHz \| status << 16; DPCD 0x202..0x205; vs/pe per lane; the ROPLL's lock bits on failure |
 | `Dp_Video5`, `Dp_IfCtrl`, `Dp_GenInt`, `Dp_Status` | VIDEO_CONFIG5; DP0_IF_CTRL; GENERAL_INTERRUPT 40 ms after (bit 6 = FIFO overflow); result |
+| `Dp_VideoTries`, `Dp_VideoLost`, `Dp_VideoRb` | writes of the video registers it took (1; 2: only the second time); mode sets where neither took (missing: none); what VIDEO_CONFIG1 then read. `Dp_Status` is 0xC000003E and the monitor has no signal |
 | `Dual_HandBack`, `Fb_NotHdmi`, `Dp_LeftOn` | at a stop HDMI's picture is handed over and DP goes off: 0 done, 2 not needed or DP has the only monitor (RK3588); at a start 1: the screen handed over was not HDMI's; 1: VP1 was still on and went off |
 | `Dp_Changes`, `Dp_Indicate`, `Dp_ParkHold` | sink came or went; DxgkCbIndicateChildStatus; VP1 standby on park |
+
+### No signal although every step says 0
+
+RK3576 only. Set `DpTrace` to 1 in Device Parameters and restart the driver: it
+reads the hardware back once, about 2 s after each mode set, into
+`DpRb2_*`. 2 also reads DP0_IF_CTRL and VP1's timing registers; 0 (default)
+nothing.
+
+| Name | Good | Else |
+|---|---|---|
+| `Vp1Frames` | half the refresh rate (about 30) | 0: VP1 does not run (clock, standby); another number: the wrong clock |
+| `Vp1Under`, `Vp1Bus` | 0 | VP1 runs out of pixels; bus errors |
+| `Vp0Frames` | any | 0: HDMI's port has no clock |
+| `GenInt2` bit 6 | 0 | video FIFO overflow in the DP controller: pixel clock or TU |
+| `Dpcd200` bits 31:16 | 0x7777 | lanes lost after training |
+| `Dpcd204` bits 7:0, 8 | 0x81, 1 | not aligned; bit 8 clear: the sink is not in sync with the stream |
+| `Dpcd210b` | 0x80008000 | symbol errors per lane in one second (`Dpcd210`: before that, training included) |
+| `PmaDrv0` to `PmaDrv3` | the two DP pads (`Dp_Pads`) alike | the drive levels went to other pads |
+| `Dpcd600` | 1 | the sink is asleep |
+| `Vcfg1` | active width << 16 \| blanking << 2 | 0x02800280 (640x480): the video registers did not take |
+| `Vsample` bit 5 | 1 | the stream is off |
+| `N`, `Ms` | grow | the readback does not run |
 
 ## Size
 
@@ -190,10 +243,6 @@ Under `Device Parameters\maliwddm`:
 
 Firmware side (edk2): PD and alt mode ~760, PHY/clock/power ~150, setup
 option and boards ~200.
-
-Phase 2 (hot-plug, a UcmTcpciCx client over `rk3xi2c` and `rk3xgpio`):
-estimated 1500 to 2500 lines plus ACPI, and the TaishanPi's I2C2 shared with
-the RTC's runtime service has to be settled first.
 
 ## RK3588 (JLCLab (LCKFB) TaishanPi 4M)
 
@@ -254,7 +303,7 @@ Set-up, in this order:
    `cm5io-firmware` CI artifact). Flash only the firmware range so
    Windows and the UEFI variables survive.
 2. In setup, RK3576 settings: "USB-C DisplayPort (experimental)" Enabled.
-   The USB-C monitor must be plugged in before power-on (no hot-plug).
+   With `UsbcDp` 1 the USB-C monitor must be plugged in before power-on.
 3. Driver: the `wddm-mali-g52-driver-arm64` artifact from `main`,
    installed as usual. Then:
 
@@ -287,15 +336,13 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
 
 ## Risks
 
-- None of the register sequences has run. The least certain parts:
-  setting DP_INIT_RSTN in the USB3 bring-up (mainline does it in the same
-  place for DP+USB mode), PD_VO1's power-up from the firmware, VPLL being
-  free under Windows, the dual pixel TU values.
+- On the RK3576 one monitor, cable and plug orientation have run. Docks,
+  HDMI adapters, the other orientation, hot-plug and the CM5-IO have not.
 - Pin assignment C with only two lanes used: the partner's lanes 2 and 3
   get the USB3 transmitter. They are not trained (lane count 2), but a
   sink that insists on four lanes would not show a picture.
 - A dock that sends PD messages after Configure that need an answer will
-  reset the alt mode under Windows (phase 1 has no port driver).
+  reset the alt mode under Windows without `rkusbcpd`.
 - `MwHdmiModes` builds the DP mode list, so a mode the HDMI PHY could not
   make is left out of DP's list too (few in practice).
 - Three displays (the panel, HDMI and DP) are an arrangement of ours: no

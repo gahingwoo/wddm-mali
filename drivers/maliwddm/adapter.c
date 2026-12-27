@@ -69,14 +69,44 @@ static BOOLEAN KeyThere(PCWSTR Path)
     return TRUE;
 }
 
-/* Whether this board has a USB-C port controller for woa-rockchip's rkusbcpd
- * (RKCP0302) and that driver is installed. Only then is UsbcDp on by default
- * (hpd.c): elsewhere nobody would ever say that a monitor is there. */
+/* A REG_DWORD of the key at Path, Default without it. */
+static ULONG KeyDword(PCWSTR Path, PCWSTR Name, ULONG Default)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION Info;
+        UCHAR Buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    } v;
+    ULONG len, value = Default;
+
+    RtlInitUnicodeString(&name, Path);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa)))
+        return Default;
+    RtlInitUnicodeString(&name, Name);
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, &v, sizeof(v), &len)) &&
+        v.Info.Type == REG_DWORD && v.Info.DataLength == sizeof(ULONG))
+        RtlCopyMemory(&value, v.Info.Data, sizeof(value));
+    ZwClose(key);
+    return value;
+}
+
+/* Whether this board has a USB-C port that carries DisplayPort and
+ * woa-rockchip's rkusbcpd runs it. Only then is UsbcDp on by default (hpd.c):
+ * elsewhere nobody would ever say that a monitor is there. RK3588: its port
+ * controller RKCP0302 is there and the driver is installed. RK3576: RKCP7302
+ * can also be the port's 5 V switch alone; the driver says so at each of its
+ * starts (Pd_HostOnly 0: DisplayPort too), so the default counts from the
+ * second start with it. */
 static BOOLEAN UsbcPortThere(void)
 {
-    return KeGetCurrentIrql() == PASSIVE_LEVEL &&
-           KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ACPI\\RKCP0302") &&
-           KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\rkusbcpd");
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\rkusbcpd"))
+        return FALSE;
+    return KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ACPI\\RKCP0302") ||
+           KeyDword(L"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ACPI\\RKCP7302\\0\\Device Parameters",
+                    L"Pd_HostOnly", 1) == 0;
 }
 
 /* Is this board the one the firmware calls Name: the SMBIOS product name

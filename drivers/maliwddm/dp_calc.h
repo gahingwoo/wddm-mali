@@ -81,11 +81,13 @@
 #define MW_DP_AUX_STATUS        0xB04u
 #define MW_DP_AUX_DATA0         0xB08u
 #define MW_DP_GEN_INT           0xD00u
+#define MW_DP_GEN_INT_HPD       (1u << 0)
 #define MW_DP_GEN_INT_AUX_REPLY (1u << 1)
 #define MW_DP_GEN_INT_AUX_INVAL (1u << 3)
 #define MW_DP_GEN_INT_VFIFO_OVF (1u << 6)
 #define MW_DP_GEN_INT_EN        0xD04u
 #define MW_DP_HPD_STATUS        0xD08u
+#define MW_DP_HPD_PLUG          (1u << 1)       /* plug event, written 1 to clear */
 
 /* PHYIF_CTRL fields */
 #define MW_DP_PHYIF_TPS(x)      ((mwh_u32)(x) & 0xFu)
@@ -106,6 +108,10 @@
 #define MW_UDPHY_TX_DRV(pad, i) (0x810u + (mwh_u32)(pad) * 0x800u + (mwh_u32)(i) * 4u)
 
 /* VO1 GRF */
+/* PMU1CRU SOFTRST_CON00 bit 12, SRST_P_USBDPPHY: the PMA held in reset. */
+#define MW_PMU1CRU_PA           0x27220000u
+#define MW_PMU1CRU_SOFTRST0     0xA00u
+#define MW_PMU1CRU_RST_PMA      (1u << 12)
 #define MW_VO1_GRF_SOC_CON0     0x000u
 #define MW_VO1_HPD_SEL          (1u << 10)
 #define MW_VO1_HPD_CFG          (1u << 11)
@@ -114,6 +120,8 @@
 #define MW_VOP_DP0_IF_CTRL      0x18Cu
 #define MW_VP1_BASE             0xD00u
 #define MW_VOP_LINE_FLAG1       0x074u
+#define MW_VOP_VP0_INT_CLR      0x0A4u
+#define MW_VOP_VP0_INT_RAW      0x0ACu
 #define MW_VOP_VP1_INT_CLR      0x0B4u
 #define MW_VOP_VP1_INT_RAW      0x0BCu
 #define MW_DP_ESMART            1u              /* Esmart1: AXI bus 0, on VP1 as layer 2 */
@@ -655,13 +663,21 @@ MW_HC_INLINE void MwDpVideo(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 Lanes, MW_
  * hdmi_calc.h MwVpRegsPort(T, 0, 1, &r) has everything for VP1: AAAA
  * output (VP1 is 10-bit capable), CLK_CTRL 0 (one pixel per clock),
  * IF_CTRL EN | DCLK_OUT_EN | MUX 1 | PIN_POL | PCLK_DIV | CFG_DONE_IMD,
- * which is what rk3576_set_intf_mux writes for DP0 on VP1. The vendor
- * kernel enables the interface in two steps: clock out and mux with the
- * port, EN only once the DP encoder is up (rockchip_drm_vop2.c
- * vop2_crtc_atomic_enable, output_post_enable); dp.c does the same. */
+ * which is what rk3576_set_intf_mux writes for DP0 on VP1. dp.c writes it
+ * without EN with VP1's timing, and with EN right before VP1 leaves
+ * standby, before the link is trained: the controller's video registers need
+ * the pixel clock. */
 MW_HC_INLINE mwh_u32 MwDp0IfStaged(mwh_u32 IfCtrl)
 {
     return IfCtrl & ~MW_IF_EN;
+}
+
+/* At a start, from DP0_IF_CTRL: is the screen handed over DP's? The firmware
+ * shows its picture on DP0 from VP0; this driver from VP1, and then the
+ * framebuffer handed over is not HDMI's (Fb_NotHdmi). */
+MW_HC_INLINE int MwDp0IsScreen(mwh_u32 IfCtrl, int FbNotHdmi)
+{
+    return (IfCtrl & MW_IF_EN) != 0 && ((IfCtrl & MW_IF_MUX(3)) == 0 || FbNotHdmi);
 }
 
 /* What hpd.c shows each DP-extend target through: HDMI (target 0) Esmart0

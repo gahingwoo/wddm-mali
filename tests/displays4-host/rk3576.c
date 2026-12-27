@@ -67,6 +67,16 @@ static SHOWN shown(int vp)
     s.fac = HwRd(b + MW_ESMART_SCL_FACTOR);
     return s;
 }
+/* DP's controller has the mode that is on the wire, and sends it. */
+static int dpHolds(void)
+{
+    const MW_DP *D = &Ad->Hdmi.Dp;
+    MW_DP_VIDEO v;
+
+    MwDpVideo(&D->Wire, D->Rate, MW_DP_LANES, &v);
+    return HwRd(0x27E40300u) >> 5 & 1 && HwRd(0x27E40310u) == v.Cfg1 && HwRd(0x27E40314u) == v.Cfg2 &&
+           HwRd(0x27E40320u) == v.Cfg5 && HwRd(0x27E40324u) == v.Msa1 && HwRd(0x27E40330u) == v.Hblank;
+}
 /* A whole screen of w x h, one to one. */
 static void whole(int vp, int esm, unsigned w, unsigned h)
 {
@@ -74,6 +84,9 @@ static void whole(int vp, int esm, unsigned w, unsigned h)
     CHECK(s.on && s.esm == esm && s.aw == w && s.ah == h && s.w == w && s.h == h && !s.x && !s.y && s.pitch == w * 4 &&
           (s.scl & 0x33) == 0, "%s: VP%d Esmart%d %ux%u at %u,%u %ux%u pitch %u scl %x", what, vp, s.esm, s.aw, s.ah, s.x, s.y,
           s.w, s.h, s.pitch, s.scl);
+    if (vp == 1)
+        CHECK(dpHolds() && Trace("Dp_VideoTries") == 1 && Trace("Dp_Status") == 0, "%s: DP has %x, tries %u, status %x", what,
+              HwRd(0x27E40310u), Trace("Dp_VideoTries"), Trace("Dp_Status"));
 }
 /* The dw x dh desktop on a W x H screen: as large as it goes, its shape
  * kept, in the middle, from the buffer Duplicate copies into. */
@@ -313,6 +326,23 @@ static void three(void)
         CHECK((HwLog[i].pa & ~0xFFu) != VOP(0xD00) && (HwLog[i].pa & ~0xFFu) != VOP(0xE00) &&
               (HwLog[i].pa & ~0xFFFu) != 0x27E40000u, "%s: %x = %x", what, HwLog[i].pa, HwLog[i].v);
     whole(2, 1, 800, 1280); whole(0, 0, 1280, 720); whole(1, 3, 1920, 1080);
+
+    /* The video registers lose their writes: once, and for good. The mode set
+     * says so and goes on either way. */
+    for (int drop = 1; drop < 4; drop++) {
+        what = "DP's video registers do not take";
+        CHECK(Set(&panel) == 0, "%s", what);
+        HwPut(0x27E40310u, 0x02800280);
+        DpDrop = drop;
+        CHECK(Set(&all) == 0, "%s", what);
+        CHECK(Trace("Dp_VideoTries") == 2 && dpHolds() == (drop == 1) && Trace("Dp_VideoLost") == (drop == 1 ? 0xDEADDEAD : (ULONG)drop - 1) &&
+              (Trace("Dp_Status") == 0) == (drop == 1), "%s: %d, tries %u, lost %u, status %x", what, drop,
+              Trace("Dp_VideoTries"), Trace("Dp_VideoLost"), Trace("Dp_Status"));
+        DpDrop = 0;
+    }
+    what = "and take again";
+    CHECK(Set(&panel) == 0 && Set(&all) == 0, "%s", what);
+    whole(1, 3, 1920, 1080);
 
     what = "handed back with three";
     AdapterStop(1);
@@ -638,6 +668,139 @@ static void late(void)
     }
 }
 
+/* An HDMI boot with nothing on HDMI. Screen: the firmware's picture is on the
+ * USB-C monitor (DP0 from VP0). */
+static void usbcBegin(ULONG setting, int sinkThere, int screen)
+{
+    ForgetKept();
+    if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
+    memset(&Bd, 0, sizeof(Bd));
+    ClearSettings();
+    SetSetting("UsbcDp", setting);
+    Bd.dp = sinkThere; Bd.dpEdid = e1440;
+    HwReset(BOOT_R76_HDMI);
+    plug(NULL);
+    if (screen) HwPut(VOP(MW_VOP_DP0_IF_CTRL), 0x80000033u);
+    /* With the picture on USB-C rkusbcpd has not looked at the port yet. */
+    Bd.usbcpd = setting == 2;
+    UsbC(sinkThere);
+    if (screen) UsbcUndecided();
+    if (!sinkThere) { HwPut(0x2B018288u, 0xC0); HwPut(0x26036000u, 0); }
+}
+
+/* The only screen is on USB-C: Windows gets that one, and HDMI as unplugged,
+ * until a monitor comes there. Without the firmware's picture on DP HDMI
+ * counts as connected, as it always did. */
+static void usbcScreen(void)
+{
+    TOPO dp = T(1, 0, 1, 0, 0), swap = T(2, 0, 1, 1, 0);
+
+    for (ULONG setting = 1; setting <= 2; setting++)
+        for (int screen = 0; screen < 2; screen++) {
+            what = screen ? "the picture was on USB-C" : "USB-C next to an empty HDMI";
+            usbcBegin(setting, 1, screen);
+            CHECK(AdapterStart() == 1, "%s: start", what);
+            Pump(10);
+            CHECK(Ad->Hdmi.Dp.On && Ad->Hdmi.Dp.Connected, "%s: DP %d", what, Ad->Hdmi.Dp.On);
+            CHECK(Ad->Hdmi.Connected == !screen, "%s: HDMI connected %d", what, Ad->Hdmi.Connected);
+            CHECK(Set(&dp) == 0, "%s", what);
+            whole(1, 1, 2560, 1440);
+            CHECK(((HwRd(VOP(MW_VOP_DP0_IF_CTRL)) >> 2) & 3) == 1, "%s: DP0 is not on VP1", what);
+            plug(e1080);
+            Pump(20);
+            CHECK(Told[0] == 1 && Ad->Hdmi.EdidSize == 256, "%s: HDMI later, told %d", what, Told[0]);
+            CHECK(Set(&swap) == 0 && Ad->Hdmi.Wire.HDisplay == 1920 && !Ad->Hdmi.Wire.Fw, "%s: HDMI's mode is not set", what);
+            whole(0, 0, 1920, 1080); whole(1, 1, 2560, 1440);
+            AdapterStop(1);
+        }
+}
+
+/* UsbcDp 2 with nothing on USB-C: a DP child without a monitor, but only if
+ * the firmware powered the controller; HDMI is what it is without it. */
+static void usbcEmpty(void)
+{
+    TOPO hdmi = T(1, 0, 0, 0, 0);
+
+    for (int powered = 0; powered < 2; powered++) {
+        what = powered ? "nothing on USB-C" : "PD_VO1 off";
+        usbcBegin(2, 0, 0);
+        if (!powered) HwPut(0x27380570u, HwRd(0x27380570u) & ~(1u << 14));
+        plug(e1440);
+        CHECK(AdapterStart() == 1, "%s: start", what);
+        Pump(10);
+        CHECK(Ad->Hdmi.Dp.On == powered && !Ad->Hdmi.Dp.Connected && Ad->Hdmi.Children == 1u + (ULONG)powered,
+              "%s: DP %d, %u children", what, Ad->Hdmi.Dp.On, Ad->Hdmi.Children);
+        CHECK(Ad->Hdmi.Connected && Set(&hdmi) == 0, "%s: HDMI", what);
+        whole(0, 0, 2560, 1440);
+        CHECK(!shown(1).on, "%s: VP1 is on", what);
+        AdapterStop(1);
+    }
+}
+
+/* A monitor plugged in and pulled out under Windows, by rkusbcpd's word. */
+static void usbcHotplug(void)
+{
+    TOPO hdmi = T(1, 0, 0, 0, 0), both = T(2, 0, 0, 1, 1);
+
+    what = "USB-C hot-plug";
+    usbcBegin(2, 0, 0);
+    plug(e1080);
+    CHECK(AdapterStart() == 1, "%s: start", what);
+    Pump(10);
+    CHECK(Set(&hdmi) == 0, "%s", what);
+    for (int n = 0; n < 4; n++) {
+        ULONG flip = n & 1;
+
+        HwPut(0x2B018288u, flip ? 0x33 : 0xCC);
+        HwPut(0x26036000u, flip ? 0xF04 : 0xC40);
+        Bd.dp = 1;
+        UsbC(1);
+        Pump(20);
+        CHECK(Told[1] == 1 && Ad->Hdmi.Dp.Connected, "%s %d: told %d", what, n, Told[1]);
+        CHECK(Ad->Hdmi.Dp.Pad[0] == (flip ? 0 : 2), "%s %d: lane 0 on pad %u", what, n, Ad->Hdmi.Dp.Pad[0]);
+        CHECK(Set(&both) == 0, "%s %d", what, n);
+        whole(0, 0, 1920, 1080); whole(1, 1, 2560, 1440);
+        if (n == 3) {
+            /* Turned round while Windows keeps the path: the lanes are on the
+             * other pads, and so must the drive levels be. */
+            for (int p = 0; p < 4; p++) HwPut(0x2B018810u + 0x800 * p, 0xEE);
+            unsigned v0;
+            Bd.dp = 0;
+            CHECK(!UsbcPrepare(), "%s: the PHY given away under a running stream", what);
+            UsbC(0);
+            Pump(3);
+            CHECK(!Ad->Hdmi.Dp.Live && !(HwRd(0x27E40300u) >> 5 & 1), "%s: the stream runs on after the unplug", what);
+            CHECK(Set(&both) == 0, "%s: Windows commits the path it keeps", what);
+            v0 = VsyncBy[1];
+            Unprimary(draw(1, 2560, 1440, 3));
+            CHECK(VsyncBy[1] > v0, "%s: no vsync for the path while unplugged", what);
+            CHECK(UsbcPrepare() && !DpDirty, "%s: the PHY is not given", what);
+            HwPut(0x2B018288u, 0xCC);
+            HwPut(0x26036000u, 0xC40);
+            Bd.dp = 1;
+            UsbC(1);
+            Pump(40);
+            CHECK(Ad->Hdmi.Dp.Live && Ad->Hdmi.Dp.Pad[0] == 2 && Ad->Hdmi.Dp.Pad[1] == 3, "%s: turned with the path kept: pads %u, %u",
+                  what, Ad->Hdmi.Dp.Pad[0], Ad->Hdmi.Dp.Pad[1]);
+            for (int p = 0; p < 4; p++)
+                CHECK((HwRd(0x2B018810u + 0x800 * p) == 0xEE) == (p < 2), "%s: pad %d's drive %x", what, p, HwRd(0x2B018810u + 0x800 * p));
+            whole(1, 1, 2560, 1440);
+            /* However it came about, a mode set leaves nothing of the old stream. */
+            DpDirty = 1;
+            both.p[1].w = 1920; both.p[1].h = 1080;
+            CHECK(Set(&both) == 0 && !DpDirty, "%s: the controller was not reset", what);
+            both.p[1].w = both.p[1].h = 0;
+        }
+        Bd.dp = 0;
+        UsbC(0);
+        Pump(20);
+        CHECK(Told[1] == 0 && Told[0] != 0, "%s %d: unplug told %d", what, n, Told[1]);
+        CHECK(Set(&hdmi) == 0 && !shown(1).on, "%s %d: VP1 is still on", what, n);
+        whole(0, 0, 1920, 1080);
+    }
+    AdapterStop(1);
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -673,6 +836,11 @@ int main(void)
     identity();
     printf("== RK3576, HDMI plugged in after the start\n");
     late();
+    printf("== RK3576, USB-C without HDMI, and an empty USB-C port\n");
+    usbcScreen();
+    usbcEmpty();
+    usbcHotplug();
+    CHECK(DpLines == 0, "%d DP streams started in the wrong phase to VP1", DpLines);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

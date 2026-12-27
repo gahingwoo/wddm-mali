@@ -2,18 +2,20 @@
 /*
  * DisplayPort over USB-C (UsbcDp, docs/USBC-DP.md): the DW DP controller
  * (DP0), the DP half of the USBDP PHY and VOP2 VP1, for a second display
- * next to HDMI on VP0. Off unless the UsbcDp Device Parameter is 1, and
- * then only on an HDMI boot whose firmware entered DisplayPort Alt Mode
- * (edk2-rk3576 docs/usbc-dp.md, setup option "USB-C DisplayPort"); the
- * firmware leaves PD_VO1 up, the controller's clocks on, two DP lanes
- * muxed and enabled in the PHY and the controller's HPD forced high.
+ * next to HDMI on VP0. Off unless the UsbcDp Device Parameter is 1 or 2.
+ * The firmware (edk2-rk3576 docs/usbc-dp.md, setup option "USB-C
+ * DisplayPort") leaves PD_VO1 up and the controller's clocks on; two DP lanes
+ * muxed and enabled in the PHY and the controller's HPD forced high say that
+ * DisplayPort Alt Mode is entered: the firmware does that for a monitor
+ * plugged in before the start, and with UsbcDp 2 woa-rockchip's rkusbcpd for
+ * one that comes later (usbcport.c).
  *
  * What runs here is what mainline Linux runs in dw-dp.c and in
  * phy-rockchip-usbdp.c's DP phy_configure, polled: AUX (native and I2C over
  * AUX for the EDID), link training (clock recovery, channel equalisation,
  * rate fallback), the video stream; and VP1 with Esmart1, dclk_vp1 from
  * VPLL. Every register value comes from dp_calc.h, which tests/dp-host
- * checks. NOT RUN ON HARDWARE.
+ * checks.
  *
  * The RK3588 (D->R88, rk3588_dp_calc.h, at the end of this file): DP0 at
  * 0xFDE50000 in quad pixel mode, PHY0's PMA and VO0 GRF, the lanes the
@@ -77,6 +79,11 @@ static BOOLEAN Powered(MW_ADAPTER *A)
     if (H->Dp.R88)
         return R88Powered(A);
     if (H->Pmu == NULL || H->Cru == NULL)
+        return FALSE;
+    /* rkusbcpd is setting the PHY up (usbcport.c): the PMA may be in reset. */
+    if (H->Dp.PhyHeld)
+        return FALSE;
+    if (H->Dp.PhyCru != NULL && (Rd(H->Dp.PhyCru, MW_PMU1CRU_SOFTRST0) & MW_PMU1CRU_RST_PMA))
         return FALSE;
     if (!(Rd(H->Pmu, PA_DP_PMU_REPAIR) & PD_VO1_ON))
         return FALSE;
@@ -413,11 +420,63 @@ void MwDpUnmap(MW_ADAPTER *A)
             *va = NULL;
         }
     }
+    if (D->PhyCru != NULL) {
+        MmUnmapIoSpace(D->PhyCru, PAGE_SIZE);
+        D->PhyCru = NULL;
+    }
 }
 
+static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix);
 static BOOLEAN R88DpStart(MW_ADAPTER *A);
 static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 static void R88DpPark(MW_ADAPTER *A);
+
+/* UsbcDp 2 on the RK3576: can a monitor come later? Only if the firmware
+ * powered PD_VO1 and the controller (its option is on); else the DP child
+ * would never have one. */
+BOOLEAN MwDpCanHotPlug(MW_ADAPTER *A)
+{
+    return !A->Hdmi.R88 && !A->Hdmi.R68 && Powered(A);
+}
+
+/* RK3576: was DP the screen this start was handed (MwDp0IsScreen)? A read of
+ * the VOP2 only. HwLock not needed: before the poll thread runs. */
+BOOLEAN MwDpWasScreen(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG v;
+
+    if (H->R88 || H->R68 || H->Vop == NULL || !MwHdmiPowered(A))
+        return FALSE;
+    v = Rd(H->Vop, MW_VOP_DP0_IF_CTRL);
+    MwLog(A, L"Dp_IfAtStart", v);
+    return MwDp0IsScreen(v, H->FbNotHdmi) != 0;
+}
+
+/* The PHY pads of the DP lanes, as the PHY has them now. A plug turned round
+ * while Windows keeps the path (DP is the only monitor) changes them without
+ * a MwDpStart: rkusbcpd has set the PHY up again, and the drive levels would
+ * go to the pads that carry USB3 now. Before every training. FALSE: no DP
+ * lanes, or not as many as DP was started with. Trace, when they changed:
+ * Dp_Fw, Dp_Pads, Dp_PadMoves. */
+static BOOLEAN PadsNow(MW_ADAPTER *A)
+{
+    MW_DP *D = &A->Hdmi.Dp;
+    ULONG mux = Rd(D->Pma, MW_UDPHY_LANE_MUX_EN) & 0xFF, n;
+    ULONG grf = Rd(D->Grf, D->R88 ? R88D_VO0_GRF_CON0 : MW_VO1_GRF_SOC_CON0) & 0xFFFF;
+    UCHAR pad[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+
+    n = D->R88 ? MwR88DpLanePads(mux, grf, pad) : MwDpLanePads(mux, grf, pad);
+    if (n < D->Lanes)
+        return FALSE;
+    if (RtlCompareMemory(pad, D->Pad, D->Lanes) == D->Lanes)
+        return TRUE;
+    RtlCopyMemory(D->Pad, pad, D->Lanes);
+    MwLog(A, L"Dp_Fw", mux << 16 | grf);
+    MwLog(A, L"Dp_Pads", n | (ULONG)pad[0] << 8 | (ULONG)pad[1] << 16 | (D->R88 ? (ULONG)pad[2] << 24 : 0));
+    MwLog(A, L"Dp_PadMoves", ++D->PadMoves);
+    return TRUE;
+}
 
 /* What the firmware left (Dp_Fw: LANE_MUX_EN << 16 | VO1_GRF_SOC_CON0's
  * low 16 bits), the lanes found (Dp_Pads), the controller's HPD state
@@ -437,8 +496,10 @@ BOOLEAN MwDpStart(MW_ADAPTER *A)
     D->R88 = H->R88;
     if (D->R88)
         return R88DpStart(A);
+    if (D->PhyCru == NULL)
+        D->PhyCru = MapOne(MW_PMU1CRU_PA, PAGE_SIZE);
     if (!Powered(A)) {
-        MwLog(A, L"Dp_Off", 1);                 /* the firmware did not power PD_VO1 */
+        MwLog(A, L"Dp_Off", 1);                 /* the firmware did not power PD_VO1, or the PHY is in reset */
         return FALSE;
     }
     for (ULONG i = 0; i < ARRAYSIZE(DpRegions); i++) {
@@ -484,6 +545,7 @@ BOOLEAN MwDpStart(MW_ADAPTER *A)
         MwLog(A, L"Dp_Off", 4);                 /* a one-lane sink */
         return FALSE;
     }
+    MwLog(A, L"Dp_Off", 0);                     /* a value left by an earlier start is stale */
     D->Present = TRUE;
     (void)MwDpReadEdid(A);
     return TRUE;
@@ -590,22 +652,22 @@ ULONG MwDpPowerBits(MW_ADAPTER *A)
     return v;
 }
 
-/* RK3588, the sink gone, for the trace: VO0_GRF_CON0 (lanes, AUX polarity,
- * the forced HPD) and DP0's HPD_STATUS, 0xFFFFFFFF when they cannot be
+/* The sink gone, for the trace: VO0_GRF_CON0 (RK3576: VO1_GRF_SOC_CON0;
+ * lanes, AUX polarity, the forced HPD) and DP0's HPD_STATUS, 0xFFFFFFFF when they cannot be
  * read. HwLock held. */
 ULONG MwDpGoneState(MW_ADAPTER *A, ULONG *Hpd)
 {
     MW_DP *D = &A->Hdmi.Dp;
 
     *Hpd = 0xFFFFFFFFu;
-    if (!D->R88 || !D->Present || !Powered(A))
+    if (!D->Present || !Powered(A))
         return 0xFFFFFFFFu;
     *Hpd = Rd(D->Ctl, MW_DP_HPD_STATUS);
-    return Rd(D->Grf, R88D_VO0_GRF_CON0) & 0xFFFF;
+    return Rd(D->Grf, D->R88 ? R88D_VO0_GRF_CON0 : MW_VO1_GRF_SOC_CON0) & 0xFFFF;
 }
 
-/* RK3588, for a sink that stopped answering (the DP cable behind the
- * adapter pulled): DP0's gates opened again, then with DP parked the whole
+/* For a sink that stopped answering (the DP cable behind the adapter
+ * pulled): on the RK3588 DP0's gates opened again, then with DP parked the whole
  * controller reset (DW_DP_SOFT_RESET_CTRL CONTROLLER_RESET, as mainline's
  * dw_dp_reset), else only its AUX block; fast link training off and the
  * AUX reply event on again. The mode set programs the rest. HwLock held. */
@@ -616,11 +678,13 @@ void MwDpAuxRecover(MW_ADAPTER *A)
     MW_HDMI *H = &A->Hdmi;
     ULONG bit;
 
-    if (!D->R88 || !D->Present || H->Cru == NULL)
+    if (!D->Present || H->Cru == NULL)
         return;
     /* Gates closed by someone since start: open them again. */
-    Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_VO0), R88D_GATE_VO0_MASK << 16);
-    Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_DP0), R88D_GATE_DP0_MASK << 16);
+    if (D->R88) {
+        Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_VO0), R88D_GATE_VO0_MASK << 16);
+        Wr(H->Cru, R88H_CRU_GATE(R88D_GATE_DP0), R88D_GATE_DP0_MASK << 16);
+    }
     if (!Powered(A))
         return;
     /* Parked (no stream): the whole controller, as mainline's dw_dp_reset
@@ -680,6 +744,93 @@ static BOOLEAN Vp1Standby(MW_HDMI *H)
     return FALSE;
 }
 
+/* RK3576: the whole DP controller reset, as mainline's dw_dp_reset does at the
+ * end of every disable, and set up as MwDpStart has it. Before a mode set,
+ * with the stream off, DP0 off its port and the transmitters off: nothing of
+ * an old stream is left. HPD is forced high, so its plug event comes again
+ * (at most 200 ms). Trace: Dp_ResetHpd (HPD_STATUS then). */
+static void CtlReset(MW_ADAPTER *A)
+{
+    MW_DP *D = &A->Hdmi.Dp;
+    ULONG v = 0;
+
+    Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
+    Rmw(D->Ctl, MW_DP_SOFT_RESET, 1u << 4, 1u << 4);
+    Us(10);
+    Rmw(D->Ctl, MW_DP_SOFT_RESET, 1u << 4, 0);
+    Rmw(D->Ctl, MW_DP_CCTL, MW_DP_CCTL_FAST_LT, 0);
+    Rmw(D->Ctl, MW_DP_GEN_INT_EN, 0, MW_DP_GEN_INT_AUX_REPLY);
+    for (ULONG i = 0; i < 100; i++) {
+        v = Rd(D->Ctl, MW_DP_HPD_STATUS);
+        if (v & MW_DP_HPD_PLUG)
+            break;
+        Us(2000);
+    }
+    MwLog(A, L"Dp_ResetHpd", v);
+    Wr(D->Ctl, MW_DP_HPD_STATUS, MW_DP_HPD_PLUG);
+    Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_HPD | MW_DP_GEN_INT_AUX_REPLY | MW_DP_GEN_INT_AUX_INVAL);
+}
+
+/* The video stream off. Read back, so that the controller has it before the
+ * port under it stops and takes the pixel clock away. */
+static void StreamOff(MW_DP *D)
+{
+    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    (void)Rd(D->Ctl, MW_DP_VSAMPLE_CTRL);
+}
+
+/* RK3576: VP1's pixel clock domain reset (SRST_D_VP1), with VP1 running, DP0
+ * on it and the stream off. VP1 puts out one pixel per clock and DP0 takes two
+ * at half that clock (PCLK_DIV): in the wrong phase a colour of some pixels is
+ * wrong, thin vertical lines on a link without errors. With the AOC Q27B3S2's
+ * frame CRCs of a plain grey at 2560x1440, 5 of 10 were bad after DP0 was put
+ * on the running port again, 0 of 10 with this after it (TaishanPi 3M,
+ * 2026-12-27). Mainline's vop2_crtc_atomic_enable has the reset, but only
+ * rk3588-base.dtsi gives it one. */
+static void Vp1DclkReset(MW_HDMI *H)
+{
+    Wr(H->Cru, MW_CRU_SOFTRST(62), MW_SRST_D_VP1 << 16 | MW_SRST_D_VP1);
+    Us(10);
+    Wr(H->Cru, MW_CRU_SOFTRST(62), MW_SRST_D_VP1 << 16);
+    Ms(20);
+}
+
+/* The controller's video registers for a stream that is off: timing, MSA,
+ * TU. The port must run with DP0 on it. VIDEO_CONFIG1 is read back; if it is
+ * not what was written, everything is written once more 20 ms later. FALSE:
+ * still not. Trace: Dp_Video5, Dp_VideoTries (2: only the second time),
+ * Dp_VideoLost (mode sets that failed so), Dp_VideoRb (what was read). */
+static BOOLEAN VideoWrite(MW_ADAPTER *A, const MW_DP_VIDEO *V)
+{
+    MW_DP *D = &A->Hdmi.Dp;
+    ULONG rb, t = 0;
+
+    MwLog(A, L"Dp_Video5", V->Cfg5);
+    do {
+        if (t++ != 0)
+            Ms(20);
+        Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, (3u << 21) | (0x1Fu << 16), V->Vsample);
+        Wr(D->Ctl, MW_DP_VINPUT_POL, V->Pol);
+        Wr(D->Ctl, MW_DP_VIDEO_CONFIG1, V->Cfg1);
+        Wr(D->Ctl, MW_DP_VIDEO_CONFIG2, V->Cfg2);
+        Wr(D->Ctl, MW_DP_VIDEO_CONFIG3, V->Cfg3);
+        Wr(D->Ctl, MW_DP_VIDEO_CONFIG4, V->Cfg4);
+        Wr(D->Ctl, MW_DP_VIDEO_CONFIG5, V->Cfg5);
+        Wr(D->Ctl, MW_DP_VIDEO_MSA1, V->Msa1);
+        Wr(D->Ctl, MW_DP_VIDEO_MSA2, V->Msa2);
+        Wr(D->Ctl, MW_DP_VIDEO_MSA3, V->Msa3);
+        Wr(D->Ctl, MW_DP_HBLANK_INTERVAL, V->Hblank);
+        rb = Rd(D->Ctl, MW_DP_VIDEO_CONFIG1);
+    } while (rb != V->Cfg1 && t < 2);
+    MwLog(A, L"Dp_VideoTries", t);
+    if (rb == V->Cfg1)
+        return TRUE;
+    D->VideoLost++;
+    MwLog(A, L"Dp_VideoLost", D->VideoLost);
+    MwLog(A, L"Dp_VideoRb", rb);
+    return FALSE;
+}
+
 /* VPLL to V->Khz with dclk_vp1 gated, then dclk_vp1_src = VPLL / Div and
  * DCLK_VP1 on it (dual_calc.h MwDclkWrites). */
 static NTSTATUS Vp1Clock(MW_ADAPTER *A, const MW_VPLL *V)
@@ -722,7 +873,7 @@ void MwDpVp1Off(MW_ADAPTER *A, ULONG Esmart)
     if (H->R88 || H->R68 || H->Vop == NULL || !MwHdmiPowered(A))
         return;
     if (H->Dp.Ctl != NULL && Powered(A))        /* a start that got no answer mapped it */
-        Rmw(H->Dp.Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+        StreamOff(&H->Dp);
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
     MwLog(A, L"Dp_ParkHold", Vp1Standby(H));
     en = MwEsmartEnable(Esmart, FALSE);
@@ -748,7 +899,7 @@ void MwDpPark(MW_ADAPTER *A)
         R88DpPark(A);
         return;
     }
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    StreamOff(D);
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
     (void)DpcdW1(D, MW_DPCD_SET_POWER, 2);
     Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
@@ -769,6 +920,7 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     MW_VP_REGS r;
     MW_VPLL v;
     MW_DP_VIDEO vid;
+    BOOLEAN taken;
     MW_REGW w[MW_ESMART_WRITES > MW_OVL_WRITES ? MW_ESMART_WRITES : MW_OVL_WRITES], en;
     ULONG n;
     NTSTATUS st;
@@ -779,6 +931,10 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     }
     if (D->R88)
         return R88DpModeSet(A, T, FbAddr, Pitch);
+    if (!PadsNow(A)) {
+        MwLog(A, L"Dp_Status", (ULONG)STATUS_DEVICE_NOT_CONNECTED);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
     if (!MwVpllFor(T->Clock, &v)) {
         MwLog(A, L"Dp_Status", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
@@ -796,10 +952,11 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     MwLog(A, L"Dp_VpllK", (ULONG)v.K & 0xFFFF);
 
     /* The old stream off, the port off DP0, VP1 to standby. */
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    StreamOff(D);
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
     MwLog(A, L"Dp_Step", 1);
     MwLog(A, L"Dp_Hold", Vp1Standby(H));
+    CtlReset(A);
 
     MwLog(A, L"Dp_Step", 2);
     st = Vp1Clock(A, &v);
@@ -837,6 +994,19 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MwDp0IfStaged(r.IfCtrl));
     Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
 
+    /* VP1 running and DP0 on it before the link comes up, in mainline's
+     * order (the CRTC is enabled before the DP bridge). The controller's
+     * video registers (0x300..0x330) are clocked by the pixel clock: written
+     * without it they keep their reset values, 640x480, on a perfectly
+     * trained link, and the monitor says "no signal" (TaishanPi 3M,
+     * 2026-12-27). The stream-off above is one of them and was lost if VP1
+     * did not run: again. */
+    Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
+    Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
+    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    Ms(20);
+    StreamOff(D);
+
     /* The link: the sink to D0 (drm_dp_link_power_up waits 1 ms), trained. */
     MwLog(A, L"Dp_Step", 5);
     if (D->Caps.Rev >= 0x11) {
@@ -847,29 +1017,16 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     if (!NT_SUCCESS(st))
         goto fail;
 
-    /* The stream: timing, MSA, TU, then VP1 out of standby, DP0 enabled on
-     * it and the stream on (vendor order: the encoder up, then the
-     * interface's EN). */
+    /* The stream: VP1's phase to DP0 set right first, while nothing is sent;
+     * timing, MSA, TU, read back after the reset; then on. */
     MwLog(A, L"Dp_Step", 6);
+    Vp1DclkReset(H);
+    StreamOff(D);
     MwDpVideo(T, D->Rate, MW_DP_LANES, &vid);
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, (3u << 21) | (0x1Fu << 16), vid.Vsample);
-    Wr(D->Ctl, MW_DP_VINPUT_POL, vid.Pol);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG1, vid.Cfg1);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG2, vid.Cfg2);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG3, vid.Cfg3);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG4, vid.Cfg4);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG5, vid.Cfg5);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA1, vid.Msa1);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA2, vid.Msa2);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA3, vid.Msa3);
-    Wr(D->Ctl, MW_DP_HBLANK_INTERVAL, vid.Hblank);
-    MwLog(A, L"Dp_Video5", vid.Cfg5);
+    taken = VideoWrite(A, &vid);
 
     MwLog(A, L"Dp_Step", 7);
-    Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
     MwVxVpOn(A, 1, r.DspCtrl);          /* VopGamma's LUT and HwCursor's window back (vop2x.c) */
-    Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
     MwLog(A, L"Dp_IfCtrl", r.IfCtrl);
     Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
     Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, 0, MW_DP_VIDEO_STREAM_EN);
@@ -878,7 +1035,10 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     MwLog(A, L"Dp_GenInt", Rd(D->Ctl, MW_DP_GEN_INT));
     D->Live = TRUE;
     D->Wire = *T;
-    MwLog(A, L"Dp_Status", 0);
+    /* Without its video registers the monitor stays dark: say so. The commit
+     * goes on, HDMI's picture does not depend on it. */
+    MwLog(A, L"Dp_Status", taken ? 0 : (ULONG)STATUS_DATA_ERROR);
+    D->RbPending = D->Trace != 0 ? 2 : 0;       /* the readback, from the poll thread about 2 s on (DpRb2) */
     return STATUS_SUCCESS;
 
 fail:
@@ -1094,7 +1254,11 @@ void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix)
     ULONG k = 0;
     UCHAR ls[8] = { 0 }, pw = 0, bw[2] = { 0 };
 
-    if (!D->R88 || !D->Present || !Powered(A) || !MwHdmiPowered(A))
+    if (!D->R88) {
+        Rk76Readback(A, Prefix);
+        return;
+    }
+    if (!D->Present || !Powered(A) || !MwHdmiPowered(A))
         return;
 #define RV(n, off) do { v[k].N = n; v[k].V = Rd(H->Vop, off); k++; } while (0)
 #define RC(n, off) do { v[k].N = n; v[k].V = Rd(H->Cru, off); k++; } while (0)
@@ -1183,6 +1347,155 @@ void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix)
     D->RbPrefix = Prefix;
 }
 
+/* RK3576: how often each bit of a port's raw interrupt status came in about
+ * half a second: the bits are cleared, and every millisecond the ones set
+ * are counted and cleared again. Frames says whether the port runs and how
+ * fast (30 for 60 Hz), Under how often it ran out of pixels
+ * (VP_INT_POST_BUF_EMPTY), Bus VOP2_INT_BUS_ERRPR. Tick: how long it took,
+ * in ms. The same raw status and clear registers Vp1Standby uses. */
+static void Rk76Count(MW_HDMI *H, ULONG Raw, ULONG Clr, ULONG *Frames, ULONG *Under, ULONG *Bus, ULONG *Tick)
+{
+    const ULONG bits = 1u << 0 | 1u << 1 | 1u << 4;
+    ULONG64 t0 = KeQueryInterruptTime(), t = t0;
+
+    *Frames = *Under = *Bus = 0;
+    Wr(H->Vop, Clr, bits << 16 | bits);
+    while (t - t0 < 500ull * 10000) {
+        ULONG v;
+
+        Us(1000);
+        v = Rd(H->Vop, Raw) & bits;
+        if (v != 0)
+            Wr(H->Vop, Clr, v << 16 | v);
+        *Frames += v & 1;
+        *Bus += (v >> 1) & 1;
+        *Under += (v >> 4) & 1;
+        t = KeQueryInterruptTime();
+    }
+    *Tick = (ULONG)((t - t0) / 10000);
+}
+
+/* RK3576: what the hardware has for DP while it should show a picture
+ * (DpTrace 1, docs/dev/USBC-DP.md), from the poll thread about 2 s after a
+ * mode set: <Prefix>_<name>. The clocks of dclk_vp1 and DP0, DP0's registers (GenInt cleared first, GenInt2 half a second later: a
+ * new video FIFO overflow is bit 6), the PHY's DP state, the sink's link and
+ * stream status over AUX, VP1's and VP0's frames. DpTrace 2 also reads
+ * DP0_IF_CTRL and VP1's timing back: this driver does not read those
+ * otherwise, since reading the VOP2 was once suspected of costing HDMI its
+ * signal (scanout.c). HwLock held. */
+static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    MW_DP_RBV *v = D->Rb;
+    ULONG k = 0, f = 0, fr, un, bus, ms;
+    UCHAR ls[8] = { 0 }, er[4] = { 0 }, eb[4] = { 0 }, bw[2] = { 0 }, ds[2] = { 0 }, pw = 0;
+    NTSTATUS st;
+
+    if (D->Trace == 0 || H->R68 || !D->Present || !Powered(A) || !MwHdmiPowered(A))
+        return;
+#define RS(n, val) do { v[k].N = n; v[k].V = (val); k++; } while (0)
+#define RC(n, off) RS(n, Rd(H->Cru, off))
+#define RD(n, off) RS(n, Rd(D->Ctl, off))
+#define RP(n, off) RS(n, Rd(D->Pma, off))
+#define RV(n, off) RS(n, Rd(H->Vop, off))
+    RS(L"N", ++D->Starts);
+    RS(L"Ms", (ULONG)(KeQueryInterruptTime() / 10000));
+    RD(L"GenInt", MW_DP_GEN_INT);
+    Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
+    (void)DpcdRead(D, 0x210, er, 4);        /* reading clears: training's errors too */
+
+    Rk76Count(H, MW_VOP_VP1_INT_RAW, MW_VOP_VP1_INT_CLR, &fr, &un, &bus, &ms);
+    RS(L"Vp1Frames", fr);
+    RS(L"Vp1Under", un);
+    RS(L"Vp1Bus", bus);
+    RS(L"Vp1Ticks", ms);
+    RD(L"GenInt2", MW_DP_GEN_INT);
+    Rk76Count(H, MW_VOP_VP0_INT_RAW, MW_VOP_VP0_INT_CLR, &fr, &un, &bus, &ms);
+    RS(L"Vp0Frames", fr);
+    RS(L"Vp0Under", un);
+
+    RC(L"Cru145", MW_CRU_CLKSEL(145));
+    RC(L"Cru146", MW_CRU_CLKSEL(146));
+    RC(L"Cru147", MW_CRU_CLKSEL(147));
+    RC(L"Gate61", MW_CRU_GATE(61));
+    RC(L"Gate62", MW_CRU_GATE(62));
+    RC(L"Gate67", CRU_GATE67);
+    RC(L"Gate68", CRU_GATE68);
+    RC(L"Vpll0", MW_CRU_VPLL_CON(0));
+    RC(L"Vpll1", MW_CRU_VPLL_CON(1));
+    RC(L"Vpll2", MW_CRU_VPLL_CON(2));
+    RC(L"Vpll6", MW_CRU_VPLL_CON(6));
+    RD(L"Cctl", MW_DP_CCTL);
+    RD(L"SoftRst", MW_DP_SOFT_RESET);
+    RD(L"Vsample", MW_DP_VSAMPLE_CTRL);
+    RD(L"VinPol", MW_DP_VINPUT_POL);
+    RD(L"Vcfg1", MW_DP_VIDEO_CONFIG1);
+    RD(L"Vcfg2", MW_DP_VIDEO_CONFIG2);
+    RD(L"Vcfg3", MW_DP_VIDEO_CONFIG3);
+    RD(L"Vcfg4", MW_DP_VIDEO_CONFIG4);
+    RD(L"Vcfg5", MW_DP_VIDEO_CONFIG5);
+    RD(L"Msa1", MW_DP_VIDEO_MSA1);
+    RD(L"Msa2", MW_DP_VIDEO_MSA2);
+    RD(L"Msa3", MW_DP_VIDEO_MSA3);
+    RD(L"Hblank", MW_DP_HBLANK_INTERVAL);
+    RD(L"SdpSt", 0x508);
+    RD(L"PhyIf", MW_DP_PHYIF_CTRL);
+    RD(L"PhyPwr", 0xA18);
+    RD(L"Hpd", MW_DP_HPD_STATUS);
+    RP(L"PmaMux", MW_UDPHY_LANE_MUX_EN);
+    RP(L"PmaLink", MW_UDPHY_DP_LINK);
+    RP(L"PmaRopll", MW_UDPHY_ROPLL_DONE);
+    RP(L"PmaRstn", MW_UDPHY_DP_RSTN);
+    {
+        static const PCWSTR name[4] = { L"PmaDrv0", L"PmaDrv1", L"PmaDrv2", L"PmaDrv3" };
+        ULONG clk = 0;
+        for (ULONG p = 0; p < 4; p++) {
+            ULONG d = 0;
+            for (ULONG i = 0; i < 4; i++)
+                d |= (Rd(D->Pma, MW_UDPHY_TX_DRV(p, i)) & 0xFF) << (8 * i);
+            RS(name[p], d);
+            clk |= (Rd(D->Pma, MW_UDPHY_TX_CLK(p)) & 0xFF) << (8 * p);
+        }
+        RS(L"PmaTxClk", clk);
+    }
+    RS(L"Grf", Rd(D->Grf, MW_VO1_GRF_SOC_CON0));
+    RS(L"Mmu0St", MwScanMmuStatus(A, 0, &f));
+    RS(L"Mmu0Fault", f);
+    if (D->Trace >= 2) {
+        RV(L"IfCtrl", MW_VOP_DP0_IF_CTRL);
+        RV(L"Vp1Ctrl", MW_VP1_BASE + 0x00);
+        RV(L"Vp1Clk", MW_VP1_BASE + 0x0C);
+        RV(L"Vp1HTotal", MW_VP1_BASE + 0x48);
+        RV(L"Vp1HAct", MW_VP1_BASE + 0x4C);
+        RV(L"Vp1VTotal", MW_VP1_BASE + 0x50);
+        RV(L"Vp1VAct", MW_VP1_BASE + 0x54);
+    }
+#undef RV
+#undef RP
+#undef RD
+#undef RC
+    /* 0x200..0x207: 0x202/3 lanes, 0x204 align, 0x205 bit 0 the sink is in
+     * sync with the stream, 0x206/7 what it asks for. 0x210..0x213 the two
+     * lanes' symbol errors since the last read (bit 15: valid): Dpcd210 since
+     * before this, training included, Dpcd210b in the second since then. */
+    st = DpcdRead(D, MW_DPCD_LANE01_STATUS - 2, ls, 8);
+    RS(L"DpcdSt", (ULONG)st);
+    (void)DpcdRead(D, 0x210, eb, 4);
+    (void)DpcdRead(D, MW_DPCD_LINK_BW_SET, bw, 2);
+    (void)DpcdRead(D, MW_DPCD_DOWNSPREAD, ds, 2);
+    (void)DpcdRead(D, MW_DPCD_SET_POWER, &pw, 1);
+    RS(L"Dpcd200", (ULONG)ls[0] | (ULONG)ls[1] << 8 | (ULONG)ls[2] << 16 | (ULONG)ls[3] << 24);
+    RS(L"Dpcd204", (ULONG)ls[4] | (ULONG)ls[5] << 8 | (ULONG)ls[6] << 16 | (ULONG)ls[7] << 24);
+    RS(L"Dpcd210", (ULONG)er[0] | (ULONG)er[1] << 8 | (ULONG)er[2] << 16 | (ULONG)er[3] << 24);
+    RS(L"Dpcd210b", (ULONG)eb[0] | (ULONG)eb[1] << 8 | (ULONG)eb[2] << 16 | (ULONG)eb[3] << 24);
+    RS(L"Dpcd100", (ULONG)bw[0] | (ULONG)bw[1] << 8 | (ULONG)ds[0] << 16 | (ULONG)ds[1] << 24);
+    RS(L"Dpcd600", pw);
+#undef RS
+    D->RbN = k;
+    D->RbPrefix = Prefix;
+}
+
 /* The readback MwDpReadback took, written to the trace now, outside
  * HwLock: some 70 registry writes, which held off commits and (with Busy
  * set in a mode set) every source's flips while they ran under it. Taken
@@ -1230,7 +1543,7 @@ static void R88DpPark(MW_ADAPTER *A)
     MW_HDMI *H = &A->Hdmi;
     MW_DP *D = &H->Dp;
 
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    StreamOff(D);
     R88IfEn(A, MwR88IfEnDpOff(H->R88IfEn));
     (void)DpcdW1(D, MW_DPCD_SET_POWER, 2);
     Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
@@ -1251,18 +1564,7 @@ static void R88DpStream(MW_ADAPTER *A, const MW_TIMING *T)
 
     MwLog(A, L"Dp_Step", 6);
     MwDpVideoPm(T, D->Rate, D->Lanes, 1, &vid);
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, (3u << 21) | (0x1Fu << 16), vid.Vsample);
-    Wr(D->Ctl, MW_DP_VINPUT_POL, vid.Pol);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG1, vid.Cfg1);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG2, vid.Cfg2);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG3, vid.Cfg3);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG4, vid.Cfg4);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG5, vid.Cfg5);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA1, vid.Msa1);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA2, vid.Msa2);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA3, vid.Msa3);
-    Wr(D->Ctl, MW_DP_HBLANK_INTERVAL, vid.Hblank);
-    MwLog(A, L"Dp_Video5", vid.Cfg5);
+    (void)VideoWrite(A, &vid);
 
     MwLog(A, L"Dp_Step", 7);
     Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
@@ -1289,6 +1591,7 @@ static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, UL
     MW_REGW l[MW_R88_WIN_WRITES > MW_R88DP_DCLK_WRITES ? MW_R88_WIN_WRITES : MW_R88DP_DCLK_WRITES];
     NTSTATUS st;
 
+    (void)PadsNow(A);
     if (MwR88DpDclk(T->Clock, D->GpllKhz, D->CpllKhz, &dc) > MW_R88DP_CLK_TOL_PPM) {
         MwLog(A, L"Dp_Status", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
@@ -1301,7 +1604,7 @@ static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, UL
     MwLog(A, L"Dp_DclkSel", dc.Sel << 8 | dc.Div);
 
     /* The old stream off, DP0 off VP1, VP1 to standby. */
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    StreamOff(D);
     if (H->R88IfEn & R88D_IF_DP0)
         R88IfEn(A, MwR88IfEnDpOff(H->R88IfEn));
     MwLog(A, L"Dp_Step", 1);
@@ -1399,9 +1702,10 @@ NTSTATUS MwDpRetrain(MW_ADAPTER *A)
 
     if (!D->R88 || !D->Live || !D->Present || !Powered(A) || !MwHdmiPowered(A) || D->DclkKhz == 0)
         return STATUS_DEVICE_NOT_READY;
+    (void)PadsNow(A);
     t = D->Wire;
     t.Clock = D->DclkKhz;
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
+    StreamOff(D);
     if (D->Caps.Rev >= 0x11) {
         (void)DpcdW1(D, MW_DPCD_SET_POWER, 1);
         Ms(1);
