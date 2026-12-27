@@ -389,4 +389,4 @@ scrambling, PHY clock, errors and lock. With it 0 there is one HDMI output, as d
 - The hot plug interrupts are used when the firmware lists GSIV 392 and 393 in GPU0's `_CRS` (`Hpd_IrqOn` 1). Without
   them the ports are read every `HdmiHpdPollMs`.
 
-Not tested on a board. Host test: `make -C tests/four-host run`.
+Board-tested 2026-12-27 on the TaishanPi 4M. Host test: `make -C tests/four-host run`.

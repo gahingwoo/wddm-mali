@@ -82,13 +82,15 @@ static BOOLEAN UsbcPortThere(void)
 /* The values of the previous start that describe a run, not the device:
  * the CSF core's counters and reports (Csf*), the present trace (Pt*), the
  * write probe (Probe*), TDR snapshots (Tdr*, T_*), the VOP peek (Vop*) and
- * what the firmware left and the hot plug (R88_*, Hpd_*).
+ * what the firmware left and the hot plug (R88_*, Hpd_*), the arrangement
+ * of the displays (D4_*, Dup_*).
  * Left in place they read as this run's (a CsfSlow* report of an earlier
  * boot, 2026-12-16). Deleted at StartDevice, before the first value of this
  * start; nothing reads them back. */
 static void TraceClearStale(MW_ADAPTER *A)
 {
-    static const PCWSTR prefixes[] = { L"Csf", L"Pt", L"Probe", L"Tdr", L"T_", L"Vop", L"R88_", L"Hpd_" };
+    static const PCWSTR prefixes[] = { L"Csf", L"Pt", L"Probe", L"Tdr", L"T_", L"Vop", L"R88_", L"Hpd_",
+                                         L"D4_", L"Dup_" };
     UNICODE_STRING subName = RTL_CONSTANT_STRING(L"maliwddm");
     OBJECT_ATTRIBUTES oa;
     HANDLE key, sub;

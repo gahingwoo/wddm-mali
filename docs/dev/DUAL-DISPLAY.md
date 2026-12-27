@@ -113,6 +113,9 @@ with the `Dual_*` values below.
 
 ## Duplicate with the panel (HdmiDuplicate)
 
+Without `Displays4`; with it Duplicate is another piece of code, for any
+outputs ([FOUR-DISPLAYS.md](FOUR-DISPLAYS.md#duplicate)).
+
 On the RK3588 board-tested 2026-12-21; on the RK3576 (with `HdmiExtend` 1,
 HDMI only) not run on a board. This section describes the RK3588. On the
 RK3576 HDMI's window is Esmart0 on VP0 and the panel is on VP2 meanwhile, as

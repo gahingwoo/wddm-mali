@@ -1,8 +1,10 @@
 # Four displays at once (Displays4, RK3588)
 
 The DSI panel, both HDMI outputs and USB-C DisplayPort of the JLCLab (LCKFB)
-TaishanPi 4M as one extended desktop. Off by default. **Not run on a board
-yet**, only on the host models below.
+TaishanPi 4M at once, extended or duplicated. Off by default. Board-tested
+2026-12-27 with the panel and both HDMI outputs extended (800x1280, a capture
+card, 2560x1440), unplugging and plugging in. Not on a board yet: USB-C among
+them, four at once, Duplicate, a start without the panel.
 
 ## Turning it on
 
@@ -28,11 +30,54 @@ With it on:
   to the panel. Settings then lists only the modes that still fit.
   `Displays4MaxMHz` changes the sum, for tests.
 - Windows draws the mouse pointer (`HwCursor`, `VopGamma` and `AfbcScanOut`
-  are ignored), and Duplicate is refused.
+  are ignored).
+- `HdmiDuplicate` 1 allows Win+P "Duplicate" (below).
 - 97 MB of memory are set aside at start for three framebuffers, 65 MB on a
   board with less than 6 GB. When that much is not there in one piece an
   output gets a smaller one, and with it a lower largest mode; one that gets
   none is not offered.
+
+## Duplicate
+
+With `HdmiDuplicate` 1 a VidPN source may be on any outputs, and several
+sources next to each other: all displays the same, or two duplicated and a
+third extended.
+
+| Outputs on one source | Its size | What they show |
+|---|---|---|
+| the panel and others | the panel's | the panel as ever; the others the desktop upright, letterboxed |
+| others alone | any size one of them has and the rest can show | the desktop letterboxed; a rotation turns all of them |
+
+All windows of a source read the one buffer DWM flips to, each scaled to its
+monitor's own mode, so a flip costs a few register writes and nothing is
+copied. Only a **turned panel** needs a copy: DWM draws the desktop turned for
+it, and an Esmart window cannot rotate. The panel still reads DWM's buffer;
+the copy thread turns the desktop back once a flip, 4 MB at 800x1280, one copy
+for all the other outputs, in two buffers used in turn. It takes at most half
+of that thread's time (frames are left out then) and nothing while nothing is
+drawn. `D4_DupUsAvg` has the measured time.
+
+Refused, so that Windows tries another arrangement or keeps the one it has: a
+size that would have to be scaled down 2 times or more, or up more than 8 (a
+3840x2160 desktop on a 1920x1080 monitor); more outputs than ports (three
+others next to the panel without the firmware option); more than the pixel
+clock sum, where a window that scales down counts what it reads. When an
+output cannot be set the old arrangement comes back.
+
+The source runs at the panel's rate, or the slowest output's.
+
+## When it does not run
+
+The start then goes on as with `Displays4` 0, and `D4_Off` says why:
+
+| `D4_Off` | |
+|---|---|
+| 3 | No output lit |
+| 4, 5 | dxgkrnl's framebuffer, or the panel, is on no window |
+| 6 | Two outputs on one port: the firmware's "Duplicate Output", or every output lit because there was no monitor |
+| 7 | An overlay next to the panel that is not the firmware's |
+| 8 | No panel and no monitor. The first one plugged in works; for a second one restart Windows |
+| 9 | No memory for even one framebuffer |
 
 ## How it works
 
@@ -64,11 +109,14 @@ Under `Device Parameters\maliwddm`:
 
 | Name | Meaning |
 |---|---|
-| `D4_Setting`, `D4_Off` | The setting; why it does not run (3 nothing lit, 4 the framebuffer is on no window, 5 no panel window) |
+| `D4_Setting`, `D4_Off` | The setting; why it does not run (above) |
 | `D4_PanelVp`, `D4_Ports`, `D4_Children`, `D4_Sources` | The panel's port (0xFF none), ports for the others, children, sources |
 | `D4_Fb1`..`3`, `D4_RamMb` | Framebuffer of HDMI 0, HDMI 1, DP in KB (0 none); memory |
 | `D4_AclkMHz` | The VOP2's bus clock; below 500 there are only three sources |
-| `D4_Commit` | A hex digit a source, source 0 lowest: 0 panel, 1 HDMI 0, 2 HDMI 1, 3 DP, F none |
+| `D4_Commit` | A hex digit a source, source 0 lowest: 0 panel, 1 HDMI 0, 2 HDMI 1, 3 DP, F none; duplicated: the one it runs at |
+| `D4_Dup` | A hex digit a duplicated source: its outputs, 1 panel, 2 HDMI 0, 4 HDMI 1, 8 DP; 0 not duplicated |
+| `D4_DupHow` | A hex digit a source: 1 one buffer for all, 2 the turned panel's copy |
+| `D4_DupCopies`, `D4_DupSkips`, `D4_DupUsAvg`, `D4_DupUsMax` | Those copies: how many, not possible, microseconds each |
 | `D4_CommitWhy`, `D4_CommitStatus`, `D4_Fails`, `D4_Back` | A refused topology (0x26 no port, 0x27 over the clock sum), the commit's status, failures, the way back |
 | `D4_SetOut`, `D4_SetMode` | The last mode set: output << 28 \| port << 24 \| status; size |
 | `D4_Fit` | Modes left out: child << 28 \| before << 8 \| after |
@@ -83,5 +131,8 @@ Under `Device Parameters\maliwddm`:
 pretend board and a pretend dxgkrnl, with `tests/four-model` judging the
 registers: every set of outputs and every way between two sets, every order
 of plugging, a mode set that fails, the limits, restarts with four displays,
-flips during mode sets. It also compares every register write with
-`Displays4` 0 with the driver before it and `DisplayOffSignal` (`legacy.txt`).
+flips during mode sets. `dup.c`: every arrangement with Duplicate and the
+ways between two (all with `FULL=1`), the copy pixel by pixel. `starts.c`:
+whatever the firmware lit, with any monitors, little memory and restarts,
+against `Displays4` 0. `legacy.txt` holds every register write with
+`Displays4` 0 to those of the driver before it and `DisplayOffSignal`.
