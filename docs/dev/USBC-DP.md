@@ -4,8 +4,9 @@
 
 On `main` since 2026-11-26, in this repo and in edk2-rk3576. The RK3576's DisplayPort
 controller drives a monitor on the USB-C port (DisplayPort Alt Mode) as a
-second display next to HDMI, under Windows 11 23H2. Both halves are off by
-default. Board-tested on the RK3576 once: a TaishanPi 3M with one monitor
+second display next to HDMI, under Windows 11 23H2. The driver turns it on
+(`UsbcDp` 2) where `rkusbcpd` runs a port with DisplayPort, which takes the
+firmware option. Board-tested on the RK3576 once: a TaishanPi 3M with one monitor
 (AOC Q27B3S2, 2560x1440 at 60 Hz) on one USB-C to DP cable, plugged in one way
 round before power-on. Everything else on the RK3576, hot-plug (`UsbcDp` 2)
 included, is not. The RK3588 part (below) is board-tested.
@@ -160,10 +161,10 @@ are left out there.
 
 | `UsbcDp` | What it does |
 |---|---|
-| 0 or missing | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
+| 0 | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
 | 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. On a DSI boot with `HdmiExtend` 1 it is the third display, next to the panel (VP2, Esmart1) and HDMI (VP0, Esmart0), through Esmart3 on VP1; without `HdmiExtend` it is ignored there. |
 
-| 2 | As 1, plus hot-plug: the DP child is reported also with nothing plugged in, if the firmware powered PD_VO1, and `rkusbcpd` says what comes and goes. |
+| 2 | As 1, plus hot-plug: the DP child is reported also with nothing plugged in, if the firmware powered PD_VO1, and `rkusbcpd` says what comes and goes. The default where `rkusbcpd` ran the port with DisplayPort at its last start (`Pd_HostOnly` 0 under `Enum\ACPI\RKCP7302\0`), else 0. |
 
 The firmware's half is the setup option "USB-C DisplayPort (experimental)"
 (Device Manager, RK3576 settings). Both are needed.
