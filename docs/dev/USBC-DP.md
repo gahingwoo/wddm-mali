@@ -179,6 +179,27 @@ Under `Device Parameters\maliwddm`:
 | `Dual_HandBack`, `Fb_NotHdmi`, `Dp_LeftOn` | at a stop HDMI's picture is handed over and DP goes off: 0 done, 2 not needed or DP has the only monitor (RK3588); at a start 1: the screen handed over was not HDMI's; 1: VP1 was still on and went off |
 | `Dp_Changes`, `Dp_Indicate`, `Dp_ParkHold` | sink came or went; DxgkCbIndicateChildStatus; VP1 standby on park |
 
+### No signal although every step says 0
+
+RK3576 only, Device Parameters: `DpTrace` 1 reads the hardware back about 2 s
+after a mode set, 2 (default) every 10 s after it too, 3 also DP0_IF_CTRL and
+VP1's timing registers, 0 nothing. `DpVp1First` 1 starts VP1 and puts DP0 on it
+before the link is trained, as mainline and the RK3588 path do; 0 (default)
+after it. Restart the driver after a change. The values are `DpRb2_*`:
+
+| Name | Good | Else |
+|---|---|---|
+| `Vp1Frames` | half the refresh rate (about 30) | 0: VP1 does not run (clock, standby); another number: the wrong clock |
+| `Vp1Under`, `Vp1Bus` | 0 | VP1 runs out of pixels; bus errors |
+| `Vp0Frames` | any | 0: HDMI's port has no clock |
+| `GenInt2` bit 6 | 0 | video FIFO overflow in the DP controller: pixel clock or TU |
+| `Dpcd200` bits 31:16 | 0x7777 | lanes lost after training |
+| `Dpcd204` bits 7:0, 8 | 0x81, 1 | not aligned; bit 8 clear: the sink is not in sync with the stream |
+| `Dpcd210` | 0x80008000 | symbol errors per lane since the last read |
+| `Dpcd600` | 1 | the sink is asleep |
+| `Vsample` bit 5 | 1 | the stream is off |
+| `N`, `Ms` | grow | the readback does not run |
+
 ## Size
 
 | Piece | Lines |

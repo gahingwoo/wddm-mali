@@ -114,6 +114,8 @@
 #define MW_VOP_DP0_IF_CTRL      0x18Cu
 #define MW_VP1_BASE             0xD00u
 #define MW_VOP_LINE_FLAG1       0x074u
+#define MW_VOP_VP0_INT_CLR      0x0A4u
+#define MW_VOP_VP0_INT_RAW      0x0ACu
 #define MW_VOP_VP1_INT_CLR      0x0B4u
 #define MW_VOP_VP1_INT_RAW      0x0BCu
 #define MW_DP_ESMART            1u              /* Esmart1: AXI bus 0, on VP1 as layer 2 */

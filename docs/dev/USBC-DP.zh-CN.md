@@ -121,6 +121,23 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 | `Dual_HandBack`、`Fb_NotHdmi`、`Dp_LeftOn` | 停止时交出 HDMI 的画面并关掉 DP：0 完成，2 不需要，或只有 DP 接着显示器（RK3588）；启动时 1：交来的画面不是 HDMI 的；1：VP1 还开着，已关掉 |
 | `Dp_Changes`、`Dp_Indicate`、`Dp_ParkHold` | 接收端出现或消失；DxgkCbIndicateChildStatus；停用时 VP1 是否进了 standby |
 
+### 每一步都返回 0，但显示器没有信号
+
+只用于 RK3576，Device Parameters：`DpTrace` 1 在设置模式约 2 秒后回读硬件，2（默认）之后每 10 秒再读一次，3 还读 DP0_IF_CTRL 和 VP1 的时序寄存器，0 不读。`DpVp1First` 1 在训练链路之前就启动 VP1 并接上 DP0，与主线和 RK3588 的做法相同；0（默认）在训练之后。改完要重启驱动。回读值是 `DpRb2_*`：
+
+| 名称 | 正常 | 否则 |
+|---|---|---|
+| `Vp1Frames` | 刷新率的一半（约 30） | 0：VP1 没在跑（时钟、standby）；别的数：时钟不对 |
+| `Vp1Under`、`Vp1Bus` | 0 | VP1 缺像素；总线错误 |
+| `Vp0Frames` | 任意 | 0：HDMI 的端口没有时钟 |
+| `GenInt2` 位 6 | 0 | DP 控制器视频 FIFO 溢出：像素时钟或 TU 不对 |
+| `Dpcd200` 位 31:16 | 0x7777 | 训练之后又丢了 lane |
+| `Dpcd204` 位 7:0、位 8 | 0x81、1 | 没对齐；位 8 为 0：显示器没有和视频流同步 |
+| `Dpcd210` | 0x80008000 | 上次读取以来每条 lane 的符号错误数 |
+| `Dpcd600` | 1 | 显示器在睡眠 |
+| `Vsample` 位 5 | 1 | 视频流关着 |
+| `N`、`Ms` | 递增 | 回读没有运行 |
+
 ## 规模
 
 | 部分 | 行数 |

@@ -182,6 +182,9 @@ void MwHpdSettings(MW_ADAPTER *A)
      * the DP child kept even when nothing was plugged in at start. */
     H->Dp.HotPlug = H->Dp.Setting && H->R88 && dp == 2;
     MwLog(A, L"Dp_Setting", H->Dp.Setting | (ULONG)H->Dp.HotPlug << 1);
+    /* RK3576 (dp.c, docs/dev/USBC-DP.md). */
+    H->Dp.Trace = MwSetting(A, L"DpTrace", 2);
+    H->Dp.Vp1First = MwSetting(A, L"DpVp1First", 0) != 0;
     /* HdmiScrambling (default 1): TMDS above 340 MHz with scrambling, for a
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */
     H->ScrambleSetting = !H->R68 && MwSetting(A, L"HdmiScrambling", 1) != 0;    /* RK3566: up to 340 MHz */
@@ -804,7 +807,10 @@ static void DpPoll(MW_ADAPTER *A)
         return;
     Lock(&H->HwLock);
     there = MwDpSinkThere(A);
-    /* RK3588: the hardware's DP state again about 2 s after a mode set. */
+    /* RK3576: every 10 s more (DpTrace 2). */
+    if (!D->R88 && D->Trace >= 2 && D->Live && D->RbPending == 0 && ++D->TraceN % 10 == 0)
+        D->RbPending = 1;
+    /* The hardware's DP state again about 2 s after a mode set. */
     if (D->RbPending != 0 && --D->RbPending == 0 && D->Live && !DpBusy(H))
         MwDpReadback(A, L"DpRb2");
     Unlock(&H->HwLock);

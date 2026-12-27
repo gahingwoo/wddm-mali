@@ -415,6 +415,7 @@ void MwDpUnmap(MW_ADAPTER *A)
     }
 }
 
+static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix);
 static BOOLEAN R88DpStart(MW_ADAPTER *A);
 static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 static void R88DpPark(MW_ADAPTER *A);
@@ -837,6 +838,18 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MwDp0IfStaged(r.IfCtrl));
     Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
 
+    /* DpVp1First: VP1 running and DP0 on it before the link comes up, in
+     * mainline's order (the CRTC is enabled before the DP bridge), as
+     * R88DpModeSet has it: on the TaishanPi 4M the monitor had no signal on a
+     * well trained link when VP1 was released only afterwards. */
+    MwLog(A, L"Dp_Vp1First", D->Vp1First);
+    if (D->Vp1First) {
+        Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
+        Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
+        Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+        Ms(20);
+    }
+
     /* The link: the sink to D0 (drm_dp_link_power_up waits 1 ms), trained. */
     MwLog(A, L"Dp_Step", 5);
     if (D->Caps.Rev >= 0x11) {
@@ -866,10 +879,13 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     MwLog(A, L"Dp_Video5", vid.Cfg5);
 
     MwLog(A, L"Dp_Step", 7);
-    Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    if (!D->Vp1First) {
+        Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
+        Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    }
     MwVxVpOn(A, 1, r.DspCtrl);          /* VopGamma's LUT and HwCursor's window back (vop2x.c) */
-    Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
+    if (!D->Vp1First)
+        Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
     MwLog(A, L"Dp_IfCtrl", r.IfCtrl);
     Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
     Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, 0, MW_DP_VIDEO_STREAM_EN);
@@ -879,6 +895,7 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     D->Live = TRUE;
     D->Wire = *T;
     MwLog(A, L"Dp_Status", 0);
+    D->RbPending = 2;           /* the readback, from the poll thread about 2 s on (DpRb2) */
     return STATUS_SUCCESS;
 
 fail:
@@ -1094,7 +1111,11 @@ void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix)
     ULONG k = 0;
     UCHAR ls[8] = { 0 }, pw = 0, bw[2] = { 0 };
 
-    if (!D->R88 || !D->Present || !Powered(A) || !MwHdmiPowered(A))
+    if (!D->R88) {
+        Rk76Readback(A, Prefix);
+        return;
+    }
+    if (!D->Present || !Powered(A) || !MwHdmiPowered(A))
         return;
 #define RV(n, off) do { v[k].N = n; v[k].V = Rd(H->Vop, off); k++; } while (0)
 #define RC(n, off) do { v[k].N = n; v[k].V = Rd(H->Cru, off); k++; } while (0)
@@ -1179,6 +1200,141 @@ void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix)
     v[k].N = L"Dpcd204"; v[k++].V = (ULONG)ls[4] | (ULONG)ls[5] << 8 | (ULONG)ls[6] << 16 | (ULONG)ls[7] << 24;
     v[k].N = L"Dpcd100"; v[k++].V = (ULONG)bw[0] | (ULONG)bw[1] << 8;
     v[k].N = L"Dpcd600"; v[k++].V = pw;
+    D->RbN = k;
+    D->RbPrefix = Prefix;
+}
+
+/* RK3576: how often each bit of a port's raw interrupt status came in about
+ * half a second: the bits are cleared, and every millisecond the ones set
+ * are counted and cleared again. Frames says whether the port runs and how
+ * fast (30 for 60 Hz), Under how often it ran out of pixels
+ * (VP_INT_POST_BUF_EMPTY), Bus VOP2_INT_BUS_ERRPR. Tick: how long it took,
+ * in ms. The same raw status and clear registers Vp1Standby uses. */
+static void Rk76Count(MW_HDMI *H, ULONG Raw, ULONG Clr, ULONG *Frames, ULONG *Under, ULONG *Bus, ULONG *Tick)
+{
+    const ULONG bits = 1u << 0 | 1u << 1 | 1u << 4;
+    ULONG64 t0 = KeQueryInterruptTime(), t = t0;
+
+    *Frames = *Under = *Bus = 0;
+    Wr(H->Vop, Clr, bits << 16 | bits);
+    while (t - t0 < 500ull * 10000) {
+        ULONG v;
+
+        Us(1000);
+        v = Rd(H->Vop, Raw) & bits;
+        if (v != 0)
+            Wr(H->Vop, Clr, v << 16 | v);
+        *Frames += v & 1;
+        *Bus += (v >> 1) & 1;
+        *Under += (v >> 4) & 1;
+        t = KeQueryInterruptTime();
+    }
+    *Tick = (ULONG)((t - t0) / 10000);
+}
+
+/* RK3576: what the hardware has for DP while it should show a picture
+ * (DpTrace, docs/dev/USBC-DP.md), from the poll thread about 2 s after a mode
+ * set, with DpTrace 2 every 10 s after it too: <Prefix>_<name>. The clocks of dclk_vp1 and
+ * DP0, DP0's registers (GenInt cleared first, GenInt2 half a second later: a
+ * new video FIFO overflow is bit 6), the PHY's DP state, the sink's link and
+ * stream status over AUX, VP1's and VP0's frames. DpTrace 3 also reads
+ * DP0_IF_CTRL and VP1's timing back: this driver does not read those
+ * otherwise, since reading the VOP2 was once suspected of costing HDMI its
+ * signal (scanout.c). HwLock held. */
+static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    MW_DP_RBV *v = D->Rb;
+    ULONG k = 0, f = 0, fr, un, bus, ms;
+    UCHAR ls[8] = { 0 }, er[4] = { 0 }, bw[2] = { 0 }, ds[2] = { 0 }, pw = 0;
+    NTSTATUS st;
+
+    if (D->Trace == 0 || H->R68 || !D->Present || !Powered(A) || !MwHdmiPowered(A))
+        return;
+#define RS(n, val) do { v[k].N = n; v[k].V = (val); k++; } while (0)
+#define RC(n, off) RS(n, Rd(H->Cru, off))
+#define RD(n, off) RS(n, Rd(D->Ctl, off))
+#define RP(n, off) RS(n, Rd(D->Pma, off))
+#define RV(n, off) RS(n, Rd(H->Vop, off))
+    RS(L"N", ++D->Starts);
+    RS(L"Ms", (ULONG)(KeQueryInterruptTime() / 10000));
+    RD(L"GenInt", MW_DP_GEN_INT);
+    Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
+
+    Rk76Count(H, MW_VOP_VP1_INT_RAW, MW_VOP_VP1_INT_CLR, &fr, &un, &bus, &ms);
+    RS(L"Vp1Frames", fr);
+    RS(L"Vp1Under", un);
+    RS(L"Vp1Bus", bus);
+    RS(L"Vp1Ticks", ms);
+    RD(L"GenInt2", MW_DP_GEN_INT);
+    Rk76Count(H, MW_VOP_VP0_INT_RAW, MW_VOP_VP0_INT_CLR, &fr, &un, &bus, &ms);
+    RS(L"Vp0Frames", fr);
+    RS(L"Vp0Under", un);
+
+    RC(L"Cru145", MW_CRU_CLKSEL(145));
+    RC(L"Cru146", MW_CRU_CLKSEL(146));
+    RC(L"Cru147", MW_CRU_CLKSEL(147));
+    RC(L"Gate61", MW_CRU_GATE(61));
+    RC(L"Gate62", MW_CRU_GATE(62));
+    RC(L"Gate67", CRU_GATE67);
+    RC(L"Gate68", CRU_GATE68);
+    RC(L"Vpll0", MW_CRU_VPLL_CON(0));
+    RC(L"Vpll1", MW_CRU_VPLL_CON(1));
+    RC(L"Vpll2", MW_CRU_VPLL_CON(2));
+    RC(L"Vpll6", MW_CRU_VPLL_CON(6));
+    RD(L"Cctl", MW_DP_CCTL);
+    RD(L"SoftRst", MW_DP_SOFT_RESET);
+    RD(L"Vsample", MW_DP_VSAMPLE_CTRL);
+    RD(L"VinPol", MW_DP_VINPUT_POL);
+    RD(L"Vcfg1", MW_DP_VIDEO_CONFIG1);
+    RD(L"Vcfg2", MW_DP_VIDEO_CONFIG2);
+    RD(L"Vcfg3", MW_DP_VIDEO_CONFIG3);
+    RD(L"Vcfg4", MW_DP_VIDEO_CONFIG4);
+    RD(L"Vcfg5", MW_DP_VIDEO_CONFIG5);
+    RD(L"Msa1", MW_DP_VIDEO_MSA1);
+    RD(L"Msa2", MW_DP_VIDEO_MSA2);
+    RD(L"Msa3", MW_DP_VIDEO_MSA3);
+    RD(L"Hblank", MW_DP_HBLANK_INTERVAL);
+    RD(L"SdpSt", 0x508);
+    RD(L"PhyIf", MW_DP_PHYIF_CTRL);
+    RD(L"PhyPwr", 0xA18);
+    RD(L"Hpd", MW_DP_HPD_STATUS);
+    RP(L"PmaMux", MW_UDPHY_LANE_MUX_EN);
+    RP(L"PmaLink", MW_UDPHY_DP_LINK);
+    RP(L"PmaRopll", MW_UDPHY_ROPLL_DONE);
+    RP(L"PmaRstn", MW_UDPHY_DP_RSTN);
+    RS(L"Grf", Rd(D->Grf, MW_VO1_GRF_SOC_CON0));
+    RS(L"Mmu0St", MwScanMmuStatus(A, 0, &f));
+    RS(L"Mmu0Fault", f);
+    if (D->Trace >= 3) {
+        RV(L"IfCtrl", MW_VOP_DP0_IF_CTRL);
+        RV(L"Vp1Ctrl", MW_VP1_BASE + 0x00);
+        RV(L"Vp1Clk", MW_VP1_BASE + 0x0C);
+        RV(L"Vp1HTotal", MW_VP1_BASE + 0x48);
+        RV(L"Vp1HAct", MW_VP1_BASE + 0x4C);
+        RV(L"Vp1VTotal", MW_VP1_BASE + 0x50);
+        RV(L"Vp1VAct", MW_VP1_BASE + 0x54);
+    }
+#undef RV
+#undef RP
+#undef RD
+#undef RC
+    /* 0x200..0x207: 0x202/3 lanes, 0x204 align, 0x205 bit 0 the sink is in
+     * sync with the stream, 0x206/7 what it asks for. 0x210..0x213 the two
+     * lanes' symbol errors since the last read (bit 15: valid). */
+    st = DpcdRead(D, MW_DPCD_LANE01_STATUS - 2, ls, 8);
+    RS(L"DpcdSt", (ULONG)st);
+    (void)DpcdRead(D, 0x210, er, 4);
+    (void)DpcdRead(D, MW_DPCD_LINK_BW_SET, bw, 2);
+    (void)DpcdRead(D, MW_DPCD_DOWNSPREAD, ds, 2);
+    (void)DpcdRead(D, MW_DPCD_SET_POWER, &pw, 1);
+    RS(L"Dpcd200", (ULONG)ls[0] | (ULONG)ls[1] << 8 | (ULONG)ls[2] << 16 | (ULONG)ls[3] << 24);
+    RS(L"Dpcd204", (ULONG)ls[4] | (ULONG)ls[5] << 8 | (ULONG)ls[6] << 16 | (ULONG)ls[7] << 24);
+    RS(L"Dpcd210", (ULONG)er[0] | (ULONG)er[1] << 8 | (ULONG)er[2] << 16 | (ULONG)er[3] << 24);
+    RS(L"Dpcd100", (ULONG)bw[0] | (ULONG)bw[1] << 8 | (ULONG)ds[0] << 16 | (ULONG)ds[1] << 24);
+    RS(L"Dpcd600", pw);
+#undef RS
     D->RbN = k;
     D->RbPrefix = Prefix;
 }
