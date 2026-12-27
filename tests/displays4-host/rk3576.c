@@ -809,6 +809,7 @@ int main(void)
     usbcScreen();
     usbcEmpty();
     usbcHotplug();
+    CHECK(DpLines == 0, "%d DP streams started in the wrong phase to VP1", DpLines);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
