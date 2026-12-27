@@ -790,6 +790,24 @@ static void usbcHotplug(void)
             both.p[1].w = 1920; both.p[1].h = 1080;
             CHECK(Set(&both) == 0 && !DpDirty, "%s: the controller was not reset", what);
             both.p[1].w = both.p[1].h = 0;
+            SetSetting("DpTrace", 1);
+            Ad->Hdmi.Dp.Trace = 1;
+            static const int tests[] = { 1, 2, 3, 4, 5, 6, 5, 7, 107, 4, 13, 1013, 113, 114, 115, 116, 7, 4 };
+            for (int k = 0; k < (int)(sizeof(tests) / sizeof(*tests)); k++) {
+                int t = tests[k], n = t % 100, lines = DpLines, grey = t % 1000 >= 100 || n == 2 || n == 3;
+                SetSetting("DpTest", t);
+                HwLogReset();
+                Pump(40);
+                CHECK(Trace("DpT_Done") == (ULONG)t && Ad->Hdmi.Dp.Live && shown(1).on == !grey, "%s: DpTest %d: %x, window %d", what, t,
+                      Trace("DpT_Done"), shown(1).on);
+                /* the model's phase comes up wrong without the reset, and only then */
+                CHECK((DpLines > lines) == (n == 6 || n >= 13), "%s: DpTest %d: lines %d", what, t, DpLines - lines);
+                CHECK((HwRd(0x27200300u + 146 * 4) >> 8 & 7) == (n == 14 || n == 16 ? 0 : 2) || n < 7, "%s: DpTest %d: dclk from %x", what, t,
+                      HwRd(0x27200300u + 146 * 4));
+                CHECK(Ad->Hdmi.Dp.TestSet == 0, "%s: DpTest %d: left %x", what, t, Ad->Hdmi.Dp.TestSet);
+                DpLines = lines;
+            }
+            whole(1, 1, 1920, 1080);
         }
         Bd.dp = 0;
         UsbC(0);

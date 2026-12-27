@@ -272,6 +272,9 @@ typedef struct _MW_DP {
     ULONG Trace;                /* RK3576, DpTrace: 1 a readback after a mode set, 2 the VOP2's registers too */
     BOOLEAN ParkWant;           /* RK3576: unplugged with a stream on (rkusbcpd): stop it before the PHY changes */
     ULONG GoneParks;            /* unplugs that stopped a running stream (Dp_GoneParks) */
+    ULONG TestLast;             /* test build: the DpTest done last */
+    ULONG TestAfter;            /* and one to finish once DP is on again */
+    ULONG TestSet;              /* the next mode set: 1 no pixel clock reset, 2 dclk from GPLL, 4 DP0 on early */
     ULONG PadMoves;             /* DP lanes found on other PHY pads at a mode set (Dp_PadMoves) */
     ULONG VideoLost;            /* mode sets whose video registers did not take (Dp_VideoLost) */
     /* The last readback (MwDpReadback, HwLock), RbN values with
@@ -1759,6 +1762,7 @@ void MwDpPark(MW_ADAPTER *A);
 void MwDpVp1Off(MW_ADAPTER *A, ULONG Esmart);
 void MwDpUnmap(MW_ADAPTER *A);
 void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix);
+void MwDpTest(MW_ADAPTER *A, ULONG What);
 void MwDpReadbackLog(MW_ADAPTER *A);
 void MwDpAuxRecover(MW_ADAPTER *A);
 NTSTATUS MwDpRetrain(MW_ADAPTER *A);

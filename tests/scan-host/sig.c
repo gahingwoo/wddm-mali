@@ -135,6 +135,8 @@ void MwVxRetry(MW_ADAPTER *a) { }
 void MwVxVpOff(MW_ADAPTER *a, ULONG Vp) { }
 void MwDpReadback(MW_ADAPTER *a, PCWSTR p) { }
 void MwDpReadbackLog(MW_ADAPTER *a) { }
+void MwDpTest(MW_ADAPTER *a, ULONG w) { }
+ULONG MwSetting(MW_ADAPTER *a, PCWSTR n, ULONG d) { return d; }
 ULONG MwDpGoneState(MW_ADAPTER *a, ULONG *h) { *h = 0; return 0; }
 void MwDpAuxRecover(MW_ADAPTER *a) { }
 NTSTATUS MwDpRetrain(MW_ADAPTER *a) { return STATUS_SUCCESS; }

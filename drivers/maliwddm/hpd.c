@@ -825,6 +825,39 @@ static void DpPoll(MW_ADAPTER *A)
      * the plug itself went is known above (UsbcDp 2). */
     if (D->Connected && H->Sig[MW_SIG_DP].Off && H->Sig[MW_SIG_DP].D3)
         return;
+    if (D->Trace != 0) {
+        ULONG t = MwSetting(A, L"DpTest", 0), what = t % 100;
+        static const UCHAR set[4] = { 1, 1 | 2, 1 | 4, 1 | 2 | 4 };     /* 13..16 */
+
+        Lock(&H->HwLock);
+        if (DpBusy(H) || D->PhyHeld) {
+            ;
+        } else if (D->TestAfter != 0) {
+            if (D->Live) {                      /* on again after 7 or 13..16 */
+                ULONG after = D->TestAfter;
+                D->TestAfter = 0;
+                D->TestSet = 0;
+                MwDpTest(A, after);
+            }
+        } else if (t != D->TestLast) {
+            D->TestLast = t;
+            if ((what == 7 || (what >= 13 && what <= 16 && !D->R88)) && D->Live) {
+                /* the whole mode set again, as at a wake */
+                D->TestSet = what == 7 ? 0 : set[what - 13];
+                D->TestAfter = t;
+                H->Sig[MW_SIG_DP].T = D->Wire;
+                InterlockedOr(&H->Busy, DpHold(H));
+                MwDpPark(A);
+                InterlockedAnd(&H->Busy, ~DpHold(H));
+                H->Sig[MW_SIG_DP].Off = !D->Live;
+                H->Sig[MW_SIG_DP].Tries = 0;
+                H->Sig[MW_SIG_DP].NextTry = KeQueryInterruptTime();
+            } else if (t != 0) {
+                MwDpTest(A, t);
+            }
+        }
+        Unlock(&H->HwLock);
+    }
     Lock(&H->HwLock);
     there = MwDpSinkThere(A);
     /* The hardware's DP state again about 2 s after a mode set. */

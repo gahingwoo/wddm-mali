@@ -427,6 +427,7 @@ void MwDpUnmap(MW_ADAPTER *A)
 }
 
 static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix);
+static void R88IfEn(MW_ADAPTER *A, ULONG V);
 static BOOLEAN R88DpStart(MW_ADAPTER *A);
 static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 static void R88DpPark(MW_ADAPTER *A);
@@ -920,6 +921,7 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     MW_VP_REGS r;
     MW_VPLL v;
     MW_DP_VIDEO vid;
+    MW_TIMING gt = *T;
     BOOLEAN taken;
     MW_REGW w[MW_ESMART_WRITES > MW_OVL_WRITES ? MW_ESMART_WRITES : MW_OVL_WRITES], en;
     ULONG n;
@@ -959,7 +961,18 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     CtlReset(A);
 
     MwLog(A, L"Dp_Step", 2);
-    st = Vp1Clock(A, &v);
+    if (D->TestSet & 2) {
+        MW_REGW g[MW_DCLK_WRITES];
+        ULONG div = MwDclkDiv(1188000, T->Clock), k = MwDclkWrites(1, MW_DCLK_GPLL, div, g);
+        for (ULONG i = 0; i < k; i++)
+            Wr(H->Cru, g[i].Off, g[i].Val);
+        gt.Clock = 1188000 / div;
+        MwLog(A, L"DpT_Khz", gt.Clock);
+        Us(2000);
+        st = STATUS_SUCCESS;
+    } else {
+        st = Vp1Clock(A, &v);
+    }
     if (!NT_SUCCESS(st))
         goto fail;
 
@@ -1002,6 +1015,8 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
      * 2026-12-27). The stream-off above is one of them and was lost if VP1
      * did not run: again. */
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
+    if (D->TestSet & 4)
+        Ms(20);
     Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
     Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
     Ms(20);
@@ -1020,9 +1035,10 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     /* The stream: VP1's phase to DP0 set right first, while nothing is sent;
      * timing, MSA, TU, read back after the reset; then on. */
     MwLog(A, L"Dp_Step", 6);
-    Vp1DclkReset(H);
+    if (!(D->TestSet & 1))
+        Vp1DclkReset(H);
     StreamOff(D);
-    MwDpVideo(T, D->Rate, MW_DP_LANES, &vid);
+    MwDpVideo(&gt, D->Rate, MW_DP_LANES, &vid);
     taken = VideoWrite(A, &vid);
 
     MwLog(A, L"Dp_Step", 7);
@@ -1494,6 +1510,125 @@ static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
 #undef RS
     D->RbN = k;
     D->RbPrefix = Prefix;
+}
+
+/* Test build: what is right between VP1 and the DP controller, and what the
+ * link does, told by the monitor's own frame CRCs. From the poll thread each
+ * time the setting DpTest changes. HwLock held. RK3588 too, except 3 and the
+ * variants of 7.
+ *   1 readings only        2 VP1's background, mid grey, no window
+ *   3 VP1's colour bars    4 the desktop again
+ *   5 VP1's pixel clock domain reset
+ *   6 DP0 off its running port and on again
+ *   7 a whole mode set as shipped (hpd.c); then only the readings here
+ *   13 a whole mode set without the pixel clock reset
+ *   14 as 13, dclk_vp1 from GPLL by an integer (237.6 MHz for 2560x1440)
+ *   15 as 13, DP0 on VP1 20 ms before VP1 leaves standby (mainline's order)
+ *   16 14 and 15 together
+ * 100 more: then grey, and the readings of that. The thousands are ignored: a
+ * new number repeats a test. Readings, DpT_*: Err0 the symbol errors so far,
+ * Err1 those of the next second (0x80008000: none), Link DPCD 0x202..0x205,
+ * CrcCap DPCD 0x246 (bit 5: CRCs), CrcRG<n> and CrcB<n> the CRCs of three
+ * frames, CrcMs how long the first took, GenInt; Done last. */
+void MwDpTest(MW_ADAPTER *A, ULONG Test)
+{
+    static const PCWSTR rg[3] = { L"DpT_CrcRG0", L"DpT_CrcRG1", L"DpT_CrcRG2" };
+    static const PCWSTR bl[3] = { L"DpT_CrcB0", L"DpT_CrcB1", L"DpT_CrcB2" };
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    ULONG what = Test % 100, w88 = R88H_ESMART(R88D_ESMART) + R88H_WIN_REGION0_CTRL;
+    BOOLEAN grey = what == 2 || Test % 1000 >= 100;
+    UCHAR e[4] = { 0 }, s[4] = { 0 }, c[6] = { 0 }, cap = 0;
+    MW_DP_VIDEO vid;
+    MW_VP_REGS r;
+    MW_REGW en;
+    ULONG ms = 0;
+
+    if (H->R68 || !D->Live || !Powered(A) || !MwHdmiPowered(A)) {
+        MwLog(A, L"DpT_Done", 0x80000000u | Test);
+        return;
+    }
+    if (what == 5 || what == 6) {
+        MW_TIMING t = D->Wire;
+
+        MwVpRegsPort(&t, FALSE, 1, &r);
+        if (D->R88) {
+            t.Clock = D->DclkKhz;
+            MwDpVideoPm(&t, D->Rate, D->Lanes, 1, &vid);
+        } else {
+            MwDpVideo(&t, D->Rate, MW_DP_LANES, &vid);
+        }
+        StreamOff(D);
+        if (what == 6 && D->R88) {
+            R88IfEn(A, MwR88IfEnDpOff(H->R88IfEn));
+            Ms(20);
+            R88IfEn(A, MwR88IfEnDpOn(H->R88IfEn, R88D_VP));
+        } else if (what == 6) {
+            Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
+            Ms(20);
+            Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
+        } else if (D->R88) {
+            Wr(H->Cru, R88H_CRU_SOFTRST(53), 1u << 16 | 1u);    /* SRST_D_VOP1 */
+            Us(10);
+            Wr(H->Cru, R88H_CRU_SOFTRST(53), 1u << 16);
+        } else {
+            Vp1DclkReset(H);
+        }
+        Ms(20);
+        StreamOff(D);
+        MwLog(A, L"DpT_Video", VideoWrite(A, &vid));
+        Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, 0, MW_DP_VIDEO_STREAM_EN);
+        Ms(200);
+    }
+    if (grey || what == 3 || what == 4) {
+        ULONG bg = grey ? 0x200u << 20 | 0x200u << 10 | 0x200u : 0;
+
+        if (D->R88) {
+            Wr(H->Vop, w88, (H->R88Snap.WinCtrl & ~1u) | (what == 4 ? 1u : 0));
+            Wr(H->Vop, R88H_VP(R88D_VP) + R88H_VP_DSP_BG, bg);
+            Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(R88D_VP));
+        } else {
+            en = MwEsmartEnable(D->Esmart, what == 4);
+            Wr(H->Vop, en.Off, en.Val);
+            MwWinNote(H, en.Off, en.Val);
+            Wr(H->Vop, MW_VP1_BASE + 0x2C, bg);
+            Wr(H->Vop, MW_VP1_BASE + 0x08, what == 3 ? 1u : 0u);
+            Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+        }
+        Ms(50);
+    }
+    Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
+    (void)DpcdRead(D, 0x210, e, 4);
+    MwLog(A, L"DpT_Err0", (ULONG)e[0] | (ULONG)e[1] << 8 | (ULONG)e[2] << 16 | (ULONG)e[3] << 24);
+    Ms(1000);
+    RtlZeroMemory(e, sizeof(e));
+    (void)DpcdRead(D, 0x210, e, 4);
+    MwLog(A, L"DpT_Err1", (ULONG)e[0] | (ULONG)e[1] << 8 | (ULONG)e[2] << 16 | (ULONG)e[3] << 24);
+    (void)DpcdRead(D, MW_DPCD_LANE01_STATUS, s, 4);
+    MwLog(A, L"DpT_Link", (ULONG)s[0] | (ULONG)s[1] << 8 | (ULONG)s[2] << 16 | (ULONG)s[3] << 24);
+    MwLog(A, L"DpT_GenInt", Rd(D->Ctl, MW_DP_GEN_INT));
+    (void)DpcdRead(D, 0x246, &cap, 1);
+    MwLog(A, L"DpT_CrcCap", cap);
+    if ((cap & 0x20) && NT_SUCCESS(DpcdW1(D, 0x270, 1))) {
+        /* After a mode set the monitor takes a while: wait, at most 5 s, for a
+         * CRC that is not 0. */
+        do {
+            Ms(100);
+            ms += 100;
+            (void)DpcdRead(D, 0x240, c, 6);
+        } while (!(c[0] | c[1] | c[2] | c[3] | c[4] | c[5]) && ms < 5000);
+        Ms(100);
+        for (ULONG i = 0; i < 3; i++) {
+            RtlZeroMemory(c, sizeof(c));
+            (void)DpcdRead(D, 0x240, c, 6);
+            MwLog(A, rg[i], (ULONG)c[0] | (ULONG)c[1] << 8 | (ULONG)c[2] << 16 | (ULONG)c[3] << 24);
+            MwLog(A, bl[i], (ULONG)c[4] | (ULONG)c[5] << 8);
+            Ms(50);
+        }
+        (void)DpcdW1(D, 0x270, 0);
+    }
+    MwLog(A, L"DpT_CrcMs", ms);
+    MwLog(A, L"DpT_Done", Test);
 }
 
 /* The readback MwDpReadback took, written to the trace now, outside

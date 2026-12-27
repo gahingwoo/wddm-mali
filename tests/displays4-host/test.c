@@ -234,6 +234,13 @@ static void turned(void)
         CHECK(Ad->Hdmi.Dp.Live && Ad->Hdmi.Dp.Pad[0] == (k & 1 ? 3 : 0) && Ad->Hdmi.Dp.Pad[3] == (k & 1 ? 0 : 3),
               "%s, %d: live %d, lanes on pads %u..%u", what, k, Ad->Hdmi.Dp.Live, Ad->Hdmi.Dp.Pad[0], Ad->Hdmi.Dp.Pad[3]);
     }
+    Ad->Hdmi.Dp.Trace = 1;
+    for (int k = 0; k < 9; k++) {
+        static const int tests[] = { 1, 2, 4, 105, 106, 4, 7, 107, 4 };
+        SetSetting("DpTest", tests[k]);
+        Pump(40);
+        CHECK(Trace("DpT_Done") == (ULONG)tests[k] && Ad->Hdmi.Dp.Live, "DpTest %d: %x", tests[k], Trace("DpT_Done"));
+    }
     AdapterStop(0);
     what = "";
 }
