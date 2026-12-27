@@ -785,11 +785,31 @@ static void DpPoll(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
     MW_DP *D = &H->Dp;
-    ULONG every = H->PollMs >= 1000 ? 1 : 1000 / H->PollMs;
+    ULONG every = H->PollMs >= 1000 ? 1 : 1000 / H->PollMs, port;
     BOOLEAN there;
 
     /* UsbcDp 2: what rkusbcpd said, at once (usbcport.c). */
-    if (MwUsbcPortPoll(A) == MW_USBC_GONE && D->Connected) {
+    port = MwUsbcPortPoll(A);
+    /* RK3576, unplugged with a stream on: off now, while the PHY still runs.
+     * Windows keeps the path of an only monitor, and the PHY may be reset for
+     * the next plug. The mode is kept for its return (SigPoll). */
+    if (port == MW_USBC_GONE && !D->R88 && D->Live)
+        D->ParkWant = TRUE;
+    if (D->ParkWant) {
+        Lock(&H->HwLock);
+        if (D->Live && !DpBusy(H)) {
+            H->Sig[MW_SIG_DP].T = D->Wire;
+            InterlockedOr(&H->Busy, DpHold(H));
+            MwDpPark(A);
+            InterlockedAnd(&H->Busy, ~DpHold(H));
+            H->Sig[MW_SIG_DP].Off = !D->Live;
+            H->Sig[MW_SIG_DP].NextTry = 0;      /* when it is seen again */
+            MwLog(A, L"Dp_GoneParks", ++D->GoneParks);
+        }
+        D->ParkWant = D->Live;
+        Unlock(&H->HwLock);
+    }
+    if (port == MW_USBC_GONE && D->Connected) {
         D->Misses = 0;
         D->Connected = FALSE;
         D->Changes++;
@@ -3037,6 +3057,13 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
     if (S->Off && S->D3) {
         S->T = *T;
         MwLog(A, L"Sig_DpDefer", (ULONG)T->HDisplay << 16 | T->VDisplay);
+        return STATUS_SUCCESS;
+    }
+    /* RK3576, unplugged and stopped (DpPoll): Windows may commit the path it
+     * keeps. For the monitor's return. */
+    if (S->Off && !D->R88 && !D->Connected) {
+        S->T = *T;
+        MwLog(A, L"Dp_GoneDefer", (ULONG)T->HDisplay << 16 | T->VDisplay);
         return STATUS_SUCCESS;
     }
     Lock(&H->HwLock);

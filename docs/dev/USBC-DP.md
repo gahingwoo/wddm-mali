@@ -119,7 +119,8 @@ reported: child 0 HDMI, child 1 DisplayPort (`D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`)
 
 Mode set (`MwDpModeSet`, from `DpDualCommit`):
 
-1. Stream off, DP0 off its port, VP1 to standby (DSP_HOLD_VALID).
+1. Stream off, DP0 off its port, VP1 to standby (DSP_HOLD_VALID), the DP
+   controller reset as mainline does at each disable (`Dp_ResetHpd`).
 2. VPLL to an even multiple of the pixel clock (`MwVpllFor`: a whole
    setting if there is one, else the PLL's 16-bit fraction, under 0.1 ppm
    off), dclk_vp1_src = VPLL / Div. If another output runs from VPLL
@@ -174,6 +175,9 @@ Needs the edk2-rk3576 firmware with that option (it declares the port as
 (`docs/dev/usbc-pd.md` there). Not run on a board. `usbcport.c` works as on the
 RK3588 (below); what differs:
 
+- An unplug stops the stream at once, also when Windows keeps the path
+  (`Dp_GoneParks`), and `rkusbcpd` does not get the PHY before that. The mode
+  comes back with the monitor.
 - PD_VO1 off (option off): no DP child, `Dp_Off` 1.
 - While `rkusbcpd` sets the PHY up, and whenever the PMA is held in reset
   (PMU1CRU SOFTRST_CON00 bit 12), nothing here reads the PMA.

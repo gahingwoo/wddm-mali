@@ -75,7 +75,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 
 设置模式（`MwDpModeSet`，由 `DpDualCommit` 调用）：
 
-1. 关视频流，DP0 离开它的 port，VP1 进入 standby（DSP_HOLD_VALID）。
+1. 关视频流，DP0 离开它的 port，VP1 进入 standby（DSP_HOLD_VALID），复位 DP 控制器，与主线每次关闭时的做法相同（`Dp_ResetHpd`）。
 2. VPLL 设为像素时钟的偶数倍（`MwVpllFor`：有整数设置就用整数，没有就用 PLL 的 16 位小数，误差不到 0.1 ppm），dclk_vp1_src = VPLL / Div。如果别的输出也在用 VPLL（`MwVpllOthers`），就拒绝这次设置，什么都不改。
 3. 叠加层（Esmart1 作为 VP1 的第 2 层、三个混合器、BG_DLY 16），Esmart1 指向 DP 自己的帧缓冲。
 4. 在 STANDBY 置位的情况下写 VP1 时序，VP_DSP_CTRL 整个只写一次（AAAA）；DP0_IF_CTRL 写 MUX 1、PCLK_DIV、极性，不写 EN。然后 DP0_IF_CTRL 置 EN，VP1 退出 standby，与主线先开 CRTC 再开 bridge 的顺序相同：只有 VP1 的像素时钟送到 DP0 时，控制器的视频寄存器（0x300 到 0x330）才写得进去。
@@ -103,6 +103,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 
 需要打开了该选项的 edk2-rk3576 固件（它用三个 `GpioIo` 把接口声明为 `RKCP7302`），以及 woa-rockchip 的 `rkusbcpd`（见其 `docs/dev/usbc-pd.md`）。还没有上过板。`usbcport.c` 的做法和 RK3588 一样（见下），不同之处：
 
+- 拔掉显示器后立即停止视频流，即使 Windows 还保留着这条路径（`Dp_GoneParks`）；在此之前 `rkusbcpd` 拿不到 PHY。显示器插回来后恢复原来的模式。
 - PD_VO1 没上电（选项关着）：没有 DP 子设备，`Dp_Off` 为 1。
 - `rkusbcpd` 设置 PHY 期间，以及 PMA 处于复位时（PMU1CRU SOFTRST_CON00 位 12），这里不读 PMA。
 - `Dp_WasScreen` 为 1：固件画面原来在 USB-C 显示器上（`Dp_IfAtStart`，DP0_IF_CTRL）。这时 HDMI 上没有显示器，就报告为未连接。
