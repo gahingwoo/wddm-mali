@@ -174,6 +174,10 @@ static void KeepLook(MW_ADAPTER *A, MW_KEEP_SEEN *S)
     RtlZeroMemory(S, sizeof(*S));
     S->Chip = H->R68 ? MW_KEEP_RK3566 : H->R88 ? MW_KEEP_RK3588 : MW_KEEP_RK3576;
     S->N = -1;
+    /* An RK3588 whose display this start leaves alone (HdmiHpd 0): its
+     * blocks are not mapped, and nothing is known. */
+    if (!H->R88 && A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
+        return;
     if (S->Chip == MW_KEEP_RK3576) {
         S->N = (int)MwKeepWins(S->Chip, w);
         for (int i = 0; i < 4; i++) {
@@ -312,6 +316,30 @@ PUCHAR MwFbKeepScreen(MW_ADAPTER *A, SIZE_T Bytes, PHYSICAL_ADDRESS Lo, PHYSICAL
         H->KeepReused++;
         KeepMark(&b)->Idle = 0;
         Pa->QuadPart = (LONGLONG)b.Pa;
+        MwLog(A, L"Fb_ScreenPa", (ULONG)b.Pa);
+        return (PUCHAR)(ULONG_PTR)b.Va;
+    }
+    return NULL;
+}
+
+/* Displays4, with no other memory left: the remembered buffer a window that
+ * is on reads (Mst, its address), taken as one of this start's own. The
+ * picture in it stays until the first mode set. */
+PUCHAR MwFbKeepShown(MW_ADAPTER *A, ULONG Mst, PHYSICAL_ADDRESS *Pa, SIZE_T *Bytes)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    for (ULONG i = 0; i < H->Keeps; i++) {
+        MW_KEEP_BUF b = H->Keep[i].B;
+        if (!MwKeepIn(&b, Mst))
+            continue;
+        H->Keeps--;
+        for (ULONG k = i; k < H->Keeps; k++)
+            H->Keep[k] = H->Keep[k + 1];
+        H->KeepReused++;
+        KeepMark(&b)->Idle = 0;
+        Pa->QuadPart = (LONGLONG)b.Pa;
+        *Bytes = (SIZE_T)b.Bytes;
         MwLog(A, L"Fb_ScreenPa", (ULONG)b.Pa);
         return (PUCHAR)(ULONG_PTR)b.Va;
     }

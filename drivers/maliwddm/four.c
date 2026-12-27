@@ -59,6 +59,24 @@ static BOOLEAN Live(MW_HDMI *H, ULONG O)
     return H->Out[O].Live && (O != MW_OUT_DP || H->Dp.Live);
 }
 
+/* The overlay next to a panel on VP2: VP0 and VP1 as HdmiExtend and UsbcDp
+ * have them. 0, or why not (D4_MixOff). */
+static ULONG PanelMix(MW_HDMI *H, ULONG Win, mwh_u32 *PortSel, mwh_u32 *LayerSel)
+{
+    mwh_u32 ps = VR(H, R88H_OVL_PORT_SEL), ls = VR(H, R88H_OVL_LAYER_SEL), p1 = ps, l1 = ls, p2 = ps, l2 = ls;
+    unsigned e = 4, why = MwR88DualMix(ps, ls, Win, &e, &p1, &l1);
+
+    if (why == MW_R88_DUAL_OK && e == 0)
+        why = MwR88DpMix(p1, l1, R88D_ESMART, &p2, &l2) ? 0x10u : 0;
+    else
+        why |= 0x20;
+    if (PortSel != NULL)
+        *PortSel = why == 0 ? p2 : ps;
+    if (LayerSel != NULL)
+        *LayerSel = why == 0 ? l2 : ls;
+    return why;
+}
+
 /* ---- what the firmware, or the last start, left ----
  *
  * From MwR88Settings, with the blocks mapped and powered. Reads only. The
@@ -66,9 +84,13 @@ static BOOLEAN Live(MW_HDMI *H, ULONG O)
  * framebuffer is on, and the panel's port, window and framebuffer. After a
  * restart of the adapter dxgkrnl's framebuffer can be an external output's
  * while the panel is on, or off: the panel's is then what its window points
- * at, the firmware's memory as ever. Trace: D4_IfEn, D4_Lit (a byte an
- * output, 0xFF off), D4_PanelVp, D4_Off (3 nothing runs, 4 the framebuffer
- * is on no window, 5 the panel's window was not found). */
+ * at, the firmware's memory as ever. FALSE: the start goes on as without
+ * Displays4. Trace: D4_IfEn, D4_Lit (a byte an output, 0xFF off),
+ * D4_PanelVp, D4_Off (3 nothing runs, 4 the framebuffer is on no window,
+ * 5 the panel's window was not found, 6 two outputs on one port: the
+ * firmware's Duplicate Output, or every output lit for want of a monitor,
+ * 7 no port for others next to the panel on VP2; and from MwFourReserve
+ * 8 no monitor at all, 9 no memory for a framebuffer). */
 BOOLEAN MwFourFind(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -109,6 +131,12 @@ BOOLEAN MwFourFind(MW_ADAPTER *A)
         why = 4;
     else if (H->R88Dsi && pwin == 4)
         why = 5;
+    for (ULONG o = 1; why == 0 && o < MW_OUTS; o++)
+        for (ULONG q = 0; q < o; q++)
+            if (vp[o] != MW_FOUR_NONE && vp[o] == vp[q])
+                why = 6;
+    if (why == 0 && H->FourPanelVp == 2 && PanelMix(H, pwin, NULL, NULL) != 0)
+        why = 7;
     MwLog(A, L"D4_Off", why);
     if (why != 0)
         return FALSE;
@@ -188,11 +216,35 @@ static ULONG RamMb(void)
     return (ULONG)(n >> 20);
 }
 
+/* Without the panel: is there a monitor to show anything on. With none
+ * Windows would have no display at all, where the driver without Displays4
+ * keeps one, on the picture the firmware has (hpd.c R88Assumed). DP counts
+ * when the firmware lit it and the sink answers. HDMI on another port than
+ * VP2 is what an earlier start of four.c left, or the four display firmware:
+ * the other way does not take that, and here a monitor plugged in later
+ * works. */
+static BOOLEAN AnyMonitor(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG raw;
+
+    if (H->R88Dsi || MwHdmiPortHpd(A, 0, &raw) || MwHdmiPortHpd(A, 1, &raw))
+        return TRUE;
+    for (ULONG o = MW_OUT_HDMI0; o <= MW_OUT_HDMI1; o++)
+        if (H->Out[o].Vp != MW_OUT_NONE && H->Out[o].Vp != R88H_FW_VP)
+            return TRUE;
+    if (H->Dp.Setting && H->Out[MW_OUT_DP].Vp != MW_OUT_NONE && MwDpStart(A) && MwDpSinkThere(A))
+        return TRUE;
+    MwDpUnmap(A);
+    return FALSE;
+}
+
 /* From MwHpdReserve: a framebuffer for each external output (MwFourFbPixels
  * for the sizes), those with a monitor first. An output without one takes
  * no mode and is never reported connected; the others work. The panel's is
- * the firmware's, mapped here when dxgkrnl's is another. Trace: D4_RamMb,
- * D4_Fb1 to D4_Fb3 (HDMI0, HDMI1, DP: KB, 0 none). */
+ * the firmware's, mapped here when dxgkrnl's is another. A failure: nothing
+ * is held, and the start goes on as without Displays4. Trace: D4_RamMb,
+ * D4_Fb1 to D4_Fb3 (HDMI0, HDMI1, DP: KB, 0 none), D4_Off. */
 NTSTATUS MwFourReserve(MW_ADAPTER *A)
 {
     static const PCWSTR name[MW_OUTS] = { L"D4_Fb0", L"D4_Fb1", L"D4_Fb2", L"D4_Fb3" };
@@ -201,6 +253,11 @@ NTSTATUS MwFourReserve(MW_ADAPTER *A)
     ULONG order[3], n = 0, ram = RamMb(), raw, got = 0;
     MW_OUT *p = &H->Out[MW_OUT_PANEL];
 
+    if (!AnyMonitor(A)) {
+        MwLog(A, L"D4_Off", 8);
+        RtlZeroMemory(H->Out, sizeof(H->Out));
+        return STATUS_NOT_FOUND;
+    }
     lo.QuadPart = 0;
     hi.QuadPart = 0xFFFFFFFFll;
     MwLog(A, L"D4_RamMb", ram);
@@ -213,11 +270,11 @@ NTSTATUS MwFourReserve(MW_ADAPTER *A)
         H->FourPanelMapped = p->FbVa != A->FbVa;
     }
     for (ULONG pass = 0; pass < 2; pass++)
-        for (ULONG o = MW_OUT_HDMI0; o <= MW_OUT_HDMI1; o++)
-            if (MwHdmiPortHpd(A, o - MW_OUT_HDMI0, &raw) == (pass == 0))
+        for (ULONG o = MW_OUT_HDMI0; o <= MW_OUT_DP; o++) {
+            BOOLEAN there = o == MW_OUT_DP ? H->Out[o].Vp != MW_OUT_NONE : MwHdmiPortHpd(A, o - MW_OUT_HDMI0, &raw);
+            if ((o != MW_OUT_DP || H->Dp.Setting) && there == (pass == 0))
                 order[n++] = o;
-    if (H->Dp.Setting)
-        order[n++] = MW_OUT_DP;
+        }
     for (ULONG i = 0; i < n; i++) {
         MW_OUT *o = &H->Out[order[i]];
         ULONG px;
@@ -235,12 +292,25 @@ NTSTATUS MwFourReserve(MW_ADAPTER *A)
         if (o->FbVa != NULL) {
             RtlZeroMemory(o->FbVa, o->FbBytes);
             got++;
+        } else if (o->Win < 4) {
+            /* A restart: the one it still shows. */
+            o->FbVa = MwFbKeepShown(A, VR(H, R88H_ESMART(o->Win) + R88H_WIN_YRGB_MST), &o->FbPa, &o->FbBytes);
+            got += o->FbVa != NULL;
         }
         MwLog(A, name[order[i]], (ULONG)(o->FbBytes >> 10));
     }
     H->Dp.ResBytes = H->Out[MW_OUT_DP].FbBytes;         /* dp.c's limit for its modes */
-    MwFbKeepTrim(A);
-    return got != 0 ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    if (got != 0) {
+        MwFbKeepTrim(A);
+        return STATUS_SUCCESS;
+    }
+    if (H->FourPanelMapped)
+        MmUnmapIoSpace(p->FbVa, p->FbBytes);
+    H->FourPanelMapped = FALSE;
+    MwDpUnmap(A);
+    RtlZeroMemory(H->Out, sizeof(H->Out));
+    MwLog(A, L"D4_Off", 9);
+    return STATUS_INSUFFICIENT_RESOURCES;
 }
 
 /* ---- start ---- */
@@ -271,16 +341,12 @@ void MwFourStart(MW_ADAPTER *A)
     /* The overlay for this board state: all four ports, or VP0 and VP1
      * next to a panel on VP2 as HdmiExtend and UsbcDp have them. */
     if (H->FourPanelVp == 2) {
-        mwh_u32 ps = VR(H, R88H_OVL_PORT_SEL), ls = VR(H, R88H_OVL_LAYER_SEL), p1 = ps, l1 = ls, p2 = ps, l2 = ls;
-        unsigned e = 4, why = MwR88DualMix(ps, ls, H->FourPanelWin, &e, &p1, &l1);
-        if (why == MW_R88_DUAL_OK && e == 0)
-            why = MwR88DpMix(p1, l1, R88D_ESMART, &p2, &l2) ? 0x10u : 0;
-        else
-            why |= 0x20;
+        mwh_u32 ps, ls;
+        ULONG why = PanelMix(H, H->FourPanelWin, &ps, &ls);
         MwLog(A, L"D4_MixOff", why);
         H->FourPorts = why == 0 ? 2 : 0;
-        H->R88MixPortSel = why == 0 ? p2 : ps;
-        H->R88MixLayerSel = why == 0 ? l2 : ls;
+        H->R88MixPortSel = ps;
+        H->R88MixLayerSel = ls;
     } else {
         mwh_u32 ps, ls;
         MwFourOverlay(H->FourPanelWin, &ps, &ls);
@@ -828,6 +894,10 @@ static void Park(MW_ADAPTER *A, ULONG O)
             H->Dp.Rate = 0;
             RtlZeroMemory(&H->Dp.Wire, sizeof(H->Dp.Wire));
             MwLog(A, L"D4_DpForced", vp);
+        } else if (vp != R88D_VP) {
+            /* dp.c stops VP1; the firmware had it on another port. */
+            VW(H, R88H_VP(vp) + R88H_VP_DSP_CTRL, R88H_DSP_STANDBY);
+            VW(H, MW_VOP_CFG_DONE, MwCfgDone(vp));
         }
         Unlock(&H->HwLock);
     } else {

@@ -429,6 +429,12 @@ static void memory(void)
             for (int o = 0; o < 4; o++) kb[o] = (ULONG)(Ad->Hdmi.Out[o].FbBytes >> 10);
             printf("  %u MB board, %u MB contiguous: %u %u %u KB\n", Bd.boardMb, Bd.ramMb, kb[1], kb[2], kb[3]);
             CHECK(ok, "start");
+            if (k == 3) {               /* none at all: as with Displays4 0, the panel alone (starts.c) */
+                CHECK(!Ad->Hdmi.Four && Trace("D4_Off") == 9, "no memory: D4_Off %u", Trace("D4_Off"));
+                CHECK(Told[0] == 1 && Set(&(TOPO){ 1, { { 0, 0 } } }) == 0, "the panel, without memory");
+                AdapterStop(0);
+                continue;
+            }
             for (int i = 0; i < 4; i++) t.p[i].tgt = child(i);
             for (int o = 1; o < 4; o++)
                 CHECK(Told[child(o)] == (kb[o] != 0), "%d: output %d told %d with %u KB", k, o, Told[child(o)], kb[o]);

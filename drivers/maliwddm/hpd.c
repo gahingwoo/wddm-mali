@@ -73,7 +73,7 @@ static void Unlock(PKMUTEX M)
 
 /* ---- settings and the reserved framebuffer, from MwDisplayStart ---- */
 
-void MwHpdSettings(MW_ADAPTER *A)
+static void Settings(MW_ADAPTER *A, BOOLEAN Four)
 {
     MW_HDMI *H = &A->Hdmi;
     ULONG dp;
@@ -99,9 +99,18 @@ void MwHpdSettings(MW_ADAPTER *A)
     if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588) {
         ULONG set = MwSetting(A, L"HdmiHpd", MW_HPD_UNSET);
         ULONG lvl = (set == MW_HPD_UNSET) ? 3 : (set > 3 ? 3 : set);
-        H->Four = lvl != 0 && MwFourWanted(A, lvl);
-        if (lvl == 0 || !MwR88Settings(A, lvl)) {
+        BOOLEAN ok;
+
+        H->Four = lvl != 0 && Four && MwFourWanted(A, lvl);
+        ok = lvl != 0 && MwR88Settings(A, lvl);
+        if (!ok && H->Four) {
+            /* Not a state four.c starts from (D4_Off): the one HDMI output
+             * with the panel or USB-C, as without Displays4. */
             H->Four = FALSE;
+            ok = MwR88Settings(A, lvl);
+        }
+        if (!ok) {
+            H->Switch = H->Expose = H->Dsi = FALSE;     /* an earlier start's */
             H->Level = 0;
             MwLog(A, L"Hpd_LevelFrom", lvl == 0 ? 3u : 5u);
             return;
@@ -241,6 +250,11 @@ void MwHpdSettings(MW_ADAPTER *A)
     MwLog(A, L"Hpd_ExtendSetting", H->ExtendSetting);
 }
 
+void MwHpdSettings(MW_ADAPTER *A)
+{
+    Settings(A, TRUE);
+}
+
 /* Is the screen dxgkrnl handed over in that buffer. */
 static BOOLEAN InFb(MW_ADAPTER *A, PHYSICAL_ADDRESS Pa, SIZE_T Bytes)
 {
@@ -283,8 +297,18 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
     H->FwFb = A->Fb;
     H->FwFbVa = A->FbVa;
     H->FwFbSize = A->FbSize;
-    if (H->Four)
-        return MwFourReserve(A);
+    if (H->Four) {
+        NTSTATUS st = MwFourReserve(A);
+        if (NT_SUCCESS(st))
+            return st;
+        /* Nobody to show it to, or no memory (D4_Off): as without Displays4. */
+        Settings(A, FALSE);
+        if (H->Level < 3) {
+            MwFbKeepDrop(A);
+            return st;
+        }
+        n = (SIZE_T)H->ResMaxPixels * 4;
+    }
     n = (n + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
     /* RK3576: DRAM starts at 1 GB, the IOMMU's IO addresses are below. The
      * RK3566's starts at 0, and scanout.c puts the IO addresses around it. */
