@@ -135,7 +135,10 @@ Mode set (`MwDpModeSet`, from `DpDualCommit`):
    ROPLL lock), two lanes, clock recovery (TPS1) and channel equalisation
    (TPS4, TPS3 or TPS2) with the sink's swing and pre-emphasis requests
    written to the PHY's drive registers; rate steps down HBR2, HBR, RBR.
-6. Video: timing, MSA, TU and init threshold (dual pixel), HBLANK interval.
+6. VP1's pixel clock domain reset (SRST_D_VP1). DP0 takes two pixels at half
+   VP1's clock, and the reset sets the phase between them: in the wrong one
+   a colour of some pixels is wrong (thin vertical lines).
+   Video: timing, MSA, TU and init threshold (dual pixel), HBLANK interval.
    VIDEO_CONFIG1 is read back; if it is not what was written, all of them are
    written once more, and if that fails too `Dp_Status` is an error.
 7. Stream on; `Dp_GenInt` shows a video

@@ -109,7 +109,7 @@ static void aux(ULONG cmd)
 ULONG (*HwOnRead)(ULONG pa, ULONG v);
 ULONG READ_REGISTER_ULONG(volatile ULONG *p) { ULONG pa = paOf(p), v = HwRd(pa); return HwOnRead ? HwOnRead(pa, v) : v; }
 
-int DpDrop;
+int DpDrop, DpPhase, DpLines;
 static int DpClocked(void)
 {
     ULONG c = HwRd(VOP(0x18C));
@@ -150,6 +150,15 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
         DpDrop -= DpDrop > 0 && pa == DP + 0x310;
         n = old;
     }
+    /* DP0's phase to its port: put on it, it may come up wrong (here always);
+     * the reset of VP1's pixel clock domain with both running sets it right.
+     * A stream started in the wrong one: DpLines. */
+    if (R76 && pa == VOP(0x18C) && (v & 1) && !(old & 1))
+        DpPhase = 1;
+    if (R76 && pa == 0x27200AF8u && (old & 1) && !(n & 1) && DpClocked() && !(HwRd(DP + 0x300) >> 5 & 1))
+        DpPhase = 0;
+    if (R76 && pa == DP + 0x300 && (n >> 5 & 1) && !(old >> 5 & 1))
+        DpLines += DpPhase;
     if (pa == 0xFDE80000u + 0x3028 || pa == 0xFDEA0000u + 0x3028 || pa == 0x27DA0000u + 0x3028)
         HwPut(pa - 8, HwRd(pa - 8) & ~v);
     HwPut(pa, n);

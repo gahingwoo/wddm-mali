@@ -628,6 +628,8 @@ MW_HC_INLINE unsigned MwOvlWrites(unsigned Vp, unsigned LayerId, MW_REGW *Out)
 
 #define MW_CRU_CLKSEL(n)        (0x300u + (mwh_u32)(n) * 4u)
 #define MW_CRU_GATE(n)          (0x800u + (mwh_u32)(n) * 4u)
+#define MW_CRU_SOFTRST(n)       (0xA00u + (mwh_u32)(n) * 4u)
+#define MW_SRST_D_VP1           (1u << 0)       /* SOFTRST_CON62: VP1's pixel clock domain */
 #define MW_DCLK_GPLL            0u
 #define MW_DCLK_CPLL            1u
 #define MW_DCLK_VPLL            2u

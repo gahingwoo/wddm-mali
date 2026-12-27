@@ -80,7 +80,7 @@ DW DP 控制器 DP0 0x27E40000 (PD_VO1) <-- VOP2 VP1 (DP0_IF_CTRL 0x18C)
 3. 叠加层（Esmart1 作为 VP1 的第 2 层、三个混合器、BG_DLY 16），Esmart1 指向 DP 自己的帧缓冲。
 4. 在 STANDBY 置位的情况下写 VP1 时序，VP_DSP_CTRL 整个只写一次（AAAA）；DP0_IF_CTRL 写 MUX 1、PCLK_DIV、极性，不写 EN。然后 DP0_IF_CTRL 置 EN，VP1 退出 standby，与主线先开 CRTC 再开 bridge 的顺序相同：只有 VP1 的像素时钟送到 DP0 时，控制器的视频寄存器（0x300 到 0x330）才写得进去。
 5. 链路：接收端进 D0，设置 PHY 的链路速率（DP_CMN_RSTN、TX_LINK_BW、ROPLL 锁定），两条 lane，时钟恢复（TPS1）和通道均衡（TPS4、TPS3 或 TPS2），把接收端要求的摆幅和预加重写进 PHY 的驱动寄存器；速率按 HBR2、HBR、RBR 逐级下降。
-6. 视频：时序、MSA、TU 和初始阈值（dual pixel）、HBLANK 间隔。写完回读 VIDEO_CONFIG1；和写入的不一致就全部再写一次，仍不一致时 `Dp_Status` 为错误。
+6. 复位 VP1 的像素时钟域（SRST_D_VP1）。DP0 以 VP1 时钟的一半每次取两个像素；复位使两者的相位固定；相位不对时部分像素有一个颜色出错（细竖线）。视频：时序、MSA、TU 和初始阈值（dual pixel）、HBLANK 间隔。写完回读 VIDEO_CONFIG1；和写入的不一致就全部再写一次，仍不一致时 `Dp_Status` 为错误。
 7. 打开视频流；如果 TU 或像素时钟不对，`Dp_GenInt` 会显示视频 FIFO 溢出。
 
 速率：最高 HBR2（5.4 Gb/s）。两条 HBR2 lane 是 8.64 Gb/s，超过 VP1 最大模式的需要（2560x1600 60 Hz 缩减消隐：268.5 MHz，6.44 Gb/s）。lane：不管引脚分配是什么，总是两条；为什么优先 D、以及 C 为什么同样可行，见 edk2 文档。

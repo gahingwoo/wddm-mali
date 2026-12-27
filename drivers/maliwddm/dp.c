@@ -727,6 +727,22 @@ static void StreamOff(MW_DP *D)
     (void)Rd(D->Ctl, MW_DP_VSAMPLE_CTRL);
 }
 
+/* RK3576: VP1's pixel clock domain reset (SRST_D_VP1), with VP1 running, DP0
+ * on it and the stream off. VP1 puts out one pixel per clock and DP0 takes two
+ * at half that clock (PCLK_DIV): in the wrong phase a colour of some pixels is
+ * wrong, thin vertical lines on a link without errors. With the AOC Q27B3S2's
+ * frame CRCs of a plain grey at 2560x1440, 5 of 10 were bad after DP0 was put
+ * on the running port again, 0 of 10 with this after it (TaishanPi 3M,
+ * 2026-12-27). Mainline's vop2_crtc_atomic_enable has the reset, but only
+ * rk3588-base.dtsi gives it one. */
+static void Vp1DclkReset(MW_HDMI *H)
+{
+    Wr(H->Cru, MW_CRU_SOFTRST(62), MW_SRST_D_VP1 << 16 | MW_SRST_D_VP1);
+    Us(10);
+    Wr(H->Cru, MW_CRU_SOFTRST(62), MW_SRST_D_VP1 << 16);
+    Ms(20);
+}
+
 /* The controller's video registers for a stream that is off: timing, MSA,
  * TU. The port must run with DP0 on it. VIDEO_CONFIG1 is read back; if it is
  * not what was written, everything is written once more 20 ms later. FALSE:
@@ -944,8 +960,11 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     if (!NT_SUCCESS(st))
         goto fail;
 
-    /* The stream: timing, MSA, TU, then on. */
+    /* The stream: VP1's phase to DP0 set right first, while nothing is sent;
+     * timing, MSA, TU, read back after the reset; then on. */
     MwLog(A, L"Dp_Step", 6);
+    Vp1DclkReset(H);
+    StreamOff(D);
     MwDpVideo(T, D->Rate, MW_DP_LANES, &vid);
     taken = VideoWrite(A, &vid);
 
