@@ -18,6 +18,7 @@ static UCHAR e1080[256], e1440[256];
 static char what[160];
 static unsigned vopWrites;
 static int dpThere;                     /* a monitor on USB-C the firmware did not light */
+static int tspi4m, usbcpd;
 static ULONG ramMb;                     /* contiguous memory there is, 0 plenty */
 
 static void onWrite(ULONG pa, ULONG v)
@@ -91,6 +92,7 @@ static int boot(unsigned lit, int mon, UINT w, UINT h, int win)
     vop(0x000, 0x48004u);
     Bd.edid[0] = e1440; Bd.edid[1] = e1080; Bd.edidBlocks[0] = Bd.edidBlocks[1] = 2; Bd.dp = (lit & F_DP0) != 0 || dpThere;
     Bd.ramMb = ramMb;
+    Bd.tspi4m = tspi4m; Bd.usbcpd = usbcpd;
     pins(mon);
     vm.Issues = 0;
     HwOnWrite = onWrite; HwOnRead = onRead; HwOnDelay = onDelay;

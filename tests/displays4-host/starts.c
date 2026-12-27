@@ -60,6 +60,28 @@ static void extend(const char *who)
     judge(who);
 }
 
+/* What is on when nothing is set, by board; 0 turns each off. */
+static void defaults(void)
+{
+    static const struct { int board, usbc, four, dup, set4, setdup, dp; } k[] = {
+        { 0, 0, 0, 0, -1, -1, 0 }, { 0, 1, 0, 0, -1, -1, 0 }, { 1, 1, 1, 1, -1, -1, 2 }, { 1, 0, 1, 1, -1, -1, 0 },
+        { 1, 1, 0, 1, 0, -1, 2 }, { 1, 1, 1, 0, -1, 0, 2 }, { 1, 1, 0, 0, 0, 0, 2 }, { 0, 0, 1, 0, 1, -1, 2 }, { 0, 0, 1, 1, 1, 1, 2 },
+    };
+    dpThere = 0; ramMb = 0;
+    for (unsigned i = 0; i < ARRAYSIZE(k); i++) {
+        snprintf(what, sizeof(what), "defaults %u", i);
+        ClearSettings();
+        if (k[i].set4 >= 0) SetSetting("Displays4", k[i].set4);
+        if (k[i].setdup >= 0) SetSetting("HdmiDuplicate", k[i].setdup);
+        tspi4m = k[i].board; usbcpd = k[i].usbc;
+        CHECK(boot(F_DSI, 1, 800, 1280, 1), "%s: no start", what);
+        CHECK(Ad->Hdmi.Four == k[i].four && Ad->Hdmi.DupSetting == k[i].dup, "%s: Displays4 %d, HdmiDuplicate %d", what, Ad->Hdmi.Four, Ad->Hdmi.DupSetting);
+        CHECK(Ad->Hdmi.Dp.Setting + Ad->Hdmi.Dp.HotPlug == k[i].dp, "%s: UsbcDp %d", what, Ad->Hdmi.Dp.Setting + Ad->Hdmi.Dp.HotPlug);
+        AdapterStop(0);
+    }
+    tspi4m = usbcpd = 0;
+}
+
 static int counts[16], fourN, oldN;
 static void one(unsigned lit, int mon, int dp, ULONG mb, int usbc)
 {
@@ -151,6 +173,7 @@ static void one(unsigned lit, int mon, int dp, ULONG mb, int usbc)
 int main(void)
 {
     mon(e1080, &T1080, 1, 0); mon(e1440, &T1440, 2, 0);
+    defaults();
     for (unsigned lit = 0; lit < 16; lit++)
         for (int m = 0; m < 4; m++)
             for (int dp = 0; dp < ((lit & F_DP0) ? 1 : 2); dp++)

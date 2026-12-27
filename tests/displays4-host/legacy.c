@@ -71,13 +71,16 @@ static void walk(int boot, int dp)
     if (n > 1) { TOPO t = T(2, 0, 0, 0, 1, 0, 0); set(t); t.p[0].rot = t.p[1].rot = 90; set(t); draw(0, 800, 1280); undraw(); }
     if (n > 2) { set(T(3, 0, 0, 1, 1, 2, 2)); set(T(3, 0, 1, 1, 2, 2, 0)); set(T(3, 0, 2, 1, 0, 2, 1)); }
 }
+static int tspi4m;              /* the same on the TaishanPi 4M with its defaults turned off */
 static void run(const char *name, int boot, int p0, int p1, int dp)
 {
     TOPO t;
+    if (tspi4m) { SetSetting("Displays4", 0); if (!HasSetting("HdmiDuplicate")) SetSetting("HdmiDuplicate", 0); }
     h = 0xCBF29CE484222325ull;
     ForgetKept();
     if (Ad) memset(Ad, 0, sizeof(*Ad)), free(Ad), Ad = NULL;
     memset(&Bd, 0, sizeof(Bd));
+    Bd.tspi4m = tspi4m;
     HwReset(boot);
     HwLogReset();
     Bd.hpd[0] = p0; Bd.hpd[1] = p1; Bd.dp = dp;
@@ -118,8 +121,9 @@ static void run(const char *name, int boot, int p0, int p1, int dp)
     set(T(1, 0, 0, 0, 0, 0, 0)); AdapterStop(1); took();
     printf("%-28s %016llx\n", name, (unsigned long long)h);
 }
-int main(void)
+int main(int argc, char **argv)
 {
+    tspi4m = argc > 1;
     mon(e1080, &T1080, 1, 0); mon(e1440, &T1440, 2, 0); mon(e2160, &T2160, 3, 1);
     run("dsi", BOOT_DSI_VP2, 0, 0, 0);
     run("dsi-hdmi0", BOOT_DSI_VP2, 1, 0, 0);

@@ -431,6 +431,7 @@ void SetSetting(const char *n, ULONG v)
     snprintf(sets[nsets].n, 48, "%s", n); sets[nsets++].v = v;
 }
 void ClearSettings(void) { nsets = 0; }
+int HasSetting(const char *n) { for (int i = 0; i < nsets; i++) if (!strcmp(sets[i].n, n)) return 1; return 0; }
 ULONG MwSetting(MW_ADAPTER *A, PCWSTR N, ULONG d)
 { char *n = nar(N); for (int i = 0; i < nsets; i++) if (!strcmp(sets[i].n, n)) return sets[i].v; return d; }
 void MwSetSetting(MW_ADAPTER *A, PCWSTR N, ULONG v) { SetSetting(nar(N), v); }
@@ -740,6 +741,8 @@ int AdapterStart(void)
     Ad->Dxgk.DxgkCbSynchronizeExecution = cbSync;
     for (int i = 0; i < 8; i++) { Told[i] = -1; VsyncBy[i] = 0; }
     Ad->Stopping = FALSE;
+    Ad->Tspi4m = Bd.tspi4m;
+    Ad->UsbcPort = Bd.tspi4m && Bd.usbcpd;
     if (MwDisplayStart(Ad) != 0) return 0;
     MwBacklightStart(Ad);
     MwHpdStart(Ad);

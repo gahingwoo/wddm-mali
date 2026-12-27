@@ -15,8 +15,9 @@ boards see [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md).
 | HDMI hot-plug, both ports | board-tested | [HDMI-HPD.md](HDMI-HPD.md) |
 | GPU clock by load, 198 to 750 MHz (`GpuDvfs`) | on by default; board-tested with `GpuDvfsPreset` 0, the default preset not yet | [G610-M4.md](G610-M4.md) |
 | DSI screen and HDMI as an extended desktop, touch on the screen | board-tested | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
+| Both HDMI outputs with the DSI screen (`Displays4`), extended | board-tested, on by default on the TaishanPi 4M; with USB-C too and without the screen not yet | [FOUR-DISPLAYS.md](FOUR-DISPLAYS.md) |
 | Screen rotation, also with a second display on | board-tested | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
-| Duplicate with the screen (`HdmiDuplicate` 1) | board-tested, off by default | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
+| Duplicate with the screen (`HdmiDuplicate` 1) | board-tested without `Displays4`; on by default on the TaishanPi 4M, there with it and not board-tested | [DUAL-DISPLAY.md](DUAL-DISPLAY.md) |
 | DisplayPort over USB-C (`UsbcDp`), hot-plug with woa-rockchip's `rkusbcpd` | board-tested, on by default; also as a third display | [USBC-DP.md](USBC-DP.md) |
 | Video decode in Edge, Chrome and ffmpeg: H.264, HEVC, VP9, AV1 | board-tested; needs the firmware option "Video decoder (experimental)", and for AV1 firmware newer than v1.1-tspi4m.1 | [VIDEO-DECODE.md](VIDEO-DECODE.md) |
 | 10-bit video: HEVC Main 10, VP9 profile 2, AV1 (`UmdVideo10Bit` 1) | board-tested, off by default | [VIDEO-DECODE.md](VIDEO-DECODE.md) |

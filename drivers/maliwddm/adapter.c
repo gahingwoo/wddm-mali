@@ -79,6 +79,35 @@ static BOOLEAN UsbcPortThere(void)
            KeyThere(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\rkusbcpd");
 }
 
+/* Is this board the one the firmware calls Name: the SMBIOS product name
+ * (system information, type 1), as Windows keeps it in the registry. */
+static BOOLEAN BoardIs(PCWSTR Name)
+{
+    UNICODE_STRING s;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    ULONG len, n = 0;
+    BOOLEAN is = FALSE;
+    struct { KEY_VALUE_PARTIAL_INFORMATION Info; WCHAR Room[64]; } v;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    RtlInitUnicodeString(&s, L"\\Registry\\Machine\\Hardware\\Description\\System\\BIOS");
+    InitializeObjectAttributes(&oa, &s, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa)))
+        return FALSE;
+    RtlInitUnicodeString(&s, L"SystemProductName");
+    if (NT_SUCCESS(ZwQueryValueKey(key, &s, KeyValuePartialInformation, &v, sizeof(v), &len)) && v.Info.Type == REG_SZ) {
+        const WCHAR UNALIGNED *d = (const WCHAR UNALIGNED *)v.Info.Data;
+        ULONG max = v.Info.DataLength / sizeof(WCHAR);
+        while (n < max && Name[n] != 0 && d[n] == Name[n])
+            n++;
+        is = Name[n] == 0 && (n == max || d[n] == 0);
+    }
+    ZwClose(key);
+    return is;
+}
+
 /* The values of the previous start that describe a run, not the device:
  * the CSF core's counters and reports (Csf*), the present trace (Pt*), the
  * write probe (Probe*), TDR snapshots (Tdr*, T_*), the VOP peek (Vop*) and
@@ -1662,6 +1691,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwTraceFlush = MwSetting(a, L"TraceFlush", 1);
     TraceClearStale(a);
     a->UsbcPort = UsbcPortThere();
+    a->Tspi4m = a->Gpu.Soc != NULL && a->Gpu.Soc->Id == MK_SOC_RK3588 && BoardIs(L"TaishanPi 4M");
+    MwLog(a, L"BoardTspi4m", a->Tspi4m);
     /* HitchMs (default 0, off): the hitch recorder's threshold (hitch.h). */
     {
         ULONG ms = MwSetting(a, L"HitchMs", 0);

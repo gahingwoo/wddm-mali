@@ -180,10 +180,11 @@ BOOLEAN MwFourFind(MW_ADAPTER *A)
 
 /* ---- settings and framebuffers ---- */
 
-/* From MwHpdSettings, before MwR88Settings: Displays4, 0 by default. */
+/* From MwHpdSettings, before MwR88Settings: Displays4, by default 1 on the
+ * TaishanPi 4M and 0 elsewhere. */
 BOOLEAN MwFourWanted(MW_ADAPTER *A, ULONG Level)
 {
-    BOOLEAN on = Level >= 3 && MwSetting(A, L"Displays4", 0) == 1;
+    BOOLEAN on = Level >= 3 && MwSetting(A, L"Displays4", A->Tspi4m ? 1 : 0) == 1;
 
     MwLog(A, L"D4_Setting", on);
     return on;
@@ -193,12 +194,15 @@ BOOLEAN MwFourWanted(MW_ADAPTER *A, ULONG Level)
 void MwFourSettings(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
-    ULONG mhz = MwSetting(A, L"Displays4MaxMHz", MW_FOUR_BUDGET_KHZ / 1000);
+    ULONG mhz = MwSetting(A, L"Displays4MaxMHz", MW_FOUR_BUDGET_KHZ / 1000), dp;
 
     H->ExtendSetting = TRUE;
     H->Exclusive = FALSE;
-    H->Dp.Setting = MwSetting(A, L"UsbcDp", 2) != 0;
-    H->Dp.HotPlug = H->Dp.Setting && MwSetting(A, L"UsbcDp", 2) == 2;
+    /* USB-C as without Displays4 (needs rkusbcpd) unless Displays4 was asked
+     * for. */
+    dp = MwSetting(A, L"UsbcDp", A->UsbcPort || MwSetting(A, L"Displays4", 0) == 1 ? 2 : 0);
+    H->Dp.Setting = dp != 0;
+    H->Dp.HotPlug = dp == 2;
     H->FourBudget = (mhz < 100 ? 100 : mhz > 4000 ? 4000 : mhz) * 1000;
     MwLog(A, L"D4_BudgetMHz", H->FourBudget / 1000);
 }

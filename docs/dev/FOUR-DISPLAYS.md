@@ -1,7 +1,8 @@
 # Four displays at once (Displays4, RK3588)
 
 The DSI panel, both HDMI outputs and USB-C DisplayPort of the JLCLab (LCKFB)
-TaishanPi 4M at once, extended or duplicated. Off by default. Board-tested
+TaishanPi 4M at once, extended or duplicated. On by default there, off on
+other RK3588 boards. Board-tested
 2026-12-27 with the panel and both HDMI outputs extended (800x1280, a capture
 card, 2560x1440), unplugging and plugging in. Not on a board yet: USB-C among
 them, four at once, Duplicate, a start without the panel.
@@ -9,7 +10,9 @@ them, four at once, Duplicate, a start without the panel.
 ## Turning it on
 
 `Displays4` 1 in `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device
-Parameters`, then restart Windows. 0 or no value: the driver as before.
+Parameters`, then restart Windows; 0 turns it off. With no value it is 1, and
+`HdmiDuplicate` too, on the board whose firmware calls it "TaishanPi 4M" (the
+SMBIOS product name; `BoardTspi4m` in the trace), 0 on every other.
 
 | Firmware | What can be on at once |
 |---|---|
@@ -24,7 +27,7 @@ With it on:
 
 - Every display has its own resolution, refresh rate and orientation.
 - USB-C works as with `UsbcDp` 2 (hot plug with `rkusbcpd`); set `UsbcDp` 1
-  or 0 to change that.
+  or 0 to change that. On by default, it is 0 while `rkusbcpd` is missing.
 - Together the displays may ask for 1260 MHz of pixel clock: one at
   3840x2160 60 Hz and two at up to 297 MHz (3840x2160 30 Hz, 1080p120) next
   to the panel. Settings then lists only the modes that still fit.

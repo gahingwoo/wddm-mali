@@ -19,6 +19,7 @@ typedef struct {
     int usbcpd;                 /* rkusbcpd runs the USB-C port */
     ULONG ramMb;                /* contiguous memory there is */
     ULONG boardMb;              /* the board's memory */
+    int tspi4m;                 /* the board's name */
     int allocFail;              /* fail that many large allocations, then succeed */
 } BOARD;
 extern BOARD Bd;
@@ -57,6 +58,7 @@ void UsbC(int in);
 extern MW_ADAPTER *Ad;
 void SetSetting(const char *name, ULONG v);
 void ClearSettings(void);
+int HasSetting(const char *name);
 ULONG Trace(const char *name);  /* the last value logged; 0xDEADDEAD none */
 int AdapterStart(void);         /* 1 started */
 void AdapterStop(int release);

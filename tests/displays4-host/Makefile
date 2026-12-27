@@ -42,6 +42,7 @@ $(OUT)/rk3576: $(OUT)/rk3576.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 run golden: export ASAN_OPTIONS = detect_leaks=0
 run: $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host $(OUT)/dup $(OUT)/starts $(OUT)/rk3576
 	$(OUT)/legacy | diff legacy.txt - && echo "Displays4 0: every register write as before"
+	$(OUT)/legacy 4m | diff legacy.txt - && echo "the same on the TaishanPi 4M with its defaults set to 0"
 	$(OUT)/late
 	$(OUT)/displays4-host
 	$(OUT)/dup

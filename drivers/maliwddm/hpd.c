@@ -162,12 +162,13 @@ static void Settings(MW_ADAPTER *A, BOOLEAN Four)
     H->ExtendSetting = MwSetting(A, L"HdmiExtend", (H->R68 || H->R88) ? 1 : 0) != 0;
     if (H->ExtendSetting)
         H->Exclusive = FALSE;
-    /* HdmiDuplicate (off by default): Duplicate with the panel, the second
-     * display scaled (the end of this file). The RK3576 with it treats the
+    /* HdmiDuplicate (off by default, on on the TaishanPi 4M): Duplicate with
+     * the panel, the second display scaled (the end of this file); with
+     * Displays4 of any outputs (four.c). The RK3576 with it treats the
      * panel as the RK3588 does: on any VidPN source, which becomes the
      * driver's 0 (PanelAny), so that the clone and the panel's rotation
      * work wherever Windows puts them. */
-    H->DupSetting = !H->R68 && MwSetting(A, L"HdmiDuplicate", 0) != 0;
+    H->DupSetting = !H->R68 && MwSetting(A, L"HdmiDuplicate", A->Tspi4m ? 1 : 0) != 0;
     H->PanelAny = H->R88 || H->DupSetting;
     MwLog(A, L"Dup_Setting", H->DupSetting);
     H->LastSup = H->LastEnum = 0xFFFFFFFFu;
