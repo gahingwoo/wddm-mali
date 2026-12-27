@@ -453,6 +453,31 @@ BOOLEAN MwDpWasScreen(MW_ADAPTER *A)
     return MwDp0IsScreen(v, H->FbNotHdmi) != 0;
 }
 
+/* The PHY pads of the DP lanes, as the PHY has them now. A plug turned round
+ * while Windows keeps the path (DP is the only monitor) changes them without
+ * a MwDpStart: rkusbcpd has set the PHY up again, and the drive levels would
+ * go to the pads that carry USB3 now. Before every training. FALSE: no DP
+ * lanes, or not as many as DP was started with. Trace, when they changed:
+ * Dp_Fw, Dp_Pads, Dp_PadMoves. */
+static BOOLEAN PadsNow(MW_ADAPTER *A)
+{
+    MW_DP *D = &A->Hdmi.Dp;
+    ULONG mux = Rd(D->Pma, MW_UDPHY_LANE_MUX_EN) & 0xFF, n;
+    ULONG grf = Rd(D->Grf, D->R88 ? R88D_VO0_GRF_CON0 : MW_VO1_GRF_SOC_CON0) & 0xFFFF;
+    UCHAR pad[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+
+    n = D->R88 ? MwR88DpLanePads(mux, grf, pad) : MwDpLanePads(mux, grf, pad);
+    if (n < D->Lanes)
+        return FALSE;
+    if (RtlCompareMemory(pad, D->Pad, D->Lanes) == D->Lanes)
+        return TRUE;
+    RtlCopyMemory(D->Pad, pad, D->Lanes);
+    MwLog(A, L"Dp_Fw", mux << 16 | grf);
+    MwLog(A, L"Dp_Pads", n | (ULONG)pad[0] << 8 | (ULONG)pad[1] << 16 | (D->R88 ? (ULONG)pad[2] << 24 : 0));
+    MwLog(A, L"Dp_PadMoves", ++D->PadMoves);
+    return TRUE;
+}
+
 /* What the firmware left (Dp_Fw: LANE_MUX_EN << 16 | VO1_GRF_SOC_CON0's
  * low 16 bits), the lanes found (Dp_Pads), the controller's HPD state
  * (Dp_HpdStatus), the sink's DPCD (Dp_Caps*), the EDID and the modes.
@@ -879,6 +904,10 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
     }
     if (D->R88)
         return R88DpModeSet(A, T, FbAddr, Pitch);
+    if (!PadsNow(A)) {
+        MwLog(A, L"Dp_Status", (ULONG)STATUS_DEVICE_NOT_CONNECTED);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
     if (!MwVpllFor(T->Clock, &v)) {
         MwLog(A, L"Dp_Status", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
@@ -1332,7 +1361,7 @@ static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
     MW_DP *D = &H->Dp;
     MW_DP_RBV *v = D->Rb;
     ULONG k = 0, f = 0, fr, un, bus, ms;
-    UCHAR ls[8] = { 0 }, er[4] = { 0 }, bw[2] = { 0 }, ds[2] = { 0 }, pw = 0;
+    UCHAR ls[8] = { 0 }, er[4] = { 0 }, eb[4] = { 0 }, bw[2] = { 0 }, ds[2] = { 0 }, pw = 0;
     NTSTATUS st;
 
     if (D->Trace == 0 || H->R68 || !D->Present || !Powered(A) || !MwHdmiPowered(A))
@@ -1346,6 +1375,7 @@ static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
     RS(L"Ms", (ULONG)(KeQueryInterruptTime() / 10000));
     RD(L"GenInt", MW_DP_GEN_INT);
     Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
+    (void)DpcdRead(D, 0x210, er, 4);        /* reading clears: training's errors too */
 
     Rk76Count(H, MW_VOP_VP1_INT_RAW, MW_VOP_VP1_INT_CLR, &fr, &un, &bus, &ms);
     RS(L"Vp1Frames", fr);
@@ -1389,6 +1419,18 @@ static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
     RP(L"PmaLink", MW_UDPHY_DP_LINK);
     RP(L"PmaRopll", MW_UDPHY_ROPLL_DONE);
     RP(L"PmaRstn", MW_UDPHY_DP_RSTN);
+    {
+        static const PCWSTR name[4] = { L"PmaDrv0", L"PmaDrv1", L"PmaDrv2", L"PmaDrv3" };
+        ULONG clk = 0;
+        for (ULONG p = 0; p < 4; p++) {
+            ULONG d = 0;
+            for (ULONG i = 0; i < 4; i++)
+                d |= (Rd(D->Pma, MW_UDPHY_TX_DRV(p, i)) & 0xFF) << (8 * i);
+            RS(name[p], d);
+            clk |= (Rd(D->Pma, MW_UDPHY_TX_CLK(p)) & 0xFF) << (8 * p);
+        }
+        RS(L"PmaTxClk", clk);
+    }
     RS(L"Grf", Rd(D->Grf, MW_VO1_GRF_SOC_CON0));
     RS(L"Mmu0St", MwScanMmuStatus(A, 0, &f));
     RS(L"Mmu0Fault", f);
@@ -1407,16 +1449,18 @@ static void Rk76Readback(MW_ADAPTER *A, PCWSTR Prefix)
 #undef RC
     /* 0x200..0x207: 0x202/3 lanes, 0x204 align, 0x205 bit 0 the sink is in
      * sync with the stream, 0x206/7 what it asks for. 0x210..0x213 the two
-     * lanes' symbol errors since the last read (bit 15: valid). */
+     * lanes' symbol errors since the last read (bit 15: valid): Dpcd210 since
+     * before this, training included, Dpcd210b in the second since then. */
     st = DpcdRead(D, MW_DPCD_LANE01_STATUS - 2, ls, 8);
     RS(L"DpcdSt", (ULONG)st);
-    (void)DpcdRead(D, 0x210, er, 4);
+    (void)DpcdRead(D, 0x210, eb, 4);
     (void)DpcdRead(D, MW_DPCD_LINK_BW_SET, bw, 2);
     (void)DpcdRead(D, MW_DPCD_DOWNSPREAD, ds, 2);
     (void)DpcdRead(D, MW_DPCD_SET_POWER, &pw, 1);
     RS(L"Dpcd200", (ULONG)ls[0] | (ULONG)ls[1] << 8 | (ULONG)ls[2] << 16 | (ULONG)ls[3] << 24);
     RS(L"Dpcd204", (ULONG)ls[4] | (ULONG)ls[5] << 8 | (ULONG)ls[6] << 16 | (ULONG)ls[7] << 24);
     RS(L"Dpcd210", (ULONG)er[0] | (ULONG)er[1] << 8 | (ULONG)er[2] << 16 | (ULONG)er[3] << 24);
+    RS(L"Dpcd210b", (ULONG)eb[0] | (ULONG)eb[1] << 8 | (ULONG)eb[2] << 16 | (ULONG)eb[3] << 24);
     RS(L"Dpcd100", (ULONG)bw[0] | (ULONG)bw[1] << 8 | (ULONG)ds[0] << 16 | (ULONG)ds[1] << 24);
     RS(L"Dpcd600", pw);
 #undef RS
@@ -1519,6 +1563,7 @@ static NTSTATUS R88DpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, UL
     MW_REGW l[MW_R88_WIN_WRITES > MW_R88DP_DCLK_WRITES ? MW_R88_WIN_WRITES : MW_R88DP_DCLK_WRITES];
     NTSTATUS st;
 
+    (void)PadsNow(A);
     if (MwR88DpDclk(T->Clock, D->GpllKhz, D->CpllKhz, &dc) > MW_R88DP_CLK_TOL_PPM) {
         MwLog(A, L"Dp_Status", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
@@ -1629,6 +1674,7 @@ NTSTATUS MwDpRetrain(MW_ADAPTER *A)
 
     if (!D->R88 || !D->Live || !D->Present || !Powered(A) || !MwHdmiPowered(A) || D->DclkKhz == 0)
         return STATUS_DEVICE_NOT_READY;
+    (void)PadsNow(A);
     t = D->Wire;
     t.Clock = D->DclkKhz;
     StreamOff(D);
