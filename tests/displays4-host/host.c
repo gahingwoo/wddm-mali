@@ -328,7 +328,7 @@ NTSTATUS KeWaitForSingleObject(PVOID o, int r, int m, BOOLEAN al, PLARGE_INTEGER
     if (isEvent(o)) {
         PKEVENT e = o;
         if (!e->Signalled && me >= 0) {
-            if (to) Now += (ULONG64)-to->QuadPart;
+            if (to && SteadyClock != 2) Now += (ULONG64)-to->QuadPart;
             sem_post(&back);
             sem_wait(&th[me].go);
             while (!e->Signalled && !to) { sem_post(&back); sem_wait(&th[me].go); }
@@ -656,15 +656,26 @@ static int pin(const TOPO *t, int i)
     }
     if (best < 0) return 0;
     if (vp.sp[q->src] < 0) {
+        UINT w = q->sw ? q->sw : (UINT)vp.t[q->tgt][best].VideoSignalInfo.ActiveSize.cx;
+        UINT h = q->sw ? q->sh : (UINT)vp.t[q->tgt][best].VideoSignalInfo.ActiveSize.cy;
+        int shared = 0;
+        for (int k = 0; k < t->n; k++) shared += t->p[k].src == q->src;
         for (int k = 0; k < vp.sn[q->src]; k++)
-            if (vp.s[q->src][k].Format.Graphics.PrimSurfSize.cx == vp.t[q->tgt][best].VideoSignalInfo.ActiveSize.cx &&
-                vp.s[q->src][k].Format.Graphics.PrimSurfSize.cy == vp.t[q->tgt][best].VideoSignalInfo.ActiveSize.cy &&
+            if (vp.s[q->src][k].Format.Graphics.PrimSurfSize.cx == w && vp.s[q->src][k].Format.Graphics.PrimSurfSize.cy == h &&
                 vp.s[q->src][k].Format.Graphics.PixelFormat == D3DDDIFMT_A8R8G8B8 && si < 0) si = k;
+        if (si < 0 && shared > 1 && !q->sw && vp.sn[q->src]) si = 0;
         if (si < 0) return 0;
         vp.sp[q->src] = si;
     }
     vp.tp[q->tgt] = best;
-    vp.p[i].ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+    {
+        /* dxgkrnl: another size than the source's only with a scaling the path offers. */
+        const D3DKMDT_VIDPN_SOURCE_MODE *s = &vp.s[q->src][vp.sp[q->src]];
+        int same = s->Format.Graphics.PrimSurfSize.cx == vp.t[q->tgt][best].VideoSignalInfo.ActiveSize.cx &&
+                   s->Format.Graphics.PrimSurfSize.cy == vp.t[q->tgt][best].VideoSignalInfo.ActiveSize.cy;
+        if (!same && !vp.p[i].ContentTransformation.ScalingSupport.AspectRatioCenteredMax) return 0;
+        vp.p[i].ContentTransformation.Scaling = same ? D3DKMDT_VPPS_IDENTITY : D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+    }
     {
         D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT r = vp.p[i].ContentTransformation.RotationSupport;
         int ok = q->rot == 0 ? r.Identity : q->rot == 90 ? r.Rotate90 : q->rot == 180 ? r.Rotate180 : r.Rotate270;

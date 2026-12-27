@@ -149,6 +149,55 @@ MW_HC_INLINE unsigned MwFourFit(MW_TIMING *M, unsigned N, mwh_u32 Others, mwh_u3
     return k;
 }
 
+/* ---- Duplicate ----
+ *
+ * One source on several outputs. All of them read one buffer, each through
+ * its own window, which scales it onto the output's own timing with black
+ * around it (MwR88CloneScale). The panel's window is never scaled, so with
+ * the panel among them the source has the panel's size. */
+
+/* What the window of an output at T reads to show a W x H picture, as a
+ * pixel clock: T's own, more when the picture is scaled down. 0: it cannot
+ * (up to 8 times up, under 2 times down, a port's 600 MHz). */
+MW_HC_INLINE mwh_u32 MwFourShowKhz(const MW_TIMING *T, unsigned W, unsigned H)
+{
+    MW_R88_SCL s;
+    unsigned long long px = (unsigned long long)W * H, k = T->Clock;
+
+    if (W == T->HDisplay && H == T->VDisplay)
+        return T->Clock;
+    if (W > 4096 || H > 4096 || !MwR88CloneScale(W, H, T->HDisplay, T->VDisplay, &s))
+        return 0;
+    if (px > (unsigned long long)s.W * s.H)
+        k = (k * px + (unsigned long long)s.W * s.H - 1) / ((unsigned long long)s.W * s.H);
+    return k > MW_FOUR_PORT_KHZ ? 0 : (mwh_u32)k;
+}
+
+/* The same for a desktop the panel turns: it has to fit both ways up. */
+MW_HC_INLINE mwh_u32 MwFourShowTurnedKhz(const MW_TIMING *T, unsigned W, unsigned H)
+{
+    mwh_u32 a = MwFourShowKhz(T, W, H), b = MwFourShowKhz(T, H, W);
+
+    return a == 0 || b == 0 ? 0 : a > b ? a : b;
+}
+
+/* MwDualCheckN where a source may have several targets (Dup). */
+MW_HC_INLINE unsigned MwFourTopo(const MW_DUAL_PATH *P, unsigned N, unsigned Targets, unsigned Sources, int Dup)
+{
+    if (!Dup)
+        return MwDualCheckN(P, N, Targets, Sources);
+    if (N > Targets)
+        return MW_DUAL_TOO_MANY;
+    for (unsigned i = 0; i < N; i++) {
+        if (P[i].Src >= Sources || P[i].Tgt >= Targets)
+            return MW_DUAL_BAD_ID;
+        for (unsigned j = 0; j < i; j++)
+            if (P[j].Tgt == P[i].Tgt)
+                return MW_DUAL_TGT_TWICE;
+    }
+    return MW_DUAL_OK;
+}
+
 /* ---- the framebuffers ----
  *
  * One for each external output, contiguous, below 4 GB: what its window

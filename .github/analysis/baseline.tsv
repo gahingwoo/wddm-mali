@@ -98,7 +98,6 @@ prefast	C6262	1	drivers/maliwddm/dp.c	accepted	above the 1 KB guide, at a shallo
 prefast	C6262	1	drivers/maliwddm/dp.c	accepted	above the 1 KB guide, at a shallow place in the stack	void MwDpReadbackLog(MW_ADAPTER *A)
 prefast	C6262	1	drivers/maliwddm/dp_calc.h	accepted	above the 1 KB guide, at a shallow place in the stack	MW_HC_INLINE mwh_u32 MwDpModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mwh_u32 MaxPixels,
 prefast	C6262	1	drivers/maliwddm/fbkeep.c	accepted	above the 1 KB guide, at a shallow place in the stack	void MwFbKeepStop(MW_ADAPTER *A, BOOLEAN ResUsed, BOOLEAN DpUsed)
-prefast	C6262	1	drivers/maliwddm/four.c	accepted	above the 1 KB guide, at a shallow place in the stack	static ULONG OthersKhz(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Skip, ULONG *On)
 prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg)
 prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *Arg)
 prefast	C6262	1	drivers/maliwddm/hpd.c	accepted	above the 1 KB guide, at a shallow place in the stack	NTSTATUS MwHpdIsSupportedVidPn(MW_ADAPTER *A, DXGKARG_ISSUPPORTEDVIDPN *Arg)

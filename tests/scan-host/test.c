@@ -133,6 +133,7 @@ void MwShowSave(MW_ADAPTER *a, MW_ALLOCATION *P)
         flip(0, q);
 }
 
+void MwFourDupOwed(MW_ADAPTER *a, ULONG s, MW_ALLOCATION *P) { }          /* four.c: Displays4 is off here */
 void MwDualSave(MW_ADAPTER *a, MW_SRC2 *S, MW_ALLOCATION *P) { copied(S == &A.Hdmi.X[0] ? 1 : 2, P); }
 
 MW_SRC2 *MwDualSrc(MW_ADAPTER *a, ULONG Src) { return Src == 2 ? &a->Hdmi.X[1] : &a->Hdmi.X[0]; }

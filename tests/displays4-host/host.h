@@ -49,6 +49,7 @@ unsigned MmLive(void);
 int Owned(ULONG64 pa, ULONG64 n);
 extern DXGK_DISPLAY_INFORMATION post;          /* what dxgkrnl gives the next start */
 void RunVsync(ULONG Ms);
+extern int SteadyClock;         /* RunVsync's threads take no time */
 void ForgetKept(void);
 void UsbC(int in);
 
@@ -75,6 +76,7 @@ typedef struct {
     UINT w, h;                  /* the source mode to pin; 0 the target's */
     ULONG hz;                   /* the target mode to pin: nearest; 0 the preferred */
     int rot;                    /* 0, 90, 180, 270 */
+    UINT sw, sh;                /* the source mode when it is another size (Duplicate); 0: w x h, else the first */
 } PATH;
 typedef struct {
     int n;

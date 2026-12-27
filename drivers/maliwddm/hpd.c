@@ -1876,7 +1876,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
     D3DKMDT_HVIDPN vp = Arg->hConstrainingVidPn;
     MW_TIMING m[MW_HDMI_MODES];
-    ULONG cs;
+    ULONG cs, sized = 0;                /* sized: the duplicated sources whose modes are done */
     NTSTATUS st;
 
     InterlockedIncrement(&A->Hdmi.EnumCalls);
@@ -1903,6 +1903,8 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
          * source mode scaled: none of its sizes for the source, every
          * timing its window can scale the panel's desktop to. */
         BOOLEAN scaled = cs != MW_CLONE_NONE && path->VidPnSourceId == cs && path->VidPnTargetId != MW_DUAL_PANEL;
+        /* Displays4: this source is on several outputs (four.c). */
+        ULONG group = A->Hdmi.Four ? MwFourGroup(A, v, vp, path->VidPnSourceId) : 0;
         BOOLEAN srcPinned = MwHpdPinnedSource(v, vp, path->VidPnSourceId, &w, &h), any;
         LONG tgt;
         NTSTATUS r = STATUS_SUCCESS;
@@ -1914,6 +1916,8 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
 
         if (scaled)
             n = CloneModes(A, m, n);
+        if (group != 0 && !srcPivot && !tgtPivot)
+            n = MwFourDupModes(A, v, vp, path->VidPnTargetId, m, n);
         if (A->Hdmi.Four && !srcPivot && !tgtPivot)
             n = MwFourFitModes(A, v, vp, path->VidPnTargetId, m, n);
         tgt = MwHpdPinnedTarget(A, v, vp, path->VidPnTargetId, m, n, &any);
@@ -1924,13 +1928,23 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                     (path->VidPnTargetId & 0xFF) | (srcPinned ? 1u << 8 : 0) | (any ? 1u << 9 : 0) |
                     (tgt >= 0 ? 1u << 10 : 0) | (n & 0xF) << 16 | ((w / 8) & 0xFFF) << 20);
 
-        if (!srcPivot && !srcPinned && n != 0 && !scaled) {
+        if (group != 0 && !srcPivot && !srcPinned && n != 0 && !(sized & (1u << path->VidPnSourceId))) {
+            MW_TIMING *sm = (MW_TIMING *)ExAllocatePool2(POOL_FLAG_NON_PAGED, MW_HDMI_MODES * sizeof(*sm), MW_TAG);
+            sized |= 1u << path->VidPnSourceId;
+            r = sm == NULL ? STATUS_NO_MEMORY
+                           : AddSourceModes(A, v, vp, path->VidPnSourceId, sm,
+                                            MwFourDupSizes(A, v, vp, path->VidPnSourceId, sm), -1, 0);
+            if (sm != NULL)
+                ExFreePoolWithTag(sm, MW_TAG);
+            if (!NT_SUCCESS(r))
+                MwLog(A, L"Fail_HpdAddSourceMode", (ULONG)r);
+        } else if (group == 0 && !srcPivot && !srcPinned && n != 0 && !scaled) {
             r = AddSourceModes(A, v, vp, path->VidPnSourceId, m, n, any ? tgt : -1, ten);
             if (!NT_SUCCESS(r))
                 MwLog(A, L"Fail_HpdAddSourceMode", (ULONG)r);
         }
         if (NT_SUCCESS(r) && !tgtPivot && !any && n != 0) {
-            r = AddTargetModes(A, v, vp, path->VidPnTargetId, m, n, srcPinned && !scaled, w, h, deep);
+            r = AddTargetModes(A, v, vp, path->VidPnTargetId, m, n, srcPinned && !scaled && group == 0, w, h, deep);
             if (!NT_SUCCESS(r))
                 MwLog(A, L"Fail_HpdAddTargetMode", (ULONG)r);
         }
@@ -1941,7 +1955,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
          * (MwDualSupportUpdate). */
         updSup = MwDualSupportUpdate(path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED,
                                      (unsigned)path->ContentTransformation.Rotation, scPivot, rotPivot,
-                                     cs != MW_CLONE_NONE && path->VidPnSourceId == cs);
+                                     (cs != MW_CLONE_NONE && path->VidPnSourceId == cs) || group != 0);
         if (NT_SUCCESS(r) && updSup != 0) {
             D3DKMDT_VIDPN_PRESENT_PATH upd = *path;
             if (updSup & MW_DUAL_UPD_SCALING) {
@@ -1950,6 +1964,9 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                     upd.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;   /* letterboxed */
                 else
                     upd.ContentTransformation.ScalingSupport.Identity = 1;
+                /* Displays4's Duplicate: letterboxed, but on the panel. */
+                if (group != 0 && MwOutOfChild(A, path->VidPnTargetId) != MW_OUT_PANEL)
+                    upd.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
             }
             if (updSup & MW_DUAL_UPD_ROTATION) {
                 RtlZeroMemory(&upd.ContentTransformation.RotationSupport, sizeof(upd.ContentTransformation.RotationSupport));
@@ -2526,6 +2543,14 @@ static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMD
     BOOLEAN any;
     LONG t;
 
+    if (A->Hdmi.Four && MwFourGroup(A, V, Vp, Path->VidPnSourceId) != 0) {
+        /* Displays4's Duplicate: any timing the window can show the source on. */
+        n = MwFourDupModes(A, V, Vp, Path->VidPnTargetId, m, n);
+        if (n == 0)
+            return 2;
+        t = MwHpdPinnedTarget(A, V, Vp, Path->VidPnTargetId, m, n, &any);
+        return (any && t < 0) ? 4 : 0;
+    }
     if (Scaled) {
         /* HdmiDuplicate's second display: any timing its window can scale
          * the panel's desktop to; the source size is the panel's. */
@@ -2661,7 +2686,7 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
         ti->pfnReleasePathInfo(topo, path);
         path = next;
     }
-    dual = MwDualCheckN(p, min(paths, (ULONG)ARRAYSIZE(p)), H->Children, nsrc);
+    dual = MwFourTopo(p, min(paths, (ULONG)ARRAYSIZE(p)), H->Children, nsrc, H->Four && H->DupSetting);
     if (paths > ARRAYSIZE(p))
         dual = MW_DUAL_TOO_MANY;
     /* HdmiDuplicate: the panel and one more on one source (Dual_IsSup's
@@ -3743,6 +3768,8 @@ void MwDualSave(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
     if (P->Mdl != NULL && !(P->Flags & MW_ALLOC_AFBC) && S->Visible && S->FbVa != NULL && !A->Hdmi.Hold &&
         !A->Stopping)
         (void)DualPixels(S, P);
+    if (A->Hdmi.Four)
+        MwFourDupOwed(A, (ULONG)(S - A->Hdmi.X) + 1, P);
 }
 
 /* The current primary of source Src on the screen again, now: a mode set
@@ -3764,6 +3791,8 @@ void MwRepaint(MW_ADAPTER *A, ULONG Src)
             A->Hdmi.ToFbFrom = 3;
             MwScanToFb(A);
         }
+        if (A->Hdmi.Four)
+            MwFourDupOwed(A, 0, p);
     } else {
         MW_SRC2 *s = MwDualSrc(A, Src);
         MW_ALLOCATION *p = s->ScanAlloc;
@@ -3773,6 +3802,8 @@ void MwRepaint(MW_ADAPTER *A, ULONG Src)
             MwDualSave(A, s, p);
             MwScanXToFb(A, s);
         }
+        if (A->Hdmi.Four)
+            MwFourDupOwed(A, Src, p);
     }
     ExReleaseFastMutex(&A->CopyLock);
 }
@@ -3881,7 +3912,8 @@ static void DualSnapshot(MW_ADAPTER *A)
  * display's target, command.c SyncVsync; with Per_*), R88_CloneWin. */
 
 /* The source a clone of the panel and one more display is on in Vp;
- * MW_CLONE_NONE when there is none or HdmiDuplicate is off. */
+ * MW_CLONE_NONE when there is none, HdmiDuplicate is off, or with Displays4,
+ * whose own Duplicate is in four.c. */
 static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -3891,7 +3923,7 @@ static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_H
     ULONG src[4] = { 0 }, tgt[4] = { 0 }, n = 0, ps = MW_CLONE_NONE;
     NTSTATUS st;
 
-    if (!H->DupSetting || !H->Dsi || !MwDualOn(A) || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
+    if (!H->DupSetting || !H->Dsi || H->Four || !MwDualOn(A) || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
         return MW_CLONE_NONE;
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {

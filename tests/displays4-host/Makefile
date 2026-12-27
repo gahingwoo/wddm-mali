@@ -10,23 +10,25 @@ OUT ?= .
 DRV = hpd.c scanout.c hdmi.c dp.c display.c vop2x.c afbc.c backlight.c fbkeep.c usbcport.c hdmisink.c rk356x.c \
       $(notdir $(wildcard $(KMD)/four.c $(KMD)/outwin.c $(KMD)/hdmiport.c))
 OBJ = $(DRV:%.c=$(OUT)/%.drv.o)
-HDR = $(wildcard $(KMD)/*.h wdk/*.h ../kmd-fuzz/wdk/*.h) host.h
+HDR = $(wildcard $(KMD)/*.h wdk/*.h ../kmd-fuzz/wdk/*.h) host.h board.h ../four-model/vop2_model.h
 
 $(OUT)/%.drv.o: $(KMD)/%.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(OUT)/cmd.inc: $(KMD)/command.c $(KMD)/memory.c
-	$(CUT) $(KMD)/command.c type:MW_VSYNC '#defines' PtMs PtPa PtNonZero PtBefore PtAfter Synchronize SyncVsync \
+	$(CUT) $(KMD)/command.c type:MW_VSYNC '#defines' PtMs PtPa PtNonZero PtBefore PtAfter Synchronize $(shell grep -q "void DupVsync" $(KMD)/command.c && echo DupVsync) SyncVsync \
 	    $(shell grep -q MwFlipDegreesX $(KMD)/command.c && echo MwFlipDegreesX FourDue) MwFlipDegrees FlushGpuCaches ShowPrimary MwShowSave VsyncTick VsyncDpc VsyncWant VsyncExNext VsyncExArm \
 	    VsyncExCancel VsyncExCallback CopyThread MwCopyForget MwControlInterrupt > $@.new
 	$(CUT) $(KMD)/memory.c MwDescribeAllocation >> $@.new
 	mv $@.new $@
 $(OUT)/cmd.o: cmd.c $(OUT)/cmd.inc $(HDR)
 	$(CC) $(CFLAGS) -I$(OUT) -c -o $@ $<
-$(OUT)/host.o $(OUT)/legacy.o $(OUT)/late.o $(OUT)/test.o $(OUT)/rk3576.o: $(OUT)/%.o: %.c $(HDR)
+$(OUT)/host.o $(OUT)/legacy.o $(OUT)/late.o $(OUT)/test.o $(OUT)/dup.o $(OUT)/rk3576.o: $(OUT)/%.o: %.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(OUT)/legacy: $(OUT)/legacy.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 $(OUT)/displays4-host: $(OUT)/test.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread
+$(OUT)/dup: $(OUT)/dup.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
 $(OUT)/late: $(OUT)/late.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread
@@ -36,10 +38,11 @@ $(OUT)/rk3576: $(OUT)/rk3576.o $(OUT)/host.o $(OUT)/cmd.o $(OBJ)
 
 # The pretend adapter is thrown away between two scenarios.
 run golden: export ASAN_OPTIONS = detect_leaks=0
-run: $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host $(OUT)/rk3576
+run: $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host $(OUT)/dup $(OUT)/rk3576
 	$(OUT)/legacy | diff legacy.txt - && echo "Displays4 0: every register write as before"
 	$(OUT)/late
 	$(OUT)/displays4-host
+	$(OUT)/dup
 	$(OUT)/rk3576
 
 # legacy.txt again, from a tree of the driver before Displays4 and
@@ -51,6 +54,6 @@ golden: $(OUT)/legacy
 	$(OUT)/legacy > legacy.txt
 
 clean:
-	rm -f *.o *.inc *.inc.new legacy late displays4-host rk3576
+	rm -f *.o *.inc *.inc.new legacy late displays4-host dup rk3576
 
 .PHONY: run golden clean

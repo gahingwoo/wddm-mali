@@ -464,7 +464,8 @@ NTSTATUS APIENTRY MwDescribeAllocation(IN_CONST_HANDLE hAdapter, DXGKARG_DESCRIB
     if (a != NULL && (alloc->Flags & MW_ALLOC_PRIMARY)) {
         ULONG vs = MwSrcIn(a, dsrc);        /* the driver's source as Windows numbers it */
         BOOLEAN srcKnown = vs < MW_DUAL_SOURCES_MAX && a->Hdmi.PrimRefDen[vs] != 0 && a->Hdmi.PrimRefNum[vs] != 0;
-        pick = MwDescRefPick(a->Hdmi.Clone && dsrc == 0, alloc->RefDen != 0 && alloc->RefNum != 0, srcKnown);
+        BOOLEAN cloned = (a->Hdmi.Clone && dsrc == 0) || (a->Hdmi.Four && dsrc < MW_OUTS && a->Hdmi.Dup[dsrc].N != 0);
+        pick = MwDescRefPick(cloned, alloc->RefDen != 0 && alloc->RefNum != 0, srcKnown);
     }
 
     if (pick == MW_DESC_REF_OWN) {

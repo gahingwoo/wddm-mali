@@ -169,7 +169,6 @@ void MwFourSettings(MW_ADAPTER *A)
 
     H->ExtendSetting = TRUE;
     H->Exclusive = FALSE;
-    H->DupSetting = FALSE;                      /* Duplicate is refused */
     H->Dp.Setting = MwSetting(A, L"UsbcDp", 2) != 0;
     H->Dp.HotPlug = H->Dp.Setting && MwSetting(A, L"UsbcDp", 2) == 2;
     H->FourBudget = (mhz < 100 ? 100 : mhz > 4000 ? 4000 : mhz) * 1000;
@@ -343,13 +342,17 @@ void MwFourStart(MW_ADAPTER *A)
      * is its own; anything else that runs is set anew by the first commit
      * that wants it, and parked by the first that does not. */
     RtlZeroMemory(&H->Set, sizeof(H->Set));
-    for (ULONG s = 0; s < MW_FOUR_OUTS; s++)
+    RtlZeroMemory(H->Dup, sizeof(H->Dup));
+    for (ULONG s = 0; s < MW_FOUR_OUTS; s++) {
         H->FourSrcOut[s] = MW_OUT_NONE;
+        H->FourSrcMask[s] = 0;
+    }
     H->FourSrcOut[0] = MW_FOUR_BOOT;
     if (H->PanelVp != MW_PANEL_OFF && p->FbPa.LowPart == A->Fb.PhysicAddress.LowPart) {
         p->Live = TRUE;
         p->Wire = H->FwTiming;
         H->FourSrcOut[0] = MW_OUT_PANEL;
+        H->FourSrcMask[0] = 1u << MW_OUT_PANEL;
         H->Set.N = 1;
         H->Set.P[0].Src = 0;
         H->Set.P[0].Out = MW_OUT_PANEL;
@@ -374,6 +377,8 @@ void MwFourStop(MW_ADAPTER *A)
     MW_HDMI *H = &A->Hdmi;
     MW_OUT *p = &H->Out[MW_OUT_PANEL];
 
+    for (ULONG s = 0; s < MW_OUTS; s++)
+        H->Dup[s].N = 0;
     MwHdmiPortsStop(A);
     if (H->FourPanelMapped && p->FbVa != NULL)
         MmUnmapIoSpace(p->FbVa, p->FbBytes);
@@ -435,39 +440,112 @@ static ULONG Cost(MW_HDMI *H, ULONG Out, ULONG Clock)
     return Out == MW_OUT_PANEL ? H->FourPanelKhz : Clock;
 }
 
-/* The paths of Vp but the one on target Skip (MW_DUAL_NONE: all): the
- * outputs in *On, a bit each, and the least pixel clock they need together:
- * the timing pinned, or the lowest one the path can still take. */
-static ULONG OthersKhz(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Skip, ULONG *On)
+/* The paths of a VidPN. */
+typedef struct {
+    ULONG N, Src[MW_OUTS], Tgt[MW_OUTS], Out[MW_OUTS];
+} PATHS;
+
+static void Paths(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, PATHS *P)
 {
-    MW_HDMI *H = &A->Hdmi;
     D3DKMDT_HVIDPNTOPOLOGY topo;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *ti;
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
-    MW_TIMING m[MW_HDMI_MODES];
-    ULONG sum = 0;
     NTSTATUS st;
 
-    *On = 0;
+    P->N = 0;
     if (!NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
-        return 0;
+        return;
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {
         ULONG o = MwOutOfChild(A, path->VidPnTargetId);
-        if (path->VidPnTargetId != Skip && o != MW_OUT_NONE) {
-            ULONG n = MwHpdTargetModes(A, path->VidPnTargetId, m);
-            UINT w = 0, h = 0;
-            BOOLEAN any;
-            LONG t = MwHpdPinnedTarget(A, V, Vp, path->VidPnTargetId, m, n, &any);
-            if (t < 0 && !MwHpdPinnedSource(V, Vp, path->VidPnSourceId, &w, &h))
-                w = 0;
-            sum += Cost(H, o, t >= 0 ? m[t].Clock : MwFourLeast(m, n, w, h));
-            *On |= 1u << o;
+        if (o != MW_OUT_NONE && P->N < MW_OUTS) {
+            P->Src[P->N] = path->VidPnSourceId;
+            P->Tgt[P->N] = path->VidPnTargetId;
+            P->Out[P->N++] = o;
         }
         st = ti->pfnAcquireNextPathInfo(topo, path, &next);
         ti->pfnReleasePathInfo(topo, path);
         path = next;
     }
+}
+
+/* The outputs Src is duplicated on, a bit each; 0 when there is one or
+ * none, or Duplicate is off. */
+static ULONG Group(MW_HDMI *H, const PATHS *P, ULONG Src)
+{
+    ULONG mask = 0;
+
+    for (ULONG i = 0; i < P->N; i++)
+        if (P->Src[i] == Src)
+            mask |= 1u << P->Out[i];
+    return H->DupSetting && (mask & (mask - 1)) != 0 ? mask : 0;
+}
+
+ULONG MwFourGroup(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Src)
+{
+    PATHS p;
+
+    Paths(A, V, Vp, &p);
+    return Group(&A->Hdmi, &p, Src);
+}
+
+/* What output Out of the group Mask costs at T with a W x H source; 0: it
+ * cannot show that. */
+static ULONG ShowKhz(MW_HDMI *H, ULONG Mask, ULONG Out, const MW_TIMING *T, UINT W, UINT H2)
+{
+    if (Mask & (1u << MW_OUT_PANEL)) {
+        if (W != H->FourPanelW || H2 != H->FourPanelH)
+            return 0;
+        return Out == MW_OUT_PANEL ? H->FourPanelKhz : MwFourShowTurnedKhz(T, W, H2);
+    }
+    return MwFourShowKhz(T, W, H2);
+}
+
+/* The least path i of P asks for: at the timing pinned, else at the lowest
+ * it can still take with the size pinned on its source (W not 0). M: room
+ * for MW_HDMI_MODES. */
+static ULONG LeastKhz(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, const PATHS *P, ULONG i,
+                      UINT W, UINT H2, MW_TIMING *M)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG n = MwHpdTargetModes(A, P->Tgt[i], M), mask = Group(H, P, P->Src[i]), least = 0;
+    BOOLEAN any;
+    LONG t = MwHpdPinnedTarget(A, V, Vp, P->Tgt[i], M, n, &any);
+
+    if (mask == 0 || W == 0)
+        return Cost(H, P->Out[i], t >= 0 ? M[t].Clock : MwFourLeast(M, n, W, H2));
+    for (ULONG k = 0; k < n; k++) {
+        ULONG khz = t >= 0 && k != (ULONG)t ? 0 : ShowKhz(H, mask, P->Out[i], &M[k], W, H2);
+        if (khz != 0 && (least == 0 || khz < least))
+            least = khz;
+    }
+    return least;
+}
+
+/* The paths of Vp but the one on target Skip, and those of source SkipSrc
+ * (MW_DUAL_NONE: all): the outputs in *On, a bit each, and the least pixel
+ * clock they need together. */
+static ULONG OthersKhz(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Skip, ULONG SkipSrc,
+                       ULONG *On)
+{
+    MW_TIMING *m = (MW_TIMING *)ExAllocatePool2(POOL_FLAG_NON_PAGED, MW_HDMI_MODES * sizeof(*m), MW_TAG);
+    PATHS p;
+    ULONG sum = 0;
+
+    *On = 0;
+    if (m == NULL)
+        return 0;
+    Paths(A, V, Vp, &p);
+    for (ULONG i = 0; i < p.N; i++) {
+        UINT w = 0, h = 0;
+        if (p.Tgt[i] == Skip || p.Src[i] == SkipSrc)
+            continue;
+        if (!MwHpdPinnedSource(V, Vp, p.Src[i], &w, &h))
+            w = 0;
+        sum += LeastKhz(A, V, Vp, &p, i, w, h, m);
+        *On |= 1u << p.Out[i];
+    }
+    ExFreePoolWithTag(m, MW_TAG);
     return sum;
 }
 
@@ -479,12 +557,25 @@ static ULONG OthersKhz(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVI
 ULONG MwFourFitModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Target, MW_TIMING *M, ULONG N)
 {
     MW_HDMI *H = &A->Hdmi;
-    ULONG on, others, k;
+    ULONG on, others, k = 0, o = MwOutOfChild(A, Target), src = MW_DUAL_NONE, mask;
+    UINT w = 0, h = 0;
+    PATHS p;
 
-    if (MwOutOfChild(A, Target) == MW_OUT_PANEL || N == 0)
+    if (o == MW_OUT_PANEL || N == 0)
         return N;
-    others = OthersKhz(A, V, Vp, Target, &on);
-    k = MwFourFit(M, N, others, H->FourBudget);
+    others = OthersKhz(A, V, Vp, Target, MW_DUAL_NONE, &on);
+    Paths(A, V, Vp, &p);
+    for (ULONG i = 0; i < p.N; i++)
+        if (p.Tgt[i] == Target)
+            src = p.Src[i];
+    mask = Group(H, &p, src);
+    if (mask != 0 && MwHpdPinnedSource(V, Vp, src, &w, &h)) {
+        for (ULONG i = 0; i < N; i++)
+            if (others < H->FourBudget && ShowKhz(H, mask, o, &M[i], w, h) <= H->FourBudget - others)
+                M[k++] = M[i];
+    } else {
+        k = MwFourFit(M, N, others, H->FourBudget);
+    }
     if (k != N) {
         MwLog(A, L"D4_Fit", Target << 28 | (N & 0xFF) << 8 | (k & 0xFF));
         if (H->Default60)
@@ -498,11 +589,144 @@ ULONG MwFourFitModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDP
 ULONG MwFourReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp)
 {
     mwh_u8 vp[MW_FOUR_OUTS];
-    ULONG on, sum = OthersKhz(A, V, Vp, MW_DUAL_NONE, &on);
+    ULONG on, sum = OthersKhz(A, V, Vp, MW_DUAL_NONE, MW_DUAL_NONE, &on);
 
     if (!MwFourPorts(A->Hdmi.FourPanelVp, on, vp))
         return MW_FOUR_NO_PORT;
     return sum > A->Hdmi.FourBudget ? MW_FOUR_OVER : MW_FOUR_OK;
+}
+
+/* ---- Duplicate: what a source and its outputs may be set to ----
+ *
+ * With the panel: the panel's size, and on the others every timing whose
+ * window can show that both ways up. Without it: every size one of the
+ * outputs has a timing of, if the others can show it scaled and one of the
+ * framebuffers holds it; and on each output every timing that shows one of
+ * those. */
+
+typedef struct {
+    ULONG N, Mask, Out[MW_OUTS], Cnt[MW_OUTS];
+    MW_TIMING M[MW_OUTS][MW_HDMI_MODES];        /* the one pinned, or all */
+    MW_TIMING S[MW_HDMI_MODES];
+} DUPLIST;
+
+static BOOLEAN Holds(MW_HDMI *H, ULONG Mask, UINT W, UINT H2)
+{
+    SIZE_T n = 0;
+
+    for (ULONG o = MW_OUT_HDMI0; o < MW_OUTS; o++)
+        if ((Mask & (1u << o)) && H->Out[o].FbBytes > n)
+            n = H->Out[o].FbBytes;
+    return (SIZE_T)W * 4 * H2 <= n;
+}
+
+/* The sizes Src may have, into D->S, a timing for each; the count. Every:
+ * an output whose pinned timing is not looked at. */
+static ULONG Sizes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, const PATHS *P, ULONG Src,
+                   ULONG Every, DUPLIST *D)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG k = 0;
+
+    D->N = 0;
+    D->Mask = Group(H, P, Src);
+    for (ULONG i = 0; i < P->N; i++) {
+        MW_TIMING *m = D->M[D->N];
+        BOOLEAN any;
+        ULONG n;
+        LONG t;
+        if (P->Src[i] != Src)
+            continue;
+        n = MwHpdTargetModes(A, P->Tgt[i], m);
+        t = MwHpdPinnedTarget(A, V, Vp, P->Tgt[i], m, n, &any);
+        if (any && P->Out[i] != Every) {
+            if (t > 0)
+                m[0] = m[t];
+            n = t >= 0;
+        }
+        D->Out[D->N] = P->Out[i];
+        D->Cnt[D->N++] = n;
+    }
+    for (ULONG i = 0; i < D->N; i++) {
+        if ((D->Mask & (1u << MW_OUT_PANEL)) && D->Out[i] != MW_OUT_PANEL)
+            continue;
+        for (ULONG j = 0; j < D->Cnt[i] && k < MW_HDMI_MODES; j++) {
+            UINT w = D->M[i][j].HDisplay, h = D->M[i][j].VDisplay;
+            BOOLEAN ok = Holds(H, D->Mask, w, h);
+            for (ULONG x = 0; x < k && ok; x++)
+                ok = D->S[x].HDisplay != w || D->S[x].VDisplay != h;
+            for (ULONG q = 0; q < D->N && ok; q++) {
+                BOOLEAN one = FALSE;
+                for (ULONG x = 0; x < D->Cnt[q] && !one; x++)
+                    one = ShowKhz(H, D->Mask, D->Out[q], &D->M[q][x], w, h) != 0;
+                ok = one;
+            }
+            if (ok)
+                D->S[k++] = D->M[i][j];
+        }
+    }
+    return k;
+}
+
+/* Of a duplicated output's N timings, those left; in place. */
+ULONG MwFourDupModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Target, MW_TIMING *M, ULONG N)
+{
+    MW_HDMI *H = &A->Hdmi;
+    DUPLIST *d = (DUPLIST *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), MW_TAG);
+    ULONG o = MwOutOfChild(A, Target), src = MW_DUAL_NONE, sizes, k = 0;
+    UINT w, h;
+    PATHS p;
+
+    if (d == NULL)
+        return 0;
+    Paths(A, V, Vp, &p);
+    for (ULONG i = 0; i < p.N; i++)
+        if (p.Tgt[i] == Target)
+            src = p.Src[i];
+    if (MwHpdPinnedSource(V, Vp, src, &w, &h)) {
+        d->Mask = Group(H, &p, src);
+        d->S[0].HDisplay = (mwh_u16)w;
+        d->S[0].VDisplay = (mwh_u16)h;
+        sizes = Holds(H, d->Mask, w, h);
+    } else {
+        sizes = Sizes(A, V, Vp, &p, src, o, d);
+    }
+    for (ULONG i = 0; i < N; i++) {
+        BOOLEAN one = FALSE;
+        for (ULONG x = 0; x < sizes && !one; x++)
+            one = ShowKhz(H, d->Mask, o, &M[i], d->S[x].HDisplay, d->S[x].VDisplay) != 0;
+        if (one)
+            M[k++] = M[i];
+    }
+    ExFreePoolWithTag(d, MW_TAG);
+    if (k != N && H->Default60 && o != MW_OUT_PANEL)
+        MwHdmiDefaultFirst(M, k);
+    return k;
+}
+
+/* The sizes a duplicated source may have, next to the other paths; a timing
+ * for each in S (MW_HDMI_MODES). */
+ULONG MwFourDupSizes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp, ULONG Src, MW_TIMING *S)
+{
+    MW_HDMI *H = &A->Hdmi;
+    DUPLIST *d = (DUPLIST *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), MW_TAG);
+    ULONG on, others = OthersKhz(A, V, Vp, MW_DUAL_NONE, Src, &on), n, k = 0;
+    PATHS p;
+
+    if (d == NULL)
+        return 0;
+    Paths(A, V, Vp, &p);
+    n = Sizes(A, V, Vp, &p, Src, MW_OUT_NONE, d);
+    for (ULONG i = 0; i < n; i++) {
+        ULONG sum = others;
+        for (ULONG q = 0; q < p.N; q++)
+            if (p.Src[q] == Src)
+                sum += LeastKhz(A, V, Vp, &p, q, d->S[i].HDisplay, d->S[i].VDisplay, d->M[0]);
+        if (sum <= H->FourBudget)
+            S[k++] = d->S[i];
+    }
+    ExFreePoolWithTag(d, MW_TAG);
+    return k;
 }
 
 /* ---- the hardware ---- */
@@ -646,6 +870,9 @@ static NTSTATUS SetOut(MW_ADAPTER *A, ULONG O, const MW_TIMING *T, ULONG Vp)
     }
     Free(H, Vp);
     o->Live = NT_SUCCESS(st);
+    o->ShowW = T->HDisplay;
+    o->ShowH = T->VDisplay;
+    o->ShowPitch = (ULONG)T->HDisplay * 4;
     if (o->Live) {
         o->Wire = *T;
     } else {
@@ -720,6 +947,152 @@ static void SetFb(MW_ADAPTER *A, ULONG Src, PUCHAR Va, PHYSICAL_ADDRESS Pa, UINT
     InterlockedExchange(&H->FbSwitch, 0);
 }
 
+/* ---- Duplicate: the source's other windows, and the upright copy ---- */
+
+/* The other outputs of Src: D's, or none (NULL). Between two copies and two
+ * writers of the windows. PASSIVE_LEVEL. */
+static void DupEdit(MW_ADAPTER *A, ULONG Src, const MW_DUP *D)
+{
+    MW_DUP *d = &A->Hdmi.Dup[Src];
+
+    ExAcquireFastMutex(&A->CopyLock);
+    /* The writers that do not hold CopyLock are flips and the vsync's DPC,
+     * on another processor: a few register writes. */
+    while (InterlockedExchange(&d->Pushing, 1) != 0)
+        KeStallExecutionProcessor(1);
+    d->N = 0;
+    if (D != NULL) {
+        RtlCopyMemory(d->M, D->M, sizeof(d->M));
+        d->Upright = D->Upright;
+        d->UpW = D->UpW;
+        d->UpH = D->UpH;
+        d->UpNext = D->UpNext;
+        d->UpAt = D->UpAt;
+        d->NotBefore = 0;
+        for (ULONG k = 0; k < 2; k++) {
+            d->UpVa[k] = D->UpVa[k];
+            d->UpPa[k] = D->UpPa[k];
+        }
+        d->UpSeq = (Src == 0 ? A->FlipSeq : A->Hdmi.X[Src - 1].FlipSeq) - 1;   /* the current one is owed */
+        KeMemoryBarrier();
+        d->N = D->N;
+    }
+    InterlockedExchange(&d->Pushing, 0);
+    MwDupPush(A, d);
+    ExReleaseFastMutex(&A->CopyLock);
+}
+
+/* The current primary of a source on the turned panel, the right way up for
+ * its other outputs. DWM draws it turned for the panel already; one it left
+ * upright (MwFlipDegrees) is copied as it is. Read through the CPU's caches,
+ * written to write-combining memory in 16 x 16 tiles (rotate.h), 4 MB for
+ * 800x1280; one copy serves every output. CopyLock held. */
+static void DupCopy(MW_ADAPTER *A, ULONG Src, MW_ALLOCATION *P, LONG Seq)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DUP *d = &H->Dup[Src];
+    MW_SRC2 *x = Src != 0 ? &H->X[Src - 1] : NULL;
+    UINT deg = x != NULL ? x->RotDeg : A->RotDeg, w = d->UpW, h = d->UpH, inv = (360 - deg) % 360, lw, lh;
+    BOOLEAN asis;
+    ULONG pitch, k = d->UpNext;
+    const UCHAR *src;
+    ULONG64 t0 = MwTick(), now = KeQueryInterruptTime();
+    MW_ROT_RECT l;
+
+    InterlockedExchange(&d->UpSeq, Seq);
+    if (P == NULL || P->Mdl == NULL || !(x != NULL ? x->Visible : A->SourceVisible) || A->Stopping || H->Hold ||
+        (P->Flags & MW_ALLOC_AFBC) || P->Format == D3DDDIFMT_A2B10G10R10)
+        return;
+    src = MwAllocKva(P, P->Mdl);
+    pitch = P->Pitch ? P->Pitch : P->Width * 4;
+    asis = (x != NULL ? MwFlipDegreesX(x, P) : MwFlipDegrees(A, P)) != 0;
+    MwRotLogicalSize(asis ? 0 : inv, w, h, &lw, &lh);
+    if (src == NULL || P->Width != lw || P->Height != lh || !MwPixelsFit(lw, lh, pitch, MwAllocKvaBytes(P))) {
+        H->DupSkips++;
+        return;
+    }
+    if (MwCpuViewStale(P->Flags))
+        MwDcCleanInvalidate((PVOID)(ULONG_PTR)src, MwAllocKvaBytes(P));
+    l.Left = l.Top = 0;
+    l.Right = (long)lw;
+    l.Bottom = (long)lh;
+    MwRotCopy(asis ? 0 : inv, d->UpVa[k], (long)w * 4, w, h, src, (long)pitch, 0, 0, &l);
+    KeMemoryBarrier();
+    d->UpAt = d->UpPa[k];
+    d->UpNext = k ^ 1;
+    MwDupPush(A, d);
+    H->DupCopies++;
+    MwTickAdd(&H->DupTicks, &H->DupMaxTicks, t0);
+    /* At most half of the copy thread's time. */
+    d->NotBefore = 2 * KeQueryInterruptTime() - now;
+}
+
+/* From the vsync's DPC, sources in Srcs due: a window that a mode set kept
+ * from its flip gets it now. TRUE: the copy thread has something to do. */
+BOOLEAN MwFourDupTick(MW_ADAPTER *A, ULONG Srcs)
+{
+    MW_HDMI *H = &A->Hdmi;
+    BOOLEAN ask = FALSE;
+
+    for (ULONG s = 0; s < MW_OUTS; s++) {
+        MW_DUP *d = &H->Dup[s];
+        if (d->N == 0)
+            continue;
+        MwDupPush(A, d);
+        if (d->Upright && (Srcs & (1u << s)) && d->UpSeq != (s == 0 ? A->FlipSeq : H->X[s - 1].FlipSeq) &&
+            KeQueryInterruptTime() >= d->NotBefore && InterlockedExchange(&d->Asked, 1) == 0)
+            ask = TRUE;
+    }
+    return ask;
+}
+
+/* The copy thread's part (command.c). CopyLock held. */
+void MwFourDupWork(MW_ADAPTER *A)
+{
+    for (ULONG s = 0; s < MW_OUTS; s++) {
+        MW_DUP *d = &A->Hdmi.Dup[s];
+        if (InterlockedExchange(&d->Asked, 0) == 0 || d->N == 0 || !d->Upright)
+            continue;
+        if (s == 0) {
+            LONG seq = A->FlipSeq;
+            DupCopy(A, s, A->ScanAlloc, seq);
+        } else {
+            LONG seq = A->Hdmi.X[s - 1].FlipSeq;
+            DupCopy(A, s, A->Hdmi.X[s - 1].ScanAlloc, seq);
+        }
+    }
+}
+
+/* P, which source Src may be showing, is painted again or about to lose its
+ * pages: its copy now, if that is still to come. CopyLock held. */
+void MwFourDupOwed(MW_ADAPTER *A, ULONG Src, MW_ALLOCATION *P)
+{
+    MW_DUP *d = &A->Hdmi.Dup[Src];
+    LONG seq = Src == 0 ? A->FlipSeq : A->Hdmi.X[Src - 1].FlipSeq;
+
+    if (d->N != 0 && d->Upright && d->UpSeq != seq && P != NULL &&
+        P == (Src == 0 ? A->ScanAlloc : A->Hdmi.X[Src - 1].ScanAlloc))
+        DupCopy(A, Src, P, seq);
+}
+
+/* SetVidPnSourceVisibility: the copy is blanked, and made again, with the
+ * source. PASSIVE_LEVEL. */
+void MwFourDupVisible(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible)
+{
+    MW_DUP *d = &A->Hdmi.Dup[Src];
+
+    if (d->N == 0 || !d->Upright)
+        return;
+    ExAcquireFastMutex(&A->CopyLock);
+    if (!Visible)
+        for (ULONG k = 0; k < 2; k++)
+            RtlZeroMemory(d->UpVa[k], (SIZE_T)d->UpW * 4 * d->UpH);
+    InterlockedExchange(&d->UpSeq, (Src == 0 ? A->FlipSeq : A->Hdmi.X[Src - 1].FlipSeq) - 1);
+    if (Visible)
+        MwFourDupOwed(A, Src, Src == 0 ? A->ScanAlloc : A->Hdmi.X[Src - 1].ScanAlloc);
+    ExReleaseFastMutex(&A->CopyLock);
+}
+
 /* A source lets go: its window onto its framebuffer, then neither window
  * nor framebuffer, so that no flip, copy or present of it lands in an
  * output another source gets. */
@@ -744,8 +1117,10 @@ static void Unbind(MW_ADAPTER *A, ULONG Src)
         s->Target = MW_DUAL_NONE;
     }
     KeMemoryBarrier();
+    DupEdit(A, Src, NULL);              /* its other windows went to the framebuffer with it */
     SetFb(A, Src, NULL, none, 0, 0, 0);
     H->FourSrcOut[Src] = MW_OUT_NONE;
+    H->FourSrcMask[Src] = 0;
 }
 
 /* A source's rate and rotation, whether or not anything else changed. */
@@ -769,22 +1144,178 @@ static void Describe(MW_ADAPTER *A, const MW_FOUR_PATH *P)
     }
 }
 
-/* A source onto an output that is driven (or, when it could not be, onto
- * its framebuffer alone: its flips are then done without a picture). */
-static void Bind(MW_ADAPTER *A, const MW_FOUR_PATH *P)
+/* An external output's window onto a W x H picture at Pa, scaled to the
+ * timing on the wire when that is another size. The panel's: the address
+ * alone. HwLock held. */
+static void Show(MW_ADAPTER *A, ULONG O, ULONG Pa, UINT W, UINT H2, UINT Pitch)
 {
     MW_HDMI *H = &A->Hdmi;
-    const MW_OUT *o = &H->Out[P->Out];
-    BOOLEAN win = Live(H, P->Out) && o->Win < 4;
-    ULONG mst = win ? R88H_ESMART(o->Win) + R88H_WIN_YRGB_MST : 0, cfg = win ? MwCfgDone(o->Vp) : 0;
+    MW_OUT *o = &H->Out[O];
+    ULONG b = R88H_ESMART(o->Win), size = ((ULONG)H2 - 1) << 16 | (W - 1);
+    MW_R88_SCL s;
+    BOOLEAN scaled = W != o->Wire.HDisplay || H2 != o->Wire.VDisplay;
 
-    SetFb(A, P->Src, o->FbVa, o->FbPa, P->W, P->H, P->Out == MW_OUT_PANEL ? H->FourPanelPitch : P->W * 4);
+    RtlZeroMemory(&s, sizeof(s));
+    if (O != MW_OUT_PANEL && (o->ShowW != W || o->ShowH != H2 || o->ShowPitch != Pitch)) {
+        if (scaled && !MwR88CloneScale(W, H2, o->Wire.HDisplay, o->Wire.VDisplay, &s))
+            return;                     /* the commit has asked: never */
+        VW(H, b + R88H_WIN_VIR, Pitch / 4);
+        VW(H, b + R88H_WIN_ACT_INFO, size);
+        VW(H, b + R88H_WIN_DSP_INFO, scaled ? s.DspInfo : size);
+        VW(H, b + R88H_WIN_DSP_ST, scaled ? s.DspSt : 0);
+        VW(H, b + R88H_WIN_SCL_FACTOR, scaled ? s.SclFactor : 0x10001000u);
+        VW(H, b + R88H_WIN_SCL_CTRL, scaled ? s.SclCtrl : 0);
+        o->ShowW = W;
+        o->ShowH = H2;
+        o->ShowPitch = Pitch;
+    }
+    MwScanWinToFb(A, b + R88H_WIN_YRGB_MST, MwCfgDone(o->Vp), Pa);
+    if (A->VopVa == NULL) {             /* no scan-out: the windows stay on the framebuffers */
+        VW(H, b + R88H_WIN_YRGB_MST, Pa);
+        VW(H, MW_VOP_CFG_DONE, MwCfgDone(o->Vp));
+    }
+}
+
+/* The largest framebuffer of the outputs in Mask, First's when it will do. */
+static ULONG BufferOf(MW_HDMI *H, ULONG Mask, ULONG First, SIZE_T Bytes)
+{
+    ULONG best = First;
+
+    if (First != MW_OUT_PANEL && H->Out[First].FbBytes >= Bytes)
+        return First;
+    for (ULONG o = MW_OUT_HDMI0; o < MW_OUTS; o++)
+        if ((Mask & (1u << o)) && (best == MW_OUT_PANEL || H->Out[o].FbBytes > H->Out[best].FbBytes))
+            best = o;
+    return best;
+}
+
+/* The other outputs of a source that has several, from its bound state:
+ * their windows on what its own shows; or, with the panel among them and
+ * turned, on a copy of the desktop the right way up. After Bind, and when
+ * the rotation changed. PASSIVE_LEVEL. Trace: D4_DupHow (a nibble a source:
+ * 1 one buffer, 2 a copy). */
+static void DupSet(MW_ADAPTER *A, ULONG Src)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG lead = H->FourSrcOut[Src], mask = H->FourSrcMask[Src], pa, how = 0;
+    UINT deg = Src == 0 ? A->RotDeg : H->X[Src - 1].RotDeg;
+    UINT w = Src == 0 ? A->Fb.Width : H->X[Src - 1].FbW, h = Src == 0 ? A->Fb.Height : H->X[Src - 1].FbH;
+    UINT pitch = Src == 0 ? A->Fb.Pitch : H->X[Src - 1].FbPitch;
+    MW_DUP d;
+
+    if (lead >= MW_OUTS || (mask & (mask - 1)) == 0)
+        return;
+    RtlZeroMemory(&d, sizeof(d));
+    pa = Src == 0 ? A->Fb.PhysicAddress.LowPart : H->X[Src - 1].FbPa.LowPart;
+    d.Upright = (mask & (1u << MW_OUT_PANEL)) != 0 && deg != 0;
+    DupEdit(A, Src, NULL);
+    if (d.Upright) {
+        const MW_OUT *b = &H->Out[BufferOf(H, mask, MW_OUT_PANEL, 0)];
+        SIZE_T n;
+        MwR88CloneSize(w, h, deg, &d.UpW, &d.UpH);
+        n = ((SIZE_T)d.UpW * 4 * d.UpH + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
+        if (b->FbVa == NULL || n > b->FbBytes)
+            return;                     /* the commit has asked: never */
+        for (ULONG k = 0; k < 2; k++) {
+            SIZE_T at = k != 0 && 2 * n <= b->FbBytes ? n : 0;
+            d.UpVa[k] = b->FbVa + at;
+            d.UpPa[k] = b->FbPa.LowPart + (ULONG)at;
+        }
+        RtlZeroMemory(b->FbVa, d.UpVa[1] != d.UpVa[0] ? 2 * n : n);
+        KeMemoryBarrier();
+        w = d.UpW;
+        h = d.UpH;
+        pitch = w * 4;
+        pa = d.UpAt = d.UpPa[0];
+        d.UpNext = 1;
+    }
+    for (ULONG o = 0; o < MW_OUTS; o++) {
+        MW_MIRROR *m = &d.M[d.N];
+        if (o == lead || !(mask & (1u << o)))
+            continue;
+        d.N++;
+        m->Target = H->Out[o].Child;
+        m->At = pa;
+        if (!Live(H, o) || H->Out[o].Win > 3)
+            continue;                   /* not driven: its vsyncs all the same */
+        m->Mst = R88H_ESMART(H->Out[o].Win) + R88H_WIN_YRGB_MST;
+        m->Cfg = MwCfgDone(H->Out[o].Vp);
+        Lock(&H->HwLock);
+        Show(A, o, pa, w, h, pitch);
+        Unlock(&H->HwLock);
+    }
+    DupEdit(A, Src, &d);
+    for (ULONG s = 0; s < MW_OUTS; s++)
+        how |= (H->Dup[s].N == 0 ? 0u : H->Dup[s].Upright ? 2u : 1u) << (4 * s);
+    MwLog(A, L"D4_DupHow", how);
+}
+
+/* The rate of a timing, in mHz. */
+static ULONG Rate(const MW_TIMING *T)
+{
+    ULONG px = (ULONG)T->HTotal * T->VTotal;
+
+    return px != 0 ? (ULONG)((ULONG64)T->Clock * 1000000 / px) : 0;
+}
+
+/* Of the outputs S has on Src, the one whose window and rate are the
+ * source's: the panel (its size, rotation and framebuffer), else the slowest
+ * that is driven, so that no primary is given back while a window of the
+ * others still reads it. *Mask: all of them. */
+static const MW_FOUR_PATH *LeadOf(MW_HDMI *H, const MW_FOUR_SET *S, ULONG Src, ULONG *Mask)
+{
+    const MW_FOUR_PATH *p = NULL;
+
+    *Mask = 0;
+    for (ULONG i = 0; i < S->N; i++) {
+        const MW_FOUR_PATH *q = &S->P[i];
+        if (q->Src != Src)
+            continue;
+        *Mask |= 1u << q->Out;
+        if (p == NULL || q->Out == MW_OUT_PANEL ||
+            (p->Out != MW_OUT_PANEL && Live(H, q->Out) &&
+             (!Live(H, p->Out) || Rate(&q->T) < Rate(&p->T))))
+            p = q;
+    }
+    return p;
+}
+
+/* A source onto its output, or outputs, that are driven (or, when they
+ * could not be, onto the framebuffer alone: its flips are then done without
+ * a picture). */
+static void Bind(MW_ADAPTER *A, const MW_FOUR_SET *S, ULONG Src)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG mask;
+    const MW_FOUR_PATH *P = LeadOf(H, S, Src, &mask);
+    const MW_OUT *o, *f;
+    BOOLEAN win;
+    ULONG mst, cfg;
+    UINT pitch;
+
+    if (P == NULL)
+        return;
+    o = &H->Out[P->Out];
+    f = P->Out == MW_OUT_PANEL ? o : &H->Out[BufferOf(H, mask, P->Out, (SIZE_T)P->W * 4 * P->H)];
+    win = Live(H, P->Out) && o->Win < 4;
+    mst = win ? R88H_ESMART(o->Win) + R88H_WIN_YRGB_MST : 0;
+    cfg = win ? MwCfgDone(o->Vp) : 0;
+    pitch = P->Out == MW_OUT_PANEL ? H->FourPanelPitch : P->W * 4;
+    /* A framebuffer left at another size, or another source's. */
+    if (P->Out != MW_OUT_PANEL && f->FbVa != NULL &&
+        ((mask & (mask - 1)) != 0 || o->ShowW != P->W || o->ShowH != P->H || o->ShowPitch != pitch))
+        RtlZeroMemory(f->FbVa, (SIZE_T)pitch * P->H);
+    SetFb(A, Src, f->FbVa, f->FbPa, P->W, P->H, pitch);
+    H->Dup[Src].Lead = f->FbPa.LowPart;
     Lock(&H->HwLock);
     if (win)
-        MwScanWinToFb(A, mst, cfg, o->FbPa.LowPart);
+        Show(A, P->Out, f->FbPa.LowPart, P->W, P->H, pitch);
     Unlock(&H->HwLock);
     Describe(A, P);
-    if (P->Src == 0) {
+    H->FourSrcOut[Src] = P->Out;
+    H->FourSrcMask[Src] = mask;
+    DupSet(A, Src);
+    if (Src == 0) {
         A->SrcWidth = P->W;
         A->SrcHeight = P->H;
         H->ActiveTarget = o->Child;
@@ -794,7 +1325,7 @@ static void Bind(MW_ADAPTER *A, const MW_FOUR_PATH *P)
         A->PathActive = TRUE;
         InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
     } else {
-        MW_SRC2 *s = &H->X[P->Src - 1];
+        MW_SRC2 *s = &H->X[Src - 1];
         s->Width = P->W;
         s->Height = P->H;
         s->Target = o->Child;
@@ -804,9 +1335,8 @@ static void Bind(MW_ADAPTER *A, const MW_FOUR_PATH *P)
         s->Active = TRUE;
         InterlockedExchange(&s->ShownSeq, s->FlipSeq - 1);
     }
-    H->FourSrcOut[P->Src] = P->Out;
-    MwLog(A, L"D4_Bind", P->Src << 28 | P->Out << 24 | (win ? o->Vp << 20 | o->Win << 16 : 0xFFu << 16) | (P->W / 8 & 0xFFFF));
-    MwRepaint(A, P->Src);
+    MwLog(A, L"D4_Bind", Src << 28 | P->Out << 24 | (win ? o->Vp << 20 | o->Win << 16 : 0xFFu << 16) | (P->W / 8 & 0xFFFF));
+    MwRepaint(A, Src);
 }
 
 /* ---- from one arrangement to another ---- */
@@ -836,16 +1366,20 @@ static NTSTATUS Go(MW_ADAPTER *A, const MW_FOUR_SET *New, BOOLEAN Best)
 
     /* The sources that lose or change what they show. */
     for (ULONG s = 0; s < MW_FOUR_OUTS; s++) {
-        const MW_FOUR_PATH *p = NULL;
-        BOOLEAN keep;
+        ULONG mask = 0;
+        BOOLEAN keep = TRUE;
         if (H->FourSrcOut[s] == MW_OUT_NONE)
             continue;
-        for (ULONG i = 0; i < New->N; i++)
-            if (New->P[i].Src == s)
-                p = &New->P[i];
-        keep = p != NULL && p->Out == H->FourSrcOut[s] && Same(A, p->Out, &p->T, vp[p->Out]) &&
-               p->W == (s == 0 ? A->SrcWidth : H->X[s - 1].Width) && p->H == (s == 0 ? A->SrcHeight : H->X[s - 1].Height);
-        if (!keep)
+        for (ULONG i = 0; i < New->N; i++) {
+            const MW_FOUR_PATH *p = &New->P[i];
+            if (p->Src != s)
+                continue;
+            mask |= 1u << p->Out;
+            keep = keep && Same(A, p->Out, &p->T, vp[p->Out]) &&
+                   p->W == (s == 0 ? A->SrcWidth : H->X[s - 1].Width) &&
+                   p->H == (s == 0 ? A->SrcHeight : H->X[s - 1].Height);
+        }
+        if (!keep || mask == 0 || mask != H->FourSrcMask[s])
             Unbind(A, s);
     }
     /* No path at all: the ports go on as they are, on what they show. */
@@ -877,18 +1411,49 @@ static NTSTATUS Go(MW_ADAPTER *A, const MW_FOUR_SET *New, BOOLEAN Best)
                 return st;
         }
     }
-    for (ULONG i = 0; i < New->N; i++) {
-        if (H->FourSrcOut[New->P[i].Src] == New->P[i].Out)
-            Describe(A, &New->P[i]);
-        else
-            Bind(A, &New->P[i]);
+    for (ULONG s = 0; s < MW_FOUR_OUTS; s++) {
+        const MW_FOUR_PATH *p = PathOfOut(New, H->FourSrcOut[s]);
+        UINT deg = s == 0 ? A->RotDeg : H->X[s - 1].RotDeg;
+        if (H->FourSrcOut[s] == MW_OUT_NONE || p == NULL || p->Src != s) {
+            Bind(A, New, s);
+            continue;
+        }
+        Describe(A, p);
+        if (deg != (s == 0 ? A->RotDeg : H->X[s - 1].RotDeg))
+            DupSet(A, s);
     }
     return st;
 }
 
-/* CommitVidPn. Any subset of the outputs, each from any source. Trace:
+/* A duplicated source has one rotation: the panel's path's, or that of the
+ * first path when that is another's (dual_calc.h MwDualCloneDeg). */
+static void OneRotation(MW_FOUR_SET *S, ULONG Src)
+{
+    const MW_FOUR_PATH *first = NULL, *panel = NULL, *other = NULL;
+    UINT deg;
+
+    for (ULONG i = 0; i < S->N; i++) {
+        const MW_FOUR_PATH *q = &S->P[i];
+        if (q->Src != Src)
+            continue;
+        if (first == NULL)
+            first = q;
+        if (q->Out == MW_OUT_PANEL)
+            panel = q;
+        else if (other == NULL || other->Deg == MW_DUAL_DEG_NONE)
+            other = q;
+    }
+    deg = MwDualCloneDeg(panel != NULL ? panel->Deg : MW_DUAL_DEG_NONE, other != NULL ? other->Deg : MW_DUAL_DEG_NONE,
+                         first != panel, MW_DUAL_DEG_NONE);
+    for (ULONG i = 0; i < S->N; i++)
+        if (S->P[i].Src == Src)
+            S->P[i].Deg = deg;
+}
+
+/* CommitVidPn. Any set of the outputs, each from any source. Trace:
  * D4_Commits, D4_Commit (a nibble a source, source 0 lowest: its output,
- * 0xF none), D4_CommitWhy (dual_calc.h's topology reason, or 0x10 a mode
+ * 0xF none), D4_Dup (the same, for a source on several: its outputs, a bit
+ * each), D4_CommitWhy (dual_calc.h's topology reason, or 0x10 a mode
  * that is not ours, 0x20 | MW_FOUR_*), D4_CommitStatus, D4_Fails,
  * D4_Back (the way back after a failure: its status). */
 NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKARG_COMMITVIDPN *Arg)
@@ -902,7 +1467,8 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
     MW_TIMING *m;
     MW_DUAL_PATH p[MW_DUAL_SOURCES_MAX];
     MW_DUAL_SUPPATH tp[4] = { 0 };
-    ULONG why = 0, all = 0, map = 0xFFFF, sum = 0, on = 0;
+    ULONG why = 0, all = 0, map = 0xFFFF, dup = 0, sum = 0, on = 0;
+    PATHS paths;
     mwh_u8 vp[MW_FOUR_OUTS];
     NTSTATUS st;
 
@@ -917,6 +1483,7 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
         ExFreePoolWithTag(want, MW_TAG);
         return st;
     }
+    Paths(A, V, vidpn, &paths);
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {
         UINT w = 0, h = 0;
@@ -925,18 +1492,21 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
         all++;
         /* A path with no source mode pinned is being switched off. */
         if (MwHpdPinnedSource(V, vidpn, path->VidPnSourceId, &w, &h)) {
-            ULONG o = MwOutOfChild(A, path->VidPnTargetId), k;
+            ULONG o = MwOutOfChild(A, path->VidPnTargetId), k, khz = 0, mask = Group(H, &paths, path->VidPnSourceId);
             BOOLEAN any;
             LONG t;
-            if (want->N >= min(H->Sources, (ULONG)ARRAYSIZE(want->P)) || o == MW_OUT_NONE) {
+            if (want->N >= ARRAYSIZE(want->P) || o == MW_OUT_NONE) {
                 why = 0x10;
             } else {
                 k = MwHpdTargetModes(A, path->VidPnTargetId, m);
                 t = MwHpdPinnedTarget(A, V, vidpn, path->VidPnTargetId, m, k, &any);
                 for (ULONG i = 0; !any && i < k && t < 0; i++)
-                    if (m[i].HDisplay == w && m[i].VDisplay == h)
+                    if (mask != 0 ? ShowKhz(H, mask, o, &m[i], w, h) != 0 : m[i].HDisplay == w && m[i].VDisplay == h)
                         t = (LONG)i;
-                if (t < 0 || m[t].HDisplay != w || m[t].VDisplay != h) {
+                if (t >= 0)
+                    khz = mask != 0 ? ShowKhz(H, mask, o, &m[t], w, h)
+                                    : m[t].HDisplay == w && m[t].VDisplay == h ? Cost(H, o, m[t].Clock) : 0;
+                if (khz == 0 || (mask != 0 && !Holds(H, mask, w, h))) {
                     why = 0x10;
                 } else {
                     MW_FOUR_PATH *u = &want->P[want->N];
@@ -949,7 +1519,7 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
                     p[want->N].Src = (mwh_u8)min(u->Src, 0xFFu);
                     p[want->N].Tgt = (mwh_u8)min(path->VidPnTargetId, 0xFFu);
                     p[want->N].RotIdentity = 1;         /* every source turns its own */
-                    sum += Cost(H, o, m[t].Clock);
+                    sum += khz;
                     on |= 1u << o;
                     want->N++;
                 }
@@ -960,7 +1530,7 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
         path = next;
     }
     if (why == 0)
-        why = MwDualCheckN(p, want->N, H->Children, H->Sources);
+        why = MwFourTopo(p, want->N, H->Children, H->Sources, H->DupSetting);
     if (why == 0 && !MwFourPorts(H->FourPanelVp, on, vp))
         why = 0x20 | MW_FOUR_NO_PORT;
     if (why == 0 && sum > H->FourBudget)
@@ -974,9 +1544,19 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
         ExFreePoolWithTag(want, MW_TAG);
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
-    for (ULONG i = 0; i < want->N; i++)
-        map = (map & ~(0xFu << (4 * want->P[i].Src))) | want->P[i].Out << (4 * want->P[i].Src);
+    for (ULONG s = 0; s < MW_FOUR_OUTS; s++) {
+        ULONG mask;
+        const MW_FOUR_PATH *l = LeadOf(H, want, s, &mask);
+        if (l == NULL)
+            continue;
+        map = (map & ~(0xFu << (4 * s))) | l->Out << (4 * s);
+        if ((mask & (mask - 1)) == 0)
+            continue;
+        dup |= mask << (4 * s);
+        OneRotation(want, s);
+    }
     MwLog(A, L"D4_Commit", map);
+    MwLog(A, L"D4_Dup", dup);
     if (want->N == 0)
         A->CommitsNoPath++;
     else
@@ -1003,15 +1583,17 @@ NTSTATUS MwFourCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKAR
 /* A rotation changed without a commit (display.c): source Src's. */
 void MwFourRotate(MW_ADAPTER *A, ULONG Src, UINT Deg)
 {
-    if (Deg == ~0u)
+    /* The same again: a gamma ramp, or the other path of a duplicated source. */
+    if (Deg == ~0u || Src >= A->Hdmi.Sources || Deg == (Src == 0 ? A->RotDeg : A->Hdmi.X[Src - 1].RotDeg))
         return;
     if (Src == 0)
         MwSetRotation(A, Deg, L"UpdatePathRotation");
-    else if (Src < A->Hdmi.Sources)
+    else
         A->Hdmi.X[Src - 1].RotDeg = Deg;
     for (ULONG i = 0; i < A->Hdmi.Set.N; i++)
         if (A->Hdmi.Set.P[i].Src == Src)
             A->Hdmi.Set.P[i].Deg = Deg;
+    DupSet(A, Src);
 }
 
 /* The bugcheck screen (display.c MwSystemDisplayEnable, any IRQL): A->Fb,
@@ -1023,6 +1605,10 @@ BOOLEAN MwFourBugScreen(MW_ADAPTER *A, ULONG Target)
     MW_HDMI *H = &A->Hdmi;
     MW_SRC2 *s = NULL;
 
+    for (ULONG n = 0; n < MW_OUTS; n++)         /* a duplicated source's other output: that source */
+        for (LONG i = 0; i < H->Dup[n].N; i++)
+            if (H->Dup[n].M[i].Target == Target)
+                Target = n == 0 ? H->ActiveTarget : H->X[n - 1].Target;
     if (A->FbVa != NULL && A->PathActive && H->ActiveTarget == Target)
         return TRUE;
     for (ULONG x = 0; x < MW_SRC_EXTRA && s == NULL; x++)
@@ -1045,6 +1631,8 @@ BOOLEAN MwFourBugScreen(MW_ADAPTER *A, ULONG Target)
     A->ScanShowing = FALSE;
     if (s->WinMst != 0)
         MwScanWinToFb(A, s->WinMst, s->WinCfg, s->FbPa.LowPart);
+    H->Dup[s - H->X + 1].Lead = s->FbPa.LowPart;
+    MwDupPush(A, &H->Dup[s - H->X + 1]);
     return TRUE;
 }
 
@@ -1104,4 +1692,11 @@ void MwFourTrace(MW_ADAPTER *A)
         MwLog(A, on[i], (H->Out[i].ModeSets & 0xFFFF) | H->Out[i].Fails << 16);
     }
     MwLog(A, L"D4_Empty", H->FourEmpty);
+    MwLog(A, L"D4_DupCopies", H->DupCopies);
+    MwLog(A, L"D4_DupSkips", H->DupSkips);
+    MwLog(A, L"D4_DupVsyncs", H->DupVsyncs);
+    if (H->DupCopies != 0 && A->PerfHz != 0) {
+        MwLog(A, L"D4_DupUsAvg", (ULONG)(H->DupTicks * 1000000 / A->PerfHz / H->DupCopies));
+        MwLog(A, L"D4_DupUsMax", (ULONG)(H->DupMaxTicks * 1000000 / A->PerfHz));
+    }
 }

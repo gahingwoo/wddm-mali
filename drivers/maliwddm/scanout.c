@@ -609,7 +609,54 @@ static BOOLEAN AnyShows(const MW_ADAPTER *A, ULONG Iova)
     for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
         if (WinShows(A->Hdmi.X[x].Showing, A->Hdmi.X[x].WinIova, Iova))
             return TRUE;
+    for (ULONG s = 0; Iova != 0 && s < MW_OUTS; s++)
+        for (LONG i = 0; i < A->Hdmi.Dup[s].N; i++)
+            if (A->Hdmi.Dup[s].M[i].At == Iova)
+                return TRUE;
     return FALSE;
+}
+
+/* Duplicate with Displays4: the windows of a source's other outputs, each on
+ * its own port, to what they are to show. One writer at a time; one that
+ * comes meanwhile leaves it to the first, which looks again after letting
+ * go. A window whose port is being set is left for the next vsync
+ * (four.c MwFourDupTick). Any IRQL. */
+void MwDupPush(MW_ADAPTER *A, MW_DUP *D)
+{
+    PUCHAR vop = A->VopVa != NULL ? A->VopVa : A->Hdmi.Vop;
+    BOOLEAN again;
+
+    if (D->N == 0 || vop == NULL)
+        return;
+    do {
+        if (InterlockedExchange(&D->Pushing, 1) != 0)
+            return;
+        for (LONG i = 0; i < D->N; i++) {
+            MW_MIRROR *m = &D->M[i];
+            ULONG want = D->Upright ? D->UpAt : D->Lead;
+            if (m->Mst == 0 || m->At == want || MwFlipHeld(A, m->Cfg) || A->Hdmi.Hold)
+                continue;
+            SlotLeft(A, m->At);
+            m->At = want;
+            MwWinNote(&A->Hdmi, m->Mst, want);
+            WRITE_REGISTER_ULONG((PULONG)(vop + m->Mst), want);
+            WRITE_REGISTER_ULONG((PULONG)(vop + VOP_CFG_DONE), m->Cfg);
+        }
+        InterlockedExchange(&D->Pushing, 0);
+        again = FALSE;
+        for (LONG i = 0; i < D->N; i++)
+            again = again || (D->M[i].Mst != 0 && D->M[i].At != (D->Upright ? D->UpAt : D->Lead) &&
+                              !MwFlipHeld(A, D->M[i].Cfg) && !A->Hdmi.Hold);
+    } while (again);
+}
+
+/* The window of source Src is on Addr now, and those of its duplicates. */
+static void Leads(MW_ADAPTER *A, ULONG Src, ULONG Addr)
+{
+    A->Hdmi.Dup[Src].Lead = Addr;
+    KeMemoryBarrier();
+    if (A->Hdmi.Dup[Src].N != 0)
+        MwDupPush(A, &A->Hdmi.Dup[Src]);
 }
 
 /* Back to the firmware framebuffer. Any IRQL. */
@@ -628,6 +675,7 @@ void MwScanToFb(MW_ADAPTER *A)
     WinMoves(A, &A->ScanWinIova, 0);
     W(A, A->Win0Mst, A->Fb.PhysicAddress.LowPart);
     CfgDone(A, A->Win0Cfg);
+    Leads(A, 0, A->Fb.PhysicAddress.LowPart);
     A->ScanShowing = FALSE;
     A->ScanToFbs++;
     if (A->Hdmi.Switch)
@@ -1059,6 +1107,7 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
     WinMoves(A, &A->ScanWinIova, iova);
     W(A, A->Win0Mst, iova);
     CfgDone(A, A->Win0Cfg);
+    Leads(A, 0, iova);
     A->ScanShowing = TRUE;
     A->ScanFlips++;
     return TRUE;
@@ -1107,6 +1156,7 @@ BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
     WinMoves(A, &S->WinIova, iova);
     W(A, S->WinMst, iova);
     CfgDone(A, S->WinCfg);
+    Leads(A, (ULONG)(S - A->Hdmi.X) + 1, iova);
     S->Showing = TRUE;
     S->ScanFlips++;
     return TRUE;
@@ -1127,6 +1177,7 @@ void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
     WinMoves(A, &S->WinIova, 0);
     W(A, S->WinMst, S->FbPa.LowPart);
     CfgDone(A, S->WinCfg);
+    Leads(A, (ULONG)(S - A->Hdmi.X) + 1, S->FbPa.LowPart);
     S->Showing = FALSE;
     S->ToFbs++;
 }

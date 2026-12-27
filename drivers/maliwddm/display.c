@@ -899,8 +899,12 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
     }
     /* HdmiExtend's second source has its own (hpd.c). Without it the
      * source is always 0. */
-    if (Arg->VidPnSourceId != 0 && MwDualSrcOk(dev, Arg->VidPnSourceId))
-        return MwDualVisibility(dev, Arg->VidPnSourceId, Arg->Visible);
+    if (Arg->VidPnSourceId != 0 && MwDualSrcOk(dev, Arg->VidPnSourceId)) {
+        NTSTATUS st = MwDualVisibility(dev, Arg->VidPnSourceId, Arg->Visible);
+        if (dev->Hdmi.Four)
+            MwFourDupVisible(dev, Arg->VidPnSourceId, Arg->Visible);
+        return st;
+    }
     dev->SourceVisible = Arg->Visible;
     if (Arg->Visible) dev->VisibleOn++; else dev->VisibleOff++;
     if (Arg->Visible)
@@ -940,6 +944,8 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
         if (!on)
             MwRepaint(dev, 0);
     }
+    if (dev->Hdmi.Four)
+        MwFourDupVisible(dev, 0, Arg->Visible);
     return STATUS_SUCCESS;
 }
 

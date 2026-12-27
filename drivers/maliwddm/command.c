@@ -1764,6 +1764,24 @@ typedef struct {
     LONG64 Addr[2];
 } MW_VSYNC;
 
+/* Duplicate with Displays4: the vsync N of source Src on its other targets
+ * too, as below for the panel's clone. */
+static void DupVsync(MW_ADAPTER *A, ULONG Src, DXGKARGCB_NOTIFY_INTERRUPT_DATA N)
+{
+    const MW_DUP *d = &A->Hdmi.Dup[Src];
+    ULONG first = N.CrtcVsync.VidPnTargetId;
+
+    for (LONG i = 0; i < d->N && i < MW_OUTS - 1; i++) {
+        ULONG t = d->M[i].Target;
+        if (t >= A->Hdmi.Children || t == first)
+            continue;
+        N.CrtcVsync.VidPnTargetId = t;
+        MwRing(MW_RING_VSYNC, t, (ULONG64)N.CrtcVsync.PhysicalAddress.QuadPart);
+        A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &N);
+        A->Hdmi.DupVsyncs++;
+    }
+}
+
 static BOOLEAN SyncVsync(PVOID Context)
 {
     const MW_VSYNC *v = (const MW_VSYNC *)Context;
@@ -1781,6 +1799,7 @@ static BOOLEAN SyncVsync(PVOID Context)
             n.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[0];
         MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+        DupVsync(a, 0, n);
         /* HdmiDuplicate: the same vsync, the same flip, on the clone's
          * second target, as two CRTCs would raise it (dual_calc.h
          * MwCloneVsyncTarget). CloneTgt is set before Clone goes TRUE. */
@@ -1812,6 +1831,7 @@ static BOOLEAN SyncVsync(PVOID Context)
             nx.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[s];
         MwRing(MW_RING_VSYNC, nx.CrtcVsync.VidPnTargetId, (ULONG64)nx.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &nx);
+        DupVsync(a, s, nx);
     }
     return TRUE;
 }
@@ -1964,6 +1984,8 @@ void MwShowSave(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     if (A->SourceVisible && !A->Stopping)
         ShowPrimary(A, P);
+    if (A->Hdmi.Four)
+        MwFourDupOwed(A, 0, P);
 }
 
 /* One vsync of the sources in V->Srcs. DISPATCH_LEVEL, one at a time. */
@@ -2055,6 +2077,8 @@ extra:
         }
         s2->Vsyncs++;
     }
+    if (a->Hdmi.Four && MwFourDupTick(a, V->Srcs) && a->CopyThread != NULL)
+        KeSetEvent(&a->CopyEvent, IO_NO_INCREMENT, FALSE);
     /* An IOMMU fault turns scan-out off (scanout.c); look every 8th tick,
      * on the RK3566 at every one (it stops both screens). */
     if ((a->Vsyncs & 7) == 0 || a->Hdmi.R68 || (a->Hdmi.Four && (++a->Hdmi.FourTicks & 7) == 0))
@@ -2288,6 +2312,8 @@ static VOID CopyThread(PVOID Context)
         }
         if (MwDualOn(a))
             MwDualCopy(a);
+        if (a->Hdmi.Four)
+            MwFourDupWork(a);
         ExReleaseFastMutex(&a->CopyLock);
         InterlockedExchange(&a->CopyBusy, 0);
         for (ULONG x = 1; x < a->Hdmi.Sources; x++)

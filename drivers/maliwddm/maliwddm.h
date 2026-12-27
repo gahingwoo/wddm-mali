@@ -322,7 +322,30 @@ typedef struct _MW_OUT {
     PHYSICAL_ADDRESS FbPa;
     SIZE_T FbBytes;
     ULONG ModeSets, Fails;
+    UINT ShowW, ShowH, ShowPitch;       /* the picture its window is set up for */
 } MW_OUT;
+
+/* Duplicate with Displays4 (four.c), one for each source: the windows of its
+ * other outputs, which show what the source's own window does (Lead, the
+ * address last written there). Upright: the panel is among them and turned.
+ * They then show a copy the right way up, in one of two buffers (UpAt). */
+typedef struct _MW_MIRROR {
+    ULONG Target;               /* its child */
+    ULONG Mst, Cfg;             /* 0: the output is not driven */
+    volatile ULONG At;          /* the address last written */
+} MW_MIRROR;
+typedef struct _MW_DUP {
+    volatile LONG N;            /* of M; 0: no Duplicate */
+    MW_MIRROR M[MW_OUTS - 1];
+    volatile LONG Pushing;      /* one writer at a time (scanout.c MwDupPush) */
+    volatile ULONG Lead, UpAt;
+    BOOLEAN Upright;
+    UINT UpW, UpH;
+    PUCHAR UpVa[2];
+    ULONG UpPa[2], UpNext;
+    volatile LONG UpSeq, Asked; /* the flip copied last; the vsync asked the copy thread */
+    ULONG64 NotBefore;
+} MW_DUP;
 
 /* Displays4: what a commit asks for, a path for each source in use. */
 typedef struct _MW_FOUR_PATH {
@@ -572,14 +595,18 @@ typedef struct _MW_HDMI {
      * Present and Child are used then. */
     MW_OUT Out[MW_OUTS];
     /* Displays4 (Four, four.c). Set: the arrangement of the last commit;
-     * FourSrcOut: the output each source is on (MW_OUT_NONE, MW_FOUR_BOOT).
+     * FourSrcOut: the output each source is on (MW_OUT_NONE, MW_FOUR_BOOT),
+     * of several (Duplicate) the one whose window it flips.
      * FourPanelVp and FourPanelWin: where the firmware lit the panel (0xFF
      * no panel). FourPorts: ports for the other outputs. FourMixOn: the
      * overlay R88MixPortSel and R88MixLayerSel is written. FourBudget: kHz
      * all outputs may have together. FourVs: when each source's vsync is
      * due (the timer's callback alone). */
     MW_FOUR_SET Set;
-    ULONG FourSrcOut[MW_OUTS];
+    ULONG FourSrcOut[MW_OUTS], FourSrcMask[MW_OUTS];    /* Mask: every output on the source, a bit each */
+    MW_DUP Dup[MW_OUTS];
+    ULONG DupCopies, DupSkips, DupVsyncs;
+    ULONG64 DupTicks, DupMaxTicks;
     ULONG FourPanelVp, FourPanelWin, FourPanelW, FourPanelH, FourPanelPitch, FourPanelKhz;
     BOOLEAN FourPanelMapped, FourMixOn;
     ULONG FourPorts, FourBudget, FourEmpty, FourTicks;
@@ -1902,6 +1929,11 @@ BOOLEAN MwFourFbUsed(MW_ADAPTER *A, ULONG Out);
 void MwFourRotate(MW_ADAPTER *A, ULONG Src, UINT Deg);
 BOOLEAN MwFourBugScreen(MW_ADAPTER *A, ULONG Target);
 void MwFourHandBack(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D);
+void MwDupPush(MW_ADAPTER *A, MW_DUP *D);                       /* scanout.c */
+BOOLEAN MwFourDupTick(MW_ADAPTER *A, ULONG Srcs);
+void MwFourDupWork(MW_ADAPTER *A);
+void MwFourDupOwed(MW_ADAPTER *A, ULONG Src, struct _MW_ALLOCATION *P);
+void MwFourDupVisible(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible);
 /* A write to the VOP2 of an Esmart window's enable or address is noted, for
  * fbkeep.c. Any IRQL. */
 static __inline void MwWinNote(MW_HDMI *H, ULONG Off, ULONG V)

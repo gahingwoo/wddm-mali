@@ -35,6 +35,7 @@ void MwCopyThreadStop(MW_ADAPTER *A)
     KeWaitForSingleObject(A->CopyThread, 0, 0, FALSE, NULL);
     A->CopyThread = NULL;
 }
+int SteadyClock;
 /* Ms of vsync ticks with the copy thread running behind them. */
 void RunVsync(ULONG Ms)
 {
@@ -45,8 +46,11 @@ void RunVsync(ULONG Ms)
         Now = max(Now, (ULONG64)ExTimerDue);
         ExTimerDue = 0;
         VsyncExCallback(NULL, Ad);
-        if (Ad->CopyEvent.Signalled)
+        if (Ad->CopyEvent.Signalled) {
+            SteadyClock *= 2;           /* the poll thread's 200 ms are not the copy thread's */
             Pump(1);
+            SteadyClock /= 2;
+        }
     }
     Now = end;
 }
