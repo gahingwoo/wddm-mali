@@ -1064,6 +1064,255 @@ static void t_autogen()
     drop(t);
 }
 
+// ---- many resources that look alike ----------------------------------------
+// A landscape in tiles: buffers and textures of one size and one format, all
+// filled first and drawn later, so nothing but the handle tells them apart.
+
+static DWORD tint(int i, UINT level = 0)
+{
+    static const DWORD c[8] = {0xffe03030, 0xff30c030, 0xff4060ff, 0xffe0d020, 0xff20c0d0, 0xffd040d0, 0xffffffff, 0xffff9020};
+    return (c[i & 7] >> level & 0x7f7f7f7f) | 0xff000000;
+}
+
+static void t_alike_buffers()
+{
+    clear();
+    // D3D9Ex has no managed pool.
+    const D3DPOOL pool = g_ex ? D3DPOOL_DEFAULT : D3DPOOL_MANAGED;
+    IDirect3DVertexBuffer9 *vb[6] = {};
+    IDirect3DIndexBuffer9 *ib[6] = {};
+    T(dev->SetFVF(FVF_VT));
+    for (int i = 0; i < 6; i++) {
+        VT *p = nullptr;
+        WORD *q = nullptr;
+        T(dev->CreateVertexBuffer(8 * sizeof(VT), D3DUSAGE_WRITEONLY, FVF_VT, pool, &vb[i], nullptr));
+        T(dev->CreateIndexBuffer(12, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, pool, &ib[i], nullptr));
+        if (!vb[i] || !ib[i])
+            return;
+        const float x = (float)(i % 3) * 42, y = (float)(i / 3) * 64;
+        const VT v[8] = {{x, y, .5f, 1, tint(i)}, {x + 38, y, .5f, 1, tint(i)}, {x, y + 26, .5f, 1, tint(i)}, {x + 38, y + 26, .5f, 1, tint(i)},
+                         {x, y + 30, .5f, 1, tint(i + 1)}, {x + 38, y + 30, .5f, 1, tint(i + 1)}, {x, y + 60, .5f, 1, 0xff000000}, {x + 38, y + 60, .5f, 1, tint(i)}};
+        T(vb[i]->Lock(0, 0, (void **)&p, 0));
+        if (p)
+            memcpy(p, v, sizeof v);
+        T(vb[i]->Unlock());
+        // Every second one shows its lower half.
+        const WORD a = (i & 1) * 4;
+        const WORD idx[6] = {a, (WORD)(a + 1), (WORD)(a + 2), (WORD)(a + 2), (WORD)(a + 1), (WORD)(a + 3)};
+        T(ib[i]->Lock(0, 0, (void **)&q, 0));
+        if (q)
+            memcpy(q, idx, sizeof idx);
+        T(ib[i]->Unlock());
+    }
+    // The last one filled is not drawn: only what is near is.
+    for (int i = 0; i < 5; i++) {
+        T(dev->SetStreamSource(0, vb[i], 0, sizeof(VT)));
+        T(dev->SetIndices(ib[i]));
+        T(dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 8, 0, 2));
+    }
+    // One changes in part, and the others have to stay.
+    VT *p = nullptr;
+    T(vb[2]->Lock(sizeof(VT), 2 * sizeof(VT), (void **)&p, 0));
+    if (p) {
+        const VT v[2] = {{122, 20, .5f, 1, 0xffffffff}, {84, 60, .5f, 1, 0xffffffff}};
+        memcpy(p, v, sizeof v);
+    }
+    T(vb[2]->Unlock());
+    for (int i = 0; i < 5; i += 2) {
+        T(dev->SetStreamSource(0, vb[i], 0, sizeof(VT)));
+        T(dev->SetIndices(ib[i]));
+        T(dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 8, 0, 2));
+    }
+    T(dev->SetStreamSource(0, nullptr, 0, 0));
+    T(dev->SetIndices(nullptr));
+    for (int i = 0; i < 6; i++) {
+        drop(vb[i]);
+        drop(ib[i]);
+    }
+}
+
+static void paint(IDirect3DTexture9 *t, int i, UINT level, const RECT *part = nullptr)
+{
+    D3DLOCKED_RECT r = {};
+    D3DSURFACE_DESC d = {};
+    T(t->GetLevelDesc(level, &d));
+    HRESULT hr = t->LockRect(level, &r, part, 0);
+    T(hr);
+    if (FAILED(hr))
+        return;
+    const UINT w = part ? part->right - part->left : d.Width, h = part ? part->bottom - part->top : d.Height;
+    for (UINT y = 0; y < h; y++)
+        for (UINT x = 0; x < w; x++)
+            ((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = x + y < w / 3 ? 0xff000000 : tint(i, level);
+    T(t->UnlockRect(level));
+}
+
+static void t_alike_textures()
+{
+    clear();
+    static const UINT size[8] = {64, 32, 64, 16, 32, 64, 32, 64};
+    IDirect3DTexture9 *t[8] = {}, *s[8] = {};
+    for (int i = 0; i < 8; i++) {
+        T(dev->CreateTexture(size[i], size[i], 0, 0, D3DFMT_X8R8G8B8, g_ex ? D3DPOOL_SYSTEMMEM : D3DPOOL_MANAGED, &t[i], nullptr));
+        if (!t[i])
+            return;
+        for (UINT l = 0; l < t[i]->GetLevelCount(); l++)
+            paint(t[i], i, l);
+    }
+    for (int i = 0; g_ex && i < 8; i++) {
+        T(dev->CreateTexture(size[i], size[i], 0, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &s[i], nullptr));
+        if (s[i])
+            T(dev->UpdateTexture(t[i], s[i]));
+    }
+    T(dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
+    for (int i = 0; i < 7; i++) {
+        const float x = (float)(i & 3) * 32, y = (float)(i >> 2) * 64;
+        T(dev->SetTexture(0, g_ex ? s[i] : t[i]));
+        quad(x, y, x + 30, y + 30, ~0u);
+        quad(x, y + 32, x + 14, y + 46, ~0u);
+        quad(x + 16, y + 32, x + 22, y + 38, ~0u);
+    }
+    // A texture made last to be drawn into is of nobody's content either.
+    IDirect3DTexture9 *r = nullptr;
+    IDirect3DSurface9 *o = nullptr, *back = nullptr;
+    T(dev->GetRenderTarget(0, &back));
+    T(dev->CreateTexture(32, 32, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &r, nullptr));
+    if (r && SUCCEEDED(r->GetSurfaceLevel(0, &o))) {
+        T(dev->SetTexture(0, nullptr));
+        T(dev->SetRenderTarget(0, o));
+        T(dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff808000, 1, 0));
+        T(dev->SetRenderTarget(0, back));
+        T(dev->SetTexture(0, r));
+        quad(96, 64, 126, 94, ~0u);
+    }
+    T(dev->SetTexture(0, nullptr));
+    drop(o);
+    drop(back);
+    drop(r);
+    for (int i = 0; i < 8; i++) {
+        drop(t[i]);
+        drop(s[i]);
+    }
+}
+
+// Parts of a texture that change, and one staging texture for many: how a
+// program that loads as it goes brings its textures up to date.
+static void t_streaming()
+{
+    clear();
+    IDirect3DTexture9 *s = nullptr, *a = nullptr, *b = nullptr, *m = nullptr, *little = nullptr;
+    T(dev->CreateTexture(32, 32, 0, 0, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &s, nullptr));
+    T(dev->CreateTexture(32, 32, 0, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &a, nullptr));
+    T(dev->CreateTexture(32, 32, 0, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &b, nullptr));
+    T(dev->CreateTexture(16, 16, 0, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &little, nullptr));
+    if (!s || !a || !b || !little)
+        return;
+    T(dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
+    for (UINT l = 0; l < s->GetLevelCount(); l++)
+        paint(s, 0, l);
+    T(dev->UpdateTexture(s, a));
+    for (UINT l = 0; l < s->GetLevelCount(); l++)
+        paint(s, 1, l);
+    T(dev->UpdateTexture(s, b));
+    // The smaller one takes the levels it has.
+    for (UINT l = 0; l < s->GetLevelCount(); l++)
+        paint(s, 2, l);
+    T(dev->UpdateTexture(s, little));
+    IDirect3DTexture9 *all[3] = {a, b, little};
+    for (int i = 0; i < 3; i++) {
+        T(dev->SetTexture(0, all[i]));
+        quad(i * 34.f, 0, i * 34.f + 32, 32, ~0u);
+        quad(i * 34.f, 34, i * 34.f + 16, 50, ~0u);
+        quad(i * 34.f + 18, 34, i * 34.f + 26, 42, ~0u);
+    }
+    // A quarter of every level, by the managed pool where there is one.
+    T(dev->CreateTexture(32, 32, 3, 0, D3DFMT_X8R8G8B8, g_ex ? D3DPOOL_SYSTEMMEM : D3DPOOL_MANAGED, &m, nullptr));
+    if (m) {
+        IDirect3DTexture9 *v = nullptr;
+        if (g_ex)
+            T(dev->CreateTexture(32, 32, 3, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &v, nullptr));
+        for (int pass = 0; pass < 2; pass++) {
+            for (UINT l = 0; l < 3; l++) {
+                const LONG n = 32 >> l;
+                const RECT part = {n / 2, 0, n, n / 2};
+                paint(m, 3 + pass, l, pass ? &part : nullptr);
+            }
+            if (v)
+                T(dev->UpdateTexture(m, v));
+            T(dev->SetTexture(0, v ? v : m));
+            const float x = pass * 64.f;
+            quad(x, 54, x + 32, 86, ~0u);
+            quad(x + 34, 54, x + 50, 70, ~0u);
+            quad(x + 34, 72, x + 42, 80, ~0u);
+        }
+        drop(v);
+    }
+    // Blocks of a compressed texture, one at a time into a larger one.
+    IDirect3DTexture9 *from = nullptr, *atlas = nullptr;
+    IDirect3DSurface9 *sf = nullptr, *sa = nullptr;
+    T(dev->CreateTexture(16, 16, 1, 0, D3DFMT_DXT1, D3DPOOL_SYSTEMMEM, &from, nullptr));
+    T(dev->CreateTexture(32, 32, 1, 0, D3DFMT_DXT1, D3DPOOL_DEFAULT, &atlas, nullptr));
+    D3DLOCKED_RECT r = {};
+    if (from && atlas && SUCCEEDED(from->GetSurfaceLevel(0, &sf)) && SUCCEEDED(atlas->GetSurfaceLevel(0, &sa)) &&
+        SUCCEEDED(sf->LockRect(&r, nullptr, 0))) {
+        for (int i = 0; i < 16; i++) {
+            const WORD block[4] = {(WORD)(0x1f << i % 11 | i * 0x800), (WORD)(i * 0x7ff), 0xe4e4, 0x1b1b};
+            memcpy((BYTE *)r.pBits + (i / 4) * r.Pitch + (i % 4) * 8, block, 8);
+        }
+        T(sf->UnlockRect());
+        for (int i = 0; i < 4; i++) {
+            const RECT part = {(i & 1) * 8, (i >> 1) * 8, (i & 1) * 8 + 8, (i >> 1) * 8 + 8};
+            for (int k = 0; k < 4; k++) {
+                const POINT at = {((3 - i) & 1) * 8 + (k & 1) * 16, (i >> 1) * 8 + (k >> 1) * 16};
+                T(dev->UpdateSurface(sf, &part, sa, &at));
+            }
+        }
+        T(dev->SetTexture(0, atlas));
+        quad(0, 90, 32, 122, ~0u);
+    } else {
+        T(E_FAIL);
+    }
+    // Every face and level of a cube.
+    IDirect3DCubeTexture9 *cs = nullptr, *cd = nullptr;
+    T(dev->CreateCubeTexture(16, 2, 0, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &cs, nullptr));
+    T(dev->CreateCubeTexture(16, 2, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &cd, nullptr));
+    if (cs && cd) {
+        for (int f = 0; f < 12; f++) {
+            D3DLOCKED_RECT c = {};
+            T(cs->LockRect((D3DCUBEMAP_FACES)(f / 2), f & 1, &c, nullptr, 0));
+            for (int y = 0; c.pBits && y < (16 >> (f & 1)); y++)
+                for (int x = 0; x < (16 >> (f & 1)); x++)
+                    ((DWORD *)((BYTE *)c.pBits + y * c.Pitch))[x] = tint(f / 2, f & 1);
+            T(cs->UnlockRect((D3DCUBEMAP_FACES)(f / 2), f & 1));
+        }
+        T(dev->UpdateTexture(cs, cd));
+        struct { float x, y, z, w, u, v, r; } q[4];
+        T(dev->SetTexture(0, cd));
+        T(dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+        T(dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0)));
+        for (int i = 0; i < 12; i++) {
+            const float n = i & 1 ? 6.f : 14.f, x = 36 + (i / 2) * 15.f - .5f, y = (i & 1 ? 106.f : 90.f) - .5f, g = i / 2 & 1 ? -1.f : 1.f;
+            for (int k = 0; k < 4; k++) {
+                const float e = k & 1 ? .8f : -.8f, h = k & 2 ? .8f : -.8f;
+                q[k] = {x + (k & 1) * n, y + (k >> 1) * n, .5f, 1, i < 4 ? g : e, i < 4 ? e : i < 8 ? g : h, i < 8 ? h : g};
+            }
+            T(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]));
+        }
+        T(dev->SetTexture(0, nullptr));
+    }
+    drop(cs);
+    drop(cd);
+    drop(sf);
+    drop(sa);
+    drop(from);
+    drop(atlas);
+    drop(s);
+    drop(a);
+    drop(b);
+    drop(m);
+    drop(little);
+}
+
 // render-texture: WARP for ARM64 and for x64 differ by 1 % here themselves (a
 // sample between two texels, 2026-12-28).
 struct Case { const char *name; void (*draw)(); double bad; };    // bad: % of pixels that may differ
@@ -1077,7 +1326,8 @@ static const Case kCases[] = {
     {"cull-scissor", t_cull_scissor, .2}, {"buffers", t_buffers, .5}, {"instancing", t_instancing, .5},
     {"render-texture", t_render_texture, 1.5}, {"mrt", t_mrt, 1}, {"mrt-mask", t_mrt_mask, 1}, {"cube", t_cube, 2},
     {"vertex-texture", t_vertex_texture, 1}, {"copies", t_copies, 1}, {"srgb", t_srgb, .5},
-    {"autogen", t_autogen, 1},
+    {"autogen", t_autogen, 1}, {"alike-buffers", t_alike_buffers, .2}, {"alike-textures", t_alike_textures, .5},
+    {"streaming", t_streaming, 1},
 };
 
 // ---- the machinery -----------------------------------------------------
