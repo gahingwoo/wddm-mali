@@ -577,6 +577,64 @@ unsigned VsyncBy[8], Indicates;
 ULONG64 VsyncAddr[8];
 int Told[8];
 
+/* ---- the flip queue ---- */
+extern DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 MwSetVidPnSourceAddressWithMultiPlaneOverlay3 __attribute__((weak));
+int Wddm24;
+unsigned OverlayVsyncs;
+static TOPO shownTopo;          /* the last committed */
+static struct { ULONGLONG sent, done; ULONG64 addr[4096]; const MW_ALLOCATION *shown; } fq[8];
+unsigned FlipsPending(ULONG src) { return (unsigned)(fq[src].sent - fq[src].done); }
+
+/* VidSchiProcessIsrVSync and VidSchiIsExpectedVSyncCookie of 26100.9711. */
+static void overlayVsync(DXGKARGCB_NOTIFY_INTERRUPT_DATA *d)
+{
+    ULONG t = d->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId, s = 8;
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 *p = d->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo;
+    CHECK(d->CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount == 1 && p->LayerIndex == 0,
+          "more planes than the adapter has: bugcheck 0x119, P1 0xE");
+    CHECK(d->CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency == 10000000 && d->CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter == Now, "the vsync's clock");
+    NEED(t < 8);
+    VsyncBy[t]++; OverlayVsyncs++;
+    for (int i = 0; i < shownTopo.n; i++) if (shownTopo.p[i].tgt == t) s = shownTopo.p[i].src;
+    if (s == 8 || p->PresentId == 0) return;
+    CHECK(p->PresentId <= fq[s].sent, "source %u: a flip that was never sent, %llu of %llu", s, p->PresentId, fq[s].sent);
+    if (p->PresentId > fq[s].done) fq[s].done = p->PresentId;
+    VsyncAddr[t] = fq[s].addr[p->PresentId % 4096];
+    /* the newest one: the driver must really have shown it */
+    if (p->PresentId == fq[s].sent) {
+        ULONG x = MwSrcIn(Ad, s);
+        CHECK(x == 0 ? Ad->ShownSeq == Ad->FlipSeq || Ad->ScanShowing || !Ad->SourceVisible
+                     : Ad->Hdmi.X[x - 1].ShownSeq == Ad->Hdmi.X[x - 1].FlipSeq || Ad->Hdmi.X[x - 1].Showing || !Ad->Hdmi.X[x - 1].Visible,
+              "source %u: reported before it was copied", s);
+    }
+}
+/* One flip as VidSchiSetupMmIoFlipMultiPlaneOverlay3 makes it; a NULL: the
+ * plane off. */
+static NTSTATUS overlayFlip(ULONG src, MW_ALLOCATION *a, ULONG64 addr, int direct)
+{
+    DXGK_PRIMARYCONTEXTDATA c = { 0 }, *pc = &c;
+    DXGK_MULTIPLANE_OVERLAY_PLANE3 p = { 0 }, *pp = &p;
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 f = { 0 };
+    NTSTATUS st;
+    f.VidPnSourceId = src;
+    f.PlaneCount = 1;
+    f.ppPlanes = &pp;
+    if (!direct) p.InputFlags.FlipOnNextVSync = 1;
+    if (a) {
+        c.hAllocation = a;
+        c.SegmentAddress.QuadPart = addr;
+        p.InputFlags.Enabled = 1;
+        p.PresentId = ++fq[src].sent;
+        p.ContextCount = 1;
+        p.ppContextData = &pc;
+        fq[src].addr[p.PresentId % 4096] = addr;
+    }
+    fq[src].shown = a;
+    st = MwSetVidPnSourceAddressWithMultiPlaneOverlay3(Ad, &f);
+    CHECK(st == 0 && f.OutputFlags.Value == 0 && p.OutputFlags.Value == 0, "source %u: status %x, flags %x %x", src, st, f.OutputFlags.Value, p.OutputFlags.Value);
+    return st;
+}
+
 static NTSTATUS cbAcquire(HANDLE h, DXGK_DISPLAY_INFORMATION *d) { *d = post; return 0; }
 static NTSTATUS cbAcpi(HANDLE h, ULONG u, ACPI_EVAL_INPUT_BUFFER_COMPLEX *i, ULONG n, ACPI_EVAL_OUTPUT_BUFFER *o, ULONG m) { return STATUS_OBJECT_NAME_NOT_FOUND; }
 static CM_RESOURCE_LIST res;
@@ -594,7 +652,15 @@ static NTSTATUS cbInfo(HANDLE h, DXGK_DEVICE_INFO *i)
 }
 static NTSTATUS cbIndicate(HANDLE h, DXGK_CHILD_STATUS *s) { NEED(s->ChildUid < 8); Told[s->ChildUid] = s->HotPlug.Connected; Indicates++; return 0; }
 static void cbNotify(HANDLE h, DXGKARGCB_NOTIFY_INTERRUPT_DATA *d)
-{ NEED(d->CrtcVsync.VidPnTargetId < 8); VsyncBy[d->CrtcVsync.VidPnTargetId]++; VsyncAddr[d->CrtcVsync.VidPnTargetId] = d->CrtcVsync.PhysicalAddress.QuadPart; }
+{
+    if (d->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        CHECK(Wddm24 && MwSetVidPnSourceAddressWithMultiPlaneOverlay3, "an overlay vsync below 2.3");
+        overlayVsync(d);
+        return;
+    }
+    NEED(d->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC);
+    NEED(d->CrtcVsync.VidPnTargetId < 8); VsyncBy[d->CrtcVsync.VidPnTargetId]++; VsyncAddr[d->CrtcVsync.VidPnTargetId] = d->CrtcVsync.PhysicalAddress.QuadPart;
+}
 static void cbDpc(HANDLE h) { }
 static BOOLEAN cbQueue(HANDLE h) { return 1; }
 static NTSTATUS cbSync(HANDLE h, PKSYNCHRONIZE_ROUTINE f, PVOID c, ULONG m, BOOLEAN *r) { *r = f(c); return 0; }
@@ -744,6 +810,7 @@ int Set(const TOPO *t)
         if (!IsSup()) return 1;
     }
     st = MwCommitVidPn(Ad, &c);
+    if (st == 0) shownTopo = *t;
     NEED(vp.refs == 0 && sets_live == 0);
     return st;
 }
@@ -787,6 +854,9 @@ int AdapterStart(void)
     Ad->Dxgk.DxgkCbQueueDpc = cbQueue;
     Ad->Dxgk.DxgkCbSynchronizeExecution = cbSync;
     for (int i = 0; i < 8; i++) { Told[i] = -1; VsyncBy[i] = 0; }
+    Wddm24 = getenv("WDDM24") != NULL;
+    memset(fq, 0, sizeof(fq));
+    shownTopo.n = 0;
     Ad->Stopping = FALSE;
     Ad->Tspi4m = Bd.tspi4m;
     Ad->UsbcPort = Bd.tspi4m && Bd.usbcpd;
@@ -847,6 +917,15 @@ MW_ALLOCATION *Primary(ULONG src, UINT w, UINT h)
 }
 void Unprimary(MW_ALLOCATION *a)
 {
+    /* DxgkDestroyAllocationInternal, ForcePlanesOff, DisableMPOPlanes: a
+     * direct call, no flip, below device level. */
+    if (Wddm24)
+        for (ULONG s = 0; s < 8; s++)
+            if (fq[s].shown == a) {
+                if (MwSetVidPnSourceAddressWithMultiPlaneOverlay3) overlayFlip(s, NULL, 0, 1);
+                else CHECK(0, "source %u's shown primary destroyed: dxgkrnl calls DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 at 0 (0x3B)", s);
+                fq[s].shown = NULL;
+            }
     MwScanLeave(Ad, a);
     ExAcquireFastMutex(&Ad->MmuLock);
     MwScanUnmap(Ad, a);
@@ -862,12 +941,20 @@ void Flip(ULONG src, MW_ALLOCATION *a)
     f.VidPnSourceId = src;
     f.hAllocation = a;
     f.PrimaryAddress.QuadPart = 0x700000000ll + (a - pr) * 0x10000000ll;
+    if (Wddm24 && MwSetVidPnSourceAddressWithMultiPlaneOverlay3) {
+        overlayFlip(src, a, f.PrimaryAddress.QuadPart, 0);
+        return;
+    }
+    fq[src].shown = a;
     MwSetVidPnSourceAddress(Ad, &f);
 }
 NTSTATUS PlaneOffFlip(ULONG src)
 {
     DXGK_MULTIPLANE_OVERLAY_PLANE p = { 0 };
     DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY f = { 0 };
+    if (Wddm24 && MwSetVidPnSourceAddressWithMultiPlaneOverlay3)
+        return overlayFlip(src, NULL, 0, 0);
+    fq[src].shown = NULL;
     f.VidPnSourceId = src;
     f.Flags.Value = 4;          /* FlipOnNextVSync */
     f.PlaneCount = 1;

@@ -217,23 +217,41 @@ at 2.5.
 |---|---|---|---|
 | `DISPLAYID_DESCRIPTOR` (QAI 20) | [QAI types][qai]; no word on "none" | `STATUS_MONITOR_NO_DESCRIPTOR`, dxgkrnl's own answer below 2.3 | |
 | A 3x4 colour matrix cap needs `DxgkDdiSetTargetGamma` | dxgkrnl, `DXGADAPTER::Initialize` | not claimed | |
-| `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay` (the 1.3 form) must be there and return `STATUS_SUCCESS`, overlay caps or not: see below | dxgkrnl, `IsLegacyDisplayStateSynchronization`; dxgmms2, `VidSchiSubmitDisablePlanesFlip` | was missing: bugcheck 0xD1 on the TaishanPi 4M at 2.4, at the first stop of the adapter | closed, not on a board yet |
+| `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3` must be there and return `STATUS_SUCCESS`, overlay caps or not, and then takes every flip: see below | dxgkrnl, `IsLegacyDisplayStateSynchronization`, `DisableMPOPlanes`; dxgmms2, `VidSchiExecuteMmIoFlip` | was missing: bugcheck 0x3B on the TaishanPi 4M at 2.4, at a mode change | closed in the host tests, not on a board yet |
 
 From a reported 2.3 on, dxgkrnl no longer flushes the whole scheduler when a
-source goes away. At a stop of the adapter, a mode set, a source made
-invisible or without an owner it flushes that source and sends one flip
-that switches plane 0 off. The switch is the reported version only; no cap
-turns it off. What the flip needs (26100.9711 and 22621.2428, amd64):
+source goes away. The switch is the reported version only; no cap turns it
+off (26100.9711 and 22621.2428, amd64). Plane 0 is then switched off in two
+ways, and neither tests the DDI for NULL:
 
-- **Which form:** without `SupportMultiPlaneOverlay`, the 1.3 form, with one
-  plane: layer 0, `Enabled` 0, no allocation.
-- **NULL:** not tested. The call goes to address 0.
-- **Status:** anything but `STATUS_SUCCESS` is bugcheck 0x119, P1 0xB.
-- **Vsync:** none needed. The scheduler completes this flip itself, so the
-  overlay forms of the vsync interrupt are not needed.
-- **Not the 2.1 form:** if that entry is there, dxgmms2 sends every flip
-  through it, and the post-present call and the plane vsync come with it.
-- **The rest of the overlay DDIs** are behind the cap and stay out.
+- **As a flip:** at a stop of the adapter, a mode set, a source made
+  invisible or without an owner. It takes the 2.1 form if the table has it,
+  else the 1.3 form.
+- **By itself:** when a primary is destroyed while its source shows it
+  (`DxgkDestroyAllocationInternal`, `DisableMPOPlanes`). Always the 2.1
+  form, and not at device level. A mode change does it.
+
+So the 2.1 form has to be there, and it cannot be there for this alone:
+
+- **Every flip comes through it.** With the entry in the table and a
+  reported 2.2 or more, `DXGADAPTER::ReadConfig` says so to dxgmms2, which
+  no longer calls `DxgkDdiSetVidPnSourceAddress` for a flip. No overlay cap
+  is looked at.
+- **Such a flip is completed by its `PresentId`,** which only the overlay
+  vsyncs carry. The driver sends
+  `DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2` with one plane once
+  the first such flip has come, and the plain vsync before that and below
+  2.3. More planes than claimed are bugcheck 0x119, P1 0xE.
+- **`PresentId` counts per VidPN source.** A vsync names the flip whose
+  picture is on the screen, as the address did.
+- **IRQL:** at interrupt level as a rule ([MPO3][mpo3]), below it for the
+  direct call. The driver only writes registers there.
+- **Status and output flags:** `STATUS_SUCCESS` and none. `STATUS_RETRY` or
+  `PrePresentNeeded` would bring a second call at PASSIVE_LEVEL,
+  `PostPresentNeeded` the post-present DDI.
+- `DxgkDdiControlInterrupt` is still asked for the plain vsync.
+
+The rest of the overlay DDIs are behind the overlay cap, and stay out.
 
 The other entries that are NULL at 2.4 are safe on 26100.9711. Dxgkrnl fills
 in a default for `ControlModeBehavior`, `UpdateMonitorLinkInfo`,
@@ -268,6 +286,7 @@ impossible on Bifrost, whose job manager has no scheduling processor.
 [w21]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-2-1-features
 [link]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_updatemonitorlinkinfo
 [mode]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_controlmodebehavior
+[mpo3]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_setvidpnsourceaddresswithmultiplaneoverlay3
 [qai]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ne-d3dkmddi-_dxgk_queryadapterinfotype
 [hpd]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/monitor-hot-plug-detection
 [detect]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_displaydetectcontrol

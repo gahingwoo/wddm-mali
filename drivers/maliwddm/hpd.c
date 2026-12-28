@@ -3689,7 +3689,7 @@ static void HandBackHdmi(MW_ADAPTER *A, DXGK_DISPLAY_INFORMATION *D)
 /* SetVidPnSourceAddress for source 1 (or 2, RK3588 UsbcDp): scanned out at
  * once if it can be, else left to the copy thread at the next vsync. Any
  * IRQL. */
-NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, MW_ALLOCATION *p, PHYSICAL_ADDRESS Addr)
+NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, MW_ALLOCATION *p, PHYSICAL_ADDRESS Addr, ULONGLONG Id)
 {
     MW_SRC2 *s = MwDualSrc(A, Src);
     LONG seq;
@@ -3697,12 +3697,17 @@ NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, MW_ALLOCATION *p, PHYSICAL_A
     MwHx(MW_HX_FLIP, 0, Src, Addr.QuadPart);
     s->ScanAddr = Addr;
     s->ScanAlloc = p;
+    if (Id != 0) {
+        KeMemoryBarrier();      /* the copy thread reads it before the rest */
+        s->ScanId = Id;
+    }
     s->Flips++;
     seq = InterlockedIncrement(&s->FlipSeq);
     if (!s->Visible) {
         s->Invisible++;
     } else if (MwScanXFlip(A, s, p)) {
         s->ShownAddr = Addr;
+        s->ShownId = s->ScanId;
         InterlockedExchange(&s->ShownSeq, seq);
     } else {
         s->NotMapped++;
@@ -3889,8 +3894,13 @@ void MwRepaint(MW_ADAPTER *A, ULONG Src)
 static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
 {
     LONG seq = s->FlipSeq;
-    MW_ALLOCATION *p = s->ScanAlloc;
-    PHYSICAL_ADDRESS addr = s->ScanAddr;
+    ULONGLONG id = s->ScanId;
+    MW_ALLOCATION *p;
+    PHYSICAL_ADDRESS addr;
+
+    KeMemoryBarrier();          /* a flip meanwhile: its picture under the older id, never the reverse */
+    p = s->ScanAlloc;
+    addr = s->ScanAddr;
 
     if (MwScanXWhy(A, s, p) == 0) {
         if (!s->Showing)
@@ -3905,6 +3915,7 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
         s->CopySkips++;
     }
     s->ShownAddr = addr;
+    s->ShownId = id;
     InterlockedExchange(&s->ShownSeq, seq);
 }
 

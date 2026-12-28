@@ -384,6 +384,11 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
         return STATUS_INSUFFICIENT_RESOURCES;
     A->SourceVisible = TRUE;
     A->PathActive = TRUE;
+    /* dxgmms2 counts the flips of a start from 1 again. */
+    A->MpoFlips = FALSE;
+    A->ScanId = A->ShownId = 0;
+    for (ULONG x = 0; x < MW_SRC_EXTRA; x++)
+        A->Hdmi.X[x].ScanId = A->Hdmi.X[x].ShownId = 0;
     MwVopPeekStart(A);
     /* HDMI hot-plug (hpd.c): the setting, and at level 3 the framebuffer for
      * the driver's own mode sets, which MwScanStart enters in the IOMMU. At
@@ -1206,16 +1211,18 @@ VOID APIENTRY MwSystemDisplayWrite(IN_CONST_PVOID MiniportDeviceContext, IN_CONS
  * writes here and nothing else (scanout.c); otherwise it is only recorded,
  * and the copy thread copies the pixels before the next emulated vsync
  * reports the flip done (command.c). Which way it went, and why, is
- * counted for the stats escape. */
+ * counted for the stats escape. Id: the flip's PresentId, 0 for one that has
+ * none (every flip below a reported 2.3). */
 static NTSTATUS FlipTo(MW_ADAPTER *dev, ULONG VidPnSourceId, MW_ALLOCATION *p, PHYSICAL_ADDRESS Addr, ULONG Flags,
-                       ULONG Contexts)
+                       ULONG Contexts, ULONGLONG Id)
 {
     ULONG64 t0 = MwTick();
     ULONG src = MwSrcIn(dev, VidPnSourceId);        /* the panel's VidPN source is the driver's 0 */
 
+    Id = MwFlipId(VidPnSourceId, Id);
     if (src != 0) {
         if (MwDualSrcOk(dev, src))
-            return MwDualSetAddress(dev, src, p, Addr);
+            return MwDualSetAddress(dev, src, p, Addr, Id);
         return STATUS_INVALID_PARAMETER;
     }
     /* The gap since the previous flip: with FlipIntervals, the flip rate. */
@@ -1229,6 +1236,10 @@ static NTSTATUS FlipTo(MW_ADAPTER *dev, ULONG VidPnSourceId, MW_ALLOCATION *p, P
     MwHx(MW_HX_FLIP, 0, 0, Addr.QuadPart);
     dev->ScanAddr = Addr;
     dev->ScanAlloc = p;
+    if (Id != 0) {
+        KeMemoryBarrier();      /* the copy thread reads it before the rest */
+        dev->ScanId = Id;
+    }
     dev->Flips++;
     dev->FlipTick = t0;
     if (dev->QCount != 0)
@@ -1243,6 +1254,7 @@ static NTSTATUS FlipTo(MW_ADAPTER *dev, ULONG VidPnSourceId, MW_ALLOCATION *p, P
             dev->WhyInvisible++;
         } else if (why == 0 && MwScanFlip(dev, p)) {
             dev->ShownAddr = Addr;
+            dev->ShownId = dev->ScanId;
             dev->ShownFlipTick = t0;
             dev->ShownSeq = seq;
             dev->FlipsScanned++;
@@ -1271,7 +1283,7 @@ static NTSTATUS FlipTo(MW_ADAPTER *dev, ULONG VidPnSourceId, MW_ALLOCATION *p, P
 NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg)
 {
     return FlipTo((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId, (MW_ALLOCATION *)Arg->hAllocation, Arg->PrimaryAddress,
-                  Arg->Flags.Value, Arg->ContextCount);
+                  Arg->Flags.Value, Arg->ContextCount, 0);
 }
 
 /* A source's plane off: its window leaves the primary and shows the
@@ -1292,11 +1304,42 @@ static void PlaneOff(MW_ADAPTER *A, ULONG VidPnSourceId)
     }
 }
 
-/* In the DDI table from a reported 2.3 on (wddm2plan.h, Mw2HasPlaneOffDdi),
- * for the flip that switches plane 0 off; no overlay plane is claimed. Each
- * source has the one plane. One that is enabled would be a plain flip. Runs
- * at device level under the interrupt's lock. Always STATUS_SUCCESS:
- * dxgmms2 bugchecks on anything else. */
+/* Both in the DDI table from a reported 2.3 on (wddm2plan.h,
+ * Mw2HasPlaneOffDdi); no overlay plane is claimed, each source has the one.
+ * With the 2.1 form there every flip comes through it, at device level under
+ * the interrupt's lock, and so does "plane off"; dxgkrnl's DisableMPOPlanes
+ * calls it for a plane off by itself too, below device level, when a shown
+ * primary is destroyed (a mode change). So: any IRQL, registers only, no
+ * output flag set (no call back at PASSIVE_LEVEL, no post-present call).
+ * Always STATUS_SUCCESS: dxgmms2 retries or bugchecks on anything else. */
+NTSTATUS APIENTRY MwSetVidPnSourceAddressWithMultiPlaneOverlay3(
+    IN_CONST_HANDLE hAdapter, IN_OUT_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 Arg)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
+
+    a->MpoFlips = TRUE;
+    for (UINT i = 0; i < Arg->PlaneCount; i++) {
+        const DXGK_MULTIPLANE_OVERLAY_PLANE3 *p = Arg->ppPlanes[i];
+        const DXGK_PRIMARYCONTEXTDATA *c;
+        PHYSICAL_ADDRESS addr = {0};
+
+        if (p->LayerIndex != 0)
+            continue;
+        if (!p->InputFlags.Enabled) {
+            PlaneOff(a, Arg->VidPnSourceId);
+            continue;
+        }
+        c = p->ContextCount != 0 && p->ppContextData != NULL ? p->ppContextData[0] : NULL;
+        if (c != NULL)
+            addr = c->SegmentAddress;
+        (void)FlipTo(a, Arg->VidPnSourceId, c != NULL ? (MW_ALLOCATION *)c->hAllocation : NULL, addr,
+                     p->InputFlags.Value, p->ContextCount, p->PresentId);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* The 1.3 form: not called while the 2.1 one is there (26100, 22621); kept
+ * for a dxgmms2 that would still take it for a plane off. */
 NTSTATUS APIENTRY MwSetVidPnSourceAddressWithMultiPlaneOverlay(
     IN_CONST_HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *Arg)
 {
@@ -1307,7 +1350,7 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddressWithMultiPlaneOverlay(
             continue;
         if (p->Enabled)
             (void)FlipTo((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId, (MW_ALLOCATION *)p->hAllocation,
-                         p->AllocationAddress, Arg->Flags.Value, 0);
+                         p->AllocationAddress, Arg->Flags.Value, 0, 0);
         else
             PlaneOff((MW_ADAPTER *)hAdapter, Arg->VidPnSourceId);
     }

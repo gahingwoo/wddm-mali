@@ -226,6 +226,7 @@ typedef struct _MW_SRC2 {
     SIZE_T FbSize;
     ULONG WinMst, WinCfg;       /* the window's YRGB_MST register and its port's CFG_DONE; 0 none */
     PHYSICAL_ADDRESS ScanAddr, ShownAddr;
+    volatile ULONGLONG ScanId, ShownId;     /* as source 0's */
     struct _MW_ALLOCATION *volatile ScanAlloc;
     volatile LONG FlipSeq, ShownSeq;
     volatile BOOLEAN Showing;   /* the window is on a primary, not on FbPa */
@@ -687,6 +688,8 @@ typedef struct _MW_HDMI {
     KSPIN_LOCK R68VsLock;       /* one vsync tick at a time: R68Dpc and the timer */
     MW_R68_LATCH R68Latch[2];
     volatile LONG64 R68VsAddr[2], R68VsLast[2];
+    MW_R68_LATCH R68IdLatch[2];         /* the same for the flip's PresentId */
+    volatile LONG64 R68VsId[2];
     volatile LONG R68IrqN, R68IrqVs[2], R68IrqFaults, R68IrqIdle, R68TimerVs[2];
 
     /* RK3588 (hdmi.c, rk3588_hdmi_calc.h, docs/HDMI-HPD.md): only with
@@ -1107,6 +1110,12 @@ struct _MW_ADAPTER {
     LONGLONG VsyncPeriod;       /* the period last armed, for the trace */
     ULONG VsyncLate;            /* ticks found already due, skipped */
     PHYSICAL_ADDRESS ScanAddr;
+    /* The PresentId (MwFlipId) that came with ScanAddr and with ShownAddr, for flips
+     * through the 2.1 overlay form (from a reported 2.3, wddm2plan.h
+     * Mw2HasPlaneOffDdi). MpoFlips: one has come since the start, and the
+     * vsyncs are of its kind from then on (command.c VsyncNotify). */
+    volatile ULONGLONG ScanId, ShownId;
+    volatile BOOLEAN MpoFlips;
     struct _MW_ALLOCATION *volatile ScanAlloc;
     struct _MW_ALLOCATION *ShownAlloc;
     /* Every flip, including one to the allocation already on screen: its
@@ -1565,6 +1574,7 @@ DXGKDDI_RECOMMENDMONITORMODES MwRecommendMonitorModes;
 DXGKDDI_QUERYVIDPNHWCAPABILITY MwQueryVidPnHWCapability;
 DXGKDDI_SETVIDPNSOURCEADDRESS MwSetVidPnSourceAddress;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY MwSetVidPnSourceAddressWithMultiPlaneOverlay;
+DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 MwSetVidPnSourceAddressWithMultiPlaneOverlay3;
 DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP MwStopDeviceAndReleasePostDisplayOwnership;
 DXGKDDI_SYSTEM_DISPLAY_ENABLE MwSystemDisplayEnable;
 DXGKDDI_SYSTEM_DISPLAY_WRITE MwSystemDisplayWrite;
@@ -1912,7 +1922,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
 NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg);
 NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITORMODES *Arg);
 /* hpd.c, HdmiExtend's source 1 (display.c, command.c, memory.c) */
-NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, struct _MW_ALLOCATION *P, PHYSICAL_ADDRESS Addr);
+NTSTATUS MwDualSetAddress(MW_ADAPTER *A, ULONG Src, struct _MW_ALLOCATION *P, PHYSICAL_ADDRESS Addr, ULONGLONG Id);
 NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible);
 MW_SRC2 *MwDualSrc(MW_ADAPTER *A, ULONG Src);
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
@@ -1972,4 +1982,18 @@ void MwSetRotation(MW_ADAPTER *A, UINT Deg, PCWSTR Why);
 static __inline ULONG MwSrcIn(const MW_ADAPTER *A, ULONG Src)
 {
     return MwDualSwapSrc(A->Hdmi.SrcSwap, Src);
+}
+
+/* A flip's PresentId as ScanId and ShownId keep it: dxgmms2 counts each
+ * VidPN source's flips by themselves, so the VidPN source goes into the top
+ * byte. MwFlipIdOf: the PresentId to report for the driver's source Src, 0
+ * (no flip) if that was another VidPN source when the flip came (SrcSwap).
+ * 0 is a flip that has none. */
+static __inline ULONGLONG MwFlipId(ULONG VidPnSource, ULONGLONG PresentId)
+{
+    return PresentId != 0 ? (ULONGLONG)VidPnSource << 56 | (PresentId & 0xFFFFFFFFFFFFFFull) : 0;
+}
+static __inline ULONGLONG MwFlipIdOf(const MW_ADAPTER *A, ULONG Src, ULONGLONG Id)
+{
+    return (ULONG)(Id >> 56) == MwSrcIn(A, Src) ? Id & 0xFFFFFFFFFFFFFFull : 0;     /* the swap is its own inverse */
 }

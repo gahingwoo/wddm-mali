@@ -932,8 +932,9 @@ void MwR68IrqStart(MW_ADAPTER *A)
         return;
     }
     RtlZeroMemory(H->R68Latch, sizeof(H->R68Latch));
+    RtlZeroMemory(H->R68IdLatch, sizeof(H->R68IdLatch));
     for (ULONG i = 0; i < 2; i++)
-        H->R68VsLast[i] = H->R68VsAddr[i] = 0;
+        H->R68VsLast[i] = H->R68VsAddr[i] = H->R68VsId[i] = 0;
     H->R68IrqPend = 0;
     H->R68IrqIdle = 0;
     io = MwR68Io(H->R68Vop);
@@ -985,7 +986,7 @@ BOOLEAN MwR68Isr(MW_ADAPTER *A)
 
     InterlockedIncrement(&H->R68InIsr);
     if (H->R68IrqOn) {
-        ULONG64 shown[2];
+        ULONG64 shown[2], id[2];
         ULONG vp[2], got, cfg, pend = 0;
         MW_R68_IO io = MwR68Io(H->R68Vop);
         int any;
@@ -996,6 +997,8 @@ BOOLEAN MwR68Isr(MW_ADAPTER *A)
             /* The addresses first, then CFG_DONE (MwR68Latch). */
             shown[0] = (ULONG64)(A->CopyThread != NULL ? A->ShownAddr : A->ScanAddr).QuadPart;
             shown[1] = (ULONG64)H->X[0].ShownAddr.QuadPart;
+            id[0] = A->CopyThread != NULL ? A->ShownId : A->ScanId;
+            id[1] = H->X[0].ShownId;
             vp[0] = A->Win0Cfg & 7u;
             vp[1] = H->X[0].Active ? H->X[0].WinCfg & 7u : 0;
             KeMemoryBarrier();
@@ -1003,6 +1006,7 @@ BOOLEAN MwR68Isr(MW_ADAPTER *A)
             for (ULONG i = 0; i < 2; i++)
                 if (got & vp[i]) {
                     H->R68VsAddr[i] = (LONG64)MwR68Latch(&H->R68Latch[i], shown[i], cfg, vp[i]);
+                    H->R68VsId[i] = (LONG64)MwR68Latch(&H->R68IdLatch[i], id[i], cfg, vp[i]);
                     pend |= 1u << i;
                     InterlockedIncrement(&H->R68IrqVs[i]);
                 }

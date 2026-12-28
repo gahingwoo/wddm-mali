@@ -15,7 +15,7 @@ HDR = $(wildcard $(KMD)/*.h wdk/*.h ../kmd-fuzz/wdk/*.h) host.h board.h lit.h ..
 $(OUT)/%.drv.o: $(KMD)/%.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(OUT)/cmd.inc: $(KMD)/command.c $(KMD)/memory.c
-	$(CUT) $(KMD)/command.c type:MW_VSYNC '#defines' PtMs PtPa PtNonZero PtBefore PtAfter Synchronize $(shell grep -q "void DupVsync" $(KMD)/command.c && echo DupVsync) SyncVsync \
+	$(CUT) $(KMD)/command.c type:MW_VSYNC '#defines' PtMs PtPa PtNonZero PtBefore PtAfter Synchronize $(shell grep -q "void VsyncNotify" $(KMD)/command.c && echo VsyncNotify) $(shell grep -q "void DupVsync" $(KMD)/command.c && echo DupVsync) SyncVsync \
 	    $(shell grep -q MwFlipDegreesX $(KMD)/command.c && echo MwFlipDegreesX FourDue) MwFlipDegrees FlushGpuCaches ShowPrimary MwShowSave VsyncTick VsyncDpc VsyncWant VsyncExNext VsyncExArm \
 	    VsyncExCancel VsyncExCallback CopyThread MwCopyForget MwControlInterrupt > $@.new
 	$(CUT) $(KMD)/memory.c MwDescribeAllocation >> $@.new
@@ -48,6 +48,11 @@ run: $(OUT)/legacy $(OUT)/late $(OUT)/displays4-host $(OUT)/dup $(OUT)/starts $(
 	$(OUT)/dup
 	$(OUT)/starts
 	$(OUT)/rk3576
+	@echo "the same as from a reported WDDM 2.3 on"
+	WDDM24=1 $(OUT)/late
+	WDDM24=1 $(OUT)/displays4-host
+	WDDM24=1 $(OUT)/dup
+	WDDM24=1 $(OUT)/rk3576
 
 # legacy.txt again, from a tree of the driver before Displays4 and
 # DisplayOffSignal (a cmd.inc here would be taken instead of OUT's):

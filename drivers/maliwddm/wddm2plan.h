@@ -586,8 +586,9 @@ static __inline unsigned Mw2WireRgb(unsigned DdiInterface, unsigned TenBit)
     return TenBit ? 0x02u | 0x04u : 0x02u;
 }
 
-/* ---- a source's plane off: DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay,
- * from a reported 2.3 on ----
+/* ---- a source's plane off, and from there every flip:
+ * DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay and its 2.1 form, from a
+ * reported 2.3 on ----
  * Not documented as needed by a driver without overlay planes; dxgkrnl and
  * dxgmms2 are what says so (10.0.26100.9711 and 22621.2428, amd64, public
  * symbols). DXGADAPTER::IsLegacyDisplayStateSynchronization is FALSE for a
@@ -595,12 +596,19 @@ static __inline unsigned Mw2WireRgb(unsigned DdiInterface, unsigned TenBit)
  * source that loses its owner, goes invisible or changes its mode, and an
  * adapter that stops, then go through FlushPresentReferencesAndDisableOverlays,
  * and VidSchiSubmitDisablePlanesFlip sends one flip with plane 0 not Enabled.
- * Without SupportMultiPlaneOverlay VidSchiExecuteMmIoFlip takes the 1.3 form
- * for it. The entry is called without a test for NULL (bugcheck 0xD1 on the
+ * The entry is called without a test for NULL (bugcheck 0xD1 on the
  * TaishanPi 4M, 2.4 on 26100, at the first stop of the adapter), and any
  * status but STATUS_SUCCESS is bugcheck 0x119, P1 0xB.
- * The other forms are not wanted: an entry for the 2.1 form alone makes
- * dxgmms2 send every flip through it. */
+ * dxgkrnl itself needs the 2.1 form: DxgkDestroyAllocationInternal, for a
+ * primary that is shown, calls it through DisableMPOPlanes, not tested
+ * either (bugcheck 0x3B at a mode change on the 4M, 2.4 on 26300; the
+ * TaishanPi 3M stopped with the same code). It cannot be there for that
+ * alone: with the entry in the table and a reported 2.2 or more,
+ * DXGADAPTER::ReadConfig tells dxgmms2 so, caps or not, and
+ * VidSchiExecuteMmIoFlip sends every flip through it. Such a flip is
+ * completed by its PresentId, which
+ * DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 carries (command.c
+ * VsyncNotify). The 2.0 form is never taken. */
 #define MW2_DDI_WDDM2_3             0x8001u
 
 static __inline unsigned Mw2HasPlaneOffDdi(unsigned DdiInterface)
