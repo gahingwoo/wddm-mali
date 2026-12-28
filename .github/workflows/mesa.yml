@@ -378,6 +378,18 @@ jobs:
           if ($LASTEXITCODE) { throw "softpipe present test failed ($LASTEXITCODE)" }
           Copy-Item $dll, triangle.exe, present.exe, gsso.exe, copytest.exe out\
 
+      - name: Direct3D 9 against WARP (d3d9test, UmdD3D9)
+        timeout-minutes: 15
+        shell: pwsh
+        run: ci\d3d9-test.ps1 -Dll out\libgallium_d3d10.dll -Out d3d9 -Panfrost
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d9test-arm64
+          path: d3d9/
+          if-no-files-found: ignore
+
       - name: Panfrost on the emulated driver (MALIKM_FAKE)
         timeout-minutes: 15
         shell: pwsh
@@ -1685,6 +1697,18 @@ jobs:
         with:
           name: mesa-d3d10umd-panfrost-${{ matrix.arch }}
           path: out/
+
+      - name: Direct3D 9 against WARP (d3d9test, UmdD3D9)
+        timeout-minutes: 15
+        shell: pwsh
+        run: ci\d3d9-test.ps1 -Dll out\libgallium_d3d10.dll -Out d3d9 -Panfrost
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d9test-${{ matrix.arch }}
+          path: d3d9/
+          if-no-files-found: ignore
 
       - name: Panfrost on the emulated driver (MALIKM_FAKE)
         timeout-minutes: 15
