@@ -2324,6 +2324,16 @@ ULONG MwUmdVideoZeroCopy(MW_ADAPTER *A)
                      MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0);
 }
 
+/* UmdVideoAv1ZeroCopy (default 0): the same for the RK3588's separate AV1
+ * decoder (MW_UMD_VIDEO_AV1_ZERO_COPY). Off until a board has shown what
+ * that decoder writes at the end of a texture (docs/VIDEO-DECODE.md). */
+static ULONG UmdVideoAv1ZeroCopy(MW_ADAPTER *A)
+{
+    ULONG v = MwSocHas(A, MK_SOC_CAP_VDPU381) ? MwSetting(A, L"UmdVideoAv1ZeroCopy", 0) : 0;
+
+    return v <= 2 ? v : 0;
+}
+
 /* KMTQAITYPE_UMDRIVERPRIVATE: what the UMD may offer (MW_UMD_ADAPTER_INFO,
  * docs/D3D11-UMD.md). Read from the settings at each query, PASSIVE.
  * The UMD's input, if any, is not looked at. */
@@ -2353,7 +2363,8 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                     * by the UMD, and the RK3588 AV1 decoder's P010 */
                    (MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
                     MW_UMD_VIDEO_10BIT : 0) |
-                   (MwSetting(A, L"UmdVideoProcessor", 0) == 1 ? MW_UMD_VIDEO_PROCESSOR : 0);
+                   (MwSetting(A, L"UmdVideoProcessor", 0) == 1 ? MW_UMD_VIDEO_PROCESSOR : 0) |
+                   UmdVideoAv1ZeroCopy(A) << 24;
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */
     u.VirtualMode = 0;                  /* WDDM 1.3, physical (WDDM2.md P2 sets it) */
     u.KmdBuild = MW_BUILD;

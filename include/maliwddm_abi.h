@@ -453,6 +453,11 @@ typedef char mw_umd_info_size[sizeof(MW_UMD_ADAPTER_INFO) == 16 * sizeof(mw_u32)
  * VideoBlit.cpp (Mesa patch 0176): NV12 and P010 out, streams blended,
  * quarter turns, bob, 10-bit levels and chroma positions exact. */
 #define MW_UMD_VIDEO_PROCESSOR      (1u << 23)
+/* UmdVideoAv1ZeroCopy 1 or 2 (default 0), RK3588 only: its AV1 decoder
+ * writes 8 and 10-bit pictures into the application's texture, 2 also when
+ * that has fewer rows than the picture rounded up to 16 (Chromium's 1080);
+ * vdec.h vdec_options.av1_zero_copy (Mesa patch 0402). */
+#define MW_UMD_VIDEO_AV1_ZERO_COPY(v)   (((v) >> 24) & 3u)
 
 /* MW_UMD_ADAPTER_INFO.Redirect. The files C:\mali\redirect and
  * C:\mali\noredirect still win over it in the UMD. */
