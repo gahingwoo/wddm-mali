@@ -118,7 +118,7 @@ up itself, removes the device with 0x887A0020. So the UMD:
   D3D11 interface it no longer hooks `pfnRenderCb` for that. The UMD calls
   it since patch 0182. Before, a WebGL page the GPU could not keep up with
   gained a canvas texture about every 18 frames (17 MB/s at 1280x1440)
-  until the segment's 1024 MB were full and the page lost its context.
+  until the segment (1024 MB then) was full and the page lost its context.
 - **The driver's Flush is not the program's Flush.** On the 4M the UMD's
   Flush is called about once a frame during such a page (`m5test mem`,
   flags 0x1, `D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS`), and still nothing was
@@ -131,9 +131,18 @@ up itself, removes the device with 0x887A0020. So the UMD:
   while a page runs, and `closed` below about 32 MiB for each device. From
   there on what the GPU is done with is destroyed at the next close. The
   wait for the GPU at 64 buffers or 128 MiB is for a GPU that is behind.
-- A full segment (1024 MB for all processes together) is out of memory at
+- A full segment (half of the memory, 1 to 2 GB for all processes together) is out of memory at
   WDDM 2.x: the shim destroys closed buffers and asks again, Panfrost empties
   its cache and asks again, then the program gets E_OUTOFMEMORY.
+- That answer exists only for allocations. A D3D11 device speaks the WDDM
+  1.3 interface, where VidMm pages for it, and there a full segment can
+  stop the desktop. In Windows' setup at 3840x2160 on a 4 GB board dwm.exe
+  needed 761 MB and WWAHost.exe held 292 of the 1024: dwm.exe waited for a
+  deferred destroy with the adapter's lock held, VidMm asked the driver for
+  no more paging, and the screen stayed black. The driver had nothing
+  outstanding. The segment is larger since (`GpuSegmentMB`); why VidMm
+  took nothing from WWAHost.exe is not known, so more than the larger
+  segment could still stop.
 
 ## Known issues
 

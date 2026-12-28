@@ -158,7 +158,7 @@ Memory of a draw, from the formulas in `poly/geometry.h`:
 | G52 only: varyings over the index *range*, both factors rounded up to a power of two | outputs x 16 bytes | the same draw: 262,144 vertices, 17 MB at 4 outputs, mostly never written |
 | Tessellated patch at factor 64 | 8 bytes a point, 4 an index | triangle 100 KB, quad 130 KB |
 
-maliwddm has one 1 GB segment for the whole desktop and no memory that grows
+maliwddm has one segment of 1 to 2 GB for the whole desktop and no memory that grows
 on a fault. panvk's heap for indirect draws is 128 MB, allocated whole on
 CSF: too much here for every process.
 

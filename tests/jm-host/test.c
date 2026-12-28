@@ -76,6 +76,7 @@ void MwHitchForget(void) { }
 void MwRing(ULONG c, ULONG64 a, ULONG64 b) { }
 void MwLog(MW_ADAPTER *a, PCWSTR n, ULONG v) { }
 ULONG MwSetting(MW_ADAPTER *a, PCWSTR n, ULONG d) { return setting(n) ? setting(n) : d; }
+ULONG64 MwSegmentSize(MW_ADAPTER *a) { return 1024ull << 20; }
 void MwGpuClkBetweenChains(MW_ADAPTER *a) { }
 void MwGpuClkFallback(MW_ADAPTER *a) { }
 void MwGpuClkResetFault(MW_ADAPTER *a) { }

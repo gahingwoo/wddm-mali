@@ -174,6 +174,8 @@ jobs:
         run: make -C tests/malikm-host run
       - name: maliwddm's queue and page tables on the same G52, and an address space for each process (G52ProcessAs)
         run: make -C tests/jm-host run
+      - name: maliwddm's memory segment, by the board's memory, against what Windows' setup needs at 4K
+        run: make -C tests/segment-host run
       - name: maliwddm's rotation against the Basic Display Driver sample's
         run: make -C tests/rotate-host run
       - name: maliwddm's HDMI arithmetic against the firmware's numbers

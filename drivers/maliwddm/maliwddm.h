@@ -54,7 +54,6 @@
 
 #define MW_TAG                  'dwlM'
 #define MW_SEGMENT_ID           1           /* the aperture segment */
-#define MW_SEGMENT_SIZE         (1024ULL * 1024 * 1024)
 #define MW_QUEUE_DEPTH          16          /* submissions the KMD holds */
 
 /* 1: a render-only adapter (no VidPN sources or children; another device's
@@ -1340,6 +1339,7 @@ struct _MW_ADAPTER {
     /* GPU memory, in bytes and by process (memory.c, MW_ESCAPE_MEMORY).
      * Updated with interlocked operations only: zero is the initial
      * state, and nothing has to be set up in AddDevice. */
+    ULONG64 SegmentBytes;       /* MwSegmentSize's answer, 0 not asked yet */
     volatile LONG64 MemBytes, MemPeakBytes, MemResidentBytes;
     volatile LONG MemCount, MemResidentCount, MemCreates, MemDestroys, MemCreateFails, MemNoSlot;
     MW_MEM_SLOT MemProc[MW_MEM_PROCS];
@@ -1584,6 +1584,7 @@ DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA MwGetStandardAllocationDriverData;
 DXGKDDI_OPENALLOCATIONINFO MwOpenAllocation;
 DXGKDDI_CLOSEALLOCATION MwCloseAllocation;
 DXGKDDI_BUILDPAGINGBUFFER MwBuildPagingBuffer;
+ULONG64 MwSegmentSize(MW_ADAPTER *A);
 NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info);
 NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_ALLOC_INFO_DATA *D);
 void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D);

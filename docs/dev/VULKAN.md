@@ -146,7 +146,7 @@ external-memory type backed by a runtime resource, and it is not small.
 
 ## 5. Memory types
 
-maliwddm has one aperture segment (1 GB, `MW_SEGMENT_SIZE`), every
+maliwddm has one aperture segment (1 to 2 GB, `segment_calc.h`), every
 allocation `CpuVisible`, `Cached` not set, `CacheCoherent` FALSE
 (`memory.c`). VidMm therefore maps a `Lock` write-combined, and the shim
 keeps that lock for the BO's life (`IOCTL_MALIKM_MAP`). The Mali on the
@@ -163,7 +163,7 @@ panfrost uAPI 1.6, and the shim says 1.1. So panvk exposes exactly:
 
 One heap, `DEVICE_LOCAL`. On Linux it is sized by `os_get_gpu_heap_size`
 from system memory (12280 MiB on the CI runner); the Windows patch caps it
-at 1 GB, the size of maliwddm's one aperture segment, which DWM shares.
+at 1 GB, the smallest size of maliwddm's one aperture segment, which DWM shares.
 The memory types are honest for this KMD: no HOST_CACHED type, so CPU reads of
 GPU results (the WSI's readback included) are uncached reads. A cached type
 would need cached CPU mappings plus cache maintenance the KMD does not
@@ -171,7 +171,7 @@ offer.
 
 Two limits panvk does not know about:
 
-- **1 GB resident for the whole machine** (the segment's commit limit), and
+- **1 to 2 GB resident for the whole machine** (the segment's commit limit), and
   every BO of the device is listed in every submission (the shim's residency
   rule, `wsubmit`). A Vulkan program that allocates more than what is left
   next to DWM gets allocation failures, not paging.
@@ -443,9 +443,9 @@ With the other settings of the G610:
 
 - Four groups at once for the whole machine. Each `VkQueue` is one, so a
   program that asks for both queues takes two.
-- 1 GB for all programs, and no protection between them, as on the G52.
-  Every process shares one 4 GB GPU address range, so this cannot grow past
-  2 to 3 GB, and what a program uses stays pinned in RAM.
+- 1 to 2 GB for all programs, and no protection between them, as on the G52.
+  Every process shares one 4 GB GPU address range, so this cannot grow much
+  past that, and what a program uses stays pinned in RAM.
 - No pipeline cache on disk: Mesa's does not work on Windows, so a program
   compiles its shaders again at each start.
 - One DMA buffer that runs longer than 2 s is a TDR, which every program
@@ -512,7 +512,7 @@ Open, the first three being conditions:
 
 1. Board time. What is new since the results below has run on emulated
    drivers only: recovery after a lost device, waits, `flip`, x64 and x86.
-2. The 1 GB segment and the one address space. One program can fill the
+2. The one segment and the one address space. One program can fill the
    segment for everyone, dwm.exe included, and a shader with a wild pointer
    can write into another program's buffers. The second is what
    [`G610ProcessAs`](GPU-PROCESS-AS.md) ends (off until its board test);
@@ -633,7 +633,7 @@ compiled on the CI machine; memory is the whole process):
 
 Do not use 8: Mesa's compiler takes 33 s for each of five shaders. The last
 batch of a prompt can be smaller than `-ub`, so 5 to 7 left over tokens may be
-slow too (not measured). 16 to 64 may not fit in the 1 GB; if the program runs out of device
+slow too (not measured). 16 to 64 may not fit in the 1 GB heap; if the program runs out of device
 memory, go back to 2.
 
 #### Where the time goes

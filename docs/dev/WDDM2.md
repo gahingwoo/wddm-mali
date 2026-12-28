@@ -44,7 +44,7 @@ per-process GPU use, and the performance counters that need 2.4 queries
 ([PERFDATA.md](PERFDATA.md)). What only GpuMmu (b) would give: per-process
 GPU isolation (today any process can read another's GPU memory by
 address), 32 GB of GPU VA per process instead of about 4 GB shared, more
-than 1 GB resident, and faults charged to one context instead of a GPU
+than the segment resident, and faults charged to one context instead of a GPU
 reset for everyone. Neither changes frame rates much: GPU-bound work is
 limited by the clock.
 
@@ -57,7 +57,8 @@ checked by `tests/wddm2-host` (section 15):
   0x5023. At 0x1300 the driver is the old 1.3 driver: one node, segment
   flags 0x5, the 1.3 DDI table (interface 0x4002), no arming, no journal.
 - **Memory model:** physical mode. Allocation and patch lists as at 1.3,
-  `VirtualAddressingSupported` 0, one 1 GB aperture segment. The Mali uses
+  `VirtualAddressingSupported` 0, one aperture segment of half the
+  board's memory, 1 to 2 GB (`segment_calc.h`). The Mali uses
   one address space (AS0) and one VA range, 32 MB to 4 GB, for all
   processes.
 - **Nodes:** two. Node 0 is the 3D node (the Mali). Node 1 is a COPY node
@@ -65,7 +66,7 @@ checked by `tests/wddm2-host` (section 15):
   the CPU while they are built, and its submissions complete at once.
 - **Segment flags at 2.x:** 0x88005, that is aperture, CPU visible,
   application target and the local budget group. dxdiag then shows
-  "Dedicated Memory 0 MB, Shared Memory 1024 MB"; the dedicated figure
+  "Dedicated Memory 0 MB, Shared Memory" and the segment's size; the dedicated figure
   follows the segment type.
 - **DDIs a 2.x driver must have:** `CalibrateGpuClock` (GPU time modelled
   as the performance counter) and `SetStablePowerState` (nothing to pin),
