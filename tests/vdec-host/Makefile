@@ -41,6 +41,17 @@ vdec-errors: errors.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.
 errors: vdec-errors
 	./vdec-errors $(D)/testsrc-176x144-high.264 $(D)/testsrc-176x144-p0.ivf
 
+# grey.c: a large size is tried before it is offered; `make grey`
+vdec-grey: grey.c $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(LIB)
+	$(CC) $(CFLAGS) -o $@ grey.c $(V)/vdec.c $(LIB)
+grey: vdec-grey
+	./vdec-grey ok
+	./vdec-grey fail
+	./vdec-grey silent
+	./vdec-grey grey.264
+	@# FFmpeg decodes it to 4512x3008 samples of 128 (checked 2026-12-29)
+	echo "d8e373db2bcc49da6d347430e527c03c  grey.264" | md5sum -c
+
 # broken.c: the pictures of the same streams with their values replaced by
 # edges and noise; `make broken` (RUNS pictures each, about a minute)
 RUNS ?= 4000
@@ -53,7 +64,7 @@ broken: vdec-broken
 	done
 
 # reglog.md5: one line per run, "stream frames md5 [options]".
-run: vdec-host queues errors importers
+run: vdec-host queues errors importers grey
 	@echo "== --nv15"; ./vdec-host --nv15
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o"; ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --log reglog-$$s.txt; \
@@ -126,4 +137,4 @@ run: vdec-host queues errors importers
 	done
 
 clean:
-	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan vdec-errors vdec-importers reglog-*.txt zl-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt z9-*.txt vdec-host-reglog.txt
+	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan vdec-errors vdec-importers vdec-grey grey.264 reglog-*.txt zl-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt z9-*.txt vdec-host-reglog.txt

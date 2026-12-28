@@ -462,7 +462,7 @@ vdpu383.sys with interface 7 (its imports already work for both devices).
 
 ### Large pictures (`UmdVideoLarge`)
 
-Off by default, not on a board yet. Sizes beyond 4096x2304
+Off by default. Sizes beyond 4096x2304
 (`video/vdec.c` `vdec_size_offered`):
 
 | | RK3588 | RK3576 |
@@ -485,6 +485,11 @@ from `tools/windows/mfsize` on CI's Windows:
 - it asks for the number of configurations and does not heed a 0: it makes a
   decoder of the stream's size anyway. So `CreateVideoDecoder` refuses the
   sizes that are not offered;
+- once it has a decoder it goes to software at no error: refused calls, failed
+  pictures and a decoder that never answers all end in grey pictures. So
+  above 4096x2304 `CreateVideoDecoder` first decodes a grey H.264 picture of
+  that size (`vdec_large_tried`, once per size in a process, a few tens of
+  ms) and refuses when that fails, takes 2 s or comes out wrong;
 - its texture has 12 slices for streams with up to 3 references, 16 for 8.
 
 Memory at 4500x3000 with 12 slices: 247 MB of texture, and what the decoder
@@ -503,10 +508,14 @@ does not have to fit the display controller's 4096.
 2 `WWAHost.exe` is one, for Windows Setup's `oobe-intro.mp4` (4500x3000).
 
 On a board, with the setting on and after a full restart (the files are in
-CI's `vdectest-arm64`):
+CI's `vdectest-arm64`). `VdecKmdCalls` and `VdecKmdRuns` in the registry are
+written when the display driver stops, so they say nothing meanwhile:
 
     .\mfsize.exe box-4500x3000-high.mp4 real hash
     .\mfsize.exe box-4500x3000-high.mp4 none hash
+
+The RK3588 has: 2026-12-29, `vdpu383test` exact at 13 ms a picture, and the
+first eight pictures through Media Foundation exact.
 
 The first has to say `HARDWARE` and both `hash: 12 pictures
 ce3cb4136a7cb4ff`, which is FFmpeg's software decode too.

@@ -270,7 +270,7 @@ static int g_av1d_import;               /* and it imports textures (its IOMMU on
 static int g_zc_env = -1;               /* D3D10UMD_VDEC_ZEROCOPY: -1 unset, 0 off, 1 on */
 static unsigned g_import_retry = 64;    /* D3D10UMD_VDEC_IMPORT_RETRY */
 static unsigned g_fake_import_fail;     /* D3D10UMD_VDEC_FAKE_IMPORT_FAIL: the fake refuses this many imports */
-static unsigned g_fake_delay_us;        /* D3D10UMD_VDEC_FAKE_DELAY_US: a queued picture of the fake takes this long */
+static unsigned g_fake_delay_us;        /* D3D10UMD_VDEC_FAKE_DELAY_US: a picture of the fake takes this long */
 static unsigned g_fake_fail;            /* D3D10UMD_VDEC_FAKE_FAIL=n: every n-th picture of a decoder fails */
 static int g_fake_no_wait;              /* D3D10UMD_VDEC_FAKE_NO_WAIT: the waits for one texture return at once,
                                          * so that a test can show it would see one that is missing */
@@ -1762,19 +1762,27 @@ static void fake_pattern(const vdec_fake_pic *f)
     }
 }
 
+/* D3D10UMD_VDEC_FAKE_DELAY_US: the time the fake takes */
+static void fake_delay(void)
+{
+    if (!g_fake_delay_us)
+        return;
+#ifdef _WIN32
+    Sleep((g_fake_delay_us + 999) / 1000);
+#else
+    {
+        struct timespec t = { g_fake_delay_us / 1000000, (long)(g_fake_delay_us % 1000000) * 1000 };
+        nanosleep(&t, NULL);
+    }
+#endif
+}
+
 static void async_run_one(struct vdec_slot *k)
 {
     memset(k->out, 0, sizeof(*k->out));
     if (g_path == VDEC_PATH_MEM) {
         k->out->result = VDPU383_RUN_OK;
-        if (g_fake_delay_us) {
-#ifdef _WIN32
-            Sleep((g_fake_delay_us + 999) / 1000);
-#else
-            struct timespec t = { g_fake_delay_us / 1000000, (long)(g_fake_delay_us % 1000000) * 1000 };
-            nanosleep(&t, NULL);
-#endif
-        }
+        fake_delay();
     } else if (!dev_call(IOCTL_VDPU383_RUN, k->in, sizeof(*k->in), k->out, sizeof(*k->out), NULL)) {
         k->out->result = VDPU383_RUN_BUSY;      /* the call itself failed */
     }
@@ -2567,6 +2575,8 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
         }
         if (rc)
             return -1;
+    } else {
+        fake_delay();
     }
     t_ran = g_profile ? now_us() : 0;
     if (g_profile) {
@@ -3182,6 +3192,120 @@ fail:
     }
     count_error();
     return -1;
+}
+
+unsigned vdec_grey_slice(unsigned mbs, uint8_t *out, unsigned cap)
+{
+    /* start code; nal_unit_type 5; then, bit by bit: first_mb_in_slice 0 (1),
+     * slice_type 7 (0001000), pic_parameter_set_id 0 (1), frame_num 0 (0000),
+     * idr_pic_id 0 (1), no_output_of_prior_pics_flag 0, long_term_reference_flag
+     * 0, slice_qp_delta 0 (1): 17 bits. Each macroblock is a byte, 00100111:
+     * mb_type 3 (Intra 16x16, DC, no coefficients), chroma DC, mb_qp_delta 0,
+     * an empty DC block (CAVLC). All of it one bit late, and no zeros to escape. */
+    static const uint8_t head[] = { 0, 0, 1, 0x65, 0x88, 0x84 };
+    unsigned n = sizeof(head), i;
+
+    if (cap < n + mbs + 1 || !mbs)
+        return 0;
+    memcpy(out, head, n);
+    out[n++] = 0x80 | 0x27 >> 1;
+    for (i = 1; i < mbs; i++)
+        out[n++] = (uint8_t)(0x27 << 7 | 0x27 >> 1);
+    out[n++] = (uint8_t)(0x27 << 7 | 0x40);     /* the last bit, then rbsp_trailing_bits */
+    return n;
+}
+
+static int all_are(const uint8_t *p, unsigned n, uint8_t a, uint8_t b)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++)
+        if (p[i] != (i & 1 ? b : a))
+            return 0;
+    return 1;
+}
+
+static int try_large(unsigned width, unsigned height, char *err, size_t errlen)
+{
+    const unsigned mbs = (width / 16) * (height / 16);
+    V383_DXVA_PicParams_H264 pp;
+    vdec_options opt;
+    vdec_picture pic;
+    uint8_t *slice = (uint8_t *)malloc(mbs + 16u), *row = (uint8_t *)malloc(width);
+    vdec *d = NULL;
+    unsigned n, y;
+    int ok = 0;
+
+    memset(&opt, 0, sizeof(opt));
+    opt.no_zero_copy = 1;
+    if (slice && row)
+        d = vdec_create(VDEC_CODEC_H264, width, height, &opt, err, errlen);
+    else
+        set_err(err, errlen, "no memory for a picture of %ux%u", width, height);
+    if (!d)
+        goto out;
+    n = vdec_grey_slice(mbs, slice, mbs + 16u);
+    memset(&pp, 0, sizeof(pp));
+    pp.wFrameWidthInMbsMinus1 = (unsigned short)(width / 16 - 1);
+    pp.wFrameHeightInMbsMinus1 = (unsigned short)(height / 16 - 1);
+    memset(pp.RefFrameList, 0xFF, sizeof(pp.RefFrameList));
+    pp.num_ref_frames = 1;
+    V383_PP_SET(&pp, V383_PP_CHROMA_FORMAT_IDC, 2, 1);
+    V383_PP_SET(&pp, V383_PP_REF_PIC_FLAG, 1, 1);
+    V383_PP_SET(&pp, V383_PP_MBS_CONSECUTIVE, 1, 1);
+    V383_PP_SET(&pp, V383_PP_FRAME_MBS_ONLY, 1, 1);
+    V383_PP_SET(&pp, V383_PP_INTRA_PIC, 1, 1);
+    pp.pic_order_cnt_type = 2;
+    pp.direct_8x8_inference_flag = 1;
+    pp.ContinuationFlag = 1;
+    pp.StatusReportFeedbackNumber = 128;        /* the fake's pattern is then grey too, but for Cr */
+    if (vdec_h264_decode(d, &pp, NULL, slice, n, &pic, err, errlen))
+        goto out;
+    /* a row of every macroblock row; copied first, the memory is uncached */
+    ok = pic.data != NULL;
+    for (y = 8; ok && y < height + height / 2; y += y < height ? 16 : 8) {
+        memcpy(row, pic.data + (size_t)(y < height ? y : pic.luma_rows + y - height) * pic.stride, width);
+        ok = all_are(row, width, 128, g_fake && y >= height ? vdec_fake_chroma_v(0) : 128);
+    }
+    if (!ok)
+        set_err(err, errlen, "a grey picture of %ux%u came out wrong", width, height);
+out:
+    if (d)
+        vdec_destroy(d);
+    free(slice);
+    free(row);
+    return ok;
+}
+
+int vdec_large_tried(vdec_codec codec, unsigned width, unsigned height, char *err, size_t errlen)
+{
+    static struct { unsigned w, h; int ok; } tried[8];
+    static unsigned count;
+    unsigned i;
+    int ok;
+
+    width = align_up(width, 16);
+    height = align_up(height, 16);
+    if (codec != VDEC_CODEC_H264 || (uint64_t)width * height <= VDEC_LARGE)
+        return 1;
+    GLOCK();
+    for (i = 0; i < count && i < 8; i++)
+        if (tried[i].w == width && tried[i].h == height) {
+            ok = tried[i].ok;
+            GUNLOCK();
+            if (!ok)
+                set_err(err, errlen, "the decoder failed at %ux%u before", width, height);
+            return ok;
+        }
+    GUNLOCK();
+    ok = try_large(width, height, err, errlen);
+    GLOCK();
+    tried[count % 8].w = width;
+    tried[count % 8].h = height;
+    tried[count % 8].ok = ok;
+    count++;
+    GUNLOCK();
+    return ok;
 }
 
 void vdec_get_stats(vdec_stats *s)

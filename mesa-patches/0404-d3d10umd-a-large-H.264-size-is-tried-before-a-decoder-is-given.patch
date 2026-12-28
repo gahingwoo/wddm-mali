@@ -1,0 +1,30 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: a large H.264 size is tried before a decoder is given
+
+Microsoft's H.264 decoder goes to software when CreateVideoDecoder fails and
+at no error after that: refused calls, failed pictures and a decoder that
+never answers all end in grey pictures, 2 s for the first. So above 4096x2304
+CreateVideoDecoder first decodes a grey picture of the size
+(vdec_large_tried, once per size in a process) and refuses when that fails,
+takes 2 s or comes out wrong.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index bc69b2b..a3e8a1f 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -567,6 +567,13 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+                   p->name, pCreate->Desc.SampleWidth, pCreate->Desc.SampleHeight, g_video_large);
+       return E_INVALIDARG;
+    }
++   /* A large picture is tried before the application gets a decoder for them:
++    * once it has one, Media Foundation goes to software at no error. */
++   if (!vdec_large_tried(p->codec, pCreate->Desc.SampleWidth, pCreate->Desc.SampleHeight, err, sizeof err)) {
++      DebugPrintf("video: CreateVideoDecoder refused: %s %ux%u: %s\n", p->name, pCreate->Desc.SampleWidth,
++                  pCreate->Desc.SampleHeight, err);
++      return E_FAIL;
++   }
+    d->profile = p;
+    d->width = pCreate->Desc.SampleWidth;
+    d->height = pCreate->Desc.SampleHeight;
