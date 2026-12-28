@@ -1,0 +1,228 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: the tiler heap with the first batch that tiles
+
+Every Direct3D device had 32 MB of system memory for the tiler from its
+creation on, a device that never draws too: during Windows' setup
+explorer.exe held 32 of its 53 MB of GPU memory for one submission. The heap
+is now made for the first batch with a tiler job, once for each device as
+before. Batches that only clear, copy or compute need none.
+
+Creating a device no longer fails for want of 32 MB in one piece. Without
+memory for the heap 8 and then 2 MB are tried, and a batch that has none at
+all is dropped like one without memory for its descriptors (0126).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index e25123d..cbda819 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -40,6 +40,7 @@
+ #include "pan_precomp.h"
+ #include "pan_resource.h"
+ #include "pan_samples.h"
++#include "pan_tiler_heap.h"
+ #include "pan_shader.h"
+ #include "pan_texture.h"
+ #include "pan_util.h"
+@@ -4819,8 +4820,11 @@ batch_get_polygon_list(struct panfrost_batch *batch)
+       batch->tiler_ctx.midgard.disable = !has_draws;
+       batch->tiler_ctx.midgard.no_hierarchical_tiling =
+          dev->model->quirks.no_hierarchical_tiling;
+-      batch->tiler_ctx.midgard.heap.start = dev->tiler_heap->ptr.gpu;
+-      batch->tiler_ctx.midgard.heap.size = panfrost_bo_size(dev->tiler_heap);
++      struct panfrost_bo *tiler_heap = pan_tiler_heap_get(dev);
++      if (!tiler_heap)
++         batch->pool.failed = true;
++      batch->tiler_ctx.midgard.heap.start = tiler_heap ? tiler_heap->ptr.gpu : 0;
++      batch->tiler_ctx.midgard.heap.size = tiler_heap ? panfrost_bo_size(tiler_heap) : 0;
+    }
+ 
+    return batch->tiler_ctx.midgard.polygon_list;
+diff --git a/src/gallium/drivers/panfrost/pan_device.c b/src/gallium/drivers/panfrost/pan_device.c
+index 23a54b8..59f02c0 100644
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -94,36 +94,10 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+     * active for a single job chain at once, so a single heap can be
+     * shared across batches/contextes.
+     *
+-    * Heap management is completely different on CSF HW, don't allocate the
+-    * heap BO in that case.
++    * It is made for the first batch that tiles (pan_tiler_heap.h). Heap
++    * management is completely different on CSF HW, which has none here.
+     */
+-
+-   if (dev->arch < 10) {
+-      size_t heap_mb = 128;
+-#ifdef _WIN32
+-      /* On Linux the heap grows on fault and costs what a frame uses. Under
+-       * the WDDM shim it is allocated whole, once for every Direct3D device,
+-       * and a process may have five: on the TaishanPi 3M dwm.exe held
+-       * 171.6 MiB of GPU memory with 128 and 119.2 with 32, and 15933 jobs
+-       * of the Windows desktop ran with 32 and none failed. So 32 here.
+-       * C:\\mali\\heap-mb holds another size in MB; too small and a frame
+-       * with much geometry fails with an out-of-memory fault in the tiler. */
+-      heap_mb = 32;
+-      {
+-         FILE *f = fopen("C:\\mali\\heap-mb", "r");
+-         unsigned v = 0;
+-         if (f) {
+-            if (fscanf(f, "%u", &v) == 1 && v >= 2 && v <= 1024)
+-               heap_mb = v;
+-            fclose(f);
+-         }
+-      }
+-#endif
+-      dev->tiler_heap = panfrost_bo_create(
+-         dev, heap_mb * 1024 * 1024, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
+-      if (!dev->tiler_heap)
+-         goto err_free_kmod_dev;
+-   }
++   pthread_mutex_init(&dev->tiler_heap_lock, NULL);
+ 
+    pthread_mutex_init(&dev->submit_lock, NULL);
+ 
+@@ -163,6 +137,7 @@ panfrost_close_device(struct panfrost_device *dev)
+     */
+    if (dev->model) {
+       pthread_mutex_destroy(&dev->submit_lock);
++      pthread_mutex_destroy(&dev->tiler_heap_lock);
+       panfrost_bo_unreference(dev->tiler_heap);
+       panfrost_bo_unreference(dev->sample_positions);
+       panfrost_bo_cache_evict_all(dev);
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index f240596..46f3649 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -142,9 +142,11 @@ struct panfrost_device {
+     * device since there's only a single tiler. Since this is invisible to
+     * the CPU, it's okay for multiple contexts to reference it
+     * simultaneously; by keeping on the device struct, we eliminate a
+-    * costly per-context allocation. */
++    * costly per-context allocation. NULL until a batch needs it: only
++    * through pan_tiler_heap_get(). */
+ 
+    struct panfrost_bo *tiler_heap;
++   pthread_mutex_t tiler_heap_lock;
+ 
+    /* The tiler heap is shared by all contexts, and is written by tiler
+     * jobs and read by fragment job. We need to ensure that a
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index cb3d7f3..60f172c 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -15,6 +15,7 @@
+ #include "pan_jm.h"
+ #include "pan_job.h"
+ #include "pan_precomp.h"
++#include "pan_tiler_heap.h"
+ #include "pan_trace.h"
+ 
+ #if PAN_ARCH >= 10
+@@ -424,13 +425,22 @@ jm_emit_tiler_desc(struct panfrost_batch *batch)
+    if (tiler_desc)
+       return tiler_desc;
+ 
++   struct panfrost_bo *tiler_heap = pan_tiler_heap_get(dev);
++
++   /* No memory for it: the batch goes on being built and is dropped at its
++    * end, like one without memory for a descriptor. */
++   if (!tiler_heap)
++      batch->pool.failed = true;
++
++   const uint64_t heap_va = tiler_heap ? tiler_heap->ptr.gpu : 0;
++   const uint32_t heap_size = tiler_heap ? panfrost_bo_size(tiler_heap) : 2 * 1024 * 1024;
+    struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, TILER_HEAP);
+ 
+    pan_cast_and_pack(t.cpu, TILER_HEAP, heap) {
+-      heap.size = panfrost_bo_size(dev->tiler_heap);
+-      heap.base = dev->tiler_heap->ptr.gpu;
+-      heap.bottom = dev->tiler_heap->ptr.gpu;
+-      heap.top = dev->tiler_heap->ptr.gpu + panfrost_bo_size(dev->tiler_heap);
++      heap.size = heap_size;
++      heap.base = heap_va;
++      heap.bottom = heap_va;
++      heap.top = heap_va + heap_size;
+    }
+ 
+    uint64_t heap = t.gpu;
+@@ -442,7 +452,7 @@ jm_emit_tiler_desc(struct panfrost_batch *batch)
+       /* On JM, we don't care of passing the tile_size as it only matters for v12+ */
+       tiler.hierarchy_mask = GENX(pan_select_tiler_hierarchy_mask)(
+          batch->key.width, batch->key.height, dev->tiler_features.max_levels, 0,
+-         panfrost_bo_size(dev->tiler_heap));
++         heap_size);
+ 
+       tiler.fb_width = batch->key.width;
+       tiler.fb_height = batch->key.height;
+diff --git a/src/gallium/drivers/panfrost/pan_tiler_heap.h b/src/gallium/drivers/panfrost/pan_tiler_heap.h
+new file mode 100644
+index 0000000..4f6a22c
+--- /dev/null
++++ b/src/gallium/drivers/panfrost/pan_tiler_heap.h
+@@ -0,0 +1,64 @@
++/*
++ * Copyright 2026 gahingwoo
++ * SPDX-License-Identifier: MIT
++ *
++ * The tiler heap of a job manager GPU (arch 4 to 9), made for the first
++ * batch that tiles and not with the device. On Linux an unused heap costs
++ * nothing, it grows on fault. Under the WDDM shim it is system memory in
++ * full from the start, 32 MB for every Direct3D device, and a process may
++ * have five; a device that only decodes, copies or clears never needs it.
++ */
++
++#ifndef PAN_TILER_HEAP_H
++#define PAN_TILER_HEAP_H
++
++#include <pthread.h>
++#include <stdio.h>
++
++#include "pan_bo.h"
++#include "pan_device.h"
++
++static inline size_t
++pan_tiler_heap_mb(void)
++{
++#ifdef _WIN32
++   /* On the TaishanPi 3M dwm.exe held 171.6 MiB of GPU memory with 128 and
++    * 119.2 with 32, and 15933 jobs of the Windows desktop ran with 32 and
++    * none failed. C:\\mali\\heap-mb holds another size in MB; too small and
++    * a frame with much geometry fails with an out-of-memory fault in the
++    * tiler. */
++   size_t mb = 32;
++   FILE *f = fopen("C:\\mali\\heap-mb", "r");
++   unsigned v = 0;
++   if (f) {
++      if (fscanf(f, "%u", &v) == 1 && v >= 2 && v <= 1024)
++         mb = v;
++      fclose(f);
++   }
++   return mb;
++#else
++   return 128;
++#endif
++}
++
++/* NULL when there is no memory for one, and the batch must not be submitted
++ * then. With little memory a smaller one is better than none: an ordinary
++ * page or desktop frame uses less than 1 MB of it. */
++static inline struct panfrost_bo *
++pan_tiler_heap_get(struct panfrost_device *dev)
++{
++   struct panfrost_bo *bo;
++
++   pthread_mutex_lock(&dev->tiler_heap_lock);
++   bo = dev->tiler_heap;
++   if (!bo) {
++      for (size_t mb = pan_tiler_heap_mb(); !bo && mb >= 2; mb /= 4)
++         bo = panfrost_bo_create(dev, mb * 1024 * 1024,
++                                 PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
++      dev->tiler_heap = bo;
++   }
++   pthread_mutex_unlock(&dev->tiler_heap_lock);
++   return bo;
++}
++
++#endif

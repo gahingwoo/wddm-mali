@@ -586,6 +586,13 @@ After a TDR:
   cache on Windows (the 40 to 50 ms compiles at process start), CPU-cached
   staging buffers with explicit cache maintenance, skipping a redundant
   start-of-chain cache flush.
+- The tiler heap of the G52 is 32 MB of system memory in one piece for each
+  Direct3D device. A device gets it with its first batch that tiles (Mesa
+  patch 0250), and then keeps it. One seen in full, of a web page at
+  1920x1080: 0.3 MB used. Smaller ones: `C:\mali\heap-mb`, a size in MB,
+  read when the heap is made; too small is a job fault. Growing it when it
+  is full, as Linux does, needs the kernel driver to answer the tiler's
+  page fault while the job waits.
 - Not done on purpose: running a vertex/tiler chain beside a fragment
   chain (Panfrost shares one tiler heap between batches); the PVTPLL path
   (this TF-A ignores the OTP correction, and Windows has no SCMI client);

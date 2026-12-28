@@ -4,3 +4,6 @@
 /dditable-host/table.inc
 /segment-host/drv.inc
 /stream-host/pan_stream.inc
+/heap-host/linux
+/heap-host/windows
+/heap-host/pan_tiler_heap.inc
