@@ -121,7 +121,7 @@ MW_HC_INLINE void MwFourLit(mwh_u32 IfEn, mwh_u8 Vp[MW_FOUR_OUTS], unsigned *Mip
 MW_HC_INLINE int MwFourTimingOk(const MW_TIMING *T, unsigned long long FbBytes)
 {
     return T->HDisplay != 0 && T->VDisplay != 0 && T->HDisplay <= 4096 && T->VDisplay <= 2304 &&
-           T->Clock <= MW_FOUR_PORT_KHZ && (unsigned long long)T->HDisplay * 4 * T->VDisplay <= FbBytes;
+           T->Clock <= MW_FOUR_PORT_KHZ && MwFbBytes(T->HDisplay, T->VDisplay) <= FbBytes;
 }
 
 /* What a path may still choose costs at least this: its lowest clock, of

@@ -95,6 +95,7 @@ int Set(const TOPO *t);
 /* The modes a path is offered with the others pinned as in t. */
 int Offered(const TOPO *t, int path, UINT w, UINT h, ULONG hz);
 int Supported(const TOPO *t);
+#define PRIM_PITCH(w) (((w) * 4 + 63) & ~63u)               /* Panfrost's rows */
 MW_ALLOCATION *Primary(ULONG src, UINT w, UINT h);      /* created, mapped */
 void Unprimary(MW_ALLOCATION *a);
 void Flip(ULONG src, MW_ALLOCATION *a);

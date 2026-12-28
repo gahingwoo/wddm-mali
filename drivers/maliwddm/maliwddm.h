@@ -298,6 +298,7 @@ typedef struct _MW_DP {
     MW_TIMING Wire;             /* what VP1 drives */
     UCHAR Edid[MW_EDID_MAX];    /* StateLock, as the HDMI EDID */
     ULONG EdidSize;
+    MW_PREF Pref;               /* the sizes Edid prefers (StateLock) */
     MW_TIMING Modes[MW_HDMI_MODES];
     ULONG ModeCount;
     PUCHAR ResVa;               /* DP's own framebuffer, as Hdmi.ResVa (MwHpdReserve) */
@@ -398,6 +399,7 @@ typedef struct _MW_HDMI_PORT {
     ULONG LastRaw;
     UCHAR Edid[MW_EDID_MAX];
     ULONG EdidSize, EdidGen;
+    MW_PREF Pref;               /* the sizes Edid prefers (StateLock) */
     MW_TIMING Modes[MW_HDMI_MODES];
     ULONG ModeCount;
     /* The output (Lock). Live: Wire is on it. Stale: the monitor behind it
@@ -447,7 +449,7 @@ typedef struct _MW_HDMI {
     BOOLEAN Dsi;                /* the firmware's screen is the DSI panel */
     BOOLEAN Expose;             /* the HDMI child is reported hot-plug aware */
     BOOLEAN Switch;             /* level 3: the driver sets modes */
-    BOOLEAN Default60;          /* HdmiDefault60: the preferred mode is the largest size at 60 Hz */
+    BOOLEAN Default60;          /* HdmiDefault60: the preferred mode is the monitor's preferred size at 60 Hz */
     BOOLEAN ScrambleSetting;    /* HdmiScrambling (default 1): modes above 340 MHz for a sink with SCDC */
     ULONG ScrChecks, ScrLost, ScrRewrites;
     ULONG Children;
@@ -476,6 +478,7 @@ typedef struct _MW_HDMI {
     ULONG EdidGen;              /* +1 on every UpdateEdid (hdmisink.c) */
     UCHAR BootEdid[128];
     BOOLEAN HaveBootEdid;
+    MW_PREF Pref;               /* the sizes Edid prefers (StateLock) */
     MW_TIMING Modes[MW_HDMI_MODES];
     ULONG ModeCount;
 

@@ -436,6 +436,41 @@ static void planeOff(void)
     what = "";
 }
 
+/* The default of a monitor (docs/dev/DISPLAY-MODES.md): its own size, not
+ * the largest it takes; and a width that is no whole number of 64-byte rows
+ * is scanned out all the same. */
+static MW_TIMING first(int o) { MW_TIMING m[MW_HDMI_MODES]; ULONG n = MwHpdTargetModes(Ad, child(o), m); CHECK(n > 0, "no mode"); return m[0]; }
+static void nativeSize(void)
+{
+    static UCHAR qhd4k[256], p1366[256], portrait[256], bad[256];
+    TOPO t = set(15, 0);
+    MW_ALLOCATION *a[4];
+    static const UINT want[3][3][2] = { { { 2560, 1440 }, { 1368, 768 }, { 2560, 1440 } }, { { 1080, 1920 }, { 2560, 1440 }, { 1080, 1920 } },
+                                        { { 1368, 768 }, { 1920, 1080 }, { 1368, 768 } } };
+    mon(qhd4k, &T1440, 21, 1); mon(p1366, &T1366, 22, 1); mon(portrait, &T1080P, 23, 1);
+    memcpy(bad, qhd4k, 256); bad[127] ^= 1;             /* no EDID then: 1920x1080 */
+    for (int k = 0; k < 3; k++) {
+        const UCHAR *e[3][2] = { { qhd4k, p1366 }, { portrait, qhd4k }, { p1366, bad } };
+        what = "native size";
+        if (!start(BOOT_DSI_VP3, 0, 0, 0)) return;
+        Bd.edid[0] = e[k][0]; Bd.edid[1] = e[k][1]; Bd.dpEdid = e[k][0];
+        for (int o = 1; o < 4; o++) { plug(o, 1); Pump(12); }
+        for (int o = 1; o < 4; o++) {
+            MW_TIMING f = first(o);
+            CHECK(f.HDisplay == want[k][o - 1][0] && f.VDisplay == want[k][o - 1][1] && MwTimingFrom60(&f) < 1500,
+                  "round %d, output %d: %ux%u at %u mHz", k, o, f.HDisplay, f.VDisplay, MwTimingMilliHz(&f));
+        }
+        CHECK(go(t) == 0, "round %d: four on", k);
+        for (int s = 0; s < 4; s++) { a[s] = Primary(s, W(s), H(s)); Flip(s, a[s]); }
+        for (int s = 1; s < 4; s++)
+            CHECK(W(s) == want[k][s - 1][0] && winOf(s) == a[s]->ScanIova, "round %d, source %d: %ux%u, window %x", k, s, W(s), H(s), winOf(s));
+        judge("native size");
+        for (int s = 0; s < 4; s++) Unprimary(a[s]);
+        AdapterStop(0);
+    }
+    what = "";
+}
+
 static void memory(void)
 {
     TOPO t = set(15, 0);
@@ -580,7 +615,7 @@ int main(void)
     subsets(BOOT_F_HDMI0, "HDMI1 boot, four display firmware");
     subsets(BOOT_F_HDMI1, "HDMI2 boot, four display firmware");
     mismatch();
-    quiet(); turned(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); memory(); swap(); signalOff();
+    quiet(); turned(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); nativeSize(); memory(); swap(); signalOff();
     printf("displays4-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

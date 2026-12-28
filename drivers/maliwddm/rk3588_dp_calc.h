@@ -333,7 +333,7 @@ MW_HC_INLINE mwh_u32 MwR88DpModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mw
                                   mwh_u32 GpllKhz, mwh_u32 CpllKhz, MW_TIMING *Out, mwh_u32 Max)
 {
     MW_TIMING all[48];
-    mwh_u32 n = MwHdmiModes(E, Len, MaxPixels, all, 48), k = 0;
+    mwh_u32 n = MwModesWiden(all, MwHdmiModes(E, Len, MaxPixels, all, 48)), k = 0;
 
     for (mwh_u32 i = 0; i < n && k < Max; i++) {
         mwh_u32 khz = 0;

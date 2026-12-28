@@ -538,8 +538,8 @@ MW_HC_INLINE MW_REGW MwVpllNormal(void)
 
 /* A timing dp.c may program: progressive, within VP1, a clock VPLL can make
  * (MwVpllFor), the controller's limits (dw_dp_bridge_atomic_check: front porch
- * even, sync at least 9, back porch at least 16), a width of whole 4-pixel
- * groups as on VP0, and what two lanes at Rate carry. */
+ * even, sync at least 9, back porch at least 16), an even width (two
+ * pixels a clock), and what two lanes at Rate carry. */
 MW_HC_INLINE int MwDpTimingOk(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixels)
 {
     MW_VPLL v;
@@ -549,7 +549,7 @@ MW_HC_INLINE int MwDpTimingOk(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixel
         return 0;
     if (T->HDisplay == 0 || T->VDisplay == 0 || T->HDisplay > MW_VP1_MAX_W || T->VDisplay > MW_VP1_MAX_H)
         return 0;
-    if ((T->HDisplay & 3) != 0 || (mwh_u32)T->HDisplay * T->VDisplay > MaxPixels)
+    if ((T->HDisplay & 1) != 0 || (mwh_u32)T->HDisplay * T->VDisplay > MaxPixels)
         return 0;
     if (!(T->HSyncStart > T->HDisplay && T->HSyncEnd > T->HSyncStart && T->HTotal > T->HSyncEnd))
         return 0;

@@ -1356,9 +1356,10 @@ void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
      * change under a primary: dxgkrnl creates and maps the primary of the
      * new mode before CommitVidPn, while A->Fb is still the old one (board,
      * 2026-11-22: the 2560x1440 primary refused, every flip copied). So any
-     * unpadded primary that fits a slot is entered, and MwScanWhy decides
-     * per flip whether its size is the one on the screen. */
-    if (A->Hdmi.Switch ? (P->Pitch != P->Width * 4 || P->Width == 0 || P->Height == 0)
+     * primary of a row length some mode has (its width's, or MwFbPitch)
+     * that fits a slot is entered, and MwScanWhy decides per flip whether
+     * its size is the one on the screen. */
+    if (A->Hdmi.Switch ? ((P->Pitch != P->Width * 4 && P->Pitch != MwFbPitch(P->Width)) || P->Width == 0 || P->Height == 0)
                        : !(P->Width == A->Fb.Width && P->Height == A->Fb.Height && P->Pitch == A->Fb.Pitch) &&
                          !ScaledPrimary(A, P)) {
         A->ScanMismatch++;

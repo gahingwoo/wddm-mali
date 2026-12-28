@@ -477,6 +477,18 @@ BOOLEAN MwFourConnected(MW_ADAPTER *A, ULONG Out)
     return Out == MW_OUT_DP ? H->Dp.Connected : H->Port[Out - MW_OUT_HDMI0].Plug.Told != 0;
 }
 
+/* What is left of output Out's timings, its default first again. */
+static void DefaultFirst(MW_ADAPTER *A, ULONG Out, MW_TIMING *M, ULONG N)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_PREF p;
+
+    Lock(&H->StateLock);
+    p = Out == MW_OUT_DP ? H->Dp.Pref : H->Port[Out == MW_OUT_HDMI0 ? 0 : 1].Pref;
+    Unlock(&H->StateLock);
+    MwHdmiDefaultFirst(M, N, &p);
+}
+
 /* The timings of an output, for hpd.c's MwHpdTargetModes. At most
  * MW_HDMI_MODES. */
 ULONG MwFourModes(MW_ADAPTER *A, ULONG Out, MW_TIMING *M)
@@ -501,6 +513,8 @@ ULONG MwFourModes(MW_ADAPTER *A, ULONG Out, MW_TIMING *M)
     for (ULONG i = 0; i < n; i++)
         if (!M[i].Fw && MwFourTimingOk(&M[i], H->Out[Out].FbBytes))
             M[k++] = M[i];
+    if (k != n && H->Default60)
+        DefaultFirst(A, Out, M, k);
     return k;
 }
 
@@ -649,7 +663,7 @@ ULONG MwFourFitModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDP
     if (k != N) {
         MwLog(A, L"D4_Fit", Target << 28 | (N & 0xFF) << 8 | (k & 0xFF));
         if (H->Default60)
-            MwHdmiDefaultFirst(M, k);
+            DefaultFirst(A, o, M, k);
     }
     return k;
 }
@@ -687,7 +701,7 @@ static BOOLEAN Holds(MW_HDMI *H, ULONG Mask, UINT W, UINT H2)
     for (ULONG o = MW_OUT_HDMI0; o < MW_OUTS; o++)
         if ((Mask & (1u << o)) && H->Out[o].FbBytes > n)
             n = H->Out[o].FbBytes;
-    return (SIZE_T)W * 4 * H2 <= n;
+    return MwFbBytes(W, H2) <= n;
 }
 
 /* The sizes Src may have, into D->S, a timing for each; the count. Every:
@@ -770,7 +784,7 @@ ULONG MwFourDupModes(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDP
     }
     ExFreePoolWithTag(d, MW_TAG);
     if (k != N && H->Default60 && o != MW_OUT_PANEL)
-        MwHdmiDefaultFirst(M, k);
+        DefaultFirst(A, o, M, k);
     return k;
 }
 
@@ -927,7 +941,7 @@ static NTSTATUS SetOut(MW_ADAPTER *A, ULONG O, const MW_TIMING *T, ULONG Vp)
 
     if (o->FbVa == NULL || T->Fw || !MwFourTimingOk(T, o->FbBytes))
         return STATUS_GRAPHICS_INVALID_VIDPN;
-    RtlZeroMemory(o->FbVa, (SIZE_T)T->HDisplay * 4 * T->VDisplay);
+    RtlZeroMemory(o->FbVa, (SIZE_T)MwFbBytes(T->HDisplay, T->VDisplay));
     KeMemoryBarrier();
     o->Vp = Vp;
     o->Win = MwFourWin(H->FourPanelVp, H->FourPanelWin, Vp);
@@ -936,17 +950,17 @@ static NTSTATUS SetOut(MW_ADAPTER *A, ULONG O, const MW_TIMING *T, ULONG Vp)
     Hold(H, Vp);
     if (O == MW_OUT_DP) {
         Lock(&H->HwLock);
-        st = MwDpModeSet(A, T, o->FbPa.LowPart, (ULONG)T->HDisplay * 4);
+        st = MwDpModeSet(A, T, o->FbPa.LowPart, MwFbPitch(T->HDisplay));
         Unlock(&H->HwLock);
         MwDpReadbackLog(A);
     } else {
-        st = MwHdmiPortModeSet(A, O - MW_OUT_HDMI0, Vp, T, o->FbPa.LowPart, (ULONG)T->HDisplay * 4);
+        st = MwHdmiPortModeSet(A, O - MW_OUT_HDMI0, Vp, T, o->FbPa.LowPart, MwFbPitch(T->HDisplay));
     }
     Free(H, Vp);
     o->Live = NT_SUCCESS(st);
     o->ShowW = T->HDisplay;
     o->ShowH = T->VDisplay;
-    o->ShowPitch = (ULONG)T->HDisplay * 4;
+    o->ShowPitch = MwFbPitch(T->HDisplay);
     if (o->Live) {
         o->Wire = *T;
     } else {
@@ -1370,11 +1384,11 @@ static void Bind(MW_ADAPTER *A, const MW_FOUR_SET *S, ULONG Src)
     if (P == NULL)
         return;
     o = &H->Out[P->Out];
-    f = P->Out == MW_OUT_PANEL ? o : &H->Out[BufferOf(H, mask, P->Out, (SIZE_T)P->W * 4 * P->H)];
+    f = P->Out == MW_OUT_PANEL ? o : &H->Out[BufferOf(H, mask, P->Out, (SIZE_T)MwFbBytes(P->W, P->H))];
     win = Live(H, P->Out) && o->Win < 4;
     mst = win ? R88H_ESMART(o->Win) + R88H_WIN_YRGB_MST : 0;
     cfg = win ? MwCfgDone(o->Vp) : 0;
-    pitch = P->Out == MW_OUT_PANEL ? H->FourPanelPitch : P->W * 4;
+    pitch = P->Out == MW_OUT_PANEL ? H->FourPanelPitch : MwFbPitch(P->W);
     /* A framebuffer left at another size, or another source's. */
     if (P->Out != MW_OUT_PANEL && f->FbVa != NULL &&
         ((mask & (mask - 1)) != 0 || o->ShowW != P->W || o->ShowH != P->H || o->ShowPitch != pitch))

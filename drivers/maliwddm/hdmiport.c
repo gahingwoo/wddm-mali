@@ -57,8 +57,10 @@ static void Update(MW_ADAPTER *A, MW_HDMI_PORT *P, const UCHAR *E, ULONG Len)
     }
     L->DeepMaxKhz = MwDeepMaxKhz(P->Edid, P->EdidSize, H->Deep, H->ScrambleSetting);
     P->ModeCount = MwHdmiModesHf(P->Edid, P->EdidSize, H->ResMaxPixels, P->Modes, MW_HDMI_MODES, H->ScrambleSetting);
+    P->ModeCount = MwModesWiden(P->Modes, P->ModeCount);
+    MwEdidPreferred(P->Edid, P->EdidSize, &P->Pref);
     if (H->Default60)
-        MwHdmiDefaultFirst(P->Modes, P->ModeCount);
+        MwHdmiDefaultFirst(P->Modes, P->ModeCount, &P->Pref);
     Unlock(&H->StateLock);
     MwLinkLog(L, L"Edid_Bytes", P->EdidSize);
     MwLinkLog(L, L"Edid_Id", P->EdidSize ? (ULONG)P->Edid[8] << 24 | (ULONG)P->Edid[9] << 16 |
