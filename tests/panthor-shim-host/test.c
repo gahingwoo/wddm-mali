@@ -36,7 +36,7 @@ struct wbo {
    void *cpu;
    uint64_t listed, used;
    void *rt_resource;
-   int released, primary;
+   int released, primary, resident;
    uint8_t labelled, kind;
 };
 struct wdev {
@@ -203,6 +203,15 @@ static int call(int fd, DWORD code, void *buf, DWORD len)
    }
    return 0;
 }
+
+/* Batches held back (whold) are malikm_drm.c's; tests/umd-lost-host has them. */
+static struct { uint64_t gen; uint32_t csf, chains, batches; MW_COMMAND cmd[MW_MAX_COMMANDS]; } whold;
+static int whold_flush(unsigned why) { (void)why; return 0; }
+static void whold_begin(void) { }
+static void whold_ask(unsigned dev, uint64_t seq, int wait) { (void)dev; (void)seq; (void)wait; }
+static unsigned hold_max(void) { return 0; }
+static int list_named(void) { return 0; }
+static uint64_t wseq_last(void) { return wseq; }
 
 static int drmIoctl(int fd, unsigned long req, void *arg);
 

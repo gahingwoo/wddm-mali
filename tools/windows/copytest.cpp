@@ -26,6 +26,8 @@
 //   9  17 MB written whole by the CPU between two draws that sample it
 //  10  the same with 4 MB that are a render target, drawn into before and
 //      after
+//  11  small uploads into one texture, some before and some after a draw
+//      that samples it
 //
 // upload: what dwm.exe does with the frames of a program that draws without
 // the GPU. 7 textures in turn (default 5760x3840 BGRA8, 84 MB each: 600 MB
@@ -450,6 +452,36 @@ static void upload_checks(void)
         t->Release(); x->Release(); y->Release();
     }
     free(p);
+
+    {   // 11
+        static UINT s[256 * 256];
+        ID3D11Texture2D *t = tex(256, 256, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+        ID3D11Texture2D *x = rt64(), *y = rt64();
+        ID3D11RenderTargetView *xv = rtv(x), *yv = rtv(y);
+        ID3D11ShaderResourceView *ts = srv(t);
+        auto put = [&](UINT l, UINT o, UINT w, UINT c) {
+            D3D11_BOX b = {l, o, 0, l + w, o + w, 1};
+            for (UINT i = 0; i < w * w; i++)
+                s[i] = c;
+            ctx->UpdateSubresource(t, 0, &b, s, w * 4, 0);
+        };
+        put(0, 0, 256, GREEN);
+        put(0, 0, 16, RED);
+        put(40, 40, 16, BLUE);
+        put(200, 200, 16, GREY);
+        draw(xv, 64, 64, 0, 0, 64, 64, 0, ts);
+        put(0, 0, 16, YELLOW);
+        put(20, 0, 16, WHITE);
+        draw(yv, 64, 64, 0, 0, 64, 64, 0, ts);
+        readback(x, 0, r);
+        Want w[] = {{1, 1, RED}, {15, 15, RED}, {17, 17, GREEN}, {41, 41, BLUE}, {55, 55, BLUE}, {21, 1, GREEN}};
+        expect(11, "a draw samples the uploads before it", r, w, 6);
+        readback(y, 0, r);
+        Want w2[] = {{1, 1, YELLOW}, {21, 1, WHITE}, {17, 17, GREEN}, {41, 41, BLUE}, {60, 60, GREEN}};
+        expect(11, "the next draw samples the later ones too", r, w2, 5);
+        ts->Release(); xv->Release(); yv->Release();
+        t->Release(); x->Release(); y->Release();
+    }
 }
 
 static void upload_bench(UINT W, UINT H, int frames)

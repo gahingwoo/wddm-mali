@@ -1,0 +1,159 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: uploads into one compressed texture are one batch
+
+An upload into a compressed texture is a draw from a staging buffer, which
+was submitted at once. It now stays in the batch that draws into the
+texture: the next upload joins it, and it goes when something reads the
+texture. Not when that would make the batch load and store a large part of
+the texture for two small boxes (pan_upload.h).
+
+On Windows only, with maliwddm's UmdUploadBatch (on unless 0).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/meson.build b/src/gallium/drivers/panfrost/meson.build
+index 7fb4563..2c66725 100644
+--- a/src/gallium/drivers/panfrost/meson.build
++++ b/src/gallium/drivers/panfrost/meson.build
+@@ -16,6 +16,7 @@ files_panfrost = files(
+   'pan_resource.c',
+   'pan_resource.h',
+   'pan_stream.h',
++  'pan_upload.h',
+   'pan_context.c',
+   'pan_blend_cso.c',
+   'pan_blit.c',
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 5df8204..cef1bb6 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -48,6 +48,7 @@
+ #include "pan_stream.h"
+ #include "pan_tiling.h"
+ #include "pan_trace.h"
++#include "pan_upload.h"
+ #include "pan_util.h"
+ 
+ static void
+@@ -2456,6 +2457,40 @@ pan_resource_afbcp_update(struct panfrost_context *ctx,
+    pan_resource_afbcp_stop(prsrc);
+ }
+ 
++/* An upload into a compressed texture stays a draw in the batch that draws
++ * into the texture, not submitted at once (maliwddm's UmdUploadBatch, on
++ * unless 0; D3D10UMD_UPLOADBATCH=0 or 1 in the environment overrides it for
++ * one process). The batches' own tracking orders it: what reads the old
++ * contents goes before it, what reads the texture afterwards sends it. The
++ * batch holds the staging buffer. False: submit it, as elsewhere. */
++static bool
++pan_upload_batched(struct panfrost_context *ctx, struct panfrost_resource *rsrc,
++                   const struct pipe_box *box)
++{
++#ifdef _WIN32
++   static int env = -2;
++   if (env == -2) {
++      const char *e = getenv("D3D10UMD_UPLOADBATCH");
++      env = e && *e ? (atoi(e) != 0) : -1;
++   }
++   if (!(env >= 0 ? env : (mali_count_flags() & MALI_COUNT_FLAG_UPLOAD_BATCH) != 0))
++      return false;
++
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, rsrc);
++   if (entry) {
++      const struct panfrost_batch *batch = entry->data;
++      const struct pan_upload_box have = {batch->minx, batch->miny, batch->maxx, batch->maxy};
++      const struct pan_upload_box add = {box->x, box->y, box->x + box->width, box->y + box->height};
++
++      if (!pan_upload_joins(have, add))
++         panfrost_flush_writer(ctx, rsrc, "AFBC write staging blit");
++   }
++   return true;
++#else
++   return false;
++#endif
++}
++
+ static void
+ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfer)
+ {
+@@ -2510,10 +2545,12 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+                                                 transfer->usage);
+             pan_legalize_format(ctx, prsrc, prsrc->image.props.format, true,
+                                 discard);
++            bool batched = pan_upload_batched(ctx, prsrc, &transfer->box);
+             pan_blit_from_staging(pctx, trans);
+-            panfrost_flush_batches_accessing_rsrc(
+-               ctx, pan_resource(trans->staging.rsrc),
+-               "AFBC write staging blit");
++            if (!batched)
++               panfrost_flush_batches_accessing_rsrc(
++                  ctx, pan_resource(trans->staging.rsrc),
++                  "AFBC write staging blit");
+ 
+             if (pan_screen(pctx->screen)->force_afbc_packing) {
+                if (panfrost_should_pack_afbc(dev, prsrc))
+diff --git a/src/gallium/drivers/panfrost/pan_upload.h b/src/gallium/drivers/panfrost/pan_upload.h
+new file mode 100644
+index 0000000..d737081
+--- /dev/null
++++ b/src/gallium/drivers/panfrost/pan_upload.h
+@@ -0,0 +1,47 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Whether an upload into a compressed texture joins the batch that already
++ * draws into it.
++ *
++ * Such an upload is a draw from a staging buffer. Uploads into one texture
++ * have the same framebuffer, so they can be one batch, which goes when
++ * something reads the texture. But a batch loads and stores every tile
++ * within the bounds of all it draws: two glyphs in opposite corners of an
++ * atlas would cost the whole atlas. So an upload joins when the bounds stay
++ * small, or are at most twice what is drawn.
++ */
++#ifndef PAN_UPLOAD_H
++#define PAN_UPLOAD_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PAN_UPLOAD_SMALL (256u * 256u)
++
++struct pan_upload_box {
++   unsigned x0, y0, x1, y1;
++};
++
++static inline uint64_t
++pan_upload_area(struct pan_upload_box b)
++{
++   return b.x1 > b.x0 && b.y1 > b.y0 ? (uint64_t)(b.x1 - b.x0) * (b.y1 - b.y0) : 0;
++}
++
++static inline bool
++pan_upload_joins(struct pan_upload_box have, struct pan_upload_box add)
++{
++   struct pan_upload_box both = {
++      have.x0 < add.x0 ? have.x0 : add.x0, have.y0 < add.y0 ? have.y0 : add.y0,
++      have.x1 > add.x1 ? have.x1 : add.x1, have.y1 > add.y1 ? have.y1 : add.y1,
++   };
++   const uint64_t area = pan_upload_area(both);
++
++   if (!pan_upload_area(have))
++      return true;
++   return area <= PAN_UPLOAD_SMALL ||
++          area <= 2 * (pan_upload_area(have) + pan_upload_area(add));
++}
++
++#endif
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index 54f58a6..e0e32e1 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -47,6 +47,7 @@ enum mali_count_kind {
+ #define MALI_COUNT_FLAG_COPY_BATCH 0x8u  /* UmdCopyBatch: GPU copies inside the open batches */
+ #define MALI_COUNT_FLAG_GL_ASYNC   0x10u /* UmdGlPresent: SwapBuffers does not wait for the frame */
+ #define MALI_COUNT_FLAG_STREAM_LINEAR 0x40u /* UmdStreamLinear: large textures the CPU overwrites become linear */
++#define MALI_COUNT_FLAG_UPLOAD_BATCH 0x80u /* UmdUploadBatch: uploads into one compressed texture are one batch */
+ #define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
+ /* Why a batch ended (MW_UMD_WHY_*), by count; m5test stats and perf. The

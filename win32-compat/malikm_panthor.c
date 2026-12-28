@@ -1414,8 +1414,11 @@ ptw_wait(const uint32_t *hs, const uint64_t *pts, uint32_t n, int64_t timeout, u
             ready++;
             if (firsti == UINT32_MAX)
                firsti = i;
-         } else if (!ptw_submitted(o, p) && !submit && !avail) {
-            return -MK_EINVAL;
+         } else if (!ptw_submitted(o, p)) {
+            if (!submit && !avail)
+               return -MK_EINVAL;
+         } else {
+            whold_ask(o->dev, ptw_seq_of(o, p), timeout != 0);
          }
       }
       if (all ? ready == n : ready > 0) {
@@ -1650,13 +1653,16 @@ ptw_list_shared(void)
  * as well (open_read), dxgkrnl refuses a write to a flip model buffer
  * opened from another process, and a write reference on a primary waits
  * for its flip. They come first, so that a full list drops none of them.
- * At WDDM 2.x the list is as it was. */
+ * At WDDM 2.x the list is as it was, but with UmdListNamed: there it makes
+ * nothing resident (list_named), and only the buffers the streams are in are
+ * listed. */
 static int
 ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
 {
    static uint64_t mark;
    static int said_full;
    uint32_t nalloc = 0, left_out = 0;
+   const int few = list_named();
    NTSTATUS st;
 
    if (!w_have_buffers())
@@ -1679,6 +1685,17 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
       struct wbo *bo = &wbo[i];
       if (!bo->h || bo->released || bo->primary || bo->rt_resource || bo->listed == mark)
          continue;
+      /* Busy until this is done: the process's own buffers, listed or not.
+       * A runtime resource's waits go by its device's submissions (the
+       * dma-buf sync files below). */
+      bo->used = wseq + 1;
+      if (few && bo->resident) {
+         uint32_t k = 0;
+         while (k < n && cmds[k].StreamAddr - bo->va >= bo->size)
+            k++;
+         if (k == n)
+            continue;
+      }
       if (nalloc == walloc_size) {
          left_out++;
          continue;
@@ -1703,12 +1720,6 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
       return -MK_EIO;
    }
    wseq++;
-   /* Busy until this is done: the process's own buffers, as before. A
-    * runtime resource's waits go by its device's submissions (the dma-buf
-    * sync files below). */
-   for (uint32_t i = 0; i < wbo_cap; i++)
-      if (wbo[i].h && wbo[i].listed == mark && !wbo[i].primary && !wbo[i].rt_resource)
-         wbo[i].used = wseq;
    if (ddi.last_event && !ddi.last_unsignalled)
       wring_push(wseq, ddi.last_event);
    return 0;
@@ -2121,6 +2132,43 @@ ptw_lost(uint32_t nr, uint8_t *b, uint32_t len, int *r)
    }
 }
 
+/* A render of its own, after what is held. */
+static int
+ptw_render_after(const MW_CSF_COMMAND *cmds, uint32_t n)
+{
+   int r = whold_flush(MW_UMD_WHY_FULL);
+   return r < 0 ? r : ptw_render(cmds, n);
+}
+
+/* A batch of the shared group's, held (whold, malikm_drm.c): cmds[0..first)
+ * is the group's prologue, needed once a render. */
+static int
+ptw_hold(uint32_t group, const MW_CSF_COMMAND *cmds, uint32_t first, uint32_t n, unsigned max)
+{
+   uint32_t have = whold.chains / 2;
+   int r;
+
+   if ((size_t)n * sizeof(*cmds) > wcmd_size)
+      return ptw_render_after(cmds, n);
+   if (whold.gen && (whold.csf != group || have + n - first > MW_MAX_CSF_COMMANDS ||
+                     (size_t)(have + n - first) * sizeof(*cmds) > wcmd_size)) {
+      r = whold_flush(MW_UMD_WHY_FULL);
+      if (r < 0)
+         return r;
+      if ((size_t)n * sizeof(*cmds) > wcmd_size)
+         return ptw_render(cmds, n);
+   }
+   if (!whold.gen) {
+      whold_begin();
+      whold.csf = group;
+      first = 0;
+   }
+   memcpy(&whold.cmd[whold.chains], &cmds[first], (n - first) * sizeof(*cmds));
+   whold.chains += 2 * (n - first);
+   whold.batches++;
+   return whold.batches >= max ? whold_flush(MW_UMD_WHY_FULL) : 0;
+}
+
 static int pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len);
 
 /* Every Panthor call over maliwddm. A failure is logged (the first 32, and
@@ -2168,9 +2216,11 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          return -MK_EINVAL;
       }
    }
+   case MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY:
+      (void)whold_flush(MW_UMD_WHY_WAIT);
+      return ptw_escape(MW_CSF_OP_DRM, nr, b, len, NULL);
    case MALIKM_NR_PANTHOR_DEV_QUERY:
    case MALIKM_NR_PANTHOR_TILER_HEAP_CREATE:
-   case MALIKM_NR_PANTHOR_TILER_HEAP_DESTROY:
    case MALIKM_NR_PANTHOR_VM_GET_STATE:
       return ptw_escape(MW_CSF_OP_DRM, nr, b, len, NULL);
    case MALIKM_NR_PANTHOR_VM_CREATE: {
@@ -2213,7 +2263,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
        * are met by the queue's order). */
       for (uint32_t i = 0; i < a->ops.count; i++) {
          struct drm_panthor_vm_bind_op *op = (void *)(b + a->ops.array + (size_t)i * a->ops.stride);
-         int r = ptw_signal_ops(b, len, &op->syncs, wseq);
+         int r = ptw_signal_ops(b, len, &op->syncs, wseq_last());
          if (r)
             return r;
       }
@@ -2308,6 +2358,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       uint32_t h = ((struct drm_panthor_group_destroy *)b)->group_handle;
       if (!h || h > PTW_GROUPS || !ptw_groups[h - 1].used)
          return -MK_EINVAL;
+      (void)whold_flush(MW_UMD_WHY_WAIT);
       if (ptw_groups[h - 1].kmd && ptw_groups[h - 1].kmd_dev == (unsigned)(wactive - wdevs)) {
          /* Its renders first: dxgkrnl may still hold some, and the KMD ends
           * the group at once. After a reset it is gone already. */
@@ -2350,11 +2401,13 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
    case MALIKM_NR_PANTHOR_GROUP_SUBMIT: {
       struct drm_panthor_group_submit *a = (void *)b;
       MW_CSF_COMMAND cmds[MW_MAX_CSF_COMMANDS];
-      uint32_t n = 0;
+      uint32_t n = 0, first = 0;
+      unsigned max;
       int r;
       if (!a->group_handle || a->group_handle > PTW_GROUPS || !ptw_groups[a->group_handle - 1].used ||
           !PTW_ARRAY_OK(len, &a->queue_submits, struct drm_panthor_queue_submit))
          return -MK_EINVAL;
+      max = ptw_groups[a->group_handle - 1].kmd ? 0 : hold_max();
       /* A group made before the KMD's last reset is dead, as a group
        * panthor killed: refused, so Panfrost asks GROUP_GET_STATE (TIMEDOUT)
        * and re-initializes the context, with a new group and a new tiler
@@ -2362,8 +2415,10 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
        * on the board every frame faulted at the old heap's VA and dxgkrnl
        * reset again and again. Not refused while the KMD's group is only
        * hung: the TDR that resets it has not come yet, and a context made
-       * now would be refused again after it. */
-      {
+       * now would be refused again after it. Asked for the first of the
+       * batches held together, not for each: the KMD drops a stream made
+       * before its last reset, held or sent (Gen). */
+      if (!max || !whold.gen || whold.csf != a->group_handle) {
          MW_ESCAPE_CSF_DATA info = {0};
          if (ptw_escape(MW_CSF_OP_INFO, 0, NULL, 0, &info) == 0 &&
              info.ResetGen != ptw_groups[a->group_handle - 1].gen) {
@@ -2397,7 +2452,6 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          /* Every render of the group starts with its queue state (above).
           * The group's first stream is the one that sets it: read first,
           * so that it goes with its own prologue too. */
-         uint32_t first = 0;
          for (uint32_t i = 0; i < a->queue_submits.count && ptw_groups[g].scans < PTW_SCAN_STREAMS &&
                                !ptw_groups[g].has_heap; i++) {
             const struct drm_panthor_queue_submit *qs =
@@ -2419,7 +2473,8 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
             cmds[n].LatestFlush = qs->latest_flush;
             cmds[n].Gen = ptw_groups[g].gen_ok ? ptw_groups[g].gen + 1 : 0;
             if (++n == MW_MAX_CSF_COMMANDS) {
-               r = ptw_render(cmds, n);
+               max = 0;
+               r = ptw_render_after(cmds, n);
                if (r)
                   return r;
                n = first;      /* cmds[0], the prologue, stays */
@@ -2429,7 +2484,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
             n = 0;              /* nothing after the prologue */
       }
       if (n) {
-         r = ptw_render(cmds, n);
+         r = max ? ptw_hold(a->group_handle, cmds, first, n, max) : ptw_render_after(cmds, n);
          if (r)
             return r;
       }
@@ -2438,7 +2493,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       for (uint32_t i = 0; i < a->queue_submits.count; i++) {
          const struct drm_panthor_queue_submit *qs =
             (const void *)(b + a->queue_submits.array + (size_t)i * a->queue_submits.stride);
-         r = ptw_signal_ops(b, len, &qs->syncs, wseq);
+         r = ptw_signal_ops(b, len, &qs->syncs, wseq_last());
          if (r)
             return r;
       }
@@ -2579,7 +2634,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
       struct ptw_so *o = ptw_so(q->Handle);
       if (!o)
          return -MK_EINVAL;
-      return ptw_attach(o, 0, q->Seq == MALIKM_SEQ_LATEST ? wseq : q->Seq);
+      return ptw_attach(o, 0, q->Seq == MALIKM_SEQ_LATEST ? wseq_last() : q->Seq);
    }
    default:
       return -MK_ENOSYS;
@@ -2691,6 +2746,8 @@ malikm_poll(struct pollfd *fds, unsigned long nfds, int timeout)
          ReleaseSRWLockShared(&sync_lock);
          /* Unknown (not WDDM, or a seq of 0): nothing to wait for. */
          fds[i].revents = 0;
+         if (seq1 > 1 && wddm_on())
+            whold_ask(sync_dev[fd], seq1 - 1, timeout != 0);
          if (seq1 <= 1 || !wddm_on() || ptw_seq_done(sync_dev[fd], seq1 - 1) ||
              (looks && s_over(sync_dev[fd], seq1 - 1))) {
             fds[i].revents = (short)(fds[i].events & (POLLIN | POLLOUT));
@@ -2740,7 +2797,7 @@ dmabuf_ioctl(int fd, unsigned long request, void *arg)
       if (wdevs[dev].used) {
          struct wdev *was = wactive;
          wselect(&wdevs[dev]);
-         seq = wseq;
+         seq = wseq_last();
          wselect(was);
       }
       wunlock();

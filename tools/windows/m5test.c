@@ -309,7 +309,7 @@ static void print_umd(const MW_ESCAPE_STATS_DATA *a, const MW_ESCAPE_STATS_DATA 
         return;
     }
     printf("  UMD (all processes%s; switches 0x%x: 1 GPU copies allowed, 2 one-copy read-back,"
-           " 4 merged submits, 8 copies batched, 16 OpenGL presents without a wait, 0x40 large textures linear;"
+           " 4 merged submits, 8 copies batched, 16 OpenGL presents without a wait, 0x40 large textures linear, 0x80 uploads batched;"
            " %u batches held%s, lists %s):\n",
            a ? ", this interval" : ", since the start", b->UmdFlags & 0xff, MW_UMD_FLAG_HOLD(b->UmdFlags),
            (b->UmdFlags & MW_UMD_FLAG_HOLD_ALL) ? " everywhere" : " in dwm.exe",

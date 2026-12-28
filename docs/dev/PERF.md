@@ -148,20 +148,26 @@ flip is being copied, which is the symptom of scan-out being off.
 
 While a window is dragged at 3840x2160 dwm.exe made about 25 renders a
 frame, each with some 225 buffers in its list (RK3576, 2026-12-28; dxgmms2
-walks that list). Panfrost ends a batch whenever another one needs what it
-draws, and each copied region and each upload into a compressed texture is a
-batch of its own. `m5test stats` and `perf` say by process what ended the
-batches.
+walks that list), and at 2560x1440 on the RK3588 about 35 a present.
+Panfrost ends a batch whenever another one needs what it draws. Most uploads
+are too quick to have ended one (36 us each in the mean on the RK3576, 4 us
+on the RK3588; a submit is 70 to 200). `m5test stats` and `perf` say by
+process what ended the batches.
 
 - `UmdHoldBatches`: the shim holds batches back and sends up to 8 as one
-  render. The KMD runs its chains one after the other, in the order they
-  came. Held batches go at a Flush, a present, the end of a query, before
+  render. The KMD runs its chains (on the RK3588 its command streams, with
+  the group's queue state once in front) one after the other, in the order
+  they came. Held batches go at a Flush, a present, the end of a query, before
   any other call of the runtime for the device, and before a wait for a
   buffer they name. What it costs: the GPU starts later, and a fault drops
   the rest of a longer render. So only dwm.exe by default, whose batches
   are short; a game's long ones together could come near the 2 s after
   which Windows resets the GPU.
-- `UmdListNamed`: a render lists the buffers its jobs name. The others are
+- `UmdUploadBatch`: uploads into one compressed texture are one batch, as
+  long as that does not make it load and store a large part of the texture
+  for a few small boxes (`mesa-patches`, patch 0272).
+- `UmdListNamed`: a render lists the buffers its jobs name, on the RK3588
+  those the streams are in, as a stream names none. The others are
   there for jobs that touch a buffer they do not name. At WDDM 2.x the list
   makes nothing resident: each buffer is made so when it is created
   (`MakeResident`), and stays until it is destroyed. A buffer for which that
@@ -170,7 +176,8 @@ batches.
   takes such a buffer away is what Microsoft describes for WDDM 2.0; it has
   not been provoked here.
 
-Neither has run on a board.
+On the RK3588 the first build of this had no effect: it held only the job
+manager's chains. The way for streams has not run on a board.
 
 ## Frames from system memory
 

@@ -342,6 +342,8 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
 #define MW_UMD_FLAG_STREAM_LINEAR 0x40  /* UmdStreamLinear (on unless 0): a large texture the CPU
                                          * overwrites whole becomes linear at once (docs/dev/PERF.md,
                                          * "Frames from system memory") */
+#define MW_UMD_FLAG_UPLOAD_BATCH 0x80   /* UmdUploadBatch (on unless 0): uploads into one compressed
+                                         * texture are one batch */
 /* UmdHoldBatches (default 8, 0 or 1 off): this many of a device's batches go
  * to the KMD as one render (docs/dev/PERF.md, "Submits"). In dwm.exe, or
  * with UmdHoldScope 2 (HOLD_ALL) in every process. */

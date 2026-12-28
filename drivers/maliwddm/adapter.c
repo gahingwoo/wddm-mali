@@ -2745,6 +2745,8 @@ static ULONG UmdFlags(MW_ADAPTER *A)
         f |= MW_UMD_FLAG_GL_ASYNC;
     if (MwSetting(A, L"UmdStreamLinear", 1) != 0)
         f |= MW_UMD_FLAG_STREAM_LINEAR;
+    if (MwSetting(A, L"UmdUploadBatch", 1) != 0)
+        f |= MW_UMD_FLAG_UPLOAD_BATCH;
     {
         /* 32 commands a render, two a batch: 16 at most. */
         ULONG hold = MwSetting(A, L"UmdHoldBatches", 8), list = MwSetting(A, L"UmdListNamed", 1);

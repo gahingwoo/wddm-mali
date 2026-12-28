@@ -188,6 +188,8 @@ jobs:
         run: make -C tests/thermal-host run
       - name: maliwddm's defaults for the Direct3D 11 corrections (umdfix_calc.h)
         run: make -C tests/umdfix-host run
+      - name: Which uploads share a batch (mesa-patches/0272)
+        run: make -C tests/upload-host run
       - name: When a texture the CPU overwrites becomes linear (mesa-patches/0260)
         run: make -C tests/stream-host run
       - name: When Panfrost makes its tiler heap, and with little memory (mesa-patches/0250)

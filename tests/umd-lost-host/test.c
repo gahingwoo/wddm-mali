@@ -255,6 +255,8 @@ k_render(const UINT len, UINT nalloc)
    CHECK(k_last.cmds <= 32);
    for (unsigned i = 0; !k.g610 && i < k_last.cmds && i < 32; i++)
       k_last.jc[i] = ((MW_COMMAND *)k.cmd_now[0])[i].Jc;
+   for (unsigned i = 0; k.g610 && i < k_last.cmds / 2; i++)
+      k_last.jc[i] = ((MW_CSF_COMMAND *)k.cmd_now[0])[i].StreamAddr;
    for (UINT i = 0; i < nalloc; i++) {
       k_last.h[i] = ((D3DDDI_ALLOCATIONLIST *)k.cmd_now[1])[i].hAllocation;
       for (UINT j = 0; j < i; j++)
@@ -1725,6 +1727,7 @@ s_d3d_hold_two(void)
    s_d3d_two();
 }
 
+static int wait_shared(struct dev *d, struct buf *b, int ms);
 /* Batches held back (whold): what goes when, in which order, with what. */
 static void
 t_hold(void)
@@ -1787,10 +1790,10 @@ t_hold(void)
 
    /* A program that polls gets on. */
    CHECK(draw(&d) == 0);
-   for (h = 0; h < 200 && wait_buf(&d, &d.b[1], 0); h++)
+   for (h = 0; h < 600 && wait_buf(&d, &d.b[1], 0); h++)
       if (k.renders != r0 + 3)
          k_run();
-   CHECK(h < 200 && k.renders == r0 + 4);
+   CHECK(h < 600 && k.renders == r0 + 4);
 
    /* The fence of what is sent, with something held after it: no wait, and
     * nothing is sent for the question. */
@@ -1866,6 +1869,98 @@ t_hold(void)
    screen_down(&d);
    malikm_unbind_d3dddi(RT_DEVICE(1));
    CHECK(wheld == 0 && k.renders == r0 + 11);
+}
+
+/* The same on a CSF Mali: a batch is a stream, the group's queue state goes
+ * in front once, and what is asked about is a syncobj. */
+static void
+t_hold_csf(void)
+{
+   struct dev d = {.fd = -1, .i = 1};
+   struct drm_panthor_sync_op so = {.flags = DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ | DRM_PANTHOR_SYNC_OP_SIGNAL};
+   struct drm_panthor_queue_submit q = {.stream_size = 64, .syncs = DRM_PANTHOR_OBJ_ARRAY(1, &so)};
+   struct drm_panthor_group_submit s = {.queue_submits = DRM_PANTHOR_OBJ_ARRAY(1, &q)};
+   uint64_t r0, *ins, pro;
+   unsigned n;
+
+   if (!k.g610)
+      return;
+   k_exe = "dwm.exe";
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1), &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   CHECK(context_up(&d) == 0);
+   for (int i = 0; i < 12; i++) {
+      CHECK(buf_new(&d, &d.b[i], 8192) == 0);
+      memset(d.b[i].cpu, 0, 64);
+   }
+   so.handle = d.sync;
+   s.group_handle = d.group;
+   /* The context's first stream sets the heap. */
+   flags(HOLD(0u) | MW_UMD_FLAG_LIST_NAMED);
+   ins = (uint64_t *)(void *)d.b[2].cpu;
+   ins[0] = 1ull << 56 | 72ull << 48 | 0xe0000000ull;
+   ins[1] = 48ull << 56 | 72ull << 40;
+   q.stream_addr = d.b[2].va;
+   r0 = k.renders;
+   CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   CHECK(k.renders == r0 + 1 && k_last.cmds == 4 && k_last.jc[1] == d.b[2].va);
+   pro = k_last.jc[0];
+   CHECK(k_last.allocs == (k.wddm2 ? 2 : 13));
+
+   flags(HOLD(8u) | MW_UMD_FLAG_LIST_NAMED);
+   n = k.n;
+   for (int i = 0; i < 5; i++) {
+      q.stream_addr = d.b[3 + i].va;
+      CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   }
+   CHECK(k.renders == r0 + 1);
+   CHECK(k.n == n + 1);                 /* one question about the group, not five */
+   /* The fence of the last is not there, and nobody waits for it yet. */
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, 0, 0, NULL) != 0 && errno == ETIME);
+   CHECK(k.renders == r0 + 1);
+   malikm_kick(d.fd);
+   CHECK(k.renders == r0 + 2 && k_last.cmds == 12 && k_last.jc[0] == pro);
+   for (int i = 0; i < 5; i++)
+      CHECK(k_last.jc[1 + i] == d.b[3 + i].va);
+   CHECK(k_last.allocs == (k.wddm2 ? 6 : 13));
+   k_run();
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, 0, 0, NULL) == 0);
+
+   /* A wait sends it; a program that polls gets on; the eighth takes along. */
+   CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, INT64_MAX, 0, NULL) == 0);
+   CHECK(k.renders == r0 + 3);
+   CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   for (n = 0; n < 600 && drmSyncobjWait(d.fd, &d.sync, 1, 0, 0, NULL); n++)
+      if (k.renders != r0 + 3)
+         k_run();
+   CHECK(n < 600 && k.renders == r0 + 4);
+   for (int i = 0; i < 8; i++) {
+      CHECK(k.renders == r0 + 4);
+      CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   }
+   CHECK(k.renders == r0 + 5 && k_last.cmds == 18);
+
+   /* A shared buffer's sync file made while something is held. */
+   malikm_primary_begin_create(RT_DEVICE(1), RT_RESOURCE, 16, 16, 64, 0, 0);
+   buf_free(&d, &d.b[11]);
+   CHECK(buf_new(&d, &d.b[11], 4096) == 0);
+   CHECK(malikm_shared_end() != 0);
+   CHECK(malikm_wait_idle(RT_DEVICE(1)) == 0);
+   CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   CHECK(wait_shared(&d, &d.b[11], 0) == 0);
+   CHECK(k.renders == r0 + 5);
+   CHECK(wait_shared(&d, &d.b[11], 60000) == 1);
+   CHECK(k.renders == r0 + 6);
+
+   /* The group goes, and its heap: what is held first. */
+   CHECK(io(&d, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &s) == 0);
+   context_down(&d);
+   CHECK(k.renders == r0 + 7 && wheld == 0);
+   malikm_shared_destroy(RT_DEVICE(1), RT_RESOURCE);
+   screen_down(&d);
+   malikm_unbind_d3dddi(RT_DEVICE(1));
 }
 
 /* Not dwm.exe: the default holds nothing there, and lists everything. */
@@ -2232,7 +2327,7 @@ main(int argc, char **argv)
 {
    static const struct { const char *name; void (*f)(void); int each; } s[] = {
       {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"d3d-hold", s_d3d_hold, 1}, {"d3d-hold-two", s_d3d_hold_two, 1},
-      {"hold", t_hold, 0}, {"hold-scope", t_hold_scope, 0}, {"list", t_list, 0}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
+      {"hold", t_hold, 0}, {"hold-csf", t_hold_csf, 0}, {"hold-scope", t_hold_scope, 0}, {"list", t_list, 0}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
       {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0}, {"mem-report", t_mem_report, 0}, {"no-room", t_no_room, 0},

@@ -2296,6 +2296,7 @@ typedef char wumd_flag_merge[(MALI_COUNT_FLAG_MERGE_SUBMIT == MW_UMD_FLAG_MERGE_
 typedef char wumd_flag_copy_batch[(MALI_COUNT_FLAG_COPY_BATCH == MW_UMD_FLAG_COPY_BATCH) ? 1 : -1];
 typedef char wumd_flag_gl_async[(MALI_COUNT_FLAG_GL_ASYNC == MW_UMD_FLAG_GL_ASYNC) ? 1 : -1];
 typedef char wumd_flag_stream[(MALI_COUNT_FLAG_STREAM_LINEAR == MW_UMD_FLAG_STREAM_LINEAR) ? 1 : -1];
+typedef char wumd_flag_upload[(MALI_COUNT_FLAG_UPLOAD_BATCH == MW_UMD_FLAG_UPLOAD_BATCH) ? 1 : -1];
 typedef char wumd_whys_match[(MALI_WHYS == MW_UMD_WHYS && MALI_WHY_OTHER == MW_UMD_WHY_OTHER) ? 1 : -1];
 typedef char wumd_flag_valid[(MALI_COUNT_FLAG_VALID == MW_UMD_FLAG_VALID) ? 1 : -1];
 
@@ -2551,18 +2552,23 @@ static struct {
  * "Is this buffer busy", with no time to wait, is answered with yes; asked
  * WHOLD_ASKS times it goes too, so that a program that polls gets on.
  *
+ * On a CSF Mali (malikm_panthor.c) a batch is a stream, and up to
+ * MW_MAX_CSF_COMMANDS go together, with the group's prologue once in front.
+ * A stream names no buffers, so there bos is empty.
+ *
  * It counts as submission wseq + 1. A buffer closed meanwhile keeps its
  * allocation until that one is done (wdead), and is listed by its
  * allocation, not by its number, which may be another buffer's by then.
  */
-#define WHOLD_ASKS 64
+#define WHOLD_ASKS 256
 struct whold_bo {
    D3DKMT_HANDLE h;
    uint8_t write, shared;
 };
 static struct whold {
    uint64_t gen;                /* not 0: something is held */
-   unsigned chains, batches, asks;
+   unsigned chains, batches, asks;      /* chains: MW_COMMANDs; a stream takes two */
+   uint32_t csf;                /* a CSF Mali: the group, + 1 */
    MW_COMMAND cmd[MW_MAX_COMMANDS];
    struct whold_bo *bos;
    uint32_t n, cap;
@@ -2577,7 +2583,39 @@ whold_drop(void)
       InterlockedDecrement(&wheld);
    whold.gen = 0;
    whold.chains = whold.batches = whold.asks = 0;
+   whold.csf = 0;
    whold.n = 0;
+}
+
+static void
+whold_begin(void)
+{
+   static uint64_t gens;
+   whold.gen = ++gens;
+   InterlockedIncrement(&wheld);
+}
+
+/* The number of what this device was given last, held or sent. */
+static uint64_t
+wseq_last(void)
+{
+   return wseq + (whold.gen != 0);
+}
+
+/* Somebody asks whether submission seq of device dev is done, or waits for it
+ * (wait): when it is still held it goes, for a question the WHOLD_ASKS'th
+ * time. Under wddm_lock; the current device stays. */
+static void
+whold_ask(unsigned dev, uint64_t seq, int wait)
+{
+   struct wdev *was = wactive;
+
+   if (!wholds[dev].gen)
+      return;
+   wselect(&wdevs[dev]);
+   if (seq > wseq && (wait || ++whold.asks >= WHOLD_ASKS))
+      (void)whold_flush(MW_UMD_WHY_WAIT);
+   wselect(was);
 }
 
 static int
@@ -2718,6 +2756,7 @@ list_others(uint32_t n, uint64_t mark, uint64_t gen)
    return n;
 }
 
+static int ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n);
 /* Everything held goes, as one render. Under wddm_lock, with its device
  * current. */
 static int
@@ -2736,6 +2775,22 @@ whold_flush(unsigned why)
    }
    if (!w_have_buffers()) {
       whold_drop();
+      return -MK_EIO;
+   }
+   if (whold.csf) {
+      MW_COMMAND cmd[MW_MAX_COMMANDS];
+
+      chains = whold.chains;
+      batches = whold.batches;
+      memcpy(cmd, whold.cmd, chains * sizeof(MW_COMMAND));
+      whold_drop();
+      mali_why_add(why, 1);
+      mali_why_add(MW_UMD_WHY_ALONG, batches - 1);
+      if (ptw_render((const MW_CSF_COMMAND *)cmd, chains / 2) == 0)
+         return 0;
+      wseq++;                   /* the number is taken, by syncobjs too */
+      DebugPrintf("hold: a render of %u batches failed\n", batches);
+      (void)w_probe_lost("held batches");
       return -MK_EIO;
    }
    memset(submit_note_shared, 0, sizeof(submit_note_shared));
@@ -2805,7 +2860,6 @@ whold_new(const struct wchain *c, unsigned chains)
 static int
 whold_add(const struct wchain *c, unsigned chains, unsigned max)
 {
-   static uint64_t gens;
    uint32_t more;
    int r;
 
@@ -2836,10 +2890,8 @@ whold_add(const struct wchain *c, unsigned chains, unsigned max)
       whold.bos = b;
       whold.cap = cap;
    }
-   if (!whold.gen) {
-      whold.gen = ++gens;
-      InterlockedIncrement(&wheld);
-   }
+   if (!whold.gen)
+      whold_begin();
    for (unsigned k = 0; k < chains; k++) {
       for (uint32_t i = 0; i < c[k].n; i++) {
          struct wbo *bo = wddm_bo(c[k].bos[i]);
@@ -5085,7 +5137,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          wdead = n;
          wdead_cap = cap;
       }
-      wdead[wdead_n++] = (struct wdead){bo->h, wseq + (whold.gen != 0), bo->size};
+      wdead[wdead_n++] = (struct wdead){bo->h, wseq_last(), bo->size};
       wdead_bytes += bo->size;
       wmem.closed++;
       memset(bo, 0, sizeof(*bo));
@@ -5743,9 +5795,11 @@ s_done(int w, uint64_t seq)
    unsigned d = s_dev(w);
    if (seq <= sdone[d] || wactive->lost)
       return 1;
+   if (seq > wseq)
+      return 0;                 /* held (whold) */
    if (ddi.on || (ddi.last_event && !ddi.last_unsignalled)) {
       /* The submissions' own events (both paths, w_render_inner). */
-      wring_poll();
+      (void)wring_done(seq);
       if (wring.done > sdone[d])
          sdone[d] = wring.done;
    } else {
