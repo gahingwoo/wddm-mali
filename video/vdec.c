@@ -118,6 +118,12 @@ typedef pthread_t vdec_thread;
 #define VDEC_MAX_SURFACES   128         /* DXVA Index7Bits */
 #define VDEC_MIN_STREAM     (4u << 20)
 #define VDEC_SLOTS          3
+#define VDEC_REPORTS        512         /* the DXVA specifications ask for 512 status reports to be kept */
+#define VDEC_TIMEOUT_MS     2000        /* mainline rkvdec's */
+#define VDEC_TIMEOUT_BAD_MS 250         /* after a picture that failed: a broken stream does not hold the
+                                         * decoder, which others use too, for seconds at each picture */
+#define VDEC_BAD_ROW        3           /* failed pictures in a row before the decoder's state is reset */
+#define VDEC_TAKEN_BACK     4           /* runs of a queued picture whose texture was taken back each time */
 #define VDEC_MAX_REFS       16          /* a picture's references, H.264's the most */
 #define VDEC_MAX_SIZE       8192        /* what the register builders take; sizes in bytes stay in 32 bits */
 
@@ -147,6 +153,7 @@ typedef struct vdec_import {
 typedef struct vdec_fake_pic {
     uint8_t *dst;
     unsigned hor, ver, ten_bit, p010, idx, status;
+    unsigned fails;                     /* D3D10UMD_VDEC_FAKE_FAIL: nothing but rubbish is written */
 } vdec_fake_pic;
 
 struct vdec {
@@ -210,10 +217,20 @@ struct vdec {
         VDPU383_RUN_IN *in;
         VDPU383_RUN_OUT *out;
         int busy;
+        unsigned number, tries;         /* the picture's; runs refused because a texture was taken back */
         uint32_t pic[1 + VDEC_MAX_REFS], pic_size;
         unsigned npic, shared;
         vdec_fake_pic fake;
     } slot[VDEC_SLOTS];
+    /*
+     * What became of the pictures, by their number (1 and up), guarded by
+     * ALOCK: st[number % VDEC_REPORTS]. told: those up to it have been in
+     * vdec_get_reports(). bad_row: failed one after the other. opened: the
+     * number of the picture this call decodes, 0 before it has one.
+     */
+    vdec_report st[VDEC_REPORTS];
+    unsigned pic_count, told, bad_row, opened;
+    unsigned field;                     /* the picture being decoded: vdec_report.field */
     uint32_t ref[VDEC_MAX_REFS];        /* of the picture being built (ensure_surface) */
     unsigned nref;
     /* the queue: slots in order, guarded by ALOCK */
@@ -247,6 +264,7 @@ static int g_zc_env = -1;               /* D3D10UMD_VDEC_ZEROCOPY: -1 unset, 0 o
 static unsigned g_import_retry = 64;    /* D3D10UMD_VDEC_IMPORT_RETRY */
 static unsigned g_fake_import_fail;     /* D3D10UMD_VDEC_FAKE_IMPORT_FAIL: the fake refuses this many imports */
 static unsigned g_fake_delay_us;        /* D3D10UMD_VDEC_FAKE_DELAY_US: a queued picture of the fake takes this long */
+static unsigned g_fake_fail;            /* D3D10UMD_VDEC_FAKE_FAIL=n: every n-th picture of a decoder fails */
 static int g_fake_no_wait;              /* D3D10UMD_VDEC_FAKE_NO_WAIT: the waits for one texture return at once,
                                          * so that a test can show it would see one that is missing */
 static int g_fake_any_layout;           /* D3D10UMD_VDEC_FAKE_EXPORT: a software renderer's textures as targets,
@@ -297,9 +315,14 @@ static double now_us(void)
 #endif
 }
 
+static unsigned bad_row(vdec *d);
+static void reset_state(vdec *d);
+
 static int g_profile = -1;              /* D3D10UMD_VDEC_PROFILE set: 1 */
 
-static void prof_enter(vdec *d)
+/* A picture comes: the start of its time, and a decoder whose last ones all
+ * failed starts afresh. */
+static void picture_enter(vdec *d)
 {
     if (g_profile < 0) {
         const char *v = getenv("D3D10UMD_VDEC_PROFILE");
@@ -307,6 +330,12 @@ static void prof_enter(vdec *d)
     }
     if (g_profile && d)
         d->prof.enter = now_us();
+    if (d) {
+        d->opened = 0;
+        d->field = 0;
+        if (bad_row(d) >= VDEC_BAD_ROW)
+            reset_state(d);
+    }
 }
 
 static int env_fake(void)
@@ -634,8 +663,11 @@ int vdec_available(void)
             const char *rt = getenv("D3D10UMD_VDEC_IMPORT_RETRY");
             const char *ff = getenv("D3D10UMD_VDEC_FAKE_IMPORT_FAIL");
             const char *fd = getenv("D3D10UMD_VDEC_FAKE_DELAY_US");
+            const char *fp = getenv("D3D10UMD_VDEC_FAKE_FAIL");
             const char *nw = getenv("D3D10UMD_VDEC_FAKE_NO_WAIT");
             const char *fe = getenv("D3D10UMD_VDEC_FAKE_EXPORT");
+            if (g_fake && fp && atoi(fp) > 0)
+                g_fake_fail = (unsigned)atoi(fp);
             g_fake_no_wait = g_fake && nw && nw[0] == '1';
             g_fake_any_layout = g_fake && !g_escape_test && fe && fe[0] == '1';
             if (fd && atoi(fd) > 0)
@@ -904,6 +936,7 @@ static int buf_alloc_zero(uint32_t size, vdec_buf *b)
 static void async_drain(vdec *d);
 static void async_wait_others(vdec *d, uint32_t dma, uint32_t size);
 static void count_error(void);
+static void picture_done(vdec *d, unsigned number, unsigned run_result);
 
 static void free_surfaces(vdec *d)
 {
@@ -1468,7 +1501,10 @@ static void reglog(const vdec *d, const V383_RegFile *rf)
  * refreshes the imports and lets the worker run it again.
  *
  * A picture that fails once queued cannot fail the call that queued it: it
- * counts in vdec_stats.errors and async_errors.
+ * counts in vdec_stats.errors and async_errors, and vdec_result() and
+ * vdec_get_reports() tell. The same when a texture is taken back
+ * VDEC_TAKEN_BACK times before it could be run (its pages do not come back):
+ * the queue goes on without it.
  */
 static int g_async = -1;                /* -1 not read yet */
 static vdec *g_decoders;                /* with a worker; guarded by ALOCK */
@@ -1496,6 +1532,97 @@ void vdec_set_async(int on)
         g_async = on ? 1 : 0;
 }
 
+/* What became of a picture, with ALOCK held (picture_done takes it). */
+static void picture_result(vdec *d, unsigned number, unsigned run_result)
+{
+    vdec_report *r = &d->st[number % VDEC_REPORTS];
+
+    if (r->number == number)
+        r->result = run_result == VDPU383_RUN_OK ? VDEC_DECODED : VDEC_FAILED;
+    d->bad_row = run_result == VDPU383_RUN_OK ? 0 : d->bad_row + 1;
+    if (r->number == number)
+        r->bad_row = d->bad_row;
+}
+
+static void picture_done(vdec *d, unsigned number, unsigned run_result)
+{
+    ALOCK();
+    picture_result(d, number, run_result);
+    AUNLOCK();
+}
+
+static unsigned bad_row(vdec *d)
+{
+    unsigned n;
+
+    ALOCK();
+    n = d->bad_row;
+    AUNLOCK();
+    return n;
+}
+
+/*
+ * VDEC_BAD_ROW pictures in a row failed. What the decoder carries from one
+ * picture to the next (VP9's and AV1's probabilities and frame headers) may
+ * be the reason and is of no use any more: as for a new decoder. The next
+ * key picture sets all of it; until then pictures are decoded from defaults.
+ * H.264 and HEVC carry nothing but the pictures. The core is not touched:
+ * vdpu383.sys has reset it after every failure, and others use it.
+ */
+static void reset_state(vdec *d)
+{
+    async_drain(d);
+    ALOCK();
+    d->bad_row = 0;
+    AUNLOCK();
+    ATOMIC_ADD(&g_stats.resets, 1);
+    if (d->codec == VDEC_CODEC_VP9) {
+        if (d->vp9_381)
+            v381_vp9_reset(d->vp9_381);
+        else
+            v383_vp9_reset(&d->vp9);
+    } else if (d->codec == VDEC_CODEC_AV1) {
+        if (d->av1_981)
+            v981_av1_reset(d->av1_981);
+        else
+            v383_av1_reset(&d->av1);
+    }
+}
+
+int vdec_result(vdec *d, unsigned number)
+{
+    int r = VDEC_UNKNOWN;
+
+    ALOCK();
+    if (number && d->st[number % VDEC_REPORTS].number == number)
+        r = (int)d->st[number % VDEC_REPORTS].result;
+    AUNLOCK();
+    return r;
+}
+
+unsigned vdec_get_reports(vdec *d, vdec_report *r, unsigned max)
+{
+    unsigned last, n = 0, i, first;
+
+    ALOCK();
+    /* pictures are done in order: up to the first that is not */
+    for (last = d->pic_count; last > d->told; last--)
+        if (d->st[last % VDEC_REPORTS].result != VDEC_PENDING)
+            break;
+    first = last > d->told + VDEC_REPORTS - VDEC_SLOTS ? last - VDEC_REPORTS + VDEC_SLOTS : d->told;
+    for (i = last; i > first && n < max; i--)
+        r[n++] = d->st[i % VDEC_REPORTS];
+    if (max)
+        d->told = last;                 /* those there was no room for are the oldest: not told again */
+    AUNLOCK();
+    return n;
+}
+
+unsigned vdec_error_count(void)
+{
+    return (unsigned)ATOMIC_READ(&g_stats.errors);
+}
+
 /* A row of NV15: n 10-bit samples, a at even positions, b at odd ones. */
 static void nv15_fill_row(uint8_t *row, unsigned n, unsigned a, unsigned b)
 {
@@ -1516,6 +1643,10 @@ static void fake_pattern(const vdec_fake_pic *f)
     uint8_t *c = f->dst + luma;
     size_t i;
 
+    if (f->fails) {
+        memset(f->dst, 0xEE, luma * 3 / 2);
+        return;
+    }
     if (f->p010) {
         /* P010 (the AV1 decoder's 10-bit output): the pattern's samples in
          * the upper ten bits of each word */
@@ -1568,8 +1699,13 @@ static void async_run_one(struct vdec_slot *k)
     } else if (!dev_call(IOCTL_VDPU383_RUN, k->in, sizeof(*k->in), k->out, sizeof(*k->out), NULL)) {
         k->out->result = VDPU383_RUN_BUSY;      /* the call itself failed */
     }
-    if (g_fake && k->out->result == VDPU383_RUN_OK)
+    if (g_fake && k->out->result != VDPU383_RUN_REVOKED) {
+        if (k->out->result != VDPU383_RUN_OK)
+            k->fake.fails = 1;
         fake_pattern(&k->fake);
+        if (k->fake.fails && k->out->result == VDPU383_RUN_OK)
+            k->out->result = VDPU383_RUN_HW_ERROR;
+    }
 }
 
 /* A decoder's worker, until async_stop_worker(). */
@@ -1598,7 +1734,7 @@ static void *async_worker(void *arg)
         o = k->out;
 
         ALOCK();
-        if (o->result == VDPU383_RUN_REVOKED) {
+        if (o->result == VDPU383_RUN_REVOKED && ++k->tries < VDEC_TAKEN_BACK) {
             d->halt = 1;                /* the head stays; see async_wait() */
             g_halted++;
             AWAKE();
@@ -1606,9 +1742,12 @@ static void *async_worker(void *arg)
         }
         ATOMIC_ADD(&g_stats.hw_us_total, o->elapsed_us);
         if (o->result != VDPU383_RUN_OK) {
-            count_error();
             d->async_errors++;
         }
+        /* what became of it before the count that makes the frontend look */
+        picture_result(d, k->number, o->result);
+        if (o->result != VDPU383_RUN_OK)
+            count_error();
         if (g_profile && o->regs[VDPU383_TIMING_MAGIC] == VDPU383_TIMING_MAGIC_VALUE) {
             d->prof.setup += o->regs[VDPU383_TIMING_SETUP_US];
             d->prof.hw += o->regs[VDPU383_TIMING_HW_US];
@@ -1908,8 +2047,10 @@ static int async_queue(vdec *d, const V383_RegFile *rf, const vdec_fake_pic *fak
     memcpy(in->write_mask, rf->write_mask, sizeof(in->write_mask));
     in->link_ip_timeout = rf->core_timeout;
     in->link_ip_enable = 0;
-    in->timeout_ms = 2000;
+    in->timeout_ms = bad_row(d) ? VDEC_TIMEOUT_BAD_MS : VDEC_TIMEOUT_MS;
     in->flags = VDPU383_RUN_RESET_ON_ERROR;
+    k->number = d->opened;
+    k->tries = 0;
     k->pic[0] = d->cur_imp->dma + (uint32_t)d->tgt.offset;
     memcpy(&k->pic[1], d->ref, d->nref * sizeof(d->ref[0]));
     k->npic = 1 + d->nref;
@@ -2184,7 +2325,7 @@ static int run(vdec *d, const V383_RegFile *rf, char *err, size_t errlen)
     memcpy(in->write_mask, rf->write_mask, sizeof(in->write_mask));
     in->link_ip_timeout = rf->core_timeout;
     in->link_ip_enable = 0;
-    in->timeout_ms = 2000;
+    in->timeout_ms = bad_row(d) ? VDEC_TIMEOUT_BAD_MS : VDEC_TIMEOUT_MS;
     in->flags = VDPU383_RUN_RESET_ON_ERROR;
     memset(out, 0, sizeof(*out));
     if (!dev_call_on(d->dev, IOCTL_VDPU383_RUN, in, sizeof(*in), out, sizeof(*out), NULL)) {
@@ -2223,7 +2364,34 @@ static vdec_fake_pic fake_pic(const vdec *d, const uint8_t *pic, unsigned idx, u
     f.p010 = d->opt.ten_bit && d->dev == 981;
     f.idx = idx;
     f.status = status_report;
+    f.fails = g_fake_fail && d->opened % g_fake_fail == 0;
     return f;
+}
+
+/* The number of the picture being decoded, and that it is not done. */
+static void picture_open(vdec *d, unsigned index, unsigned feedback)
+{
+    vdec_report *r;
+
+    if (d->opened)
+        return;
+    ALOCK();
+    d->opened = ++d->pic_count;
+    r = &d->st[d->opened % VDEC_REPORTS];
+    memset(r, 0, sizeof(*r));
+    r->number = d->opened;
+    r->feedback = feedback;
+    r->index = index;
+    r->field = d->field;
+    r->result = VDEC_PENDING;
+    AUNLOCK();
+}
+
+/* A call that failed, before or after its picture had a number. */
+static void picture_failed(vdec *d, unsigned index, unsigned feedback)
+{
+    picture_open(d, index, feedback);
+    picture_done(d, d->opened, VDPU383_RUN_HW_ERROR);
 }
 
 /* The register file is built: log it, run it (or write the fake pattern),
@@ -2236,6 +2404,7 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
     double t_built = g_profile ? now_us() : 0, t_ran;
     vdec_fake_pic fake;
 
+    picture_open(d, idx, status_report);
     memset(&fake, 0, sizeof(fake));
     if (g_fake)
         fake = fake_pic(d, pic, idx, status_report);
@@ -2256,6 +2425,7 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
         ATOMIC_ADD(&g_stats.pictures, 1);
         ATOMIC_ADD(&g_stats.zero_copy, 1);
         ATOMIC_ADD(&g_stats.async, 1);
+        out->number = d->opened;
         out->in_target = 1;
         out->data = NULL;
         out->stride = d->hor;
@@ -2306,9 +2476,15 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
     /* the fake: the pattern, after the KMD (a test's) took the decode */
     if (g_fake)
         fake_pattern(&fake);
+    if (fake.fails) {
+        set_err(err, errlen, "the fake decoder fails picture %u", d->opened, 0);
+        return -1;
+    }
+    picture_done(d, d->opened, VDPU383_RUN_OK);
     ATOMIC_ADD(&g_stats.pictures, 1);
     if (d->in_tgt)
         ATOMIC_ADD(&g_stats.zero_copy, 1);
+    out->number = d->opened;
     out->in_target = (unsigned)d->in_tgt;
     out->data = d->in_tgt ? NULL : pic;
     out->stride = d->hor;
@@ -2339,13 +2515,15 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
     V383_RegFile rf;
     unsigned idx, i, need, rc, w, h, fmo;
 
-    prof_enter(d);
+    picture_enter(d);
     if (check_codec(d, VDEC_CODEC_H264, err, errlen))
         goto fail;
     if (!pp || !bitstream || !bitstream_len) {
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
     }
+    if (V383_PP_GET(pp, V383_PP_FIELD_PIC_FLAG, 1))
+        d->field = 1u + V383_PIC_FLAG(pp->CurrPic);
     if (pp->bit_depth_luma_minus8 || pp->bit_depth_chroma_minus8 ||
         V383_PP_GET(pp, V383_PP_CHROMA_FORMAT_IDC, 2) != 1) {
         set_err(err, errlen, "only 8-bit 4:2:0 (bit depth %u, chroma format %u)",
@@ -2409,8 +2587,10 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
     return 0;
 
 fail:
-    if (d)
+    if (d) {
         d->have_tgt = 0;
+        picture_failed(d, pp ? V383_PIC_INDEX(pp->CurrPic) : 0, pp ? pp->StatusReportFeedbackNumber : 0xFFu);
+    }
     count_error();
     return -1;
 }
@@ -2424,7 +2604,7 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
     unsigned idx, i, need, w, h, cb;
     int rc;
 
-    prof_enter(d);
+    picture_enter(d);
     if (check_codec(d, VDEC_CODEC_HEVC, err, errlen))
         goto fail;
     if (!pp || !bitstream || !bitstream_len) {
@@ -2505,8 +2685,10 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
     return 0;
 
 fail:
-    if (d)
+    if (d) {
         d->have_tgt = 0;
+        picture_failed(d, pp ? V383_PIC_INDEX(pp->CurrPic) : 0, pp ? pp->StatusReportFeedbackNumber : 0xFFu);
+    }
     count_error();
     return -1;
 }
@@ -2519,7 +2701,7 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
     unsigned idx, i, need;
     int rc;
 
-    prof_enter(d);
+    picture_enter(d);
     if (check_codec(d, VDEC_CODEC_VP9, err, errlen))
         goto fail;
     if (!pp || !frame || !frame_len) {
@@ -2614,8 +2796,10 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
     return 0;
 
 fail:
-    if (d)
+    if (d) {
         d->have_tgt = 0;
+        picture_failed(d, pp ? V383_PIC_INDEX(pp->CurrPic) : 0, pp ? pp->StatusReportFeedbackNumber : 0xFFu);
+    }
     count_error();
     return -1;
 }
@@ -2710,7 +2894,7 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
     unsigned idx, i, need, len, hdr = d && d->opt.av1_synth ? 16 : 0, rcb;
     int rc;
 
-    prof_enter(d);
+    picture_enter(d);
     if (check_codec(d, VDEC_CODEC_AV1, err, errlen))
         goto fail;
     if (!pp || !tiles || !num_tiles || !data) {
@@ -2810,8 +2994,10 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
     return 0;
 
 fail:
-    if (d)
+    if (d) {
         d->have_tgt = 0;
+        picture_failed(d, pp ? pp->CurrPicTextureIndex : 0, pp ? pp->StatusReportFeedbackNumber : 0xFFu);
+    }
     count_error();
     return -1;
 }

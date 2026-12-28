@@ -105,7 +105,23 @@ typedef struct vdec_picture {
     unsigned luma_rows;         /* rows of luma before the chroma starts */
     unsigned width, height;     /* the picture (H.264: macroblocks * 16; HEVC, VP9, AV1: as coded) */
     unsigned format;            /* VDEC_FMT_*; NV15 and P010 are never in_target */
+    unsigned number;            /* the decoder's pictures in decode order, from 1 (vdec_result) */
 } vdec_picture;
+
+/* What became of a picture. VDEC_PENDING: queued or being decoded. */
+#define VDEC_PENDING    0
+#define VDEC_DECODED    1
+#define VDEC_FAILED     2
+#define VDEC_UNKNOWN    3       /* no such picture, or longer ago than is kept */
+
+typedef struct vdec_report {
+    unsigned number;
+    unsigned feedback;          /* its StatusReportFeedbackNumber */
+    unsigned index;             /* its surface index */
+    unsigned field;             /* H.264: 0 a frame, 1 a field, 2 a field with CurrPic's AssociatedFlag */
+    unsigned result;            /* VDEC_* above */
+    unsigned bad_row;           /* how many had failed in a row with it */
+} vdec_report;
 
 /* How the decoder is reached (vdec_stats.path; vdec.c, "transport") */
 #define VDEC_PATH_NONE      0
@@ -136,6 +152,7 @@ typedef struct vdec_stats {
     unsigned session_runs;      /* vdpu383.sys's decodes through sessions (all processes), 0 if unknown */
     unsigned ip;                /* the decoder: 383 (RK3576 VDPU383) or 381 (RK3588 VDPU381; AV1 there on its AV1 decoder) */
     unsigned async;             /* pictures queued to a worker thread (D3D10UMD_VDEC_ASYNC) */
+    unsigned resets;            /* decoder states started afresh after pictures that failed in a row */
     /* the waits for queued pictures that did wait (vdec_sync*), in us;
      * wait_hist[b] those shorter than VDEC_WAIT_BUCKET_US << b, the last
      * the rest */
@@ -235,6 +252,25 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
 int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_Tile_AV1 *tiles,
                     unsigned num_tiles, const uint8_t *data, unsigned data_len, vdec_picture *out,
                     char *err, size_t errlen);
+
+/*
+ * Pictures that fail. A vdec_*_decode call that returns -1 has failed its
+ * picture; one that was queued can still fail (vdec_picture.number,
+ * vdec_result). In either case the place it was to go into holds no
+ * picture, and the caller puts one there. vdec_error_count: failures in the
+ * process so far, cheap: something to look for when it has changed.
+ *
+ * vdec_get_reports: the pictures done since the last call that asked for
+ * any, the latest first, at most max of them; what the DXVA status query
+ * wants. The number of damaged blocks is not known: neither mainline nor
+ * MPP reads one from these decoders.
+ *
+ * After three failures in a row the decoder forgets what it carries from
+ * picture to picture (vdec_stats.resets).
+ */
+int vdec_result(vdec *d, unsigned number);
+unsigned vdec_get_reports(vdec *d, vdec_report *r, unsigned max);
+unsigned vdec_error_count(void);
 
 /* 1 when zero copy can be used in this process: the decoder opens, its
  * driver imports (or the fake), D3D10UMD_VDEC_ZEROCOPY is not 0. */

@@ -43,6 +43,9 @@ typedef struct fk_export_rec {
 
 static fk_buf bufs[FK_BUFS];
 static fk_export_rec exps[FK_EXPORTS];
+static uint64_t fail_token;             /* fk_fail */
+static unsigned fail_skip, fail_count, fail_result;
+static int names_import(const VDPU383_RUN_IN *in, uint64_t token);
 static unsigned next_handle, sessions_of[64];
 static uint32_t next_dma = 0x01000000u;
 static uint64_t next_token = 0x9000;
@@ -63,6 +66,25 @@ static unsigned lookup(void *ctx, unsigned addr)
             return b->dead ? V383_ADDR_DEAD : V383_ADDR_OK;
     }
     return V383_ADDR_BAD;
+}
+
+/* Free IO addresses: on from the last ones, round again at the top. */
+static uint32_t place(uint32_t size)
+{
+    unsigned i;
+
+    for (i = 0; i < FK_BUFS; i++) {
+        const fk_buf *b = &bufs[i];
+
+        if (next_dma > 0xF0000000u - size) {
+            next_dma = 0x01000000u;
+            i = ~0u;
+        } else if (b->used && b->size && next_dma < b->dma + b->size + 4096 && b->dma < next_dma + size + 4096) {
+            next_dma = b->dma + b->size + 4096;
+            i = ~0u;                    /* against all of them again */
+        }
+    }
+    return next_dma;
 }
 
 static fk_buf *slot(void)
@@ -174,7 +196,7 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         b->pid = pid;
         b->dev = dev;
         b->handle = ++next_handle;
-        b->dma = next_dma;
+        b->dma = place(size);
         b->size = size;
         next_dma += size + 4096;
         memset(o, 0, sizeof(*o));
@@ -223,7 +245,7 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
             b->pid = pid;
             b->import = 1;
             b->handle = ++next_handle;
-            b->dma = next_dma;
+            b->dma = place(in.pages * 4096u);
             b->size = in.pages * 4096u;
             next_dma += b->size + 4096;
         }
@@ -250,6 +272,15 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         if (fk_delay_us)
             usleep(fk_delay_us);
         r = v38x_check_addrs(ip, in->regs, in->write_mask, lookup, NULL, &bad);
+        cnt.last_timeout_ms = in->timeout_ms;
+        if (r == VDPU383_RUN_OK && fail_count && (!fail_token || names_import(in, fail_token))) {
+            if (fail_skip) {
+                fail_skip--;
+            } else {
+                fail_count--;
+                r = fail_result;
+            }
+        }
         free(in);
         memset(o, 0, sizeof(*o));
         o->result = r;
@@ -268,6 +299,8 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
             cnt.runs++;
         else if (r == VDPU383_RUN_REVOKED)
             cnt.revoked_runs++;
+        else if (r == VDPU383_RUN_HW_ERROR || r == VDPU383_RUN_TIMEOUT || r == VDPU383_RUN_MMU_FAULT)
+            cnt.failed_runs++;
         else
             cnt.refused_runs++;
         c->Returned = sizeof(*o);
@@ -305,22 +338,36 @@ void fk_release(void)
     pthread_mutex_unlock(&fk_lock);
 }
 
-/* Does this escape decode with an address in the held import? */
-static int held(const void *data, unsigned size)
+/* Does this decode name an address in the import of token? */
+static int names_import(const VDPU383_RUN_IN *in, uint64_t token)
 {
-    const VDEC_KMD_CALL *c = (const VDEC_KMD_CALL *)data;
-    const VDPU383_RUN_IN *in = (const VDPU383_RUN_IN *)(const void *)c->Data;
     unsigned i, r;
 
-    if (!hold_token || size < sizeof(*c) || c->Ioctl != IOCTL_VDPU383_RUN)
-        return 0;
     for (i = 0; i < FK_BUFS; i++)
-        if (bufs[i].used && bufs[i].import && bufs[i].token == hold_token)
+        if (bufs[i].used && bufs[i].import && bufs[i].token == token)
             for (r = 0; r < V383_NUM_REGS; r++)
                 if ((in->write_mask[r / 32] & (1u << (r % 32))) && in->regs[r] >= bufs[i].dma &&
                     in->regs[r] - bufs[i].dma < bufs[i].size)
                     return 1;
     return 0;
+}
+
+static int held(const void *data, unsigned size)
+{
+    const VDEC_KMD_CALL *c = (const VDEC_KMD_CALL *)data;
+
+    return hold_token && size >= sizeof(*c) && c->Ioctl == IOCTL_VDPU383_RUN &&
+           names_import((const VDPU383_RUN_IN *)(const void *)c->Data, hold_token);
+}
+
+void fk_fail(uint64_t token, unsigned skip, unsigned count, unsigned result)
+{
+    pthread_mutex_lock(&fk_lock);
+    fail_token = token;
+    fail_skip = skip;
+    fail_count = count;
+    fail_result = result;
+    pthread_mutex_unlock(&fk_lock);
 }
 
 long fk_escape(void *ctx, int with_device, void *data, unsigned size)
