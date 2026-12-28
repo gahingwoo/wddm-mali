@@ -8,6 +8,11 @@ static const MW_TIMING T1440 = { .Clock = 241500, .HDisplay = 2560, .HSyncStart 
     .VDisplay = 1440, .VSyncStart = 1443, .VSyncEnd = 1448, .VTotal = 1481, .PHSync = 1, .PVSync = 0 };
 static const MW_TIMING T2160 = { .Clock = 594000, .HDisplay = 3840, .HSyncStart = 4016, .HSyncEnd = 4104, .HTotal = 4400,
     .VDisplay = 2160, .VSyncStart = 2168, .VSyncEnd = 2178, .VTotal = 2250, .PHSync = 1, .PVSync = 1 };
+/* Portable monitors' own sizes, reduced blanking at 60 Hz. */
+static const MW_TIMING T1366 = { .Clock = 72250, .HDisplay = 1366, .HSyncStart = 1414, .HSyncEnd = 1446, .HTotal = 1526,
+    .VDisplay = 768, .VSyncStart = 771, .VSyncEnd = 776, .VTotal = 790, .PHSync = 1, .PVSync = 0 };
+static const MW_TIMING T1080P = { .Clock = 146750, .HDisplay = 1080, .HSyncStart = 1128, .HSyncEnd = 1160, .HTotal = 1240,
+    .VDisplay = 1920, .VSyncStart = 1923, .VSyncEnd = 1928, .VTotal = 1973, .PHSync = 1, .PVSync = 0 };
 static void sum(UCHAR *b) { UCHAR s = 0; for (int i = 0; i < 127; i++) s += b[i]; b[127] = (UCHAR)-s; }
 /* serial makes two monitors of one model; four: up to 3840x2160 at 60 Hz. */
 static void mon(UCHAR e[256], const MW_TIMING *t, UCHAR serial, int four)

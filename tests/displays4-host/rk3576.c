@@ -801,6 +801,51 @@ static void usbcHotplug(void)
     AdapterStop(1);
 }
 
+/* The default of a monitor on HDMI, booted from it and next to the panel. */
+static void nativeSize(void)
+{
+    static UCHAR e[4][256];
+    static const struct { const MW_TIMING *t; int four; UINT w, h; } k[4] = {
+        { &T1440, 1, 2560, 1440 }, { &T1080, 1, 1920, 1080 }, { &T1366, 0, 1366, 768 }, { &T1080P, 1, 1080, 1920 } };
+
+    what = "native size";
+    for (int i = 0; i < 4; i++) mon(e[i], k[i].t, 30 + i, k[i].four);
+    for (int boot = 0; boot < 2; boot++)
+        for (int i = 0; i < 4; i++) {
+            MW_TIMING m[MW_HDMI_MODES];
+            TOPO t = T(1, 0, 1, 0, 0);
+            ULONG n, tgt = 1;
+            MW_ALLOCATION *a;
+            MW_SRC2 *x;
+            if (boot) {
+                ForgetKept();
+                if (Ad) free(Ad), Ad = NULL;
+                memset(&Bd, 0, sizeof(Bd));
+                ClearSettings();
+                HwReset(BOOT_R76_HDMI);
+                plug(e[i]);
+                CHECK(AdapterStart() == 1, "start");
+                Pump(8);
+                tgt = 0;
+            } else {
+                begin(e[i], 0);
+            }
+            n = MwHpdTargetModes(Ad, tgt, m);
+            CHECK(n > 0 && m[0].HDisplay == k[i].w && m[0].VDisplay == k[i].h && MwTimingFrom60(&m[0]) < 600,
+                  "boot %d monitor %d: %ux%u at %u mHz", boot, i, m[0].HDisplay, m[0].VDisplay, MwTimingMilliHz(&m[0]));
+            t.p[0].tgt = tgt;
+            CHECK(Set(&t) == 0, "boot %d monitor %d: set", boot, i);
+            a = Primary(0, k[i].w, k[i].h);
+            Flip(0, a);
+            x = &Ad->Hdmi.X[0];
+            CHECK(a->ScanIova != 0 && (Ad->ScanShowing || (Ad->Hdmi.Sources > 1 && x->Showing)), "boot %d monitor %d: copied, not scanned out", boot, i);
+            CHECK((HwRd(VOP(0xC4C)) & 0xFFFF) - (HwRd(VOP(0xC4C)) >> 16) == k[i].w, "boot %d monitor %d: VP0 line", boot, i);
+            Unprimary(a);
+            AdapterStop(1);
+        }
+    what = "";
+}
+
 int main(void)
 {
     TOPO dup = T(2, 0, 0, 0, 1), rot = T(2, 0, 0, 1, 1);
@@ -840,6 +885,7 @@ int main(void)
     usbcScreen();
     usbcEmpty();
     usbcHotplug();
+    nativeSize();
     CHECK(DpLines == 0, "%d DP streams started in the wrong phase to VP1", DpLines);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

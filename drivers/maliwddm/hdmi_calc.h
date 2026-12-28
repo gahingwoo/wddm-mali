@@ -257,17 +257,24 @@ MW_HC_INLINE void MwEdidSink(const mwh_u8 *E, mwh_u32 Len, MW_SINK *S)
 /* Can the PHY make this TMDS rate? Defined below. */
 MW_HC_INLINE int MwHdptxCanDo(mwh_u32 BitRateKbps);
 
+/* A framebuffer's row on HDMI or DP: rows of the primaries the user-mode
+ * driver makes start 64 bytes apart or a multiple of that (Panfrost), and the
+ * window can only change to one of the same stride. */
+#define MwFbPitch(W)            (((mwh_u32)(W) * 4u + 63u) & ~63u)
+#define MwFbBytes(W, H)         ((unsigned long long)MwFbPitch(W) * (H))
+
 /* Is this a timing hdmi.c may program: progressive, 8 bpc at or below
- * 600 MHz (above 340 only where MwEdidLimitsHf allows it), within VP0's limits and the reserved framebuffer, a 4-pixel
- * aligned width (Vop2ModeFixup would otherwise widen the active line past
- * the primary), and a TMDS rate the PHY can lock to. */
+ * 600 MHz (above 340 only where MwEdidLimitsHf allows it), within VP0's
+ * limits and the reserved framebuffer, an even width (VP0 of the RK3576 puts
+ * out two pixels a clock), and a TMDS rate the PHY can lock to. The RK3588
+ * and the RK3566 need more: MwModesWiden. */
 MW_HC_INLINE int MwTimingUsable(const MW_TIMING *T, mwh_u32 MaxPixels)
 {
     if (T->Clock < MW_HDMI_MIN_CLOCK_KHZ || T->Clock > MW_HDMI_MAX_CLOCK_KHZ)
         return 0;
     if (T->HDisplay == 0 || T->VDisplay == 0 || T->HDisplay > MW_VP0_MAX_W || T->VDisplay > MW_VP0_MAX_H)
         return 0;
-    if ((T->HDisplay & 3) != 0 || (mwh_u32)T->HDisplay * T->VDisplay > MaxPixels)
+    if ((T->HDisplay & 1) != 0 || (mwh_u32)T->HDisplay * T->VDisplay > MaxPixels)
         return 0;
     if (!(T->HSyncStart > T->HDisplay && T->HSyncEnd > T->HSyncStart && T->HTotal > T->HSyncEnd))
         return 0;
@@ -281,7 +288,7 @@ MW_HC_INLINE int MwTimingUsable(const MW_TIMING *T, mwh_u32 MaxPixels)
  * Everything the EDID says the monitor takes, at every refresh rate it
  * lists, that this driver can drive: progressive, 8 bpc RGB, TMDS clock no
  * higher than the sink allows, and no higher than 340 MHz unless the sink
- * takes scrambling and the caller allows it (MwEdidLimitsHf), a width of whole 4-pixel groups, within VP0
+ * takes scrambling and the caller allows it (MwEdidLimitsHf), an even width, within VP0
  * and the reserved framebuffer, and a rate the PHY's ROPLL can make
  * (MwTimingUsable). In this order, the first being the monitor's preferred
  * mode (what the firmware picks):
@@ -317,47 +324,176 @@ MW_HC_INLINE int MwTimingSameMode(const MW_TIMING *A, const MW_TIMING *B)
     return A->HDisplay == B->HDisplay && A->VDisplay == B->VDisplay && (unsigned long long)d * 2000ull <= a;
 }
 
-/* ---- the default mode (2026-11-25, the user's decision) ----
+/* ---- the default mode ----
  *
  * Windows takes the target mode marked preferred, the list's first, for a
- * monitor it has no saved arrangement for. That used to be the monitor's
- * own preferred timing, or the firmware's, which on a high-refresh
- * monitor can be its fastest rate (2560x1440 at 75 Hz). The default is now
- * the largest size the list has, at the rate closest to 60 Hz that size is
- * offered at: 60 Hz where the monitor has it (60.000 before 59.94), else
- * the nearest. Every other mode stays in the list, so 1440p75 is still a
- * refresh rate to pick in Settings > Display > Advanced display.
+ * monitor it has no saved arrangement for. It is the size the monitor
+ * prefers, at the rate closest to 60 Hz that size is offered at: 60 Hz where
+ * the monitor has it (60.000 before 59.94), else the nearest. The preferred
+ * timing's own rate is not taken: it can be the monitor's fastest
+ * (2560x1440 at 75 Hz). Every other mode stays in the list.
  *
- * The largest size, not the largest size that has a 60 Hz mode: a monitor
- * whose 2560x1440 is listed only at 75 Hz keeps 2560x1440 (at 75) rather
- * than dropping to 1920x1080 at 60. Of two sizes with the same area the
- * one listed first wins (the EDID's own order). */
+ * Not the largest size the EDID has: many a 2560x1440 or 1920x1080 monitor
+ * lists 3840x2160 too, and scales it down. Not the list's first either: on
+ * an HDMI boot that is the firmware's timing. When no timing of the preferred
+ * size can be driven, the size nearest to it: none larger than the panel if
+ * there is another, of its shape (within 2%) or the nearest shape, and of
+ * those the largest (when all are larger, the smallest). Without a preferred
+ * size (no EDID), the largest.
+ *
+ * Which size is preferred, as Linux has it (drm_edid.c): the first detailed
+ * timing (add_detailed_modes, do_detailed_mode), from EDID 1.4 on always,
+ * before that only with the feature bit "preferred timing"; and every
+ * DisplayID detailed timing with its preferred flag
+ * (drm_mode_displayid_detailed). Of several the largest (drm_mode_sort). */
+#define MW_PREF_MAX 4
+
+typedef struct _MW_PREF {
+    mwh_u32 N;
+    struct { mwh_u16 W, H; } S[MW_PREF_MAX];
+} MW_PREF;
+
+/* The size of a detailed timing, whether or not this driver can drive it
+ * (drm_mode_detailed): 0 when it is no timing. */
+MW_HC_INLINE int MwDtdSize(const mwh_u8 *D, mwh_u32 *W, mwh_u32 *H)
+{
+    static const struct { mwh_u16 W, H; } laced[] = {   /* drm_mode_do_interlace_quirk */
+        { 1920, 1080 }, { 720, 480 }, { 1440, 480 }, { 2880, 480 }, { 720, 576 }, { 1440, 576 }, { 2880, 576 },
+    };
+    mwh_u32 w = D[2] | (mwh_u32)(D[4] & 0xF0) << 4, h = D[5] | (mwh_u32)(D[7] & 0xF0) << 4;
+
+    if ((D[0] | D[1]) == 0 || w < 64 || h < 64 || (D[17] & 0x20) != 0)
+        return 0;
+    if ((D[9] | (D[11] & 0x30)) == 0 || ((D[10] & 0x0F) | (D[11] & 0x03)) == 0)
+        return 0;               /* a sync of no width */
+    if (D[17] & 0x80)
+        for (unsigned i = 0; i < sizeof(laced) / sizeof(laced[0]); i++)
+            if (laced[i].W == w && laced[i].H / 2 == h)
+                h = laced[i].H;
+    *W = w;
+    *H = h;
+    return 1;
+}
+
+MW_HC_INLINE void MwPrefAdd(MW_PREF *P, mwh_u32 W, mwh_u32 H)
+{
+    if (P->N < MW_PREF_MAX) {
+        P->S[P->N].W = (mwh_u16)W;
+        P->S[P->N].H = (mwh_u16)H;
+        P->N++;
+    }
+}
+
+/* The sizes E prefers; none without an EDID. */
+MW_HC_INLINE void MwEdidPreferred(const mwh_u8 *E, mwh_u32 Len, MW_PREF *P)
+{
+    mwh_u32 w = 0, h = 0;
+    int want;
+
+    P->N = 0;
+    if (E == 0 || Len < 128)
+        return;
+    want = E[19] >= 4 || (E[24] & 0x02) != 0;
+    for (mwh_u32 b = 0; (b + 1) * 128 <= Len && b <= 4; b++) {
+        const mwh_u8 *x = E + b * 128;
+        if (b == 0 || (x[0] == 0x02 && x[2] >= 4 && x[2] < 127)) {
+            for (mwh_u32 o = b == 0 ? 54 : x[2]; want && o + 18 <= (b == 0 ? 126u : 127u); o += 18)
+                if (MwDtdSize(x + o, &w, &h)) {
+                    MwPrefAdd(P, w, h);
+                    want = 0;
+                }
+        } else if (x[0] == 0x70) {
+            mwh_u32 end = 5u + x[2] > 127 ? 127u : 5u + x[2];
+            for (mwh_u32 o = 5; o + 3 <= end; o += 3u + x[o + 2]) {
+                if (o + 3 + x[o + 2] > end)
+                    break;
+                if ((x[o] != 0x03 && x[o] != 0x22) || x[o + 2] % 20 != 0)
+                    continue;
+                for (const mwh_u8 *d = x + o + 3; d < x + o + 3 + x[o + 2]; d += 20)
+                    if (d[3] & 0x80)
+                        MwPrefAdd(P, ((mwh_u32)d[4] | (mwh_u32)d[5] << 8) + 1, ((mwh_u32)d[12] | (mwh_u32)d[13] << 8) + 1);
+            }
+        }
+    }
+}
+
+/* 2: T is of a preferred size; 1: of one widened (MwModesWiden); 0 neither. */
+MW_HC_INLINE int MwPrefHas(const MW_PREF *P, const MW_TIMING *T)
+{
+    int r = 0;
+
+    for (mwh_u32 i = 0; P != 0 && i < P->N; i++) {
+        if (P->S[i].H != T->VDisplay)
+            continue;
+        if (P->S[i].W == T->HDisplay)
+            return 2;
+        if (((P->S[i].W + 3u) & ~3u) == T->HDisplay)
+            r = 1;
+    }
+    return r;
+}
+
+#define MW_PREF_LARGER  (1u << 24)
+
+/* How far T's size is from the largest preferred one, the less the nearer:
+ * larger than the panel or not, then the shape's difference in 1/1000 from
+ * 2% on. 0 without a preferred size. */
+MW_HC_INLINE mwh_u32 MwPrefFar(const MW_PREF *P, const MW_TIMING *T)
+{
+    unsigned long long a, b, d;
+    mwh_u32 k = 0;
+
+    if (P == 0 || P->N == 0)
+        return 0;
+    for (mwh_u32 i = 1; i < P->N; i++)
+        if ((mwh_u32)P->S[i].W * P->S[i].H > (mwh_u32)P->S[k].W * P->S[k].H)
+            k = i;
+    a = (unsigned long long)T->HDisplay * P->S[k].H;
+    b = (unsigned long long)T->VDisplay * P->S[k].W;
+    d = b != 0 ? (a > b ? a - b : b - a) * 1000ull / b : 0;
+    if (d <= 20)
+        d = 0;
+    if (d > 0xFFFFFF)
+        d = 0xFFFFFF;
+    return (T->HDisplay > P->S[k].W || T->VDisplay > P->S[k].H ? MW_PREF_LARGER : 0) | (mwh_u32)d;
+}
+
 MW_HC_INLINE mwh_u32 MwTimingFrom60(const MW_TIMING *T)
 {
     mwh_u32 m = MwTimingMilliHz(T);
     return m > 60000u ? m - 60000u : 60000u - m;
 }
 
-MW_HC_INLINE mwh_u32 MwHdmiDefaultIndex(const MW_TIMING *M, mwh_u32 N)
+/* P: the monitor's MwEdidPreferred, NULL none known. */
+MW_HC_INLINE mwh_u32 MwHdmiDefaultIndex(const MW_TIMING *M, mwh_u32 N, const MW_PREF *P)
 {
     mwh_u32 best = 0;
 
     for (mwh_u32 i = 1; i < N; i++) {
         unsigned long long a = (unsigned long long)M[i].HDisplay * M[i].VDisplay;
         unsigned long long b = (unsigned long long)M[best].HDisplay * M[best].VDisplay;
-        if (a > b)
+        int pa = MwPrefHas(P, &M[i]), pb = MwPrefHas(P, &M[best]);
+        mwh_u32 fa = pa != 0 ? 0 : MwPrefFar(P, &M[i]), fb = pb != 0 ? 0 : MwPrefFar(P, &M[best]);
+        if (pa != pb) {
+            if (pa > pb)
+                best = i;
+        } else if (fa != fb) {
+            if (fa < fb)
+                best = i;
+        } else if (fa >= MW_PREF_LARGER ? a < b : a > b) {
             best = i;
-        else if (M[i].HDisplay == M[best].HDisplay && M[i].VDisplay == M[best].VDisplay &&
-                 MwTimingFrom60(&M[i]) < MwTimingFrom60(&M[best]))
+        } else if (M[i].HDisplay == M[best].HDisplay && M[i].VDisplay == M[best].VDisplay &&
+                   MwTimingFrom60(&M[i]) < MwTimingFrom60(&M[best])) {
             best = i;
+        }
     }
     return best;
 }
 
 /* The default first, the others in their order. */
-MW_HC_INLINE void MwHdmiDefaultFirst(MW_TIMING *M, mwh_u32 N)
+MW_HC_INLINE void MwHdmiDefaultFirst(MW_TIMING *M, mwh_u32 N, const MW_PREF *P)
 {
-    mwh_u32 i = N > 1 ? MwHdmiDefaultIndex(M, N) : 0;
+    mwh_u32 i = N > 1 ? MwHdmiDefaultIndex(M, N, P) : 0;
     MW_TIMING t;
 
     if (i == 0)
@@ -613,9 +749,43 @@ MW_HC_INLINE int MwHdmiCommits(const MW_TIMING *T, const MW_TIMING *Wire, unsign
 {
     if (Wire != 0 && MwTimingEqual(Wire, T))
         return 1;
-    return !T->Fw && (unsigned long long)T->HDisplay * T->VDisplay * 4 <= MaxBytes &&
+    return !T->Fw && MwFbBytes(T->HDisplay, T->VDisplay) <= MaxBytes &&
            (Scramble || !MwHdmiScrambled(T)) &&
            (Rk3566 || MwTimingUsable(T, 0xFFFFFFFFu));
+}
+
+/* For the RK3588 and the RK3566: a width of whole groups of four pixels.
+ * Rockchip's own kernel has it for both ("the hactive of video timing must
+ * be 4-pixel aligned", vop2_crtc_mode_fixup) and not for the RK3576;
+ * mainline checks no width. A mode of another width, 1366x768 above all, is
+ * put out up to three pixels wider, everything after the picture moved by as
+ * much, as that kernel and our firmware do: 1368x768. What a monitor does
+ * with the extra columns is up to it. In place; how many are left. */
+MW_HC_INLINE mwh_u32 MwModesWiden(MW_TIMING *M, mwh_u32 N)
+{
+    mwh_u32 k = 0;
+
+    for (mwh_u32 i = 0; i < N; i++) {
+        MW_TIMING t = M[i];
+        mwh_u16 more = (mwh_u16)((4u - (t.HDisplay & 3u)) & 3u);
+        int dup = 0;
+
+        if (more != 0) {
+            t.HDisplay = (mwh_u16)(t.HDisplay + more);
+            t.HSyncStart = (mwh_u16)(t.HSyncStart + more);
+            t.HSyncEnd = (mwh_u16)(t.HSyncEnd + more);
+            t.HTotal = (mwh_u16)(t.HTotal + more);
+            t.Vic = 0;
+            if (t.HDisplay > MW_VP0_MAX_W)
+                continue;
+        }
+        for (mwh_u32 j = 0; j < k; j++)
+            if (MwTimingSameMode(&M[j], &t))
+                dup = 1;
+        if (!dup)
+            M[k++] = t;
+    }
+    return k;
 }
 
 /* Add a mode if it is usable, within the limits and not one already there. */

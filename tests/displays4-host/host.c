@@ -826,12 +826,12 @@ MW_ALLOCATION *Primary(ULONG src, UINT w, UINT h)
     static PFN_NUMBER pfn[9000];
     static MDL mdl;
     int i;
-    ULONG pages = (w * 4 * h + PAGE_SIZE - 1) / PAGE_SIZE;
+    ULONG pages = (PRIM_PITCH(w) * h + PAGE_SIZE - 1) / PAGE_SIZE;
     for (i = 0; i < 64 && prUsed[i]; i++) ;
     NEED(i < 64 && pages <= 9000);
     prUsed[i] = 1;
     memset(&pr[i], 0, sizeof(pr[i]));
-    pr[i].Width = w; pr[i].Height = h; pr[i].Pitch = w * 4; pr[i].Size = (SIZE_T)w * 4 * h;
+    pr[i].Width = w; pr[i].Height = h; pr[i].Pitch = PRIM_PITCH(w); pr[i].Size = (SIZE_T)pr[i].Pitch * h;
     pr[i].Format = D3DDDIFMT_A8R8G8B8;
     pr[i].Flags = MW_ALLOC_PRIMARY | MW_ALLOC_SRC_FLAGS(src);
     /* The CPU's view: a scratch place below 4 GB; the display's: pages above it. */

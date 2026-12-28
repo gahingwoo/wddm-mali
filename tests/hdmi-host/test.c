@@ -414,8 +414,8 @@ static void test_modes(void)
     CHECK(!MwKnownTiming(&t, &k), "the AOC's 241.70 MHz is no table's");
 }
 
-/* The default mode (MwHdmiDefaultFirst): the largest size at 60 Hz first,
- * nothing dropped. */
+/* The default mode (MwHdmiDefaultFirst): the preferred size at 60 Hz first,
+ * nothing dropped. Without a preferred size, the largest. */
 static unsigned find_mode(const MW_TIMING *m, unsigned n, unsigned w, unsigned h, unsigned lo, unsigned hi)
 {
     for (unsigned i = 0; i < n; i++)
@@ -428,8 +428,11 @@ static void test_default60(void)
 {
     unsigned char e[384];
     MW_TIMING m[48], c[48], t;
+    MW_PREF p;
     unsigned n, i75, i60, len = make_monitor(e, 68);
 
+    MwEdidPreferred(e, len, &p);
+    CHECK(p.N == 1 && p.S[0].W == 2560 && p.S[0].H == 1440, "it prefers 2560x1440");
     n = MwHdmiModes(e, len, 2560 * 1600, m, 48);
     i75 = find_mode(m, n, 2560, 1440, 74900, 75100);
     i60 = find_mode(m, n, 2560, 1440, 59900, 60100);
@@ -441,7 +444,7 @@ static void test_default60(void)
     t = c[0];
     c[0] = c[i75];
     c[i75] = t;
-    MwHdmiDefaultFirst(c, n);
+    MwHdmiDefaultFirst(c, n, &p);
     CHECK(c[0].HDisplay == 2560 && c[0].VDisplay == 1440 && MwTimingFrom60(&c[0]) <= 100,
           "default %ux%u@%u mHz", c[0].HDisplay, c[0].VDisplay, MwTimingMilliHz(&c[0]));
     CHECK(find_mode(c, n, 2560, 1440, 74900, 75100) < n, "1440p75 still selectable");
@@ -451,7 +454,7 @@ static void test_default60(void)
 
     /* Already right: unchanged. */
     memcpy(c, m, sizeof(m));
-    MwHdmiDefaultFirst(c, n);
+    MwHdmiDefaultFirst(c, n, NULL);
     CHECK(memcmp(c, m, n * sizeof(m[0])) == 0 || MwTimingFrom60(&c[0]) <= MwTimingFrom60(&m[0]),
           "a 60 Hz first mode stays");
     CHECK(c[0].HDisplay == 2560 && MwTimingFrom60(&c[0]) <= 100, "1440p60 first");
@@ -466,7 +469,7 @@ static void test_default60(void)
         for (unsigned i = 0; i < n && kn < 16; i++)
             if (m[i].HDisplay == 1920 && m[i].VDisplay == 1080 && MwTimingFrom60(&m[i]) <= 10)
                 k[kn++] = m[i];
-        MwHdmiDefaultFirst(k, kn);
+        MwHdmiDefaultFirst(k, kn, NULL);
         CHECK(kn >= 3 && MwTimingFrom60(&k[0]) <= 10, "1080p: 60.000 first, got %u mHz", MwTimingMilliHz(&k[0]));
     }
 
@@ -483,18 +486,249 @@ static void test_default60(void)
                 c[i] = t;
                 break;
             }
-        MwHdmiDefaultFirst(c, cn);
+        MwHdmiDefaultFirst(c, cn, NULL);
         CHECK(c[0].HDisplay == 2560 && c[0].VDisplay == 1440, "largest size kept: %ux%u", c[0].HDisplay, c[0].VDisplay);
     }
 
     /* The safe list (no EDID): 1080p60 first. One mode or none: nothing moves. */
     n = MwHdmiModes(NULL, 0, 2560 * 1600, m, 48);
-    MwHdmiDefaultFirst(m, n);
+    MwHdmiDefaultFirst(m, n, NULL);
     CHECK(n >= 1 && m[0].HDisplay == 1920 && MwTimingFrom60(&m[0]) <= 10, "no EDID: 1080p60");
-    MwHdmiDefaultFirst(m, 1);
-    MwHdmiDefaultFirst(m, 0);
+    MwHdmiDefaultFirst(m, 1, NULL);
+    MwHdmiDefaultFirst(m, 0, NULL);
 }
 
+
+/* A monitor whose first detailed timing is w x h at khz, with n further ones
+ * and the VICs given, a sink of up to 600 MHz if hf; ext 0: no extension. */
+typedef struct { unsigned khz, w, h, hb, vb; } DT;
+static unsigned native_monitor(unsigned char *e, const DT *d, int n, const unsigned char *vic, int vics, int hf, int ext)
+{
+    unsigned char *x = e + 128;
+    unsigned o = 4;
+
+    memset(e, 0, 384);
+    memset(e + 1, 0xFF, 6);
+    e[18] = 1; e[19] = 4; e[24] = 0x2;
+    memset(e + 38, 1, 16);
+    for (int i = 0; i < n && i < 4; i++)
+        put_dtd(e + 54 + 18 * i, d[i].khz, d[i].w, 48, 32, d[i].hb, d[i].h, 3, 5, d[i].vb, 1, 0);
+    e[126] = (unsigned char)(ext != 0);
+    checksum(e);
+    if (!ext)
+        return 128;
+    x[0] = 0x02; x[1] = 3;
+    x[o++] = (unsigned char)(2 << 5 | vics);
+    for (int i = 0; i < vics; i++)
+        x[o++] = vic[i];
+    x[o++] = (3 << 5) | 7;
+    x[o++] = 0x03; x[o++] = 0x0C; x[o++] = 0; x[o++] = 0x10; x[o++] = 0; x[o++] = 0; x[o++] = 68;
+    if (hf) {
+        x[o++] = (3 << 5) | 7;
+        x[o++] = 0xD8; x[o++] = 0x5D; x[o++] = 0xC4; x[o++] = 1; x[o++] = 120; x[o++] = 0x80; x[o++] = 0;
+    }
+    x[2] = (unsigned char)o;
+    checksum(x);
+    return 256;
+}
+
+/* The default on a monitor, with Rk the firmware's timing first (as on an
+ * HDMI boot) or not. */
+static void native_is(const char *what, const unsigned char *e, unsigned len, int hf, unsigned w, unsigned h, unsigned lo, unsigned hi)
+{
+    for (int fw = 0; fw < 2; fw++) {
+        MW_TIMING m[49], first;
+        MW_PREF p;
+        unsigned n, before;
+
+        n = MwHdmiModesHf(e, len, 3840 * 2160, m + 1, 48, hf);
+        MwEdidPreferred(e, len, &p);
+        MwCeaTiming(&MwCeaModes[0], &m[0]);
+        for (unsigned i = 0; i < sizeof(MwCeaModes) / sizeof(MwCeaModes[0]); i++)
+            if (MwCeaModes[i].Vic == 4)                 /* what the firmware lit: 720p */
+                MwCeaTiming(&MwCeaModes[i], &m[0]);
+        before = n + (unsigned)fw;
+        MwHdmiDefaultFirst(fw ? m : m + 1, before, &p);
+        first = fw ? m[0] : m[1];
+        CHECK(first.HDisplay == w && first.VDisplay == h && MwTimingMilliHz(&first) >= lo && MwTimingMilliHz(&first) <= hi,
+              "%s%s: %ux%u at %u mHz", what, fw ? ", the firmware's mode first" : "", first.HDisplay, first.VDisplay,
+              MwTimingMilliHz(&first));
+    }
+}
+
+static void test_native(void)
+{
+    static const unsigned char tv[] = { 97, 95, 16, 4, 31 };            /* 4K60, 4K30, 1080p60, 720p60, 1080p50 */
+    static const DT qhd = { 241500, 2560, 1440, 160, 41 }, qhd75 = { 302130, 2560, 1440, 160, 41 };
+    static const DT fhd = { 138500, 1920, 1080, 160, 31 }, uhd = { 533250, 3840, 2160, 160, 62 };
+    static const DT uw = { 319750, 3440, 1440, 160, 41 }, uw100 = { 540000, 3440, 1440, 160, 41 };
+    static const DT big = { 650000, 3840, 1600, 160, 46 }, odd = { 85500, 1366, 768, 160, 30 };
+    unsigned char e[384];
+    unsigned len;
+    DT d[3];
+    MW_PREF p;
+
+    len = native_monitor(e, &qhd, 1, tv, 5, 1, 1);
+    native_is("1440p panel that lists 4K", e, len, 1, 2560, 1440, 59900, 60100);
+    native_is("the same without scrambling", e, len, 0, 2560, 1440, 59900, 60100);
+    len = native_monitor(e, &fhd, 1, tv, 5, 1, 1);
+    native_is("1080p panel that lists 4K", e, len, 1, 1920, 1080, 59900, 60100);
+    len = native_monitor(e, &uhd, 1, tv, 5, 1, 1);
+    native_is("4K panel", e, len, 1, 3840, 2160, 59900, 60100);
+    d[0] = qhd75; d[1] = qhd;
+    len = native_monitor(e, d, 2, tv, 5, 1, 1);
+    native_is("1440p75 preferred, 1440p60 listed", e, len, 1, 2560, 1440, 59900, 60100);
+    len = native_monitor(e, &qhd75, 1, tv, 5, 1, 1);
+    native_is("1440p at 75 Hz only", e, len, 1, 2560, 1440, 74000, 76000);
+    len = native_monitor(e, &uw, 1, tv, 5, 1, 1);
+    native_is("3440x1440", e, len, 1, 3440, 1440, 59000, 61000);
+    /* the preferred timing past the clock: its size at a rate that fits */
+    d[0] = uw100; d[1] = uw;
+    len = native_monitor(e, d, 2, tv, 5, 0, 1);
+    native_is("3440x1440 at 100 Hz past 340 MHz", e, len, 0, 3440, 1440, 59000, 61000);
+    len = native_monitor(e, &uhd, 1, tv, 5, 0, 1);
+    native_is("4K60 past the clock, 4K30 listed", e, len, 0, 3840, 2160, 29900, 30100);
+    /* no timing of the preferred size at all: the largest there is */
+    len = native_monitor(e, &uhd, 1, tv + 2, 3, 0, 1);
+    native_is("4K past the clock, nothing else of 4K", e, len, 0, 1920, 1080, 59900, 60100);
+    d[0] = big; d[1] = qhd;
+    len = native_monitor(e, d, 2, tv + 2, 3, 1, 1);
+    native_is("3840x1600 past 600 MHz", e, len, 1, 2560, 1440, 59900, 60100);
+    len = native_monitor(e, &odd, 1, tv + 2, 3, 0, 1);
+    native_is("1366 wide", e, len, 0, 1366, 768, 59000, 71000);
+    /* the base block alone */
+    len = native_monitor(e, &qhd, 1, NULL, 0, 0, 0);
+    native_is("1440p, no extension", e, len, 0, 2560, 1440, 59900, 60100);
+
+    /* EDID 1.3 says in a bit whether the first timing is the preferred one;
+     * where it does not, the largest as before. 1.4 always has it. */
+    len = native_monitor(e, &qhd, 1, tv, 5, 1, 1);
+    e[19] = 3;
+    native_is("EDID 1.3 with the bit", e, len, 1, 2560, 1440, 59900, 60100);
+    e[24] = 0;
+    native_is("EDID 1.3 without it", e, len, 1, 3840, 2160, 59900, 60100);
+    e[19] = 4;
+    native_is("EDID 1.4 without it", e, len, 1, 2560, 1440, 59900, 60100);
+    /* 1080i first */
+    len = native_monitor(e, &(DT){ 74250, 1920, 540, 280, 22 }, 1, tv, 5, 1, 1);
+    e[54 + 17] |= 0x80;
+    native_is("1080i preferred", e, len, 1, 1920, 1080, 59900, 60100);
+
+    /* DisplayID: only a timing with its preferred flag counts, and of two
+     * preferred ones the larger. */
+    len = native_monitor(e, &fhd, 1, tv, 5, 1, 1);
+    e[126] = 2;
+    e[256] = 0x70; e[257] = 0x12; e[258] = 23; e[261] = 0x03; e[263] = 20;
+    put_did(e + 264, 24150, 2560, 160, 48, 32, 1440, 41, 3, 5, 1, 0);
+    native_is("DisplayID 1440p, not preferred", e, 384, 1, 1920, 1080, 59900, 60100);
+    e[264 + 3] |= 0x80;
+    native_is("DisplayID 1440p, preferred", e, 384, 1, 2560, 1440, 59900, 60100);
+    e[263] = 21;
+    native_is("a DisplayID block of a wrong length", e, 384, 1, 1920, 1080, 59900, 60100);
+    e[263] = 20;
+    put_did(e + 264, 48000, 5120, 160, 48, 32, 1440, 41, 3, 5, 1, 0);
+    e[264 + 3] |= 0x80;
+    native_is("5120x1440, too wide: the largest that is no taller", e, 384, 1, 1920, 1080, 59900, 60100);
+    e[263] = 200; e[258] = 0xFF;
+    MwEdidPreferred(e, 384, &p);
+    CHECK(p.N == 1, "a DisplayID block past the end");
+
+    MwEdidPreferred(NULL, 0, &p);
+    CHECK(p.N == 0, "no EDID: nothing preferred");
+}
+
+/* Portable monitors and small panels: what is the default on each chip.
+ * rk3576: the timings as they are; else widened (RK3588, RK3566). */
+static void portable(const char *what, const unsigned char *e, unsigned len, unsigned w, unsigned h, unsigned w4)
+{
+    for (int chip = 0; chip < 2; chip++) {
+        MW_TIMING m[48];
+        MW_PREF p;
+        unsigned n = MwHdmiModesHf(e, len, 3840 * 2160, m, 48, 1);
+
+        if (chip == 1)
+            n = MwModesWiden(m, n);
+        MwEdidPreferred(e, len, &p);
+        MwHdmiDefaultFirst(m, n, &p);
+        CHECK(n > 0 && m[0].HDisplay == (chip ? w4 : w) && m[0].VDisplay == h && MwTimingFrom60(&m[0]) < 1000,
+              "%s on the %s: %ux%u at %u mHz", what, chip ? "RK3588/RK3566" : "RK3576", m[0].HDisplay, m[0].VDisplay,
+              MwTimingMilliHz(&m[0]));
+        for (unsigned i = 0; i < n; i++) {
+            CHECK((m[i].HDisplay & (chip ? 3 : 1)) == 0 && MwTimingUsable(&m[i], 3840 * 2160), "%s: mode %u", what, i);
+            CHECK(MwFbPitch(m[i].HDisplay) % 64 == 0 && MwFbPitch(m[i].HDisplay) >= m[i].HDisplay * 4u, "%s: pitch", what);
+        }
+    }
+}
+
+static void test_portable(void)
+{
+    static const unsigned char tv[] = { 97, 95, 16, 4 }, hd[] = { 16, 4 };
+    /* reduced blanking, 60 Hz */
+    static const struct { const char *what; DT d; unsigned w, h, w4; } t[] = {
+        { "1366x768", { 72250, 1366, 768, 160, 22 }, 1366, 768, 1368 },
+        { "1280x800", { 71000, 1280, 800, 160, 23 }, 1280, 800, 1280 },
+        { "1024x600", { 43750, 1024, 600, 160, 18 }, 1024, 600, 1024 },
+        { "800x480", { 28750, 800, 480, 160, 19 }, 800, 480, 800 },
+        { "1920x1200", { 154000, 1920, 1200, 160, 35 }, 1920, 1200, 1920 },
+        { "2160x1440", { 206250, 2160, 1440, 160, 41 }, 2160, 1440, 2160 },
+        { "2560x1600", { 268500, 2560, 1600, 160, 46 }, 2560, 1600, 2560 },
+        { "1200x1920", { 161000, 1200, 1920, 160, 53 }, 1200, 1920, 1200 },
+        { "1080x1920", { 146750, 1080, 1920, 160, 53 }, 1080, 1920, 1080 },
+        { "720x1280", { 69250, 720, 1280, 160, 36 }, 720, 1280, 720 },
+        { "480x1920", { 75750, 480, 1920, 160, 53 }, 480, 1920, 480 },
+        { "1080p that takes 4K", { 138500, 1920, 1080, 160, 31 }, 1920, 1080, 1920 },
+        /* 24 MHz: below the HDMI minimum of 25. The nearest size listed. */
+        { "640x480 at 24 MHz", { 24000, 640, 480, 160, 20 }, 1280, 720, 1280 },
+        /* too high for the port: a smaller one of the shape there is */
+        { "1440x2560", { 246250, 1440, 2560, 160, 60 }, 1280, 720, 1280 },
+    };
+    unsigned char e[384];
+    MW_TIMING m[48], x;
+    MW_PREF p;
+    unsigned len, n;
+
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char name[64];
+        len = native_monitor(e, &t[i].d, 1, tv, 4, 1, 1);
+        portable(t[i].what, e, len, t[i].w, t[i].h, t[i].w4);
+        len = native_monitor(e, &t[i].d, 1, NULL, 0, 0, 0);
+        snprintf(name, sizeof(name), "%s, the base block alone", t[i].what);
+        portable(name, e, len, t[i].w, t[i].h, t[i].w4);
+    }
+
+    /* 1366x768 widened: 2 pixels more, blanking as it was. */
+    len = native_monitor(e, &t[0].d, 1, hd, 2, 0, 1);
+    n = MwHdmiModes(e, len, 1920 * 1080, m, 48);
+    CHECK(m[0].HDisplay == 1366 && m[0].HTotal == 1526, "as the EDID has it");
+    x = m[0];
+    MwModesWiden(m, n);
+    CHECK(m[0].HDisplay == 1368 && m[0].HTotal == 1528 && m[0].HSyncStart == x.HSyncStart + 2 &&
+          m[0].HSyncEnd == x.HSyncEnd + 2 && m[0].Clock == x.Clock, "widened");
+    CHECK(MwHdmiCommits(&m[0], NULL, MwFbBytes(1368, 768), 0, 0) && !MwHdmiCommits(&m[0], NULL, 1368 * 768 * 4, 0, 0),
+          "the padded rows must fit");
+    /* the firmware's own 1368 is no reason to leave 1366 on the RK3576 */
+    m[1] = x;
+    MwEdidPreferred(e, len, &p);
+    MwHdmiDefaultFirst(m, 2, &p);
+    CHECK(m[0].HDisplay == 1366, "1366 before 1368");
+
+    /* A size it cannot be: the nearest shape, never larger than the panel,
+     * then the largest. An odd width; an ultrawide past the port. */
+    {
+        static const DT odd = { 72250, 1365, 768, 160, 22 }, wide = { 650000, 3440, 1440, 160, 41 };
+        DT d[3];
+        d[0] = odd; d[1] = (DT){ 72000, 1360, 768, 160, 22 }; d[2] = (DT){ 65000, 1024, 768, 320, 38 };
+        len = native_monitor(e, d, 3, tv, 4, 1, 1);
+        portable("1365x768", e, len, 1360, 768, 1360);
+        d[0] = wide; d[1] = (DT){ 181250, 2560, 1080, 160, 31 };
+        len = native_monitor(e, d, 2, tv, 4, 1, 1);
+        portable("3440x1440 past the clock, with 2560x1080", e, len, 2560, 1080, 2560);
+    }
+
+    /* A base block with a bad checksum is no EDID (hdmi.c BlockOk, tried four
+     * times; Linux the same): the safe pair. */
+    portable("no EDID", NULL, 0, 1920, 1080, 1920);
+}
 
 /* The AOC Q27B3S2 on the TaishanPi 3M (2026-11-28, from Windows' copy):
  * HDMI VSDB 340 MHz, HF-VSDB SCDC_Present and 600 MHz, and an extension
@@ -606,7 +840,7 @@ static void test_commits(void)
         CHECK(MwHdmiCommits(&uhd, &uhd, res, 0, 0), "but it stays when the firmware lit it");
     }
     known = m[0];
-    known.HDisplay = 1366;
+    known.HDisplay = 1365;
     CHECK(!MwHdmiCommits(&known, 0, res, 1, 0), "a width the mode set refuses");
 }
 
@@ -619,6 +853,8 @@ int main(void)
     test_edid();
     test_modes();
     test_default60();
+    test_native();
+    test_portable();
     test_commits();
     /* The HdmiHpd level: an explicit value wins, none is 3 on HDMI, 0 on the panel. */
     CHECK(MwHpdLevelFor(MW_HPD_UNSET, 0) == 3 && MwHpdLevelFor(MW_HPD_UNSET, 1) == 0, "defaults");

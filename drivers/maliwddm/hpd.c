@@ -149,9 +149,9 @@ static void Settings(MW_ADAPTER *A, BOOLEAN Four)
      * reported one at a time it works (docs/HDMI-HPD.md). 0 to try the
      * two-display arrangement anyway. */
     H->Exclusive = MwSetting(A, L"HdmiExclusive", 1) != 0;
-    /* The default mode: the largest size at 60 Hz (hdmi_calc.h,
-     * MwHdmiDefaultFirst). 0: the monitor's (or the firmware's) preferred
-     * timing first, as before. */
+    /* The default mode: the monitor's preferred size at 60 Hz (hdmi_calc.h,
+     * MwHdmiDefaultFirst). 0: its preferred timing (or the firmware's)
+     * first, whatever the rate. */
     H->Default60 = MwSetting(A, L"HdmiDefault60", 1) != 0;
     /* HdmiExtend (docs/DUAL-DISPLAY.md), off by default: on a DSI boot two
      * VidPN sources, the panel and HDMI at once. It replaces HdmiExclusive,
@@ -450,6 +450,8 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
                        (H->HaveBootEdid && RtlCompareMemory(H->BootEdid, H->Edid, 128) == 128));
     if (H->Switch)
         n = MwHdmiModesHf(H->Edid, H->EdidSize, H->ResMaxPixels, m, MW_HDMI_MODES, H->ScrambleSetting);
+    if (H->R88 || H->R68)
+        n = MwModesWiden(m, n);
     if (H->R68)
         n = MwR68Filter(m, n);              /* what the HPLL and dw-hdmi can drive */
     H->DeepMaxKhz = MwDeepMaxKhz(H->Edid, H->EdidSize, H->Deep, H->ScrambleSetting);
@@ -478,9 +480,11 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
             H->Modes[H->ModeCount++] = m[k];
     }
     /* The preferred mode, the one Windows takes for a monitor it has no
-     * saved arrangement for: the largest size at 60 Hz. */
-    if (H->Default60 && !H->Dsi)
-        MwHdmiDefaultFirst(H->Modes, H->ModeCount);
+     * saved arrangement for: the monitor's preferred size at 60 Hz. Not the
+     * first of the list, which can be the firmware's timing. */
+    MwEdidPreferred(H->Edid, H->EdidSize, &H->Pref);
+    if (H->Default60)
+        MwHdmiDefaultFirst(H->Modes, H->ModeCount, &H->Pref);
     Unlock(&H->StateLock);
     LogEdid(A);
 }
@@ -1576,6 +1580,21 @@ NTSTATUS MwHpdQueryDeviceDescriptor(MW_ADAPTER *A, ULONG ChildUid, PDXGK_DEVICE_
 
 /* ---- level 3: the VidPN ---- */
 
+/* Some of a target's timings left out: its default first again. */
+static void DefaultAgain(MW_ADAPTER *A, ULONG Target, MW_TIMING *M, ULONG N)
+{
+    MW_HDMI *H = &A->Hdmi;
+    BOOLEAN dp = MwOutOfChild(A, Target) == MW_OUT_DP;
+    MW_PREF p;
+
+    if (!H->Default60)
+        return;
+    Lock(&H->StateLock);
+    p = dp ? H->Dp.Pref : H->Pref;
+    Unlock(&H->StateLock);
+    MwHdmiDefaultFirst(M, N, &p);
+}
+
 /* The timings a target offers. The panel: the firmware's, as display.c
  * reports it. HDMI: UpdateEdid's, else the safe set. */
 ULONG MwHpdTargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
@@ -1607,6 +1626,8 @@ ULONG MwHpdTargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
                           H->ScrambleSetting && H->Sink.Scdc, H->R68))
             Out[n++] = H->Modes[i];
     Unlock(&H->StateLock);
+    if (n != H->ModeCount)
+        DefaultAgain(A, Target, Out, n);
     if (n == 0) {
         n = MwHdmiModes(NULL, 0, H->ResMaxPixels, Out, MW_HDMI_MODES);
         if (H->R68)
@@ -1646,7 +1667,7 @@ static BOOLEAN SignalIs(MW_ADAPTER *A, const MW_TIMING *T, const D3DKMDT_VIDEO_S
 static UINT StrideFor(MW_ADAPTER *A, UINT W, UINT H2)
 {
     MW_HDMI *H = &A->Hdmi;
-    return (W == H->FwFb.Width && H2 == H->FwFb.Height) ? H->FwFb.Pitch : W * 4;
+    return (W == H->FwFb.Width && H2 == H->FwFb.Height) ? H->FwFb.Pitch : MwFbPitch(W);
 }
 
 /* Whether the source mode pinned on Src is a 10-bit one (Hdmi10Bit). */
@@ -1832,7 +1853,7 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
 #define MW_CLONE_NONE   0xFFu
 #define MW_CLONE_SRC    0xFEu           /* ApplyHdmi's Src for a clone: no source is bound */
 static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp);
-static ULONG CloneModes(MW_ADAPTER *A, MW_TIMING *M, ULONG N);
+static ULONG CloneModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *M, ULONG N);
 static BOOLEAN CloneFits(MW_ADAPTER *A, ULONG Tgt, UINT PW, UINT PH, UINT Deg, const MW_TIMING *T, MW_R88_SCL *S);
 static void CloneSet(MW_ADAPTER *A, BOOLEAN On);
 static void CloneUnscale(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T);
@@ -1983,7 +2004,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
         BOOLEAN tenPinned = ten != 0 && srcPinned && PinnedTen(v, vp, path->VidPnSourceId);
 
         if (scaled)
-            n = CloneModes(A, m, n);
+            n = CloneModes(A, path->VidPnTargetId, m, n);
         if (group != 0 && !srcPivot && !tgtPivot)
             n = MwFourDupModes(A, v, vp, path->VidPnTargetId, m, n);
         if (A->Hdmi.Four && !srcPivot && !tgtPivot)
@@ -2124,9 +2145,9 @@ static void UseFb(MW_ADAPTER *A, ULONG Res, UINT W, UINT H2)
         A->Fb.PhysicAddress = Res == MW_FB_DP ? H->Dp.ResPa : H->ResPa;
         A->Fb.Width = W;
         A->Fb.Height = H2;
-        A->Fb.Pitch = W * 4;
+        A->Fb.Pitch = MwFbPitch(W);
         A->FbVa = Res == MW_FB_DP ? H->Dp.ResVa : H->ResVa;
-        A->FbSize = (SIZE_T)W * 4 * H2;
+        A->FbSize = (SIZE_T)MwFbBytes(W, H2);
     } else {
         A->Fb = H->FwFb;
         A->FbVa = H->FwFbVa;
@@ -2161,8 +2182,8 @@ static void BindX(MW_ADAPTER *A, MW_SRC2 *s, ULONG Res, UINT W, UINT H2)
         s->FbVa = Res == MW_FB_DP ? H->Dp.ResVa : H->ResVa;
         s->FbW = W;
         s->FbH = H2;
-        s->FbPitch = W * 4;
-        s->FbSize = (SIZE_T)W * 4 * H2;
+        s->FbPitch = MwFbPitch(W);
+        s->FbSize = (SIZE_T)MwFbBytes(W, H2);
     } else {
         s->FbPa = H->FwFb.PhysicAddress;
         s->FbVa = H->FwFbVa;
@@ -2197,7 +2218,7 @@ static void Pattern(PUCHAR Va, UINT W, UINT H2)
     static const ULONG bar[8] = { 0xFFFFFFFF, 0xFFFFFF00, 0xFF00FFFF, 0xFF00FF00,
                                   0xFFFF00FF, 0xFFFF0000, 0xFF0000FF, 0xFF000000 };
     for (UINT y = 0; y < H2; y++) {
-        PULONG row = (PULONG)(Va + (SIZE_T)y * W * 4);
+        PULONG row = (PULONG)(Va + (SIZE_T)y * MwFbPitch(W));
         for (UINT x = 0; x < W; x++)
             row[x] = (x < 8 || y < 8 || x >= W - 8 || y >= H2 - 8) ? 0xFFFFFFFF : bar[x * 8 / W];
     }
@@ -2253,7 +2274,7 @@ static BOOLEAN WireAgain(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN Res, MW_T
     }
     if (!ok)
         return FALSE;
-    return Res ? H->ResVa != NULL && (SIZE_T)Back->HDisplay * 4 * Back->VDisplay <= H->ResBytes : H->FwFbVa != NULL;
+    return Res ? H->ResVa != NULL && (SIZE_T)MwFbBytes(Back->HDisplay, Back->VDisplay) <= H->ResBytes : H->FwFbVa != NULL;
 }
 
 /* Does the monitor on HDMI take sound: its mode set then sets it up. */
@@ -2281,7 +2302,7 @@ static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG
     }
     MwLog(A, L"Mset_RestoreMode", (ULONG)back.HDisplay << 16 | back.VDisplay);
     if (PrevRes) {
-        st = MwHdmiModeSet(A, &back, H->ResPa.LowPart, (ULONG)back.HDisplay * 4);
+        st = MwHdmiModeSet(A, &back, H->ResPa.LowPart, MwFbPitch(back.HDisplay));
         if (Src != MW_CLONE_SRC)
             BindFb(A, Src, TRUE, back.HDisplay, back.VDisplay);
     } else {
@@ -2368,7 +2389,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     prevRes = Src == MW_CLONE_SRC ? TRUE : Src != 0 ? MwDualSrc(A, Src)->OnRes : H->OnRes;
     if (H->Dsi && !KeepPanel)
         MwBacklightPower(A, FALSE);
-    RtlZeroMemory(H->ResVa, (SIZE_T)T->HDisplay * 4 * T->VDisplay);
+    RtlZeroMemory(H->ResVa, (SIZE_T)MwFbBytes(T->HDisplay, T->VDisplay));
     if (H->Diag == 2) {
         Pattern(H->ResVa, T->HDisplay, T->VDisplay);
         InterlockedExchange(&H->Hold, 1);
@@ -2392,7 +2413,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
     H->ModeSets++;
-    st = MwHdmiModeSet(A, T, H->ResPa.LowPart, (ULONG)T->HDisplay * 4);
+    st = MwHdmiModeSet(A, T, H->ResPa.LowPart, MwFbPitch(T->HDisplay));
     /* Once VP0 was touched the window is on our framebuffer, whatever the
      * outcome; STATUS_DEVICE_NOT_READY is a refusal before any write. */
     if (st != STATUS_DEVICE_NOT_READY && Src != MW_CLONE_SRC)
@@ -2622,7 +2643,7 @@ static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMD
     if (Scaled) {
         /* HdmiDuplicate's second display: any timing its window can scale
          * the panel's desktop to; the source size is the panel's. */
-        n = CloneModes(A, m, n);
+        n = CloneModes(A, Path->VidPnTargetId, m, n);
         if (n == 0)
             return 2;
         t = MwHpdPinnedTarget(A, V, Vp, Path->VidPnTargetId, m, n, &any);
@@ -3094,7 +3115,7 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
 {
     MW_HDMI *H = &A->Hdmi;
     MW_DP *D = &H->Dp;
-    SIZE_T bytes = (SIZE_T)T->HDisplay * 4 * T->VDisplay;
+    SIZE_T bytes = (SIZE_T)MwFbBytes(T->HDisplay, T->VDisplay);
     MW_SIG *S = &H->Sig[MW_SIG_DP];
     NTSTATUS st;
 
@@ -3119,7 +3140,7 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
     }
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
-    st = MwDpModeSet(A, T, D->ResPa.LowPart, (ULONG)T->HDisplay * 4);
+    st = MwDpModeSet(A, T, D->ResPa.LowPart, MwFbPitch(T->HDisplay));
     if (NT_SUCCESS(st))
         S->Off = 0;
     InterlockedExchange(&H->Busy, 0);
@@ -3376,7 +3397,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
                 BOOLEAN any;
                 LONG t;
                 if (scaled)
-                    k = CloneModes(A, m, k);
+                    k = CloneModes(A, path->VidPnTargetId, m, k);
                 t = MwHpdPinnedTarget(A, V, Arg->hFunctionalVidPn, path->VidPnTargetId, m, k, &any);
                 if (!any && scaled && k != 0)
                     t = 0;                          /* the monitor's preferred */
@@ -4021,7 +4042,7 @@ static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_H
 
 /* Of a second display's timings, those its window can show the panel's
  * desktop on in every orientation. In place; the count left. */
-static ULONG CloneModes(MW_ADAPTER *A, MW_TIMING *M, ULONG N)
+static ULONG CloneModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *M, ULONG N)
 {
     UINT pw = A->Hdmi.FwTiming.HDisplay, ph = A->Hdmi.FwTiming.VDisplay;
     ULONG k = 0;
@@ -4031,6 +4052,8 @@ static ULONG CloneModes(MW_ADAPTER *A, MW_TIMING *M, ULONG N)
         if (!M[i].Fw && MwR88CloneScale(pw, ph, M[i].HDisplay, M[i].VDisplay, &s) &&
             MwR88CloneScale(ph, pw, M[i].HDisplay, M[i].VDisplay, &s))
             M[k++] = M[i];
+    if (k != N)
+        DefaultAgain(A, Target, M, k);
     return k;
 }
 
@@ -4065,7 +4088,7 @@ static BOOLEAN CloneFits(MW_ADAPTER *A, ULONG Tgt, UINT PW, UINT PH, UINT Deg, c
     if (!CloneFb(A, Tgt, &va, &pa, &bytes))
         return FALSE;
     MwR88CloneSize(PW, PH, Deg, &w, &h);
-    return (SIZE_T)T->HDisplay * 4 * T->VDisplay <= bytes && (SIZE_T)w * 4 * h <= bytes &&
+    return (SIZE_T)MwFbBytes(T->HDisplay, T->VDisplay) <= bytes && (SIZE_T)w * 4 * h <= bytes &&
            MwR88CloneScale(w, h, T->HDisplay, T->VDisplay, S);
 }
 
@@ -4093,7 +4116,7 @@ static void CloneUnscale(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T)
         return;
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
-    MwR88CloneWin(A, Tgt, NULL, T->HDisplay, T->VDisplay, pa, (ULONG)T->HDisplay * 4);
+    MwR88CloneWin(A, Tgt, NULL, T->HDisplay, T->VDisplay, pa, MwFbPitch(T->HDisplay));
     InterlockedExchange(&H->Busy, 0);
     Unlock(&H->HwLock);
 }
@@ -4104,7 +4127,7 @@ static void CloneBlack(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T)
 {
     PUCHAR va;
     ULONG pa;
-    SIZE_T bytes, need = (SIZE_T)T->HDisplay * 4 * T->VDisplay;
+    SIZE_T bytes, need = (SIZE_T)MwFbBytes(T->HDisplay, T->VDisplay);
 
     if (!CloneFb(A, Tgt, &va, &pa, &bytes))
         return;
@@ -4343,14 +4366,14 @@ static NTSTATUS SigOn(MW_ADAPTER *A, ULONG K)
         res = SigRes(A, src);
         st = WireAgain(A, &H->Wire, res, &t) ? STATUS_SUCCESS : STATUS_GRAPHICS_INVALID_VIDPN;
         if (src == MW_DUAL_NONE && res && NT_SUCCESS(st))
-            RtlZeroMemory(H->ResVa, (SIZE_T)t.HDisplay * 4 * t.VDisplay);
+            RtlZeroMemory(H->ResVa, (SIZE_T)MwFbBytes(t.HDisplay, t.VDisplay));
     }
     if (NT_SUCCESS(st)) {
         InterlockedExchange(&H->Busy, 1);
         if (K == MW_SIG_DP)
-            st = MwDpModeSet(A, &t, H->Dp.ResPa.LowPart, (ULONG)t.HDisplay * 4);
+            st = MwDpModeSet(A, &t, H->Dp.ResPa.LowPart, MwFbPitch(t.HDisplay));
         else if (res)
-            st = MwHdmiModeSet(A, &t, H->ResPa.LowPart, (ULONG)t.HDisplay * 4);
+            st = MwHdmiModeSet(A, &t, H->ResPa.LowPart, MwFbPitch(t.HDisplay));
         else
             st = MwHdmiModeSet(A, &t, H->FwFb.PhysicAddress.LowPart, H->FwFb.Pitch);
         /* The window is on the framebuffer now, whatever it showed. */

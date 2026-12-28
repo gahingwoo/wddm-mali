@@ -560,6 +560,7 @@ BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
     ULONG len = 0, ext;
     NTSTATUS st;
     MW_TIMING m[MW_HDMI_MODES];
+    MW_PREF pref;
     ULONG n;
 
     /* A park put the sink to sleep (D3), where only the DPCD must answer. */
@@ -585,11 +586,13 @@ BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
     else
         n = MwDpModesWithin(m, MwDpModes(len ? e : NULL, len, MwDpStartRate(&D->Caps), (mwh_u32)(D->ResBytes / 4),
                                          m, MW_HDMI_MODES), MwEsmartMaxW(D->Esmart));
+    MwEdidPreferred(len ? e : NULL, len, &pref);
     if (H->Default60)
-        MwHdmiDefaultFirst(m, n);
+        MwHdmiDefaultFirst(m, n, &pref);
     KeWaitForSingleObject(&H->StateLock, Executive, KernelMode, FALSE, NULL);
     RtlCopyMemory(D->Edid, e, len);
     D->EdidSize = len;
+    D->Pref = pref;
     RtlCopyMemory(D->Modes, m, n * sizeof(MW_TIMING));
     D->ModeCount = n;
     KeReleaseMutex(&H->StateLock, FALSE);
