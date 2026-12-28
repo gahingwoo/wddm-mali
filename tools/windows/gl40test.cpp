@@ -1789,8 +1789,10 @@ int main(int argc, char **argv)
     for (const auto &v : versions) {
         const int a[] = {0x2091, v[0], 0x2092, v[1], v[0] * 10 + v[1] >= 32 ? 0x9126 : 0, 1, 0};
         HGLRC n = attribs ? attribs(dc, NULL, a) : NULL;
-        if (n && current(dc, n))
+        if (n && current(dc, n)) {
+            rc = n;
             break;
+        }
     }
     if (demo) {
         typedef BOOL(WINAPI * Swap)(HDC);
@@ -1843,6 +1845,9 @@ int main(int argc, char **argv)
     }
     int r = run_all();
     current(NULL, NULL);
+    DeleteContext_t destroy = (DeleteContext_t)(void *)GetProcAddress(gl, "wglDeleteContext");
+    if (destroy)
+        destroy(rc); // Panfrost says what it did (PAN_GEOM_STATS) then
     return r;
 }
 
@@ -1882,7 +1887,11 @@ int main(int argc, char **argv)
         printf("FAIL no context: 0x%x\n", eglGetError());
         return 100;
     }
-    return run_all();
+    int r = run_all();
+    eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(d, c); // Panfrost says what it did (PAN_GEOM_STATS) then
+    eglTerminate(d);
+    return r;
 }
 
 #endif

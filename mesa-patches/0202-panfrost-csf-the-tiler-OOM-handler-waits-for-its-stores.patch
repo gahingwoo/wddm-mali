@@ -6,6 +6,11 @@ descriptor and returns to a tiler that reads them. The wait was after the
 cache flush only, and not between the stores and the flush, as it is in
 panvk's handler. Found by reading: no failure is known to come from it.
 
+One instruction more brought out another fault: cs_function_end() counts two
+less than the code that saves and restores registers has. Where the padding to
+eight instructions does not hide that, the handler ends before the wait for
+the restored registers. The simulated G610 in CI (tests/g610-host) saw it.
+
 Signed-off-by: gahingwoo <gahing@gahingwoo.com>
 ---
 diff --git a/src/gallium/drivers/panfrost/pan_csf.c b/src/gallium/drivers/panfrost/pan_csf.c
@@ -22,3 +27,21 @@ index f1f3696..6bcbb71 100644
        /* We need to flush the texture caches so future preloads see the new
         * content. */
        cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
+diff --git a/src/panfrost/genxml/cs_builder.h b/src/panfrost/genxml/cs_builder.h
+index 0fe8473..475cfd4 100644
+--- a/src/panfrost/genxml/cs_builder.h
++++ b/src/panfrost/genxml/cs_builder.h
+@@ -2652,9 +2652,10 @@ cs_function_end(struct cs_builder *b,
+ 
+    /* Make sure the current chunk is able to accommodate the block
+     * instructions as well as the preamble and postamble.
+-    * Adding 4 instructions (2x wait_slot and the move for the address) as
+-    * the move might actually be translated to two MOVE32 instructions. */
+-   num_instrs += (num_ranges * 2) + 4;
++    * Adding 6 instructions: both load the address, wait for that, and wait
++    * for their stores or loads at the end. Counting less leaves the last ones
++    * out of function->length, unless the padding below happens to hide it. */
++   num_instrs += (num_ranges * 2) + 6;
+ 
+    /* Align things on a cache-line in case the buffer contains more than one
+     * function (64 bytes = 8 instructions). */

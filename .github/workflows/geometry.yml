@@ -469,7 +469,7 @@ jobs:
             r=0; PAN_GPU_ID=$id PAN_MESA_DEBUG=$d LD_PRELOAD=$SHIM timeout 300 ./gl40test --no-speed > g.txt || r=$?
             grep -v ' is 0 0 0, expected' g.txt
             # What the driver says of itself needs no GPU
-            case "$id$d" in 7402|*gl31) v=3.1;; *gl33) v=3.3;; *) v=4.0;; esac
+            case "$id$d" in 7402|a867|*gl31) v=3.1;; *gl33) v=3.3;; *) v=4.0;; esac
             grep -q "OpenGL $v\$" g.txt || { echo "expected OpenGL $v"; exit 1; }
             [ $v = 3.1 ] || grep -q '^PASS.*limits:' g.txt || { echo "the limits are not those of the version"; exit 1; }
             [ $r -le 30 ] || { echo "exit code $r"; exit 1; }

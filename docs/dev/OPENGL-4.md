@@ -107,6 +107,9 @@ The 78 of Khronos have `#version 420` in a shader, which a 4.0 context refuses;
 with 4.20 allowed all 78 pass. `[wide]` in a commit message runs the last five
 lists, `[cts]` those of Khronos, `[cts known]` the 78.
 
+With every grid and draw in pieces of 200 shader runs (`[pieces]` in a commit
+message) the lists of 3.3, 4.0 and doubles give the same as in one piece.
+
 On the emulated G52 and G610 the driver builds every shader and every job of
 3600 of these tests, one known crash apart (`known-noop.txt`), and reports the limits that the version
 asks for. Nothing executes them there, one step apart:
