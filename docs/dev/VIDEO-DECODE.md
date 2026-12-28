@@ -71,8 +71,8 @@ and VP9 profile 0 (VP9 from 32x32, smaller decoders are refused so the
 player decodes in software). AV1: the RK3588's separate AV1 decoder,
 `ACPI\RKCP0981` under the same firmware option, vdpu383.sys ip 981
 (woa-rockchip 2744c52 or newer); vdec.c sends AV1 there through a second
-KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`), no zero copy
-yet. The profile is offered only when that decoder answers; `UmdVideoAv1`
+KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`); zero copy
+only with `UmdVideoAv1ZeroCopy` (section 8). The profile is offered only when that decoder answers; `UmdVideoAv1`
 0 takes it out of `UmdVideoCodecs`. Defaults on the RK3588:
 `UmdVideo` 2, `UmdReportFL11` 1, `UmdVideoZeroCopy` 1, `UmdVideoAsync` 1. With
 `UmdReportFL11` 1, `UmdVideo` 2 reaches the Chromium GPU process (Mesa
@@ -130,7 +130,7 @@ UMD environment variables, for tests:
 | AV1 Main, 8 bit | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | reference slot bug fixed (section 9), not rerun on the board; 21 streams checked off the board |
 | HEVC Main 10 (RK3588, `UmdVideo10Bit` 1) | `107af0e0-ef1a-4d19-aba8-67a163073d13` | 1 | P010 out; board 2026-12-21: FFmpeg d3d11va 1080p bit exact vs software, about 100 fps; Edge lists it, playback not checked |
 | VP9 profile 2 (RK3588, `UmdVideo10Bit` 1) | `a4c749ef-6ecf-48aa-8448-50a7a1165ff7` | 1 | P010 out; Edge lists it as hardware decode, playback not checked |
-| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, no zero copy; board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
+| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, copied unless `UmdVideoAv1ZeroCopy` is on (not on a board yet); board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
 | HEVC Main 10, VP9 profile 2, AV1 Main 10 bit (RK3576, `UmdVideo10Bit` 1) | as above | 1 | P010 out; not run through D3D11 on a board. The decoder's own test, `vdpu383test`, was bit exact with one VP9 and two AV1 10-bit streams on the TaishanPi 3M (2026-11-25); HEVC Main 10 has run nowhere, its registers are mainline's |
 | V4 video processor and plane views | | | CI on softpipe only; Edge 2026-11-26 showed wrong chroma through the plane views (CHROMIUM-VIDEO.md, C3) |
 
@@ -222,6 +222,10 @@ beside a good one that stays exact; mesa.yml `failq3`, `failq5` and
   register 66 differs); the triangle and present tests on the D3D11.1
   interface as mpv.exe and ffplay.exe; and that `UmdVideo` 0, an unlisted
   process and a missing `\\.\VDPU383` give no decoder.
+
+- [tools/video-drops](../../tools/video-drops): one film in all four codecs,
+  with and without sound, in Edge or Chrome, with dropped frames, stalls and
+  decode times written down. For the board; CI only checks that it measures.
 
 ## 5. Board test: install, H.264, V4
 
@@ -425,6 +429,34 @@ time a small part of the wall time; decode count up by the frames
 decoded; imports made and none failed. Then `UmdVideoZeroCopy` 0, full
 restart, the same script for the copy-path numbers. This is also the
 back-out.
+
+### AV1 on the RK3588 (`UmdVideoAv1ZeroCopy`)
+
+Off by default, not on a board yet. The AV1 decoder keeps its references in
+tiled pictures of its own; its post-processor writes the shown picture, with
+film grain, as NV12 or P010 at any address and pitch. With the setting that
+is the application's texture, 8 and 10 bit (`video/vdec.c` `place_981`), and
+the CPU copies nothing. The texture is imported into the AV1 decoder's
+session and IOMMU; one that the VDPU381 has too is imported into both
+(maliwddm `vdecimporters.h`), and both lose it when its pages go. Each
+picture is decided on its own: what does not fit is copied as before. AV1
+pictures are not queued.
+
+| Value | Which textures |
+|---|---|
+| 0 | none, every picture copied |
+| 1 | those with at least the picture's rows rounded up to 16: 720, 2160, FFmpeg's 1152 |
+| 2 | also those with fewer: Chromium's 1080. The post-processor is then told 1080 rows (`V981_Av1Input.out_rows`) |
+
+Mainline gives this post-processor multiples of 16 only, so what it does at
+row 1080 is in no public source. If it wrote 8 rows more, they would land in
+the chroma and in the next slice. Before 2 is used on a board,
+`vdpu383test --ip 981 decode ... --out-rows 1080 [--out-gap 16]`
+(woa-rockchip) has to say `SAFE`. If it does not, the way left is to ask
+programs for taller textures.
+
+Needs a reload of maliwddm (a restart) after a change of the setting, and
+vdpu383.sys with interface 7 (its imports already work for both devices).
 
 ## 9. Known issues
 

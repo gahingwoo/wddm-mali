@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<!-- The page drops.ps1 opens; by hand: pick a clip, the result is shown below.
+     Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+     SPDX-License-Identifier: GPL-2.0-only -->
+<html lang="en">
+<meta charset="utf-8">
+<title>video drops</title>
+<style>
+  body { margin: 0; background: #000; color: #ccc; font: 14px sans-serif; }
+  video { display: block; width: 100vw; height: calc(100vh - 40px); object-fit: contain; }
+  form { height: 40px; }
+  pre { white-space: pre-wrap; padding: 8px; }
+</style>
+<body>
+<form>
+  <input type="file" accept="video/*">
+  <label>frames a second <input name="fps" type="number" value="30" min="1" max="120"></label>
+  <label>seconds <input name="seconds" type="number" value="60" min="5"></label>
+</form>
+<pre></pre>
+<script src="drops.js"></script>
+<script>
+  document.querySelector('input[type=file]').addEventListener('change', async e => {
+    const f = e.target.files[0], form = document.forms[0];
+    if (!f) return;
+    const r = await play({ name: f.name, src: URL.createObjectURL(f), fps: +form.fps.value, seconds: +form.seconds.value });
+    delete r.each_second;
+    document.querySelector('pre').textContent = JSON.stringify(r, null, 1);
+  });
+</script>
+</body>
+</html>
