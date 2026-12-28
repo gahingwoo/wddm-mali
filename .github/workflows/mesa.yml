@@ -684,7 +684,18 @@ jobs:
               Select-String 'video:.* destroyed after|video:.*decoder .* created|CreateVideoDecoder|video: NV12' | ForEach-Object { Write-Host $_.Line }
             $large += [pscustomobject]@{ Tag = $a.k; On = $a.on; Exit = $c; Mf = $m }
           }
-          Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_EXPORT
+          # 0404: a decoder that fails at this size, and one that never
+          # answers (the 2 s limit), pictures queued as on the RK3588:
+          # Microsoft's decoder has to go to software, at once.
+          $env:D3D10UMD_VDEC_FAKE_IP = '381'
+          $env:D3D10UMD_UMDVIDEO = '69206018'
+          $env:D3D10UMD_VDEC_FAKE_FAIL = '1'
+          $mffail = Run-Exe 'mffail' 'mfsize.exe' "`"$boxmp4`" umd `"$dll`" hash"
+          $env:D3D10UMD_VDEC_FAKE_DELAY_US = '2000000'
+          $mfsilent = Run-Exe 'mfsilent' 'mfsize.exe' "`"$boxmp4`" umd `"$dll`" hash"
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_EXPORT, Env:D3D10UMD_VDEC_FAKE_FAIL, Env:D3D10UMD_VDEC_FAKE_DELAY_US
+          # the hash reads memory that is not cached, as on a board
+          $mfself = Run-Exe 'mfself' 'mfsize.exe' 'selftest'
           $mfnone = Run-Exe 'mfnone' 'mfsize.exe' "`"$boxmp4`" none hash"
           # 0108: UmdVideo10Bit lists HEVC Main 10 and VP9 profile 2 with P010
           # on the VDPU381; on the VDPU383 (the RK3576) also AV1 Main.
@@ -813,6 +824,12 @@ jobs:
               if ($r.Mf -ne 0 -or $m -notmatch 'result: software: 12 pictures.* 0 decoders' -or $m -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "$($r.Tag): Media Foundation did not go to software ($($r.Mf))" }
             }
           }
+          foreach ($k in 'mffail', 'mfsilent') {
+            $m = (Get-Content "vdec-$k.txt") -join "`n"
+            if ((Get-Variable $k -ValueOnly) -ne 0 -or $m -notmatch 'result: software: 12 pictures.* 0 decoders.*; (\d+) ms, cpu' -or [int]$Matches[1] -gt 10000 -or
+                $m -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "${k}: Media Foundation did not go to software" }
+          }
+          if ($mfself -ne 0) { throw "mfsize's hash of uncached memory: $mfself" }
           if ($mfnone -ne 0 -or ((Get-Content vdec-mfnone.txt) -join "`n") -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "mfsize's software pictures are not FFmpeg's ($mfnone)" }
           if ($codecRuns.Count -lt 4) { throw "expected 4 HEVC/VP9/AV1 runs from reglog.md5, got $($codecRuns.Count)" }
           foreach ($r in $codecRuns) {
