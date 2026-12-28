@@ -47,6 +47,13 @@ $null = Run 'softpipe' "umd=$Dll ref=$Out\ref out=$Out\ours" $sw
 $null = Run 'softpipe-ex' "umd=$Dll ref=$Out\ref-ex ex" $sw
 # The alpha test as on a Mali, in the pixel shader.
 $null = Run 'softpipe-as-mali' "umd=$Dll ref=$Out\ref" ($sw + @{ D3D10UMD_D3D9_ALPHA_SHADER = '1' })
+# One frame written down (D3D9Trace.cpp), the way a board does it.
+$dump = "$Out\dump"
+New-Item -ItemType Directory -Force $dump | Out-Null
+Set-Content "$dump\go" ''
+$null = Run 'softpipe-dump' "umd=$Dll show=1500" ($sw + @{ D3D10UMD_D3D9_DUMP = $dump })
+if ((Test-Path "$dump\go") -or -not (Select-String -Path "$dump\draws.txt" -Pattern '^draw 1: hr 0x00000000' -Quiet) -or
+    -not (Select-String -Path "$dump\draws.txt" -Pattern '^end' -Quiet) -or -not (Test-Path "$dump\target-after-draw-*.raw")) { $bad += 'softpipe-dump (no frame)' }
 # Off, the default: the runtime is to find what it finds with a driver that
 # has no OpenAdapter at all, which is what maliumd was before.
 $none = Run 'no-entry' "umd=$env:SystemRoot\System32\version.dll" @{} @(0, 1, 2)
