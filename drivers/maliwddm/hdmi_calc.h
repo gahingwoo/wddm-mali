@@ -368,7 +368,7 @@ MW_HC_INLINE int MwDtdSize(const mwh_u8 *D, mwh_u32 *W, mwh_u32 *H)
         return 0;               /* a sync of no width */
     if (D[17] & 0x80)
         for (unsigned i = 0; i < sizeof(laced) / sizeof(laced[0]); i++)
-            if (laced[i].W == w && laced[i].H / 2 == h)
+            if (laced[i].W == w && laced[i].H / 2u == h)
                 h = laced[i].H;
     *W = w;
     *H = h;
