@@ -571,8 +571,19 @@ jobs:
             $q = @($lines | Select-String 'video: (\d+) pictures queued' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
             $waits += [pscustomobject]@{ Tag = $w.k; Exit = $c; Queued = ($q | Measure-Object -Maximum).Maximum }
           }
+          # 0401: every third (fifth) picture fails after it was queued: its
+          # layer must show the last good one, by the time it is read, the
+          # DXVA status query tells which it was, the device lives.
+          $fails = @()
+          foreach ($n in 3, 5) {
+            $env:D3D10UMD_VDEC_FAKE_FAIL = "$n"
+            $fails += [pscustomobject]@{ Tag = "failq$n"; Exit = Run-Exe "failq$n" 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv --fake-fail $n" }
+          }
           Remove-Item Env:D3D10UMD_VDEC_FAKE_EXPORT, Env:D3D10UMD_VDEC_FAKE_DELAY_US
           Remove-Item Env:D3D10UMD_VDEC_ASYNC
+          # and at once, in the call, on the way through the decoder's own surfaces
+          $fails += [pscustomobject]@{ Tag = 'failcopy'; Exit = Run-Exe 'failcopy' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv --fake-fail 5" }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_FAIL
           # 0083: the decoder texture as FFmpeg makes it (BIND_DECODER |
           # BIND_SHADER_RESOURCE, 0x208) with R8/R8G8 views over its slices,
           # made before the first decode and after decodes (the plane
@@ -714,6 +725,12 @@ jobs:
             if ($o -notmatch 'frames out 12' -or $w.Queued -lt 12) { throw "$($w.Tag): $($w.Queued) pictures queued, expected every one of 12" }
             if ($w.Tag -eq 'waitnone' -and $good) { throw 'the test does not see a missing wait' }
             if ($w.Tag -ne 'waitnone' -and -not $good) { throw "$($w.Tag): a queued picture was read before it was decoded, or the decode failed ($($w.Exit))" }
+          }
+          foreach ($f in $fails) {
+            $o = (Get-Content "vdec-$($f.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($o -match '(failures told by a later SubmitDecoderBuffers: .*)') { Write-Host "$($f.Tag): $($Matches[1])" }
+            if ($f.Exit -ne 0 -or $o -notmatch 'fake pattern: MATCH' -or $o -notmatch 'frames out 12' -or
+                $o -notmatch 'status query: 0x00000000, 12 pictures of 12, .* MATCH' -or $o -notmatch 'device removed reason 0x00000000') { throw "$($f.Tag): failed pictures not made good or not told ($($f.Exit))" }
           }
           foreach ($r in @(@{ k = 'srv'; c = $srv }, @{ k = 'srvasync'; c = $srvasync }, @{ k = 'srvlate'; c = $srvlate }, @{ k = 'srvzc0'; c = $srvzc0 },
                            @{ k = 'srvcopy'; c = $srvcopy }, @{ k = 'srvcopylate'; c = $srvcopylate })) {

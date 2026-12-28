@@ -10,6 +10,8 @@
  *   --ref <file.yuv>   I420 reference (the ITU conformance .yuv, or
  *                      ffmpeg -i x.264 -f rawvideo -pix_fmt yuv420p); MATCH or MISMATCH
  *   --fake             the UMD runs with D3D10UMD_VDEC_FAKE=1: check its pattern instead
+ *   --fake-fail N      and with D3D10UMD_VDEC_FAKE_FAIL=N: every N-th picture fails and must
+ *                      show the last good one; the DXVA status query must tell which failed
  *   --chromium         what Chromium's D3D11VideoDecoder asks of the device, step by step
  *                      (chromeprobe.cpp); exit 0 when all of it is there, 4 otherwise
  *   --mf               Media Foundation's H.264 decoder on this device (mfprobe.cpp):
@@ -72,6 +74,8 @@
 #include <d3dkmthk.h>
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
+#include <d3d9.h>
+#include <dxva.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +131,11 @@ struct Test {
    ID3D11ShaderResourceView *srv2[H264_MAX_SLOTS][2];
    unsigned srv2_frames, srv2_bad, srv2_failed;
    unsigned slot_status[H264_MAX_SLOTS];   /* StatusReportFeedbackNumber last decoded there */
+   /* --fake-fail N: the fake decoder fails every N-th picture
+    * (D3D10UMD_VDEC_FAKE_FAIL): whose pattern a slot must show */
+   unsigned slot_from[H264_MAX_SLOTS], fail_every, must_fail, told;
+   unsigned good_status[2], good_slot[2], good_from[2];     /* the last good picture and the one before */
+   HRESULT told_hr;
 
    unsigned width, height, crop_l, crop_r, crop_t, crop_b;
    uint8_t *frame;
@@ -627,7 +636,28 @@ decode_cb(void *ctx, const H264Picture *pic)
       slices[ns - 1].SliceBytesInBuffer = (UINT)pic->stream_len - slices[ns - 1].BSNALunitDataLocation;
 
    pp.StatusReportFeedbackNumber = pic->decode_index + 1;
-   t->slot_status[slot] = pp.StatusReportFeedbackNumber;
+   if (t->fail_every && pp.StatusReportFeedbackNumber % t->fail_every == 0) {
+      /* the fake decoder fails this one: the last good picture instead */
+      const int o = t->good_slot[0] == slot ? 1 : 0;    /* it went there: the one before */
+      t->slot_status[slot] = t->good_status[o];
+      t->slot_from[slot] = t->good_from[o];
+      if (o) {                                          /* its place now has that one */
+         t->good_status[0] = t->good_status[1];
+         t->good_from[0] = t->good_from[1];
+      } else if (t->good_slot[1] == slot) {
+         t->good_status[1] = t->good_status[0];
+         t->good_from[1] = t->good_from[0];
+      }
+      t->must_fail++;
+   } else {
+      if (t->good_slot[0] != slot) {
+         t->good_slot[1] = t->good_slot[0];
+         t->good_status[1] = t->good_status[0];
+         t->good_from[1] = t->good_from[0];
+      }
+      t->slot_status[slot] = t->good_status[0] = pp.StatusReportFeedbackNumber;
+      t->slot_from[slot] = t->good_slot[0] = t->good_from[0] = slot;
+   }
 
    t0 = now_ms();
    for (int tries = 0;; tries++) {
@@ -667,7 +697,10 @@ decode_cb(void *ctx, const H264Picture *pic)
    HRESULT end = t->vctx->DecoderEndFrame(t->dec);
    t->decode_ms += now_ms() - t0;
    t->pictures++;
-   if (FAILED(hr) || FAILED(end)) {
+   if (t->fail_every && FAILED(hr) && SUCCEEDED(end)) {
+      t->told++;                        /* a picture before this one failed */
+      t->told_hr = hr;
+   } else if (FAILED(hr) || FAILED(end)) {
       t->decode_errors++;
       printf("pic %u: submit 0x%08lx, end 0x%08lx\n", pic->decode_index, (unsigned long)hr,
              (unsigned long)end);
@@ -746,8 +779,8 @@ output_cb(void *ctx, int slot, unsigned decode_index, int poc)
    }
 
    if (t->fake) {
-      uint8_t ly = (uint8_t)t->slot_status[slot], lu = vdec_fake_cb((unsigned)slot),
-              lv = vdec_fake_cr((unsigned)slot);
+      uint8_t ly = (uint8_t)t->slot_status[slot], lu = vdec_fake_cb(t->slot_from[slot]),
+              lv = vdec_fake_cr(t->slot_from[slot]);
       size_t bad = 0, ysz = (size_t)w * h, usz = (size_t)(w / 2) * (h / 2);
       for (size_t i = 0; i < fsize; i++)
          if (t->frame[i] != (i < ysz ? ly : i < ysz + usz ? lu : lv))
@@ -795,6 +828,7 @@ main(int argc, char **argv)
    for (int i = 2; i < argc; i++) {
       if (!strcmp(argv[i], "--probe")) probe_only = 1;
       else if (!strcmp(argv[i], "--fake")) t.fake = 1;
+      else if (!strcmp(argv[i], "--fake-fail") && i + 1 < argc) t.fail_every = (unsigned)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--vp")) t.vp = 1;
       else if (!strcmp(argv[i], "--vpnew")) vpnew = 1;
       else if (!strcmp(argv[i], "--vpbench")) vpnew = 2;
@@ -939,6 +973,32 @@ main(int argc, char **argv)
    } else if (t.open) {
       printf("decoded pictures through a second device: not run (the texture is not shared)\n");
    }
+   int fail_rc = 0;
+   if (t.fail_every) {
+      /* The DXVA status query: every picture once, the latest first. */
+      static DXVA_Status_H264 st[512];
+      D3D11_VIDEO_DECODER_EXTENSION ext = {};
+      unsigned n = 0, failed = 0, wrong = 0;
+
+      ext.Function = 7;                 /* DXVA_STATUS_REPORTING_FUNCTION */
+      ext.pPrivateOutputData = st;
+      ext.PrivateOutputDataSize = sizeof st;
+      HRESULT hr = t.vctx->DecoderExtension(t.dec, &ext);
+      for (; n < 512 && st[n].StatusReportFeedbackNumber; n++) {
+         const int bad = st[n].StatusReportFeedbackNumber % t.fail_every == 0;
+         failed += st[n].bStatus != 0;
+         wrong += st[n].StatusReportFeedbackNumber != t.pictures - n || (st[n].bStatus != 0) != bad ||
+                  st[n].wNumMbsAffected != (bad ? 0xFFFF : 0) || st[n].bDXVA_Func != 1;
+      }
+      printf("status query: 0x%08lx, %u pictures of %u, %u failed of %u, %u entries wrong: %s\n", (unsigned long)hr,
+             n, t.pictures, failed, t.must_fail, wrong,
+             SUCCEEDED(hr) && n == t.pictures && failed == t.must_fail && !wrong ? "MATCH" : "MISMATCH");
+      hr = t.dev->GetDeviceRemovedReason();
+      printf("failures told by a later SubmitDecoderBuffers: %u of %u (0x%08lx); device removed reason 0x%08lx\n", t.told,
+             t.must_fail, (unsigned long)t.told_hr, (unsigned long)hr);
+      /* at once with every later picture, or with several of them queued */
+      fail_rc = FAILED(hr) || (t.must_fail && !t.told) || n != t.pictures || failed != t.must_fail || wrong;
+   }
    /* The decoder goes, so the UMD logs its last line (Video.cpp). */
    for (UINT i = 0; i < H264_MAX_SLOTS; i++)
       if (t.views[i])
@@ -948,5 +1008,5 @@ main(int argc, char **argv)
    t.dec = NULL;
    t.ctx->ClearState();
    t.ctx->Flush();
-   return (prc || t.decode_errors || t.mismatches || !t.frames_out || t.vp_rc || srv_rc) ? 2 : 0;
+   return (prc || t.decode_errors || t.mismatches || !t.frames_out || t.vp_rc || srv_rc || fail_rc) ? 2 : 0;
 }

@@ -171,6 +171,36 @@ them to itself), a texture opened from another device for all. The last
 lines of a decoder in the UMD log have
 `N pictures queued; N waits for one, mean, 99%, longest`.
 
+### Pictures that fail
+
+A decode that ends in an error, a timeout or an IOMMU fault, a picture the
+register builder refuses, a texture taken back and not given again:
+
+- The texture gets the last good picture of the stream (black before there
+  is one), before anything reads it and before the decoder refers to it.
+- The next `SubmitDecoderBuffers` returns `E_OUTOFMEMORY` once, except in
+  Chromium's GPU process: after its first frame Chromium takes any failure
+  of these calls for the end of the stream. FFmpeg logs it, ends the frame
+  and goes on. `DecoderEndFrame` cannot say it: the DDI gives it no result,
+  and an error handed to the runtime there removes the device (seen in
+  mesa.yml).
+- `DecoderExtension` with function 7 is the DXVA status query
+  (`DXVA_Status_H264` and the other codecs' structures): the pictures done
+  since the last query, the latest first; status 0, 2, or 3 from the third
+  failure in a row; the number of damaged blocks is always "no estimate",
+  neither mainline nor MPP reads one. A picture the decoder calls ready but
+  decoded wrong cannot be seen.
+- After three failures in a row the decoder forgets what it carries from
+  picture to picture (VP9 and AV1 probabilities). The core is reset by
+  vdpu383.sys after each failure, as before. After a failure the next
+  decodes wait 250 ms for the decoder at most instead of 2 s, so that a
+  broken stream does not hold up the others.
+
+`tests/vdec-host` `make errors`: failing decodes and 500 damaged streams
+beside a good one that stays exact; mesa.yml `failq3`, `failq5` and
+`failcopy` through the D3D11 runtime (`vdectest --fake-fail N`,
+`D3D10UMD_VDEC_FAKE_FAIL=N`).
+
 ## 4. Tests and CI
 
 - `tools/windows/vdectest/`: drives `ID3D11VideoContext` as FFmpeg's

@@ -1,0 +1,854 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: the last good picture for one that failed, and the DXVA status query
+
+A picture that failed left its texture as the decoder had left it: partly
+written, or with an older picture of the stream. One that failed after it
+was queued was only counted.
+
+- The texture gets the last good picture (black before there is one),
+  before anything reads it and before the decoder refers to it: a broken
+  packet is a short standstill.
+- The failure is told once, by the SubmitDecoderBuffers after it
+  (E_OUTOFMEMORY), the first call that has a result, does not remove the
+  device, and does not lose FFmpeg the next picture. DecoderEndFrame has no
+  result in the DDI, and an error given to the runtime there removes the
+  device. Chromium is not told: after its first frame it takes any failure
+  for the end of the stream, and one bad picture would stop the video for
+  good.
+- DecoderExtension function 7 is the DXVA status query: the pictures done
+  since the last one, the latest first, each with its status. The number of
+  damaged blocks is "no estimate"; these decoders do not say.
+
+A shared surface that changes hands (ResolveSharedResource) waits for the
+queued pictures in shared textures, as a flush does.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+index 4b5ec32..c3ed4a9 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -35,6 +35,7 @@
+ #include "Resource.h"
+ #include "Shader.h"
+ #include "State.h"
++#include "Video.h"
+ #include "Debug.h"
+ 
+ #include "util/bitscan.h"
+@@ -948,6 +949,8 @@ ResolveSharedResource12(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *p)
+       if (InterlockedIncrement(&said) <= 4)
+          DebugPrintf("ResolveSharedResource: submitting what is drawn\n");
+    }
++   /* a queued decode into such a surface, too */
++   VideoWaitShared(pDevice);
+    pDevice->flush_count++;       /* Query.cpp */
+    pDevice->pipe->flush(pDevice->pipe, NULL, 0);
+    return S_OK;
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 943819d..67251cb 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -715,7 +715,7 @@ void APIENTRY
+ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+ {
+    LOG_ENTRYPOINT_OWN_WAIT();
+-   VideoWaitShared();
++   VideoWaitShared(CastDevice(hDevice));
+    mali_mem_ddi(MALI_DDI_FLUSH);
+    CastDevice(hDevice)->flush_count++;
+ 
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index d39676a..6efb1a2 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -75,8 +75,8 @@ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
+    device->flush_count++;     /* below; Query.cpp */
+    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
+ 
+-   VideoWaitShared();
+-   VideoWaitPictures(pSrcResource, 0, ~0u, false);
++   VideoWaitShared(device);
++   VideoWaitPictures(device, pSrcResource, 0, ~0u, false);
+ 
+    Resource *pDstResource = CastResource(pPresentData->hDstResource);
+ 
+@@ -633,8 +633,8 @@ BltFrom(DXGI_DDI_ARG_BLT *Blt, const UINT *pFrom)
+    unsigned dst_layer = pDst->MipLevels ? Blt->DstSubresource / pDst->MipLevels : 0;
+    struct pipe_blit_info info;
+ 
+-   VideoWaitPictures(pDst, dst_layer, 1, true);
+-   VideoWaitPictures(pSrc, src_layer, 1, false);
++   VideoWaitPictures(pDevice, pDst, dst_layer, 1, true);
++   VideoWaitPictures(pDevice, pSrc, src_layer, 1, false);
+    memset(&info, 0, sizeof info);
+    info.src.resource = src;
+    info.src.level = src_level;
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 2b945bc..9cce7c4 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -326,7 +326,7 @@ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
+          D3D10DDI_HQUERY hQuery)    // IN
+ {
+    LOG_ENTRYPOINT_OWN_WAIT();
+-   VideoWaitShared();
++   VideoWaitShared(CastDevice(hDevice));
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 6cf6baf..53cedd5 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -1116,7 +1116,7 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+ 
+    /* Queued decodes into it, or that refer to it. */
+    if (pResource->resource)
+-      VideoWaitPictures(pResource, 0, pResource->resource->array_size, true);
++      VideoWaitPictures(CastDevice(hDevice), pResource, 0, pResource->resource->array_size, true);
+ 
+    if (pResource->so_target) {
+       pipe_so_target_reference(&pResource->so_target, NULL);
+@@ -1156,6 +1156,7 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+    }
+    free(pResource->transfers);
+    VideoNv12DestroyPlanes(pResource);
++   VideoForgetResource(CastDevice(hDevice), pResource);
+    VideoNv12ZeroCopyForget(pResource);
+ 
+    if (pResource->present_copy) {
+@@ -1477,8 +1478,8 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
+    assert(dst_resource->last_level == src_resource->last_level);
+    assert(dst_resource->array_size == src_resource->array_size);
+ 
+-   VideoWaitPictures(pDstResource, 0, dst_resource->array_size, true);
+-   VideoWaitPictures(pSrcResource, 0, src_resource->array_size, false);
++   VideoWaitPictures(pDevice, pDstResource, 0, dst_resource->array_size, true);
++   VideoWaitPictures(pDevice, pSrcResource, 0, src_resource->array_size, false);
+ 
+    compatible = areResourcesCompatible(src_resource, dst_resource) ||
+                 areResourcesBitIdentical(src_resource, dst_resource);
+@@ -1558,8 +1559,8 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
+    unsigned src_level = SrcSubResource % (src_resource->last_level + 1);
+    unsigned src_layer = SrcSubResource / (src_resource->last_level + 1);
+ 
+-   VideoWaitPictures(pDstResource, DstZ + dst_layer, 1, true);
+-   VideoWaitPictures(pSrcResource, src_layer, 1, false);
++   VideoWaitPictures(pDevice, pDstResource, DstZ + dst_layer, 1, true);
++   VideoWaitPictures(pDevice, pSrcResource, src_layer, 1, false);
+ 
+    struct pipe_box src_box;
+    if (pSrcBox) {
+@@ -1784,7 +1785,7 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
+                               &transfer);
+    } else {
+       if (pDstResource->nv12) {
+-         VideoWaitPictures(pDstResource, box.z, box.depth, true);
++         VideoWaitPictures(pDevice, pDstResource, box.z, box.depth, true);
+          VideoNv12BeforeWrite(pipe, pDstResource, box.z);
+       }
+       map = pipe->texture_map(pipe,
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 81977e1..83e52e0 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -145,6 +145,8 @@ struct Query;
+ struct ElementLayout;
+ struct RasterizerState;
+ 
++struct VideoDecoder;
++
+ struct Device
+ {
+    struct pipe_screen *screen;
+@@ -178,6 +180,8 @@ struct Device
+     * stale plane layers of all this device's NV12 textures. */
+    struct ShaderResourceView *bound_srvs[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+    unsigned nv12_stale;
++   struct VideoDecoder *decoders;       /* this device's, Video.cpp */
++   unsigned video_errors_seen;  /* vdec_error_count() when they were last looked at */
+    bool nv12_target;            /* a render target view of an NV12 texture was made (VideoWaitDraw) */
+ 
+    void *empty_fs;
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index b8753c1..63645c0 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -43,10 +43,12 @@
+ #include "DriverIncludes.h"
+ #include "Video.h"
+ #include "VideoProcessor.h"
++#include "VideoStatus.h"
+ #include "State.h"
+ #include "Debug.h"
+ 
+ #include "util/box.h"
++#include "util/os_time.h"
+ #include "util/u_inlines.h"
+ 
+ #include <stdio.h>
+@@ -311,7 +313,24 @@ union VideoQmatrix {
+    V383_DXVA_Qmatrix_HEVC hevc;
+ };
+ 
++/* A picture on its way into the application's texture, or the last one that
++ * arrived. */
++struct VideoPicture {
++   Resource *resource;
++   UINT slice;
++   unsigned number;                     /* vdec_picture.number */
++};
++
++#define PICTURES_MAX 8                  /* more than a decoder queues */
++
+ struct VideoDecoder {
++   VideoDecoder *next;                  /* Device::decoders */
++   VideoPicture queued[PICTURES_MAX];   /* not known yet to have been decoded, the oldest first */
++   unsigned num_queued;
++   VideoPicture good, before;           /* the last good one and, somewhere else, the one before it;
++                                         * resource NULL: none */
++   unsigned to_tell;                    /* failures the application has not been told of */
++   unsigned put_back;                   /* pictures that failed and got the last good one instead */
+    UINT width, height;
+    const VideoProfile *profile;
+    vdec *dec;
+@@ -500,6 +519,8 @@ VideoCalcPrivateVideoDecoderSize(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVID
+    return sizeof(VideoDecoder);
+ }
+ 
++static void SettlePictures(Device *pDevice, VideoDecoder *d);
++
+ static HRESULT APIENTRY
+ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEODECODER *pCreate,
+                         D3D11_1DDI_HDECODE hDecode, D3D11_1DDI_HRTDECODE)
+@@ -526,11 +547,13 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+    opt.vp9_options = g_video_vp9_mpp;
+    opt.no_zero_copy = g_video_zero_copy ? 0 : 1;
+    opt.ten_bit = p->ten_bit ? 1 : 0;
++   d->next = pDevice->decoders;
+    d->dec = vdec_create(p->codec, d->width, d->height, &opt, err, sizeof err);
+    if (!d->dec) {
+       DebugPrintf("video: CreateVideoDecoder %s %ux%u: %s\n", p->name, d->width, d->height, err);
+       return E_OUTOFMEMORY;
+    }
++   pDevice->decoders = d;
+    DebugPrintf("video: %s decoder %ux%u created (AV1 stream form %u, VP9 options 0x%x, zero copy %s)\n",
+                p->name, d->width, d->height, opt.av1_synth, opt.vp9_options,
+                p->ten_bit ? (p->codec == VDEC_CODEC_AV1 ? "never (10 bit: P010 copied)"
+@@ -541,18 +564,30 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+ }
+ 
+ static VOID APIENTRY
+-VideoDestroyVideoDecoder(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE hDecode)
++VideoDestroyVideoDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+ {
++   Device *pDevice = CastDevice(hDevice);
+    VideoDecoder *d = CastDecoder(hDecode);
++
++   /* its last pictures, and those of them that failed */
++   vdec_sync();
++   SettlePictures(pDevice, d);
++   for (VideoDecoder **p = &pDevice->decoders; *p; p = &(*p)->next)
++      if (*p == d) {
++         *p = d->next;
++         break;
++      }
++
+    vdec_stats st;
+    unsigned planes, plane_reads, plane_aliases;
+ 
+    vdec_get_stats(&st);
+    VideoNv12PlaneStats(&planes, &plane_reads, &plane_aliases);
+    DebugPrintf("video: %s decoder %ux%u destroyed after %u frames, %u errors, %u into the texture; "
++               "%u failed ones shown as the last good one; "
+                "process total %u pictures, %u errors, %u us in the decoder, driver runs %u%s%s; "
+                "zero copy %u pictures, %u textures imported, %u refused, %u refreshed\n",
+-               d->profile ? d->profile->name : "?", d->width, d->height, d->frames, d->errors, d->zero_copy,
++               d->profile ? d->profile->name : "?", d->width, d->height, d->frames, d->errors, d->zero_copy, d->put_back,
+                st.pictures, st.errors, st.hw_us_total, st.driver_runs, st.fake ? " (fake)" : "",
+                st.iommu ? " (IOMMU)" : "", st.zero_copy, st.imports, st.import_failures, st.refreshes);
+    /* Why the decoder did not take a texture (vdpu383.sys LastImport* and
+@@ -697,6 +732,17 @@ ReadSliceControl(Device *pDevice, VideoDecoder *d, const D3D11_1DDI_VIDEO_DECODE
+    }
+ }
+ 
++/* Chromium's GPU process, which keeps the decoder's textures to itself. */
++static bool
++InChromium(void)
++{
++   static int state = -1;
++
++   if (state < 0)
++      state = IsChromiumGpuProcess();
++   return state != 0;
++}
++
+ static HRESULT APIENTRY
+ VideoVideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode, UINT Count,
+                                const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *pDescs)
+@@ -758,6 +804,28 @@ VideoVideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDec
+          break;
+       }
+    }
++
++   /*
++    * A picture before this one failed, and this is where it can be told:
++    * DecoderEndFrame has no result in this interface, and an error given to
++    * the runtime there (pfnSetErrorCb) removes the device (mesa.yml, Windows
++    * 11 26200: DXGI_ERROR_DRIVER_INTERNAL_ERROR). Not by DecoderBeginFrame,
++    * which FFmpeg answers by leaving out the picture it was about to submit
++    * (dxva2.c, ff_dxva2_common_end_frame), a key picture perhaps; after a
++    * failure here it still ends the frame, and the picture is decoded.
++    *
++    * Chromium is not told: after its first frame it takes any failure of
++    * these calls for the end of the stream (D3D11VideoDecoderWrapper,
++    * DecoderStream::OnDecodeDone: "decode error"), one bad picture would
++    * stop the video for good. There the last good picture stays on the
++    * screen until the next good one.
++    */
++   SettlePictures(pDevice, d);
++   if (d->to_tell) {
++      d->to_tell = 0;
++      if (!InChromium())
++         return E_OUTOFMEMORY;
++   }
+    return S_OK;
+ }
+ 
+@@ -960,10 +1028,11 @@ ZeroCopyTarget(VideoOutputView *v, vdec_target *t)
+ 
+ /* ------------------------------------------------- waits for pictures */
+ 
+-void
+-VideoWaitPictures(Resource *r, unsigned layer, unsigned layers, bool write)
++/* The wait alone; r an NV12 or P010 texture. */
++static void
++WaitQueued(Resource *r, unsigned layer, unsigned layers, bool write)
+ {
+-   if (!vdec_busy() || !r || !r->nv12 || !r->resource)
++   if (!vdec_busy())
+       return;
+    if (r->nv12_zc) {
+       /* no export yet: nothing has been decoded into it */
+@@ -979,38 +1048,188 @@ VideoWaitPictures(Resource *r, unsigned layer, unsigned layers, bool write)
+    }
+ }
+ 
+-void
+-VideoWaitDraw(Device *pDevice)
++static bool
++SamePlace(const VideoPicture *a, const Resource *r, unsigned slice)
+ {
+-   if (!vdec_busy())
+-      return;
+-   /* a view of an NV12 texture as a render target: any of them may be bound */
+-   if (pDevice->nv12_target) {
+-      vdec_sync();
++   return a->resource == r && a->slice == slice;
++}
++
++/* The last good picture that is still there: not where the failed one went,
++ * nor where a later one went that has failed too or is not done. */
++static const VideoPicture *
++LastGood(VideoDecoder *d, const Resource *dst, unsigned slice)
++{
++   const VideoPicture *candidates[] = { &d->good, &d->before };
++
++   for (unsigned c = 0; c < ARRAYSIZE(candidates); c++) {
++      const VideoPicture *p = candidates[c];
++      bool there = p->resource && !SamePlace(p, dst, slice);
++
++      for (unsigned i = 0; there && i < d->num_queued; i++)
++         if (SamePlace(p, d->queued[i].resource, d->queued[i].slice) &&
++             vdec_result(d->dec, d->queued[i].number) != VDEC_DECODED)
++            there = false;
++      if (there)
++         return p;
++   }
++   return NULL;
++}
++
++/*
++ * A picture that failed left its texture with whatever the decoder had
++ * written, or with what was there before. The last good picture of the
++ * stream takes its place, for the application to show and for the decoder
++ * to refer to: a short standstill. Before there is one, black. The copy is
++ * the GPU's and is waited for, since the decoder may read it next.
++ */
++static void
++PutLastGood(Device *pDevice, VideoDecoder *d, Resource *dst, unsigned slice)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_screen *screen = pipe->screen;
++   struct pipe_fence_handle *fence = NULL;
++   struct pipe_transfer *transfer = NULL;
++   struct pipe_box box;
++   const VideoPicture *good = LastGood(d, dst, slice);
++   Resource *src = good ? good->resource : NULL;
++
++   if (!dst || !dst->resource || !dst->nv12)
+       return;
++   WaitQueued(dst, slice, 1, true);
++   VideoNv12BeforeWrite(pipe, dst, slice);
++   if (src && src->p010 == dst->p010) {
++      const unsigned w = MIN2(src->resource->width0, dst->resource->width0);
++      const unsigned h = MIN2(src->nv12_luma_height, dst->nv12_luma_height);
++
++      WaitQueued(src, good->slice, 1, false);
++      u_box_3d(0, src->nv12_luma_height, good->slice, w, h / 2, 1, &box);
++      pipe->resource_copy_region(pipe, dst->resource, 0, 0, dst->nv12_luma_height, slice, src->resource, 0, &box);
++      u_box_3d(0, 0, good->slice, w, h, 1, &box);
++      pipe->resource_copy_region(pipe, dst->resource, 0, 0, 0, slice, src->resource, 0, &box);
++      VideoNv12AfterCopy(pipe, dst, slice, 0, 0, src, &box);
++   } else {
++      const unsigned w = dst->resource->width0, rows = dst->resource->height0;
++
++      u_box_3d(0, 0, slice, w, rows, 1, &box);
++      uint8_t *map = (uint8_t *)pipe->texture_map(pipe, dst->resource, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
++                                                  &box, &transfer);
++      if (!map)
++         return;
++      for (unsigned y = 0; y < rows; y++) {
++         uint8_t *row = map + (size_t)y * transfer->stride;
++         const unsigned v = y < dst->nv12_luma_height ? 16 : 128;
++
++         if (dst->p010)
++            for (unsigned x = 0; x < w; x++)
++               ((uint16_t *)row)[x] = (uint16_t)(v << 8);
++         else
++            memset(row, v, w);
++      }
++      pipe->texture_unmap(pipe, transfer);
++      VideoNv12Refresh(pipe, dst, slice);
++   }
++   pipe->flush(pipe, &fence, 0);
++   if (fence) {
++      screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
++      screen->fence_reference(screen, &fence, NULL);
+    }
+-   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++)
+-      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; i++) {
+-         ShaderResourceView *v = pDevice->bound_srvs[s][i];
+-         if (v && v->nv12)
+-            VideoWaitPictures(v->nv12, v->nv12_first_layer, v->nv12_layers, false);
++   d->put_back++;
++}
++
++/* The decoder's queued pictures that are done by now, in order. */
++static void
++SettlePictures(Device *pDevice, VideoDecoder *d)
++{
++   while (d->num_queued) {
++      const VideoPicture p = d->queued[0];
++      const int result = vdec_result(d->dec, p.number);
++
++      if (result == VDEC_PENDING)
++         break;
++      d->num_queued--;
++      memmove(&d->queued[0], &d->queued[1], d->num_queued * sizeof d->queued[0]);
++      if (result == VDEC_FAILED) {
++         d->errors++;
++         d->to_tell++;
++         if (d->logged++ < 20)
++            DebugPrintf("video: %s picture %u failed after it was queued; the last good one is shown\n",
++                        d->profile->name, p.number);
++         PutLastGood(pDevice, d, p.resource, p.slice);
++      } else {
++         if (!SamePlace(&d->good, p.resource, p.slice))
++            d->before = d->good;
++         d->good = p;
+       }
++   }
++}
++
++/* After a wait: pictures of this device's decoders that turned out to have
++ * failed since it was last asked. */
++static void
++SettleFailed(Device *pDevice)
++{
++   const unsigned n = vdec_error_count();
++
++   if (pDevice->video_errors_seen == n)
++      return;
++   pDevice->video_errors_seen = n;
++   for (VideoDecoder *d = pDevice->decoders; d; d = d->next)
++      SettlePictures(pDevice, d);
++}
++
++void
++VideoForgetResource(Device *pDevice, Resource *r)
++{
++   for (VideoDecoder *d = pDevice->decoders; d; d = d->next) {
++      if (d->good.resource == r)
++         d->good.resource = NULL;
++      if (d->before.resource == r)
++         d->before.resource = NULL;
++      for (unsigned i = 0; i < d->num_queued; i++)
++         if (d->queued[i].resource == r)
++            d->queued[i].resource = NULL;
++   }
++}
++
++void
++VideoWaitPictures(Device *pDevice, Resource *r, unsigned layer, unsigned layers, bool write)
++{
++   if (!r || !r->nv12 || !r->resource)
++      return;
++   WaitQueued(r, layer, layers, write);
++   SettleFailed(pDevice);
++}
++
++void
++VideoWaitDraw(Device *pDevice)
++{
++   if (vdec_busy()) {
++      /* a view of an NV12 texture as a render target: any of them may be
++       * bound */
++      if (pDevice->nv12_target)
++         vdec_sync();
++      for (unsigned s = 0; s < MESA_SHADER_STAGES && !pDevice->nv12_target; s++)
++         for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; i++) {
++            ShaderResourceView *v = pDevice->bound_srvs[s][i];
++            if (v && v->nv12 && v->nv12->resource)
++               WaitQueued(v->nv12, v->nv12_first_layer, v->nv12_layers, false);
++         }
++   }
++   if (pDevice->decoders)
++      SettleFailed(pDevice);
+ }
+ 
+ /* Chromium's GPU process keeps the decoder's textures to itself, though it
+  * makes them shared: another device of its own that opens one waits when it
+  * reads it (VideoWaitPictures), and nobody else has it. */
+ void
+-VideoWaitShared(void)
++VideoWaitShared(Device *pDevice)
+ {
+-   static int alone = -1;
+-
+-   if (!vdec_busy())
+-      return;
+-   if (alone < 0)
+-      alone = IsChromiumGpuProcess();
+-   if (!alone)
++   if (!InChromium()) {
+       vdec_sync_shared();
++      if (pDevice->decoders)
++         SettleFailed(pDevice);
++   }
+ }
+ 
+ /* The GPU is done with the texture before the decoder writes it: a map for
+@@ -1059,6 +1278,7 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+    bool ok = false;
+    int rc = -1;
+ 
++   SettlePictures(pDevice, d);
+    if (!d->target || !d->have_pp || !d->bitstream_len) {
+       snprintf(err, sizeof err, "incomplete frame (view %d, parameters %d, %u bitstream bytes)",
+                d->target != NULL, d->have_pp, d->bitstream_len);
+@@ -1093,7 +1313,8 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+          VideoNv12MarkStale(d->target->resource, d->target->slice);
+       } else if (rc == 0) {
+          /* another decoder's queued pictures there, or that refer to it */
+-         VideoWaitPictures(d->target->resource, d->target->slice, 1, true);
++         if (d->target->resource && d->target->resource->nv12)
++            VideoWaitPictures(pDevice, d->target->resource, d->target->slice, 1, true);
+          ok = CopyToTarget(pDevice, d, d->target, &pic);
+          if (!ok)
+             snprintf(err, sizeof err, "the output view is not an %s texture (or no memory to unpack into)",
+@@ -1102,14 +1323,29 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+    }
+ 
+    d->frames++;
+-   if (!ok) {
++   /* Those before it: when this one was not queued, all are done. */
++   SettlePictures(pDevice, d);
++   if (ok) {
++      const VideoPicture p = { d->target->resource, d->target->slice, pic.number };
++
++      if (d->num_queued == PICTURES_MAX) {
++         vdec_sync();                   /* never: a decoder queues fewer */
++         SettlePictures(pDevice, d);
++      }
++      d->queued[d->num_queued++] = p;
++      SettlePictures(pDevice, d);
++   } else {
+       d->errors++;
++      d->to_tell++;
++      if (d->target)
++         PutLastGood(pDevice, d, d->target->resource, d->target->slice);
+       /* The frame is wrong, not the device: nothing reported that would
+        * remove it (mesa-patches 0069). */
+       if (d->logged++ < 20)
+          DebugPrintf("video: %s frame %u (surface %u, %u slices): %s\n", d->profile->name, d->frames,
+                      SurfaceIndex(d), d->slices, err);
+-   } else if (d->frames <= 3 || (d->frames % 300) == 0) {
++   }
++   if (ok && (d->frames <= 3 || (d->frames % 300) == 0)) {
+       DebugPrintf("video: %s frame %u decoded into slice %u (surface %u, %ux%u, %u slices, %u bytes), %s\n",
+                   d->profile->name, d->frames, d->target->slice, SurfaceIndex(d), pic.width, pic.height,
+                   d->slices, d->bitstream_len, pic.in_target ? "by the decoder itself" : "copied");
+@@ -1117,6 +1353,26 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+    d->target = NULL;
+ }
+ 
++/* The DXVA status query (VideoStatus.c); no other extension is known. */
++static HRESULT APIENTRY
++VideoVideoDecoderExtension(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE hDecode,
++                           const D3D11_1DDIARG_VIDEODECODEREXTENSION *p)
++{
++   VideoDecoder *d = CastDecoder(hDecode);
++   const size_t size = VideoStatusSize(d->profile->codec);
++   vdec_report reports[512];
++   unsigned n;
++
++   if (p->Function != VIDEO_STATUS_FUNCTION || !p->pPrivateOutputData || !size ||
++       p->PrivateOutputDataSize < size)
++      return E_INVALIDARG;
++   memset(p->pPrivateOutputData, 0, p->PrivateOutputDataSize);
++   n = vdec_get_reports(d->dec, reports, MIN2(p->PrivateOutputDataSize / (unsigned)size, ARRAYSIZE(reports)));
++   for (unsigned i = 0; i < n; i++)
++      VideoStatusFill(d->profile->codec, p->pPrivateOutputData, i, &reports[i]);
++   return S_OK;
++}
++
+ /* -------------------------------------------------------- output view */
+ 
+ static SIZE_T APIENTRY
+diff --git a/src/gallium/frontends/d3d10umd/Video.h b/src/gallium/frontends/d3d10umd/Video.h
+index f2ad120..1cc8d94 100644
+--- a/src/gallium/frontends/d3d10umd/Video.h
++++ b/src/gallium/frontends/d3d10umd/Video.h
+@@ -36,13 +36,19 @@ UINT VideoP010FormatSupport(struct Device *pDevice);
+  * to them), the pictures concerned are waited for. Nothing to wait for:
+  * returns at once.
+  *
++ * A picture that turned out to have failed is put right here too: its layer
++ * gets the last good one (Video.cpp, SettlePictures).
++ *
+  * VideoWaitDraw: what the views bound to a draw or a dispatch read.
+  * VideoWaitShared: pictures other processes may be told of next (a flush,
+  * the end of an event query, a present).
+  */
+-void VideoWaitPictures(struct Resource *pResource, unsigned layer, unsigned layers, bool write);
++void VideoWaitPictures(struct Device *pDevice, struct Resource *pResource, unsigned layer, unsigned layers,
++                       bool write);
+ void VideoWaitDraw(struct Device *pDevice);
+-void VideoWaitShared(void);
++void VideoWaitShared(struct Device *pDevice);
++/* The texture is destroyed: no decoder of the device keeps it in mind. */
++void VideoForgetResource(struct Device *pDevice, struct Resource *pResource);
+ 
+ /* Zero copy (docs/VIDEO-DECODE.md V3b): whether an NV12 texture made with
+  * these flags is made for the decoder to write into (linear, Resource.cpp),
+diff --git a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+index 627a5af..29d756a 100644
+--- a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
++++ b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+@@ -995,11 +995,11 @@ VideoVideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hVp,
+       return E_INVALIDARG;
+    /* its inputs may be pictures still being decoded, its output a picture
+     * a queued one refers to */
+-   VideoWaitPictures(ov->resource, ov->slice, 1, true);
++   VideoWaitPictures(pDevice, ov->resource, ov->slice, 1, true);
+    for (UINT i = 0; i < StreamCount; i++) {
+       const VideoProcessorInputView *in = pStreams[i].Enable ? CastInputView(pStreams[i].hInputSurface) : NULL;
+       if (in)
+-         VideoWaitPictures(in->resource, in->slice, 1, false);
++         VideoWaitPictures(pDevice, in->resource, in->slice, 1, false);
+    }
+    if (VideoProcessorNew())
+       return BlitNew(pDevice, vp, ov, StreamCount, pStreams);
+diff --git a/src/gallium/frontends/d3d10umd/VideoStatus.c b/src/gallium/frontends/d3d10umd/VideoStatus.c
+new file mode 100644
+index 0000000..469fd5a
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/VideoStatus.c
+@@ -0,0 +1,109 @@
++/*
++ * VideoStatus.c --
++ *    A decoder's reports (video/vdec.h) as the DXVA_Status_* structures of
++ *    the Windows SDK's dxva.h.
++ *
++ * "DirectX Video Acceleration Specification for H.264/AVC Decoding", 1.5.1
++ * and 12: the latest operations first, each told once, no waiting; bStatus 0
++ * success, 2 a significant problem (the host may go on, or skip the
++ * picture), 3 a severe one (it should start again at a random access
++ * point); bBufType 0xFF all of the call's buffers; wNumMbsAffected 0xFFFF
++ * no estimate, which is all these decoders allow (mainline and MPP read no
++ * number of damaged blocks from them). The other codecs' structures have
++ * the same fields.
++ *
++ * In C, because clang takes the SDK's dxva.h for C++ only without its enums
++ * (a shift of ~0), and on its own, because dxva.h and the DDK headers of the
++ * other files need not know each other.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#include <windows.h>
++#include <string.h>
++#include <d3d9.h>
++#include <dxva.h>
++
++#include "VideoStatus.h"
++
++/* From here on a picture after this many failures in a row is a stream to
++ * be started again. */
++#define ROW_SEVERE 3
++
++static UCHAR
++Status(const vdec_report *r)
++{
++   return r->result == VDEC_DECODED ? 0 : r->bad_row >= ROW_SEVERE ? 3 : 2;
++}
++
++static USHORT
++Blocks(const vdec_report *r)
++{
++   return r->result == VDEC_DECODED ? 0 : 0xFFFF;
++}
++
++size_t
++VideoStatusSize(vdec_codec codec)
++{
++   switch (codec) {
++   case VDEC_CODEC_H264: return sizeof(DXVA_Status_H264);
++   case VDEC_CODEC_HEVC: return sizeof(DXVA_Status_HEVC);
++   case VDEC_CODEC_VP9: return sizeof(DXVA_Status_VPx);
++   case VDEC_CODEC_AV1: return sizeof(DXVA_Status_AV1);
++   default: return 0;
++   }
++}
++
++void
++VideoStatusFill(vdec_codec codec, void *out, unsigned i, const vdec_report *r)
++{
++   switch (codec) {
++   case VDEC_CODEC_H264: {
++      DXVA_Status_H264 s;
++      memset(&s, 0, sizeof s);
++      s.StatusReportFeedbackNumber = r->feedback;
++      s.CurrPic.bPicEntry = (UCHAR)((r->index & 0x7F) | (r->field == 2 ? 0x80 : 0));
++      s.field_pic_flag = r->field != 0;
++      s.bDXVA_Func = 1;                 /* compressed picture decoding */
++      s.bBufType = 0xFF;
++      s.bStatus = Status(r);
++      s.wNumMbsAffected = Blocks(r);
++      memcpy((UCHAR *)out + i * sizeof s, &s, sizeof s);
++      break;
++   }
++   case VDEC_CODEC_HEVC: {
++      DXVA_Status_HEVC s;
++      memset(&s, 0, sizeof s);
++      s.StatusReportFeedbackNumber = r->feedback;
++      s.CurrPic.bPicEntry = (UCHAR)(r->index & 0x7F);
++      s.bBufType = 0xFF;
++      s.bStatus = Status(r);
++      s.wNumMbsAffected = Blocks(r);
++      memcpy((UCHAR *)out + i * sizeof s, &s, sizeof s);
++      break;
++   }
++   case VDEC_CODEC_VP9: {
++      DXVA_Status_VPx s;
++      memset(&s, 0, sizeof s);
++      s.StatusReportFeedbackNumber = r->feedback;
++      s.CurrPic.bPicEntry = (UCHAR)(r->index & 0x7F);
++      s.bBufType = 0xFF;
++      s.bStatus = Status(r);
++      s.wNumMbsAffected = Blocks(r);
++      memcpy((UCHAR *)out + i * sizeof s, &s, sizeof s);
++      break;
++   }
++   default: {
++      DXVA_Status_AV1 s;
++      memset(&s, 0, sizeof s);
++      s.StatusReportFeedbackNumber = r->feedback;
++      s.CurrPic.Index = (UCHAR)r->index;
++      s.BufType = 0xFF;
++      s.Status = Status(r);
++      s.NumMbsAffected = Blocks(r);
++      memcpy((UCHAR *)out + i * sizeof s, &s, sizeof s);
++      break;
++   }
++   }
++}
+diff --git a/src/gallium/frontends/d3d10umd/VideoStatus.h b/src/gallium/frontends/d3d10umd/VideoStatus.h
+new file mode 100644
+index 0000000..12a3878
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/VideoStatus.h
+@@ -0,0 +1,34 @@
++/*
++ * VideoStatus.h --
++ *    The DXVA status query (DXVA function 7): what became of the pictures
++ *    a decoder was given.
++ *
++ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifndef VIDEOSTATUS_H
++#define VIDEOSTATUS_H
++
++#include <stddef.h>
++
++#include "video/vdec.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* DXVA_STATUS_REPORTING_FUNCTION, ID3D11VideoContext::DecoderExtension's
++ * Function for it */
++#define VIDEO_STATUS_FUNCTION 7
++
++/* Bytes of the codec's DXVA_Status_* structure, 0: none known here. */
++size_t VideoStatusSize(vdec_codec codec);
++/* Report i of the codec's structures at out. */
++void VideoStatusFill(vdec_codec codec, void *out, unsigned i, const vdec_report *r);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIDEOSTATUS_H */
+diff --git a/src/gallium/frontends/d3d10umd/VideoStubs.h b/src/gallium/frontends/d3d10umd/VideoStubs.h
+index d7582bc..65f042f 100644
+--- a/src/gallium/frontends/d3d10umd/VideoStubs.h
++++ b/src/gallium/frontends/d3d10umd/VideoStubs.h
+@@ -1,10 +1,6 @@
+ /* Generated from the WDK's d3d10umddi.h (D3D11_1DDI_VIDEODEVICEFUNCS) by
+  * tools/gen-video-stubs.py in wddm-mali-g52; the entry points this driver does not carry out. */
+ 
+-static HRESULT APIENTRY
+-VideoStubVideoDecoderExtension(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE, CONST D3D11_1DDIARG_VIDEODECODEREXTENSION*)
+-{ return E_NOTIMPL; }
+-
+ static HRESULT APIENTRY
+ VideoStubVideoProcessorSetOutputExtension(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR, CONST GUID*, UINT, void*)
+ { return E_NOTIMPL; }
+@@ -138,7 +134,7 @@ VideoFillFuncs(D3D11_1DDI_VIDEODEVICEFUNCS *f)
+    f->pfnCalcPrivateVideoDecoderSize = VideoCalcPrivateVideoDecoderSize;
+    f->pfnCreateVideoDecoder = VideoCreateVideoDecoder;
+    f->pfnDestroyVideoDecoder = VideoDestroyVideoDecoder;
+-   f->pfnVideoDecoderExtension = VideoStubVideoDecoderExtension;
++   f->pfnVideoDecoderExtension = VideoVideoDecoderExtension;
+    f->pfnVideoDecoderBeginFrame = VideoVideoDecoderBeginFrame;
+    f->pfnVideoDecoderEndFrame = VideoVideoDecoderEndFrame;
+    f->pfnVideoDecoderSubmitBuffers = VideoVideoDecoderSubmitBuffers;
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index 1d38c36..0149990 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -30,6 +30,7 @@ libd3d10umd = static_library(
+     'D3D11.cpp',
+     'Compute.cpp',
+     'Video.cpp',
++    'VideoStatus.c',
+     'VideoProcessor.cpp',
+     'VideoShaders.c',
+     'VideoBlit.cpp',
