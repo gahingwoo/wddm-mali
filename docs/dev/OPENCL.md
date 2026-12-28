@@ -229,7 +229,7 @@ so cltest falls back to a queue without profiling and the host clock.
 
 ## On the Mali-G610 (RK3588)
 
-Work in progress. Board run on the JLCLab (LCKFB) TaishanPi 4M, Windows 11
+Board run on the JLCLab (LCKFB) TaishanPi 4M, Windows 11
 26H2, 2026-12-22: `cltest check` passes, and so do these, every result
 compared with the CPU, with no GPU reset:
 

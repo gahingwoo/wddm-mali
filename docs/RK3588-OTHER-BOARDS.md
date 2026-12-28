@@ -23,7 +23,7 @@ On every board edk2-rk3588 builds:
 | USB 2.0 ports | step 3, Windows 11 24H2 and later; before that, worproject's |
 | SD, eMMC, GPIO, I2C | [worproject's](https://github.com/worproject/Rockchip-Windows-Drivers) |
 | GPU | step 3 |
-| Video decoder, NPU | step 3, work in progress, after a firmware change (step 2) |
+| Video decoder, NPU | step 3, after a firmware change (step 2). The NPU runs language models only |
 | HDMI sound | the firmware offers it on the Orange Pi 5 Pro and TaishanPi 4M only |
 | Wi-Fi, Bluetooth | the card maker's ARM64 driver, if there is one |
 | Fan, keys, LEDs | no driver: the firmware does not describe them |

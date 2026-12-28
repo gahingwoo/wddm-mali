@@ -16,7 +16,7 @@ edk2-rk3588 能编译的板子都一样的部分：
 | USB 2.0 口 | 第 3 步，Windows 11 24H2 起；更早的版本用 worproject 的 |
 | SD、eMMC、GPIO、I2C | [worproject 的驱动](https://github.com/worproject/Rockchip-Windows-Drivers) |
 | GPU | 第 3 步 |
-| 视频解码、NPU | 第 3 步，仍在开发中，要先改固件（第 2 步） |
+| 视频解码、NPU | 第 3 步，要先改固件（第 2 步）。NPU 只能运行语言模型 |
 | HDMI 声音 | 固件只在 Orange Pi 5 Pro 和 TaishanPi 4M 上提供 |
 | Wi-Fi、蓝牙 | 网卡厂商的 ARM64 驱动（如果有） |
 | 风扇、按键、LED | 没有驱动：固件没有描述它们 |

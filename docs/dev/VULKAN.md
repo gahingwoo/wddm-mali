@@ -1,7 +1,7 @@
 # Vulkan under Windows: panvk on maliwddm
 
 Sections 1 to 10 are about the Mali-G52. The Mali-G610 of the RK3588 is
-section 11: work in progress, off by default.
+section 11: off by default.
 
 Study and plan, 2026-11-25; merged to `main` 2026-11-26 after a board run
 (section 10). Sources are Mesa 26.2.0 (the tag the rest of the UMD is built
@@ -373,7 +373,7 @@ The loader finds the ICD through `VulkanDriverName` with no
 
 ## 11. The Mali-G610 (RK3588)
 
-Work in progress and off by default. The first board results are below.
+Off by default. The first board results are below, and what is missing.
 
 To try it:
 
