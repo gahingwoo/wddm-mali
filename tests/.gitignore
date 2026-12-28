@@ -2,3 +2,6 @@
 *-host/*-host
 /jobqueue-host/queue.inc
 /dditable-host/table.inc
+/heap-host/linux
+/heap-host/windows
+/heap-host/pan_tiler_heap.inc
