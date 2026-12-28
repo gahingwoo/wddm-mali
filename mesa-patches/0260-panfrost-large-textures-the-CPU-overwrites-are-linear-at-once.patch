@@ -1,0 +1,168 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: large textures the CPU overwrites are linear at once
+
+Panfrost makes a texture linear after 8 complete overwrites. dwm.exe writes
+the frames of a program without the GPU into 7 textures in turn, so 56
+frames went through a staging buffer of the full size and a draw that
+compressed them, at 5760x3840 and 84 MB each. From 1 MiB the second
+overwrite is now enough, and from 16 MiB the first unless the texture is a
+render target.
+
+The change of buffer can now come in the middle of a frame. So what is
+still to be drawn into the texture is submitted first, bound views are read
+again, and the level counts as valid.
+
+On Windows only, with maliwddm's UmdStreamLinear (on unless 0).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/meson.build b/src/gallium/drivers/panfrost/meson.build
+index 2e397c6..7fb4563 100644
+--- a/src/gallium/drivers/panfrost/meson.build
++++ b/src/gallium/drivers/panfrost/meson.build
+@@ -15,6 +15,7 @@ files_panfrost = files(
+   'pan_screen.h',
+   'pan_resource.c',
+   'pan_resource.h',
++  'pan_stream.h',
+   'pan_context.c',
+   'pan_blend_cso.c',
+   'pan_blit.c',
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 283e8b4..5df8204 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -35,6 +35,7 @@
+ #include "util/u_transfer.h"
+ #include "util/u_transfer_helper.h"
+ #include "util/streaming-load-memcpy.h"
++#include "util/mali_count.h"
+ #include "util/mali_slow.h"
+ 
+ #include "decode.h"
+@@ -44,6 +45,7 @@
+ #include "pan_context.h"
+ #include "pan_resource.h"
+ #include "pan_screen.h"
++#include "pan_stream.h"
+ #include "pan_tiling.h"
+ #include "pan_trace.h"
+ #include "pan_util.h"
+@@ -2073,6 +2075,21 @@ pan_legalize_format(struct panfrost_context *ctx,
+    }
+ }
+ 
++#ifdef _WIN32
++/* maliwddm's UmdStreamLinear, on unless 0; D3D10UMD_STREAMLINEAR=0 or 1 in
++ * the environment overrides it for one process (tools/windows/copytest.cpp). */
++static bool
++pan_stream_linear(void)
++{
++   static int env = -2;
++   if (env == -2) {
++      const char *e = getenv("D3D10UMD_STREAMLINEAR");
++      env = e && *e ? (atoi(e) != 0) : -1;
++   }
++   return env >= 0 ? env : (mali_count_flags() & MALI_COUNT_FLAG_STREAM_LINEAR) != 0;
++}
++#endif
++
+ static bool
+ panfrost_should_linear_convert(struct panfrost_context *ctx,
+                                struct panfrost_resource *prsrc,
+@@ -2101,7 +2118,16 @@ panfrost_should_linear_convert(struct panfrost_context *ctx,
+    if (entire_overwrite)
+       ++prsrc->modifier_updates;
+ 
+-   if (prsrc->modifier_updates >= LAYOUT_CONVERT_THRESHOLD) {
++   unsigned threshold = LAYOUT_CONVERT_THRESHOLD;
++#ifdef _WIN32
++   if (pan_stream_linear())
++      threshold = pan_stream_threshold(
++         (uint64_t)util_format_get_stride(prsrc->base.format, prsrc->base.width0) *
++            util_format_get_nblocksy(prsrc->base.format, prsrc->base.height0),
++         prsrc->base.bind & PIPE_BIND_RENDER_TARGET, threshold);
++#endif
++
++   if (prsrc->modifier_updates >= threshold) {
+       perf_debug(ctx, "Transitioning to linear due to streaming usage");
+       return true;
+    } else {
+@@ -2455,6 +2481,12 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+    if (trans->staging.rsrc) {
+       if (transfer->usage & PIPE_MAP_WRITE) {
+          if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
++            /* What is still to be drawn into the texture goes into the old
++             * buffer, not over the new contents; what is drawn from now on
++             * reads the new buffer, also through a view bound before. */
++            panfrost_flush_writer(ctx, prsrc, "Linear conversion");
++            panfrost_dirty_state_all(ctx);
++            BITSET_SET(prsrc->valid.data, transfer->level);
+ 
+             if (prsrc->owns_label) {
+                char *old_label = (char *)panfrost_bo_replace_label(prsrc->bo, "Discarded ptr-unmap BO", false);
+@@ -2503,6 +2535,7 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+          if (prsrc->modifier ==
+              DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED) {
+             if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
++               panfrost_dirty_state_all(ctx);
+                pan_resource_afbcp_stop(prsrc);
+                panfrost_resource_setup(screen, prsrc, DRM_FORMAT_MOD_LINEAR,
+                                        prsrc->image.props.format, 0);
+diff --git a/src/gallium/drivers/panfrost/pan_stream.h b/src/gallium/drivers/panfrost/pan_stream.h
+new file mode 100644
+index 0000000..56a0ee0
+--- /dev/null
++++ b/src/gallium/drivers/panfrost/pan_stream.h
+@@ -0,0 +1,39 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * After how many complete overwrites by the CPU a texture becomes linear.
++ *
++ * A compressed (AFBC) texture is written through a staging buffer: a new
++ * one of the texture's size while the GPU still reads the last, the copy
++ * into it, and a draw that compresses it. A linear one is written in
++ * place. Panfrost changes a texture over after 8 complete overwrites, which
++ * is little for a video in one texture. A swap chain of a program without
++ * the GPU reaches dwm.exe as system memory, and dwm.exe writes each frame
++ * into a texture for that buffer. With 7 buffers the first 56 frames took
++ * the slow way, at 5760x3840 (84 MB) nearly all there were.
++ *
++ * Here size decides: from 1 MiB the second overwrite says it is a stream,
++ * and from 16 MiB the first is enough, as one detour through staging costs
++ * more than the compression saves in many frames. A texture that is also a
++ * render target has to be written twice: linear costs it more.
++ */
++#ifndef PAN_STREAM_H
++#define PAN_STREAM_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PAN_STREAM_BYTES      (1ull << 20)
++#define PAN_STREAM_BYTES_ONCE (16ull << 20)
++
++static inline unsigned
++pan_stream_threshold(uint64_t bytes, bool render_target, unsigned otherwise)
++{
++   if (bytes >= PAN_STREAM_BYTES_ONCE && !render_target)
++      return 1;
++   if (bytes >= PAN_STREAM_BYTES)
++      return 2;
++   return otherwise;
++}
++
++#endif
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index aeafa88..d6f6685 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -46,6 +46,7 @@ enum mali_count_kind {
+ #define MALI_COUNT_FLAG_MERGE_SUBMIT 0x4u
+ #define MALI_COUNT_FLAG_COPY_BATCH 0x8u  /* UmdCopyBatch: GPU copies inside the open batches */
+ #define MALI_COUNT_FLAG_GL_ASYNC   0x10u /* UmdGlPresent: SwapBuffers does not wait for the frame */
++#define MALI_COUNT_FLAG_STREAM_LINEAR 0x40u /* UmdStreamLinear: large textures the CPU overwrites become linear */
+ #define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
+ struct mali_count {

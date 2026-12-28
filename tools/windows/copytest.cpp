@@ -4,7 +4,8 @@
 // DWM and applications mix them with draws, with the pixels checked; and a
 // timing loop shaped like DWM's frame while a window is dragged.
 //
-//   copytest.exe [hw | warp | path\to\libgallium_d3d10.dll] [bench [frames]] [nocheck]
+//   copytest.exe [hw | warp | path\to\libgallium_d3d10.dll] [bench [frames]]
+//                [upload [WxH] [frames]] [nocheck]
 //
 // hw (the default) is the adapter whose description names the Mali; a DLL
 // path is a D3D10-DDI software driver (CI: softpipe, or Panfrost on the
@@ -22,6 +23,15 @@
 //   6  from a texture filled by UpdateSubresource (no render target bind)
 //   7  between two mip levels of one texture
 //   8  a copy into a staging texture straight after the draw, then Map
+//   9  17 MB written whole by the CPU between two draws that sample it
+//  10  the same with 4 MB that are a render target, drawn into before and
+//      after
+//
+// upload: what dwm.exe does with the frames of a program that draws without
+// the GPU. 7 textures in turn (default 5760x3840 BGRA8, 84 MB each: 600 MB
+// of GPU memory), each written whole by UpdateSubresource and then sampled
+// by a draw. Prints the time of an upload. D3D10UMD_STREAMLINEAR=0 and =1
+// compare maliwddm's UmdStreamLinear.
 //
 // bench: per frame, 4 draws into a 2560x1440 BGRA8 back buffer and 2
 // CopySubresourceRegion of 600x400 from the previous frame's buffer into
@@ -378,6 +388,133 @@ static void checks(void)
     }
 }
 
+// Checks 9 and 10: mesa-patches/0260 gives such a texture another buffer
+// and layout in the middle of a frame.
+static void upload_checks(void)
+{
+    const UINT W = 2048, H = 2112, S = 1024;
+    UINT *p = (UINT *)malloc((size_t)W * H * 4);
+    if (!p) {
+        printf("FAIL no memory\n");
+        exit(100);
+    }
+    auto fill = [&](ID3D11Texture2D *t, UINT w, UINT h, UINT c) {
+        for (size_t i = 0; i < (size_t)w * h; i++)
+            p[i] = c;
+        ctx->UpdateSubresource(t, 0, nullptr, p, w * 4, 0);
+    };
+    Readback r;
+
+    {   // 9
+        const UINT c[3] = {RED, GREEN, YELLOW};
+        ID3D11Texture2D *t = tex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE), *x[3];
+        ID3D11ShaderResourceView *ts = srv(t);
+        ID3D11RenderTargetView *xv[3];
+        for (int i = 0; i < 3; i++) {
+            x[i] = rt64();
+            xv[i] = rtv(x[i]);
+            fill(t, W, H, c[i]);
+            draw(xv[i], 64, 64, 0, 0, 64, 64, 0, ts);
+        }
+        for (int i = 0; i < 3; i++) {
+            readback(x[i], 0, r);
+            Want w[] = {{1, 1, c[i]}, {62, 62, c[i]}};
+            expect(9, "a draw samples the upload before it", r, w, 2);
+            xv[i]->Release();
+            x[i]->Release();
+        }
+        ts->Release();
+        t->Release();
+    }
+
+    {   // 10
+        ID3D11Texture2D *t = tex(S, S, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                 D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        ID3D11Texture2D *x = rt64(), *y = rt64();
+        ID3D11RenderTargetView *tv = rtv(t), *xv = rtv(x), *yv = rtv(y);
+        ID3D11ShaderResourceView *ts = srv(t);
+        clear(tv, RED);
+        fill(t, S, S, GREEN);
+        clear(tv, BLUE);
+        fill(t, S, S, YELLOW);
+        draw(xv, 64, 64, 0, 0, 64, 64, 0, ts);
+        draw(tv, S, S, 0, 0, 16, 16, WHITE);
+        draw(yv, 64, 64, 0, 0, 64, 64, 0, ts);
+        readback(x, 0, r);
+        Want w[] = {{1, 1, YELLOW}, {62, 62, YELLOW}};
+        expect(10, "an upload over a clear", r, w, 2);
+        readback(y, 0, r);
+        Want w2[] = {{1, 1, WHITE}, {15, 15, WHITE}, {16, 16, YELLOW}, {62, 62, YELLOW}};
+        expect(10, "a draw over the upload", r, w2, 4);
+        ts->Release(); tv->Release(); xv->Release(); yv->Release();
+        t->Release(); x->Release(); y->Release();
+    }
+    free(p);
+}
+
+static void upload_bench(UINT W, UINT H, int frames)
+{
+    enum { N = 7 };
+    ID3D11Texture2D *t[N];
+    ID3D11ShaderResourceView *v[N];
+    ID3D11Query *q[2] = {};
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+    UINT *p = (UINT *)malloc((size_t)W * H * 4);
+    if (!p) {
+        printf("FAIL no memory\n");
+        exit(100);
+    }
+    memset(p, 0x55, (size_t)W * H * 4);
+    for (int i = 0; i < N; i++) {
+        t[i] = tex(W, H, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+        v[i] = srv(t[i]);
+    }
+    for (int i = 0; i < 2; i++)
+        CHECK(dev->CreateQuery(&qd, &q[i]), "CreateQuery");
+    ID3D11Texture2D *out = tex(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM,
+                               D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    ID3D11RenderTargetView *ov = rtv(out);
+    LARGE_INTEGER f, a, b, s;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&s);
+    double sum[2] = {}, worst[2] = {};
+    int cnt[2] = {};
+    for (int n = 0; n < frames; n++) {
+        if (n >= 2)
+            while (ctx->GetData(q[n & 1], nullptr, 0, 0) == S_FALSE)
+                Sleep(0);
+        p[n % 1000] = n;
+        QueryPerformanceCounter(&a);
+        ctx->UpdateSubresource(t[n % N], 0, nullptr, p, W * 4, 0);
+        QueryPerformanceCounter(&b);
+        double ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+        int k = n >= N;
+        sum[k] += ms;
+        cnt[k]++;
+        if (ms > worst[k])
+            worst[k] = ms;
+        draw(ov, 1920, 1080, 0, 0, 1920, 1080, 0, v[n % N]);
+        ctx->End(q[n & 1]);
+        ctx->Flush();
+    }
+    QueryPerformanceCounter(&b);
+    double wall = (double)(b.QuadPart - s.QuadPart) * 1000.0 / (double)f.QuadPart;
+    const char *env = getenv("D3D10UMD_STREAMLINEAR");
+    for (int k = 0; k < 2; k++)
+        if (cnt[k])
+            printf("upload %ux%u, %s: %d frames, %.1f ms each (longest %.1f), %.0f MB/s\n", W, H,
+                   k ? "after the first round" : "first round", cnt[k], sum[k] / cnt[k], worst[k],
+                   sum[k] > 0 ? (double)W * H * 4 * cnt[k] / 1048576.0 / (sum[k] / 1000.0) : 0.0);
+    printf("upload: %.1f frames a second; D3D10UMD_STREAMLINEAR=%s\n", wall > 0 ? frames * 1000.0 / wall : 0.0,
+           env ? env : "(unset, the KMD's UmdStreamLinear)");
+    for (int i = 0; i < N; i++) {
+        v[i]->Release();
+        t[i]->Release();
+    }
+    q[0]->Release(); q[1]->Release(); ov->Release(); out->Release();
+    free(p);
+}
+
 static double cpu_ms(void)
 {
     FILETIME c, e, k, u;
@@ -465,12 +602,23 @@ int main(int argc, char **argv)
     setvbuf(stdout, nullptr, _IONBF, 0);
 
     const char *how = "hw";
-    int frames = 0;
+    int frames = 0, uploads = 0;
+    UINT uw = 5760, uh = 3840;
     for (int i = 1; i < argc; i++) {
         if (_stricmp(argv[i], "bench") == 0) {
             frames = 600;
             if (i + 1 < argc && atoi(argv[i + 1]) > 0)
                 frames = atoi(argv[++i]);
+        } else if (_stricmp(argv[i], "upload") == 0) {
+            UINT w, h;
+            uploads = 105;
+            if (i + 1 < argc && sscanf_s(argv[i + 1], "%ux%u", &w, &h) == 2 && w && h) {
+                uw = w;
+                uh = h;
+                i++;
+            }
+            if (i + 1 < argc && atoi(argv[i + 1]) > 0)
+                uploads = atoi(argv[++i]);
         } else if (_stricmp(argv[i], "nocheck") == 0) {
             nocheck = true;
         } else {
@@ -539,8 +687,11 @@ int main(int argc, char **argv)
     CHECK(dev->CreateRasterizerState(&rd, &rs), "CreateRasterizerState");
 
     checks();
+    upload_checks();
     if (frames)
         bench(frames);
+    if (uploads)
+        upload_bench(uw, uh, uploads);
     printf("%s: %d check(s) failed%s\n", failed ? "FAIL" : "done", failed, nocheck ? " (nocheck)" : "");
     return nocheck ? 0 : failed;
 }

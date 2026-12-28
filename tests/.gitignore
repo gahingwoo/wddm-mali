@@ -3,3 +3,4 @@
 /jobqueue-host/queue.inc
 /dditable-host/table.inc
 /segment-host/drv.inc
+/stream-host/pan_stream.inc
