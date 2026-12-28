@@ -1,0 +1,139 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: video pictures larger than 4096x2304
+
+Every codec was offered up to 4096x2304, which also kept upright 4K out.
+With UmdVideoLarge (bits 26 and 27 of the KMD's word) the size is asked of
+the decoder's backend (vdec_size_offered), which knows the chip: 1 what the
+chip is said to decode, 2 also H.264 beyond that on the RK3576. 0, the
+default: 4096x2304 as before.
+
+CreateVideoDecoder now refuses what is not offered. Microsoft's H.264
+decoder makes a decoder of the stream's size whatever the number of
+configurations was, so until now the limit did not hold for it: in a
+process with a decoder a 4500x3000 stream went to the hardware.
+
+With the setting UmdVideo 2 also reaches WWAHost.exe, which plays Windows
+Setup's 4500x3000 film; and mfsize.exe, the test of all this, is one of the
+players.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index db3a77a..bc69b2b 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -111,6 +111,10 @@ ProcessIs(const char *const *names, unsigned count)
+  *               the application's texture, 1 where it has the rows the
+  *               decoder likes, 2 also Chromium's 1080 (vdec.h
+  *               vdec_options.av1_zero_copy).
++ *   bits 26-27  UmdVideoLarge: pictures beyond 4096x2304, 1 what the chip
++ *               is said to decode, 2 also H.264 on the RK3576
++ *               (vdec_size_offered). With either, 2 above also takes in
++ *               WWAHost.exe, which plays Windows Setup's 4500x3000 film.
+  * A UMD from before these bits sees a value above 3 and offers nothing.
+  */
+ #define VIDEO_CODECS_ALL 0xFu
+@@ -118,7 +122,7 @@ ProcessIs(const char *const *names, unsigned count)
+ #define VIDEO_ASYNC (1u << 21)          /* maliwddm_abi.h MW_UMD_VIDEO_ASYNC: queued decodes (vdec.c) */
+ #define VIDEO_TEN_BIT (1u << 22)        /* maliwddm_abi.h MW_UMD_VIDEO_10BIT: HEVC Main 10, VP9 profile 2 */
+ #define VIDEO_PROCESSOR (1u << 23)      /* maliwddm_abi.h MW_UMD_VIDEO_PROCESSOR: VideoBlit.cpp */
+-static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp, g_video_av1_zc;
++static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp, g_video_av1_zc, g_video_large;
+ static bool g_video_zero_copy = true;
+ static bool g_video_ten_bit;
+ static bool g_video_processor;
+@@ -149,7 +153,10 @@ VideoEffective(unsigned setting)
+ {
+    static const char *const players[] = {
+       "mpv.exe", "ffmpeg.exe", "ffplay.exe", "ffprobe.exe", "vlc.exe",
+-      "vdectest.exe", "d3dprobe.exe",
++      "vdectest.exe", "d3dprobe.exe", "mfsize.exe",
++   };
++   static const char *const hosts[] = {
++      "wwahost.exe",
+    };
+    static const char *const never[] = {
+       "dwm.exe", "logonui.exe", "consent.exe",
+@@ -162,6 +169,7 @@ VideoEffective(unsigned setting)
+    g_video_av1_synth = (setting >> 16) & 1;
+    g_video_vp9_mpp = (setting >> 18) & 3;
+    g_video_av1_zc = (setting >> 24) & 3;        /* maliwddm_abi.h MW_UMD_VIDEO_AV1_ZERO_COPY */
++   g_video_large = (setting >> 26) & 3;         /* maliwddm_abi.h MW_UMD_VIDEO_LARGE */
+    g_video_zero_copy = !(setting & VIDEO_NO_ZERO_COPY);
+    g_video_ten_bit = (setting & VIDEO_TEN_BIT) != 0;
+    g_video_processor = (setting & VIDEO_PROCESSOR) != 0;
+@@ -171,6 +179,8 @@ VideoEffective(unsigned setting)
+       return 0;
+    if (level == 3)
+       return 2;
++   if (g_video_large && ProcessIs(hosts, ARRAYSIZE(hosts)))
++      return level;
+    return ProcessIs(players, ARRAYSIZE(players)) ? level : 0;
+ }
+ 
+@@ -235,11 +245,6 @@ static const VideoProfile Profiles[] = {
+    { &ProfileAv1Profile0, VDEC_CODEC_AV1, 1, "AV1 Main 10 bit", DXGI_FORMAT_P010, true },
+ };
+ 
+-/* The VDPU383's limit as this UMD offers it, for every codec (vendor:
+- * H.264 4096x2304, the others 8K; the board has run up to 1080p). */
+-#define VIDEO_MAX_WIDTH  4096
+-#define VIDEO_MAX_HEIGHT 2304
+-
+ static bool
+ CodecOffered(vdec_codec codec)
+ {
+@@ -443,12 +448,21 @@ VideoCheckVideoDecoderFormat(D3D10DDI_HDEVICE hDevice, const GUID *pGuid, DXGI_F
+    *pSupported = DescSupported(CastDevice(hDevice), pGuid, Format) != NULL;
+ }
+ 
++/* 4096x2304 for every codec; beyond that UmdVideoLarge and what the decoder
++ * takes (vdec_size_offered). */
++static bool
++SizeOffered(const GUID *guid, DXGI_FORMAT format, UINT width, UINT height)
++{
++   const VideoProfile *p = FindProfile(guid, format);
++   return p && vdec_size_offered(p->codec, width, height, g_video_large);
++}
++
+ static VOID APIENTRY
+ VideoGetVideoDecoderConfigCount(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
+                                 UINT *pCount)
+ {
+    *pCount = DescSupported(CastDevice(hDevice), &pDesc->Guid, pDesc->OutputFormat) &&
+-             pDesc->SampleWidth <= VIDEO_MAX_WIDTH && pDesc->SampleHeight <= VIDEO_MAX_HEIGHT ? 1 : 0;
++             SizeOffered(&pDesc->Guid, pDesc->OutputFormat, pDesc->SampleWidth, pDesc->SampleHeight) ? 1 : 0;
+ }
+ 
+ static VOID APIENTRY
+@@ -544,6 +558,15 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+                   pCreate->Config.ConfigBitstreamRaw);
+       return E_INVALIDARG;
+    }
++   /* Media Foundation's H.264 decoder makes one of the stream's size
++    * whatever VideoGetVideoDecoderConfigCount said, and decodes in software
++    * when it is refused here (tools/windows/mfsize). */
++   if (!SizeOffered(&pCreate->Desc.Guid, pCreate->Desc.OutputFormat, pCreate->Desc.SampleWidth,
++                    pCreate->Desc.SampleHeight)) {
++      DebugPrintf("video: CreateVideoDecoder refused: %s %ux%u is more than is offered (UmdVideoLarge %u)\n",
++                  p->name, pCreate->Desc.SampleWidth, pCreate->Desc.SampleHeight, g_video_large);
++      return E_INVALIDARG;
++   }
+    d->profile = p;
+    d->width = pCreate->Desc.SampleWidth;
+    d->height = pCreate->Desc.SampleHeight;
+@@ -594,10 +617,12 @@ VideoDestroyVideoDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+    DebugPrintf("video: %s decoder %ux%u destroyed after %u frames, %u errors, %u into the texture; "
+                "%u failed ones shown as the last good one; "
+                "process total %u pictures, %u errors, %u us in the decoder, driver runs %u%s%s; "
+-               "zero copy %u pictures, %u textures imported, %u refused, %u refreshed\n",
++               "zero copy %u pictures, %u textures imported, %u refused, %u refreshed; "
++               "decoder buffers %u MB at most\n",
+                d->profile ? d->profile->name : "?", d->width, d->height, d->frames, d->errors, d->zero_copy, d->put_back,
+                st.pictures, st.errors, st.hw_us_total, st.driver_runs, st.fake ? " (fake)" : "",
+-               st.iommu ? " (IOMMU)" : "", st.zero_copy, st.imports, st.import_failures, st.refreshes);
++               st.iommu ? " (IOMMU)" : "", st.zero_copy, st.imports, st.import_failures, st.refreshes,
++               (unsigned)(st.mem_peak >> 20));
+    /* Why the decoder did not take a texture (vdpu383.sys LastImport* and
+     * maliwddm VdecLast* in their Device Parameters say more). */
+    if (st.import_failures)

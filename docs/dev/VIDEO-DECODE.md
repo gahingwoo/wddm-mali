@@ -71,8 +71,8 @@ and VP9 profile 0 (VP9 from 32x32, smaller decoders are refused so the
 player decodes in software). AV1: the RK3588's separate AV1 decoder,
 `ACPI\RKCP0981` under the same firmware option, vdpu383.sys ip 981
 (woa-rockchip 2744c52 or newer); vdec.c sends AV1 there through a second
-KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`), no zero copy
-yet. The profile is offered only when that decoder answers; `UmdVideoAv1`
+KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`); zero copy
+only with `UmdVideoAv1ZeroCopy` (section 8). The profile is offered only when that decoder answers; `UmdVideoAv1`
 0 takes it out of `UmdVideoCodecs`. Defaults on the RK3588:
 `UmdVideo` 2, `UmdReportFL11` 1, `UmdVideoZeroCopy` 1, `UmdVideoAsync` 1. With
 `UmdReportFL11` 1, `UmdVideo` 2 reaches the Chromium GPU process (Mesa
@@ -114,7 +114,10 @@ UMD environment variables, for tests:
 | `D3D10UMD_VDEC_ZEROCOPY=0` | force the copy path |
 | `D3D10UMD_UMDVIDEO=<n>` | `UmdVideo` when no KMD answers (CI) |
 | `D3D10UMD_VDEC_FAKE_IP=381` | with the fake: build the RK3588 VDPU381's register file (CI) |
-| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 and HEVC zero copy pictures to a worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 and HEVC zero copy pictures to their decoder's worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_VDEC_SYNC_ALL=1` | every entry point waits for every queued picture, as before Mesa patch 0400 (the file `C:\mali\vdec-sync-all` does the same, in a browser too) |
+| `D3D10UMD_VDEC_FAKE_EXPORT=1` | with the fake: decode into a software renderer's textures (CI) |
+| `D3D10UMD_VDEC_FAKE_DELAY_US=<n>`, `D3D10UMD_VDEC_FAKE_NO_WAIT=1` | with the fake: a queued picture takes this long; the waits for one texture do nothing, to show that a test sees it (CI) |
 | `D3D10UMD_VDEC_PROFILE=<file>` | per decoder, append the mean time per picture: application, backend, call, and the driver's split (decoder, interrupt to thread) from vdpu383.sys interface 6 |
 
 ## 3. Codec status
@@ -127,7 +130,7 @@ UMD environment variables, for tests:
 | AV1 Main, 8 bit | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | reference slot bug fixed (section 9), not rerun on the board; 21 streams checked off the board |
 | HEVC Main 10 (RK3588, `UmdVideo10Bit` 1) | `107af0e0-ef1a-4d19-aba8-67a163073d13` | 1 | P010 out; board 2026-12-21: FFmpeg d3d11va 1080p bit exact vs software, about 100 fps; Edge lists it, playback not checked |
 | VP9 profile 2 (RK3588, `UmdVideo10Bit` 1) | `a4c749ef-6ecf-48aa-8448-50a7a1165ff7` | 1 | P010 out; Edge lists it as hardware decode, playback not checked |
-| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, no zero copy; board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
+| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, copied unless `UmdVideoAv1ZeroCopy` is on (not on a board yet); board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
 | HEVC Main 10, VP9 profile 2, AV1 Main 10 bit (RK3576, `UmdVideo10Bit` 1) | as above | 1 | P010 out; not run through D3D11 on a board. The decoder's own test, `vdpu383test`, was bit exact with one VP9 and two AV1 10-bit streams on the TaishanPi 3M (2026-11-25); HEVC Main 10 has run nowhere, its registers are mainline's |
 | V4 video processor and plane views | | | CI on softpipe only; Edge 2026-11-26 showed wrong chroma through the plane views (CHROMIUM-VIDEO.md, C3) |
 
@@ -153,6 +156,51 @@ software. Default stays 0. AV1 on the RK3588's AV1 decoder needs no unpack:
 that decoder writes P010 into the decoder's own surfaces and each picture is
 copied (Mesa patch 0109).
 
+### Queued pictures
+
+With `UmdVideoAsync` 1 an H.264 or HEVC picture that goes into the
+application's texture is queued (up to three per decoder) and
+`DecoderEndFrame` returns. Each decoder has a queue and a worker thread;
+vdpu383.sys takes the calls of all of them in turn. What reads or writes a
+texture waits for the pictures concerned and no others (`Video.h`
+`VideoWaitPictures`, `VideoWaitDraw`, `VideoWaitShared`; `vdec.h`
+`vdec_sync_texture`): draws for the NV12 views bound to them, copies and
+blits for their source and destination, a flush, an event query and a
+present for shared textures (not in Chromium's GPU process, which keeps
+them to itself), a texture opened from another device for all. The last
+lines of a decoder in the UMD log have
+`N pictures queued; N waits for one, mean, 99%, longest`.
+
+### Pictures that fail
+
+A decode that ends in an error, a timeout or an IOMMU fault, a picture the
+register builder refuses, a texture taken back and not given again:
+
+- The texture gets the last good picture of the stream (black before there
+  is one), before anything reads it and before the decoder refers to it.
+- The next `SubmitDecoderBuffers` returns `E_OUTOFMEMORY` once, except in
+  Chromium's GPU process: after its first frame Chromium takes any failure
+  of these calls for the end of the stream. FFmpeg logs it, ends the frame
+  and goes on. `DecoderEndFrame` cannot say it: the DDI gives it no result,
+  and an error handed to the runtime there removes the device (seen in
+  mesa.yml).
+- `DecoderExtension` with function 7 is the DXVA status query
+  (`DXVA_Status_H264` and the other codecs' structures): the pictures done
+  since the last query, the latest first; status 0, 2, or 3 from the third
+  failure in a row; the number of damaged blocks is always "no estimate",
+  neither mainline nor MPP reads one. A picture the decoder calls ready but
+  decoded wrong cannot be seen.
+- After three failures in a row the decoder forgets what it carries from
+  picture to picture (VP9 and AV1 probabilities). The core is reset by
+  vdpu383.sys after each failure, as before. After a failure the next
+  decodes wait 250 ms for the decoder at most instead of 2 s, so that a
+  broken stream does not hold up the others.
+
+`tests/vdec-host` `make errors`: failing decodes and 500 damaged streams
+beside a good one that stays exact; mesa.yml `failq3`, `failq5` and
+`failcopy` through the D3D11 runtime (`vdectest --fake-fail N`,
+`D3D10UMD_VDEC_FAKE_FAIL=N`).
+
 ## 4. Tests and CI
 
 - `tools/windows/vdectest/`: drives `ID3D11VideoContext` as FFmpeg's
@@ -174,6 +222,12 @@ copied (Mesa patch 0109).
   register 66 differs); the triangle and present tests on the D3D11.1
   interface as mpv.exe and ffplay.exe; and that `UmdVideo` 0, an unlisted
   process and a missing `\\.\VDPU383` give no decoder.
+
+- `tools/windows/broken-streams.ps1`: damaged streams of every codec through
+  FFmpeg on the board, beside a good film whose MD5 has to stay right.
+- [tools/video-drops](../../tools/video-drops): one film in all four codecs,
+  with and without sound, in Edge or Chrome, with dropped frames, stalls and
+  decode times written down. For the board; CI only checks that it measures.
 
 ## 5. Board test: install, H.264, V4
 
@@ -377,6 +431,85 @@ time a small part of the wall time; decode count up by the frames
 decoded; imports made and none failed. Then `UmdVideoZeroCopy` 0, full
 restart, the same script for the copy-path numbers. This is also the
 back-out.
+
+### AV1 on the RK3588 (`UmdVideoAv1ZeroCopy`)
+
+Off by default, not on a board yet. The AV1 decoder keeps its references in
+tiled pictures of its own; its post-processor writes the shown picture, with
+film grain, as NV12 or P010 at any address and pitch. With the setting that
+is the application's texture, 8 and 10 bit (`video/vdec.c` `place_981`), and
+the CPU copies nothing. The texture is imported into the AV1 decoder's
+session and IOMMU; one that the VDPU381 has too is imported into both
+(maliwddm `vdecimporters.h`), and both lose it when its pages go. Each
+picture is decided on its own: what does not fit is copied as before. AV1
+pictures are not queued.
+
+| Value | Which textures |
+|---|---|
+| 0 | none, every picture copied |
+| 1 | those with at least the picture's rows rounded up to 16: 720, 2160, FFmpeg's 1152 |
+| 2 | also those with fewer: Chromium's 1080. The post-processor is then told 1080 rows (`V981_Av1Input.out_rows`) |
+
+Mainline gives this post-processor multiples of 16 only, so what it does at
+row 1080 is in no public source. If it wrote 8 rows more, they would land in
+the chroma and in the next slice. Before 2 is used on a board,
+`vdpu383test --ip 981 decode ... --out-rows 1080 [--out-gap 16]`
+(woa-rockchip) has to say `SAFE`. If it does not, the way left is to ask
+programs for taller textures.
+
+Needs a reload of maliwddm (a restart) after a change of the setting, and
+vdpu383.sys with interface 7 (its imports already work for both devices).
+
+### Large pictures (`UmdVideoLarge`)
+
+Off by default, not on a board yet. Sizes beyond 4096x2304
+(`video/vdec.c` `vdec_size_offered`):
+
+| | RK3588 | RK3576 |
+|---|---|---|
+| 0 | 4096x2304 | 4096x2304 |
+| 1 | H.264, HEVC, VP9: sides to 8192, 8192x4352 in all | HEVC, VP9: the same; H.264: 4096x2304 in all, so 2160x3840 too |
+| 2 | as 1 | as 1, and H.264 as on the RK3588 |
+| AV1 | 4096x2304 always | 4096x2304 always |
+
+The RK3588 is sold as decoding H.264 at 7680x4320. Rockchip's brief
+datasheet of the RK3576 promises H.264 level 5.1 only; mainline's rkvdec lists
+65520x65520 for its decoder and MPP has row buffer sizes for more than 4096
+across, so it may well work and only a board can say.
+
+What Microsoft's H.264 decoder (`msmpeg2vdec.dll` 10.0.26100, ARM64) does,
+from `tools/windows/mfsize` on CI's Windows:
+
+- it decodes 4500x3000, 7680x4320 and upright pictures through Direct3D 11,
+  at levels 5.1, 5.2 and 6.0, though its documentation stops at level 5.1;
+- it asks for the number of configurations and does not heed a 0: it makes a
+  decoder of the stream's size anyway. So `CreateVideoDecoder` refuses the
+  sizes that are not offered;
+- its texture has 12 slices for streams with up to 3 references, 16 for 8.
+
+Memory at 4500x3000 with 12 slices: 247 MB of texture, and what the decoder
+keeps itself. That was the motion vectors of every slice (13.7 MB each on the
+VDPU383, 6.8 MB on the VDPU381); for pictures beyond 4096x2304 `take_over`
+gives a picture the memory of one that is no reference any more: with the
+test stream through Microsoft's decoder on CI, 69 MB in all for the VDPU383 and
+36 MB for the VDPU381. The decoder's last log line says how much it was. vdpu383.sys before the branch
+`video-large` of woa-rockchip refuses to import textures above 256 MiB, which
+16 slices are: those pictures are copied.
+
+The picture is drawn by the GPU: no overlay plane is reported, so its width
+does not have to fit the display controller's 4096.
+
+`UmdVideo` 2 names the programs that get a decoder. With `UmdVideoLarge` 1 or
+2 `WWAHost.exe` is one, for Windows Setup's `oobe-intro.mp4` (4500x3000).
+
+On a board, with the setting on and after a full restart (the files are in
+CI's `vdectest-arm64`):
+
+    .\mfsize.exe box-4500x3000-high.mp4 real hash
+    .\mfsize.exe box-4500x3000-high.mp4 none hash
+
+The first has to say `HARDWARE` and both `hash: 12 pictures
+ce3cb4136a7cb4ff`, which is FFmpeg's software decode too.
 
 ## 9. Known issues
 

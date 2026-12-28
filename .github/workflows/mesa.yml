@@ -24,6 +24,8 @@ on:
       - 'tools/windows/d3d11gaps.cpp'
       - 'tools/windows/fl11*.h'
       - 'tools/windows/vdectest/**'
+      - 'tools/windows/mfsize/**'
+      - 'tests/data/**'
       - 'tools/windows/vp-test.ps1'
       - 'video/**'
       - 'drivers/malicsf/**'
@@ -546,7 +548,44 @@ jobs:
           $env:D3D10UMD_VDEC_ASYNC = '1'
           $decasync = Run-Exe 'decodeasync' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --vp"
           $srvasync = Run-Exe 'srvasync' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv"
+          # 0400: the pictures decoded into the textures themselves
+          # (D3D10UMD_VDEC_FAKE_EXPORT: softpipe's memory instead of
+          # maliwddm's export) by a worker that takes 4 ms for each, so a
+          # draw, a copy or a blit that does not wait for the picture it
+          # reads sees the one before. The run without the waits
+          # (D3D10UMD_VDEC_FAKE_NO_WAIT) has to go wrong, or these tests
+          # would prove nothing.
+          $env:D3D10UMD_VDEC_FAKE_EXPORT = '1'
+          $env:D3D10UMD_VDEC_FAKE_DELAY_US = '4000'
+          $waits = @()
+          foreach ($w in @(@{ k = 'waitvp'; a = '--vp' }, @{ k = 'waitsrv'; a = '--srv' }, @{ k = 'waitsrvlate'; a = '--srv-late' },
+                           @{ k = 'waitchrtex'; a = '--chromium-tex --open' }, @{ k = 'waitcopy'; a = '--srv'; e = 'D3D10UMD_NV12_ALIAS'; v = '0' },
+                           @{ k = 'waitvpnew'; a = '--vp'; e = 'D3D10UMD_UMDVIDEO'; v = '8388610' },
+                           @{ k = 'waitall'; a = '--srv'; e = 'D3D10UMD_VDEC_SYNC_ALL'; v = '1' },
+                           @{ k = 'waitnone'; a = '--srv'; e = 'D3D10UMD_VDEC_FAKE_NO_WAIT'; v = '1' })) {
+            $old = $null
+            if ($w.e) { $old = [Environment]::GetEnvironmentVariable($w.e); Set-Item "Env:$($w.e)" $w.v }
+            Remove-Item C:\mali\log\vdectest* -ErrorAction SilentlyContinue
+            $c = Run-Exe $w.k 'vdectest.exe' "`"$dll`" `"$stream`" --fake $($w.a)"
+            if ($w.e) { if ($null -eq $old) { Remove-Item "Env:$($w.e)" } else { Set-Item "Env:$($w.e)" $old } }
+            $lines = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | ForEach-Object { Get-Content $_.FullName })
+            $lines | Select-String 'video:' | Select-Object -First 30 | ForEach-Object { $_.Line }
+            $q = @($lines | Select-String 'video: (\d+) pictures queued' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+            $waits += [pscustomobject]@{ Tag = $w.k; Exit = $c; Queued = ($q | Measure-Object -Maximum).Maximum }
+          }
+          # 0401: every third (fifth) picture fails after it was queued: its
+          # layer must show the last good one, by the time it is read, the
+          # DXVA status query tells which it was, the device lives.
+          $fails = @()
+          foreach ($n in 3, 5) {
+            $env:D3D10UMD_VDEC_FAKE_FAIL = "$n"
+            $fails += [pscustomobject]@{ Tag = "failq$n"; Exit = Run-Exe "failq$n" 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv --fake-fail $n" }
+          }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_EXPORT, Env:D3D10UMD_VDEC_FAKE_DELAY_US
           Remove-Item Env:D3D10UMD_VDEC_ASYNC
+          # and at once, in the call, on the way through the decoder's own surfaces
+          $fails += [pscustomobject]@{ Tag = 'failcopy'; Exit = Run-Exe 'failcopy' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv --fake-fail 5" }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_FAIL
           # 0083: the decoder texture as FFmpeg makes it (BIND_DECODER |
           # BIND_SHADER_RESOURCE, 0x208) with R8/R8G8 views over its slices,
           # made before the first decode and after decodes (the plane
@@ -605,6 +644,48 @@ jobs:
             Write-Host "===== ${tag}: $($f[0]) $($f[3..9] -join ' '): register log md5 $md5, vdpu383test's $($f[2])"
             $codecRuns += [pscustomobject]@{ Tag = $tag; Stream = $f[0]; Frames = $f[1]; Want = $f[2]; Got = $md5; Exit = $c }
           }
+          # 0402: the RK3588's AV1 decoder into the texture itself
+          # (UmdVideoAv1ZeroCopy, bits 24 and 25), 8 and 10 bit, softpipe's
+          # memory standing in for the export; with 0 every picture copied.
+          $env:D3D10UMD_VDEC_FAKE_IP = '381'
+          $env:D3D10UMD_VDEC_FAKE_AV1D = '1'
+          $env:D3D10UMD_VDEC_FAKE_EXPORT = '1'
+          $av1zc = @()
+          foreach ($a in @(@{ k = 'av1zc8'; f = 'testsrc-352x288-2tiles.av1.ivf'; v = 16777218; into = $true },
+                           @{ k = 'av1zc10'; f = 'testsrc-352x288-10bit.av1.ivf'; v = 20971522; into = $true },
+                           @{ k = 'av1zc0'; f = 'testsrc-352x288-10bit.av1.ivf'; v = 4194306; into = $false })) {
+            $env:D3D10UMD_UMDVIDEO = "$($a.v)"
+            $before = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | ForEach-Object { $_.Name })
+            $c = Run-Exe $a.k 'vdectest.exe' "`"$dll`" `"$((Resolve-Path tests\data\$($a.f)).Path)`" --fake"
+            $l = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | Where-Object { $before -notcontains $_.Name } | ForEach-Object { Get-Content $_.FullName } | Select-String 'video:.* destroyed after|video:.*decoder .* created' | ForEach-Object { $_.Line })
+            $l | ForEach-Object { Write-Host $_ }
+            $n = if (($l -join "`n") -match 'destroyed after (\d+) frames, 0 errors, (\d+) into the texture') { @([int]$Matches[1], [int]$Matches[2]) } else { @(-1, -1) }
+            $av1zc += [pscustomobject]@{ Tag = $a.k; Exit = $c; Ok = $n[0] -gt 0 -and $n[1] -eq $(if ($a.into) { $n[0] } else { 0 }) }
+          }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_AV1D, Env:D3D10UMD_VDEC_FAKE_EXPORT
+          # 0403: 4500x3000 H.264 (UmdVideoLarge, bits 26 and 27), by
+          # vdectest and by Microsoft's own decoder (mfsize): on the
+          # RK3576 with 2 only, on the RK3588 from 1; where it is not
+          # offered, Microsoft's decoder decodes it in software.
+          cl /nologo /W3 /O2 /MD tools\windows\mfsize\mfsize.c /Fe:vt\mfsize.exe
+          if ($LASTEXITCODE) { throw 'mfsize build failed' }
+          $box = (Resolve-Path tests\data\box-4500x3000-high.264).Path
+          $boxmp4 = (Resolve-Path tests\data\box-4500x3000-high.mp4).Path
+          $env:D3D10UMD_VDEC_FAKE_EXPORT = '1'
+          $large = @()
+          foreach ($a in @(@{ k = 'large383v2'; ip = 383; v = 134217730; on = $true }, @{ k = 'large381v1'; ip = 381; v = 67108866; on = $true },
+                           @{ k = 'large383v1'; ip = 383; v = 67108866; on = $false }, @{ k = 'large381v0'; ip = 381; v = 2; on = $false })) {
+            $env:D3D10UMD_VDEC_FAKE_IP = "$($a.ip)"
+            $env:D3D10UMD_UMDVIDEO = "$($a.v)"
+            $before = @(Get-ChildItem C:\mali\log | ForEach-Object { $_.Name })
+            $c = Run-Exe $a.k 'vdectest.exe' "`"$dll`" `"$box`" --fake"
+            $m = Run-Exe "mf$($a.k)" 'mfsize.exe' "`"$boxmp4`" umd `"$dll`"$(if (-not $a.on) { ' hash' })"
+            Get-ChildItem C:\mali\log | Where-Object { $before -notcontains $_.Name } | ForEach-Object { Get-Content $_.FullName } |
+              Select-String 'video:.* destroyed after|video:.*decoder .* created|CreateVideoDecoder|video: NV12' | ForEach-Object { Write-Host $_.Line }
+            $large += [pscustomobject]@{ Tag = $a.k; On = $a.on; Exit = $c; Mf = $m }
+          }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_EXPORT
+          $mfnone = Run-Exe 'mfnone' 'mfsize.exe' "`"$boxmp4`" none hash"
           # 0108: UmdVideo10Bit lists HEVC Main 10 and VP9 profile 2 with P010
           # on the VDPU381; on the VDPU383 (the RK3576) also AV1 Main.
           $env:D3D10UMD_UMDVIDEO = '4194306'
@@ -681,6 +762,24 @@ jobs:
           if ($vpnewsrv -ne 0 -or $t['vpnewsrv'] -notmatch 'fake pattern: MATCH') { throw "decoding with UmdVideoProcessor 1 failed ($vpnewsrv)" }
           if ($t['decode'] -notmatch 'through the video processor: MATCH') { throw 'the decoded picture through the video processor did not match' }
           if ($decasync -ne 0 -or $t['decodeasync'] -notmatch 'fake pattern: MATCH' -or $t['decodeasync'] -notmatch 'frames out 12') { throw "queued decode through ID3D11VideoContext failed ($decasync)" }
+          if ($waits.Count -ne 8) { throw "expected 8 runs with queued pictures, got $($waits.Count)" }
+          foreach ($w in $waits) {
+            $o = (Get-Content "vdec-$($w.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            $good = $w.Exit -eq 0 -and $o -match 'fake pattern: MATCH' -and $o -match 'frames out 12'
+            if ($o -notmatch 'frames out 12' -or $w.Queued -lt 12) { throw "$($w.Tag): $($w.Queued) pictures queued, expected every one of 12" }
+            if ($w.Tag -eq 'waitnone' -and $good) { throw 'the test does not see a missing wait' }
+            if ($w.Tag -ne 'waitnone' -and -not $good) { throw "$($w.Tag): a queued picture was read before it was decoded, or the decode failed ($($w.Exit))" }
+          }
+          foreach ($a in $av1zc) {
+            $o = (Get-Content "vdec-$($a.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($a.Exit -ne 0 -or -not $a.Ok -or $o -notmatch 'fake pattern: MATCH' -or $o -notmatch 'frames out 12') { throw "$($a.Tag): AV1 into the texture failed ($($a.Exit))" }
+          }
+          foreach ($f in $fails) {
+            $o = (Get-Content "vdec-$($f.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($o -match '(failures told by a later SubmitDecoderBuffers: .*)') { Write-Host "$($f.Tag): $($Matches[1])" }
+            if ($f.Exit -ne 0 -or $o -notmatch 'fake pattern: MATCH' -or $o -notmatch 'frames out 12' -or
+                $o -notmatch 'status query: 0x00000000, 12 pictures of 12, .* MATCH' -or $o -notmatch 'device removed reason 0x00000000') { throw "$($f.Tag): failed pictures not made good or not told ($($f.Exit))" }
+          }
           foreach ($r in @(@{ k = 'srv'; c = $srv }, @{ k = 'srvasync'; c = $srvasync }, @{ k = 'srvlate'; c = $srvlate }, @{ k = 'srvzc0'; c = $srvzc0 },
                            @{ k = 'srvcopy'; c = $srvcopy }, @{ k = 'srvcopylate'; c = $srvcopylate })) {
             $o = $t[$r.k]
@@ -703,6 +802,18 @@ jobs:
           $o = $t['probe10bit981']
           if ($p10_981 -ne 0 -or $o -notmatch 'decoder profiles: 6' -or $o -notmatch 'AV1 Main NV12 yes P010 yes' -or
               $o -notmatch 'HEVC Main 10 NV12 no P010 yes') { throw "UmdVideo10Bit with the RK3588 AV1 decoder: expected AV1 Main once, NV12 and P010 ($p10_981)" }
+          foreach ($r in $large) {
+            $o = (Get-Content "vdec-$($r.Tag).txt") -join "`n"
+            $m = (Get-Content "vdec-mf$($r.Tag).txt") -join "`n"
+            if ($r.On) {
+              if ($r.Exit -ne 0 -or $o -notmatch 'fake pattern: MATCH') { throw "$($r.Tag): 4500x3000 through vdectest failed ($($r.Exit))" }
+              if ($r.Mf -ne 0 -or $m -notmatch 'result: HARDWARE: 12 pictures \(12 in textures\).*\(4512x3008\), 0 refused.* 12 pictures submitted') { throw "$($r.Tag): Media Foundation did not decode 4500x3000 with the driver ($($r.Mf))" }
+            } else {
+              if ($r.Exit -eq 0) { throw "$($r.Tag): vdectest got a 4500x3000 decoder that is not offered" }
+              if ($r.Mf -ne 0 -or $m -notmatch 'result: software: 12 pictures.* 0 decoders' -or $m -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "$($r.Tag): Media Foundation did not go to software ($($r.Mf))" }
+            }
+          }
+          if ($mfnone -ne 0 -or ((Get-Content vdec-mfnone.txt) -join "`n") -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "mfsize's software pictures are not FFmpeg's ($mfnone)" }
           if ($codecRuns.Count -lt 4) { throw "expected 4 HEVC/VP9/AV1 runs from reglog.md5, got $($codecRuns.Count)" }
           foreach ($r in $codecRuns) {
             $out = (Get-Content "vdec-$($r.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
@@ -716,7 +827,10 @@ jobs:
           name: vdectest-arm64
           path: |
             vt/vdectest.exe
+            vt/mfsize.exe
             tools/windows/vp-test.ps1
+            tests/data/box-4500x3000-high.264
+            tests/data/box-4500x3000-high.mp4
             tests/data/testsrc-176x144-high.264
             tests/data/testsrc-176x144-main.hevc
             tests/data/testsrc-176x144-p0.ivf

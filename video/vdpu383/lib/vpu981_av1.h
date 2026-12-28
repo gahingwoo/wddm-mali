@@ -180,6 +180,11 @@ typedef struct V981_Av1Input {
      * pitch in bytes */
     unsigned int   pic_width, pic_height;
     unsigned int   out_stride;
+    /* the rows the post-processor is told to write, even; 0: pic_height.
+     * Fewer than pic_height for an output whose chroma starts there (a
+     * 1080-row texture). Mainline always has a multiple of 16, so whether
+     * the hardware stops at any other row only a board can say. */
+    unsigned int   out_rows;
 } V981_Av1Input;
 
 void v981_av1_reset(V981_Av1State *s);

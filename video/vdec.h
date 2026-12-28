@@ -85,9 +85,16 @@ typedef struct vdec_options {
      * decoder's own; never zero copy. Pictures come out as VDEC_FMT_NV15,
      * for vdec_picture_to_p010. AV1 on the RK3588's AV1 decoder
      * (vdec_codec_available): that decoder writes P010 itself, pictures
-     * come out as VDEC_FMT_P010 (in surfaces of the decoder's own, as its
-     * 8-bit ones are). */
+     * come out as VDEC_FMT_P010, in surfaces of the decoder's own or, with
+     * av1_zero_copy, in the application's texture, as its 8-bit ones do. */
     unsigned ten_bit;
+    /* AV1 on the RK3588's AV1 decoder: 1: its pictures, 8 and 10 bit, go
+     * into the application's texture (vdec_set_target) when that has as many
+     * rows as the picture rounded up to 16; 2: also when it has fewer
+     * (Chromium's 1080), which needs a board's word that the decoder writes
+     * no row more. 0: into surfaces of the decoder's own, copied by the
+     * caller. References are the decoder's own pictures in every case. */
+    unsigned av1_zero_copy;
 } vdec_options;
 
 /* vdec_picture.format */
@@ -104,14 +111,33 @@ typedef struct vdec_picture {
     unsigned stride;            /* bytes per row, both planes */
     unsigned luma_rows;         /* rows of luma before the chroma starts */
     unsigned width, height;     /* the picture (H.264: macroblocks * 16; HEVC, VP9, AV1: as coded) */
-    unsigned format;            /* VDEC_FMT_*; NV15 and P010 are never in_target */
+    unsigned format;            /* VDEC_FMT_*; NV15 is never in_target */
+    unsigned number;            /* the decoder's pictures in decode order, from 1 (vdec_result) */
 } vdec_picture;
+
+/* What became of a picture. VDEC_PENDING: queued or being decoded. */
+#define VDEC_PENDING    0
+#define VDEC_DECODED    1
+#define VDEC_FAILED     2
+#define VDEC_UNKNOWN    3       /* no such picture, or longer ago than is kept */
+
+typedef struct vdec_report {
+    unsigned number;
+    unsigned feedback;          /* its StatusReportFeedbackNumber */
+    unsigned index;             /* its surface index */
+    unsigned field;             /* H.264: 0 a frame, 1 a field, 2 a field with CurrPic's AssociatedFlag */
+    unsigned result;            /* VDEC_* above */
+    unsigned bad_row;           /* how many had failed in a row with it */
+} vdec_report;
 
 /* How the decoder is reached (vdec_stats.path; vdec.c, "transport") */
 #define VDEC_PATH_NONE      0
 #define VDEC_PATH_DIRECT    1   /* \\.\VDPU383 opened by this process (UserAccess) */
 #define VDEC_PATH_KMD       2   /* through maliwddm, MW_ESCAPE_VDEC_CALL */
 #define VDEC_PATH_MEM       3   /* the fake in ordinary memory (CI) */
+
+#define VDEC_WAIT_BUCKETS   10
+#define VDEC_WAIT_BUCKET_US 250u
 
 typedef struct vdec_stats {
     unsigned pictures;          /* decoded by this process */
@@ -132,7 +158,15 @@ typedef struct vdec_stats {
     unsigned kmd_calls;         /* escapes to maliwddm made by this process */
     unsigned session_runs;      /* vdpu383.sys's decodes through sessions (all processes), 0 if unknown */
     unsigned ip;                /* the decoder: 383 (RK3576 VDPU383) or 381 (RK3588 VDPU381; AV1 there on its AV1 decoder) */
-    unsigned async;             /* pictures queued to the worker thread (D3D10UMD_VDEC_ASYNC) */
+    unsigned async;             /* pictures queued to a worker thread (D3D10UMD_VDEC_ASYNC) */
+    uint64_t mem, mem_peak;     /* bytes of decoder buffers this process has now, and had at most; textures not */
+    unsigned resets;            /* decoder states started afresh after pictures that failed in a row */
+    /* the waits for queued pictures that did wait (vdec_sync*), in us;
+     * wait_hist[b] those shorter than VDEC_WAIT_BUCKET_US << b, the last
+     * the rest */
+    unsigned waits, wait_us_max;
+    uint64_t wait_us_total;
+    unsigned wait_hist[VDEC_WAIT_BUCKETS];
 } vdec_stats;
 
 /*
@@ -152,6 +186,7 @@ typedef struct vdec_target {
     vdec_refresh_fn refresh;
     void *refresh_ctx;
     uint8_t *fake_map;
+    unsigned shared;            /* 1: other processes may have it open (vdec_sync_shared) */
 } vdec_target;
 
 /* 1 when a decoder can be opened in this process (the device or the fake);
@@ -178,6 +213,14 @@ int vdec_picture_to_p010(const vdec_picture *pic, uint8_t *dst, unsigned dst_str
  * RK3588 for AV1 its separate AV1 decoder answering (\\.\VPU981, ip 981;
  * the KMD path asks through VDEC_KMD_VERSION_VPU981). */
 int vdec_codec_available(vdec_codec codec);
+
+/*
+ * 1 when pictures of this size are offered to applications. large is
+ * UmdVideoLarge (maliwddm_abi.h): 0 up to 4096x2304, as ever; 1 what the
+ * chip is said to decode, upright pictures too; 2 on the RK3576 also H.264
+ * beyond that, which neither mainline nor MPP refuses and nobody promises.
+ */
+int vdec_size_offered(vdec_codec codec, unsigned width, unsigned height, unsigned large);
 
 /*
  * The escape to maliwddm for VDEC_PATH_KMD (vdec_kmd.h): data is a
@@ -226,9 +269,32 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
                     unsigned num_tiles, const uint8_t *data, unsigned data_len, vdec_picture *out,
                     char *err, size_t errlen);
 
+/*
+ * Pictures that fail. A vdec_*_decode call that returns -1 has failed its
+ * picture; one that was queued can still fail (vdec_picture.number,
+ * vdec_result). In either case the place it was to go into holds no
+ * picture, and the caller puts one there. vdec_error_count: failures in the
+ * process so far, cheap: something to look for when it has changed.
+ *
+ * vdec_get_reports: the pictures done since the last call that asked for
+ * any, the latest first, at most max of them; what the DXVA status query
+ * wants. The number of damaged blocks is not known: neither mainline nor
+ * MPP reads one from these decoders.
+ *
+ * After three failures in a row the decoder forgets what it carries from
+ * picture to picture (vdec_stats.resets).
+ */
+int vdec_result(vdec *d, unsigned number);
+unsigned vdec_get_reports(vdec *d, vdec_report *r, unsigned max);
+unsigned vdec_error_count(void);
+
 /* 1 when zero copy can be used in this process: the decoder opens, its
  * driver imports (or the fake), D3D10UMD_VDEC_ZEROCOPY is not 0. */
 int vdec_zero_copy_possible(void);
+
+/* 1 when vdec_options.av1_zero_copy can be used: the RK3588's AV1 decoder
+ * is there and imports textures. */
+int vdec_av1d_zero_copy_possible(void);
 
 /* The target of the next vdec_*_decode call only; NULL for none. */
 void vdec_set_target(vdec *d, const vdec_target *t);
@@ -244,14 +310,43 @@ void vdec_h264_destroy(vdec *d);
 void vdec_get_stats(vdec_stats *s);
 
 /*
- * Asynchronous decode (vdec.c, D3D10UMD_VDEC_ASYNC): vdec_sync() returns
- * when every queued picture is in its texture. The frontend calls it
- * before anything that may read a decoded texture: every entry point but
- * the video ones. Nothing to wait for: returns at once. vdec_set_async(1)
- * turns it on as the environment variable does (the KMD's switch).
+ * Asynchronous decode (vdec.c, D3D10UMD_VDEC_ASYNC; vdec_set_async(1) turns
+ * it on as the environment variable does, the KMD's switch): pictures are
+ * queued, each decoder has a worker thread. Before anything may read or
+ * write a decoded texture, one of these; each returns at once when there is
+ * nothing to wait for:
+ *
+ *   vdec_sync_texture  the queued pictures that go into size bytes from
+ *                      offset of the allocation token names; with write, for
+ *                      something about to be written there, also those that
+ *                      refer to a picture there
+ *   vdec_sync_shared   those that go into a texture with vdec_target.shared:
+ *                      before the frontend hands work to another process
+ *   vdec_sync          all of the process's
+ *
+ * vdec_busy: whether any picture is queued, cheap enough for every draw.
  */
+int vdec_busy(void);
 void vdec_sync(void);
+void vdec_sync_texture(uint64_t token, uint64_t offset, uint64_t size, int write);
+void vdec_sync_shared(void);
 void vdec_set_async(int on);
+
+/* The 99th percentile of the waits, as the upper end of its bucket in us
+ * (0: no waits), at most the longest. */
+static inline unsigned vdec_wait_p99_us(const vdec_stats *s)
+{
+    unsigned b, seen = 0, want = s->waits - s->waits / 100;
+
+    if (!s->waits)
+        return 0;
+    for (b = 0; b + 1 < VDEC_WAIT_BUCKETS; b++) {
+        seen += s->wait_hist[b];
+        if (seen >= want)
+            return VDEC_WAIT_BUCKET_US << b < s->wait_us_max ? VDEC_WAIT_BUCKET_US << b : s->wait_us_max;
+    }
+    return s->wait_us_max;
+}
 
 /* The bytes a decoder buffer of the application holds from offset on, at
  * most the size it says it wrote: offset and size are the application's

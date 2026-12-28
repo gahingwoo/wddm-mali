@@ -1,0 +1,69 @@
+name: video-drops
+
+# tools/video-drops on a runner: clips made from a test picture, played in
+# the runner's Edge in software. It checks that the tool measures, not that
+# nothing is dropped: these machines are slow.
+
+on:
+  push:
+    paths:
+      - 'tools/video-drops/**'
+      - '.github/workflows/video-drops.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clips:
+    name: make-clips.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg nodejs
+          make -C tests/drops-host run
+          ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=13 -f lavfi -i sine=440:duration=13 \
+            -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac src.mp4
+          tools/video-drops/make-clips.sh -t 12 -o clips -m 1080p30 src.mp4
+          cat clips/clips.json
+          test "$(grep -c '"frames": 360,' clips/clips.json)" = 8
+          # a source that is too short would have to be looped
+          ! tools/video-drops/make-clips.sh -t 60 -o clips2 -m 1080p30 src.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-drops-test-clips
+          path: clips/
+          retention-days: 1
+
+  play:
+    name: drops.ps1 in Edge
+    needs: clips
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: video-drops-test-clips
+          path: clips
+      - shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\video-drops\drops.ps1 -Clips clips -Seconds 10 -Out out -Note ci -Seed 1
+          $code = $LASTEXITCODE
+          Get-Content out\summary.txt
+          if ($code -ne 0 -and $code -ne 2) { throw "drops.ps1 ended with $code" }
+          $r = @(Get-Content out\results.jsonl | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($r.Count -ne 8) { throw "$($r.Count) playbacks of 8" }
+          foreach ($x in $r) {
+            # HEVC needs a decoder in hardware or the Store's extension
+            if ($x.codec -eq 'hevc') { continue }
+            if ($x.error -or $x.total -lt 30 -or $x.frames -lt 10 -or -not $x.decoder -or $x.refresh_ms -le 0) { throw "$($x.name): $($x | ConvertTo-Json -Compress -Depth 4)" }
+          }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-drops-results
+          path: out/

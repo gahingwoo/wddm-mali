@@ -2016,7 +2016,7 @@ static void set_output_buffer(Ctx *c)
 static void postproc_enable(Ctx *c)
 {
     int width = (int)c->in->pic_width;
-    int height = (int)c->in->pic_height;
+    int height = (int)(c->in->out_rows ? c->in->out_rows : c->in->pic_height);
 
     WR(c, av1_pp_out_e, 1);
     WR(c, av1_pp_in_format, 0);
@@ -2093,7 +2093,8 @@ int v981_av1_build(const V981_Av1Input *in, V383_RegFile *out)
     c->width = c->h.frame_width;
     c->height = pp->height;
     if (!c->width || !c->height || c->width > in->pic_width || c->height > in->pic_height ||
-        (in->pic_width & 15) || (in->pic_height & 15) || in->out_stride < in->pic_width * (c->bit_depth > 8 ? 2 : 1))
+        (in->pic_width & 15) || (in->pic_height & 15) || (in->out_rows & 1) || in->out_rows > in->pic_height ||
+        (in->out_rows && in->out_rows < c->height) || in->out_stride < in->pic_width * (c->bit_depth > 8 ? 2 : 1))
         return V383_E_UNSUPPORTED;
 
     if (in->error_resilient >= 0)

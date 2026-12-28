@@ -41,7 +41,8 @@ void fk_exit(const fk_process *p);
 /* What the fake has seen */
 typedef struct fk_counters {
     unsigned calls, runs, refused_runs, revoked_runs, refused_escapes, sessions, imports_live;
-    unsigned last_bad_reg, last_result;
+    unsigned last_bad_reg, last_result, last_timeout_ms, failed_runs;
+    unsigned last_out_luma, last_out_chroma;   /* where the AV1 decoder was told to put its picture */
 } fk_counters;
 void fk_get(fk_counters *c);
 /* The decoder the fake says it runs (VDPU383_INFO.ip): 383 (default) or
@@ -51,6 +52,14 @@ void fk_set_ip(unsigned ip);
 void fk_set_av1d(int on);
 /* Each decode sleeps this long (to test queued decodes). */
 void fk_set_run_delay_us(unsigned us);
+/* Hold the decodes that name an address in the import of this token, all but
+ * the first pass of them, until fk_release(): other decodes go on. */
+void fk_hold(uint64_t token, unsigned pass);
+void fk_release(void);
+/* Of the decodes that name an address in the import of this token (0: of
+ * all), skip go well and the count after them come back with this result
+ * (VDPU383_RUN_*). */
+void fk_fail(uint64_t token, unsigned skip, unsigned count, unsigned result);
 /* any live buffer of the process (for the tests that name it from elsewhere) */
 int fk_any_buffer(const fk_process *p, uint32_t *dma, uint32_t *size, unsigned *handle);
 

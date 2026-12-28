@@ -35,6 +35,7 @@
 #include "maliwddm.h"
 #include "wddm2.h"
 #include "../../video/vdpu383/vdpu383_import.h"
+#include "vdecimporters.h"
 
 typedef struct _MW_VDEC_EXPORT {
     LIST_ENTRY Link;
@@ -43,10 +44,7 @@ typedef struct _MW_VDEC_EXPORT {
     HANDLE Pid;
     ULONG Pages;
     PPFN_NUMBER Pfns;                   /* a copy, Pages entries */
-    /* the importer, while there is one */
-    PVDPU383_REVOKE_ROUTINE Revoke;
-    PVOID RevokeContext;
-    ULONG64 Cookie;
+    MW_VDEC_IMPORTER Importer[MW_VDEC_IMPORTERS];
 } MW_VDEC_EXPORT;
 
 static CALLBACK_FUNCTION VdecCallback;
@@ -65,7 +63,8 @@ static CALLBACK_FUNCTION VdecCallback;
 #define MW_VDEC_WHY_NO_PFNS         0x12    /* import: no PFN array or no revoke routine */
 #define MW_VDEC_WHY_NO_EXPORT       0x13    /* import: no export with this token (it ended, VdecLastGone) */
 #define MW_VDEC_WHY_PID             0x14    /* import: the token is another process's (Pid, ExportPid) */
-#define MW_VDEC_WHY_IMPORTED        0x15    /* import: imported already by another import */
+#define MW_VDEC_WHY_IMPORTED        0x15    /* import: imported already by another import of that decoder
+                                             * (or of the other one with the same number) */
 #define MW_VDEC_WHY_TOO_SMALL       0x16    /* import: MaxPages (Pages) under the export's (ExportPages) */
 
 /* PASSIVE_LEVEL, no lock held. */
@@ -165,16 +164,19 @@ void MwVdecStart(MW_ADAPTER *A)
     MwLog(A, L"VdecExport", 1);
 }
 
-/* The export ends: its importer's revoke routine first, then the export is
+/* The export ends: its importers' revoke routines first, then the export is
  * freed. Called with VdecRevoke held and the export already out of the list
  * and off its allocation (under VdecLock), so no import or release can
  * reach it any more. */
 static void EndExport(MW_ADAPTER *A, MW_VDEC_EXPORT *E)
 {
-    if (E->Revoke != NULL) {
-        E->Revoke(E->RevokeContext, E->Cookie);
-        InterlockedIncrement((volatile LONG *)&A->VdecRevokes);
-    }
+    ULONG i;
+
+    for (i = 0; i < MW_VDEC_IMPORTERS; i++)
+        if (E->Importer[i].Revoke != NULL) {
+            E->Importer[i].Revoke(E->Importer[i].RevokeContext, E->Importer[i].Cookie);
+            InterlockedIncrement((volatile LONG *)&A->VdecRevokes);
+        }
     FreeExport(E);
 }
 
@@ -199,8 +201,8 @@ void MwVdecGone(MW_ADAPTER *A, MW_ALLOCATION *Alloc, ULONG Why)
     ExReleaseFastMutex(&A->VdecLock);
     if (e != NULL) {
         /* MW_VDEC_GONE_*, and 0x100 when an import had the pages */
-        A->VdecLastGone = Why | (e->Revoke != NULL ? 0x100 : 0);
-        unimported = e->Revoke == NULL;
+        A->VdecLastGone = Why | (VdecImported(e->Importer) ? 0x100 : 0);
+        unimported = !VdecImported(e->Importer);
         EndExport(A, e);
     }
     RevokeUnlock(A);
@@ -288,6 +290,7 @@ static void VdecRequest(PVOID Context, PVOID Argument1, PVOID Argument2)
     }
     if (op == VDPU383_IMPORT_OP_IMPORT) {
         NTSTATUS st = STATUS_NOT_FOUND;
+        MW_VDEC_IMPORTER *im = NULL;
         ULONG why = 0, exportPid = 0, exportPages = 0;
 
         if (r->Pfns == NULL || r->Revoke == NULL) {
@@ -308,7 +311,7 @@ static void VdecRequest(PVOID Context, PVOID Argument1, PVOID Argument2)
         } else if (e->Pid != r->ProcessId) {
             st = STATUS_NOT_FOUND;              /* not this process's token */
             why = MW_VDEC_WHY_PID;
-        } else if (e->Revoke != NULL && e->Cookie != r->Cookie) {
+        } else if ((im = VdecImporterFor(e->Importer, r->RevokeContext, r->Cookie)) == NULL) {
             st = STATUS_SHARING_VIOLATION;      /* imported already, by another import */
             why = MW_VDEC_WHY_IMPORTED;
         } else if (r->MaxPages < e->Pages) {
@@ -317,9 +320,9 @@ static void VdecRequest(PVOID Context, PVOID Argument1, PVOID Argument2)
         } else {
             RtlCopyMemory(r->Pfns, e->Pfns, (SIZE_T)e->Pages * sizeof(PFN_NUMBER));
             r->Pages = e->Pages;
-            e->Revoke = r->Revoke;
-            e->RevokeContext = r->RevokeContext;
-            e->Cookie = r->Cookie;
+            im->Revoke = r->Revoke;
+            im->RevokeContext = r->RevokeContext;
+            im->Cookie = r->Cookie;
             st = STATUS_SUCCESS;
         }
         ExReleaseFastMutex(&a->VdecLock);
@@ -336,11 +339,8 @@ static void VdecRequest(PVOID Context, PVOID Argument1, PVOID Argument2)
         RevokeLock(a);
         ExAcquireFastMutex(&a->VdecLock);
         e = FindExport(a, r->Token);
-        if (e != NULL && e->Revoke != NULL && e->Cookie == r->Cookie) {
-            e->Revoke = NULL;
-            e->RevokeContext = NULL;
-            e->Cookie = 0;
-        }
+        if (e != NULL)
+            VdecImporterRelease(e->Importer, r->Cookie);
         ExReleaseFastMutex(&a->VdecLock);
         RevokeUnlock(a);
         r->Status = STATUS_SUCCESS;
