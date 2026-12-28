@@ -263,6 +263,20 @@ static unsigned load(REG *r, int how, unsigned reload)
             Mw2BootDecide(&in, &out);
         }
     }
+    /* version.c: the RK3588's 2.4 default goes on with 2.0. */
+    if ((out.FallBack || out.Result == MW2_RESULT_STAYED_BACK) &&
+        Mw2DefaultLandsOnBase((int)r->Rk3588, in.Want, in.Default)) {
+        in.Default = MW2_WDDM_DEFAULT_RK3588;
+        in.NoBack = Mw2NoFallback((int)r->Rk3588, in.Default);
+        in.Known = 1;
+        if (out.FallBack)
+            in.Armed = 0;
+        Mw2BootDecide(&in, &out);
+        if (!r->RegistryBroken) {
+            r->Hard = out.HardMisses;
+            r->Soft = out.SoftMisses;
+        }
+    }
     if (out.Arm && !r->RegistryBroken) {
         r->Stage = MW2_STAGE_ARMED;
         r->Armed = out.Wanted;
@@ -501,14 +515,16 @@ static void check_fallback(void)
 
 /* The RK3588: whatever the boots do, the next one is 2.0, also with a
  * fallback an older driver left behind and when the arming does not stick. */
+static void check_rk3588_24(void);
 static void check_rk3588_stays(void)
 {
     REG r;
 
-    CHECK(Mw2NoFallback(1, Mw2DefaultFor(1)) && !Mw2NoFallback(0, Mw2DefaultFor(0)), "the RK3588 alone never falls back");
+    CHECK(Mw2NoFallback(1, Mw2DefaultFor(1, 22631)) && !Mw2NoFallback(0, Mw2DefaultFor(0, 26100)), "the RK3588's 2.0 alone never falls back");
+    CHECK(!Mw2NoFallback(1, Mw2DefaultFor(1, 26100)), "its 2.4 does, to 2.0");
     for (unsigned pat = 0; pat < 65536; pat++) {
         reg_init(&r, 0);
-        r.Default = Mw2DefaultFor(1);
+        r.Default = Mw2DefaultFor(1, 22631);
         r.NoBack = Mw2NoFallback(1, r.Default);
         if (pat & 1) {
             r.FellBack = r.Default;
@@ -859,6 +875,43 @@ static void check_defer(void)
     CHECK(late == 0, "the worker ran %d times after the item was freed", late);
 }
 
+/* The RK3588 on 24H2: 2.4 by default. Good boots stay there; failures land
+ * on 2.0, never on 1.3, and stay until another package. */
+static void check_rk3588_24(void)
+{
+    REG r;
+    static const int bad[] = { B_NOFRAME, B_NODISPLAY, B_TDRS };
+
+    reg_init(&r, 0);
+    r.Rk3588 = 1;
+    r.Default = Mw2DefaultFor(1, 26100);
+    for (int i = 0; i < 20; i++)
+        CHECK(boot(&r, B_OK) == MW2_WDDM_2_4, "good boot %d: 2.4", i);
+    CHECK(boot(&r, B_CUT) == MW2_WDDM_2_4 && boot(&r, B_OK) == MW2_WDDM_2_4, "one power cut costs nothing");
+    for (unsigned b = 0; b < 3; b++) {
+        unsigned v = 0;
+        reg_init(&r, 0);
+        r.Rk3588 = 1;
+        r.Default = Mw2DefaultFor(1, 26100);
+        for (int i = 0; i < 3 && v != MW2_WDDM_2_0; i++)
+            v = boot(&r, bad[b]);
+        CHECK(v == MW2_WDDM_2_0, "failure %u: 2.0 by the third boot", b);
+        for (int i = 0; i < 10; i++)
+            CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "and 2.0 after it");
+        r.Build++;
+        CHECK(boot(&r, B_OK) == MW2_WDDM_2_4, "another package tries 2.4 again");
+    }
+    for (unsigned pat = 0; pat < 65536; pat++) {
+        reg_init(&r, 0);
+        r.Rk3588 = 1;
+        r.Default = Mw2DefaultFor(1, 26100);
+        for (int i = 0; i < 8; i++) {
+            unsigned v = boot(&r, (pat >> (2 * i)) & 3);
+            CHECK(v == MW2_WDDM_2_4 || v == MW2_WDDM_2_0, "pattern %04x boot %d: never 1.3 (0x%x)", pat, i, v);
+        }
+    }
+}
+
 int main(void)
 {
     check_stage_confirm();
@@ -927,9 +980,11 @@ int main(void)
     /* The RK3588's own default (Mw2DefaultFor): elsewhere the common one;
      * on the RK3588 a version this driver knows, 2.0 until the 2.4 probe
      * confirmed on a 4M. */
-    CHECK(Mw2DefaultFor(0) == MW2_WDDM_DEFAULT, "not an RK3588: the common default");
-    CHECK(Mw2DefaultFor(1) == MW2_WDDM_2_0 || Mw2DefaultFor(1) == MW2_WDDM_2_4, "the RK3588: 2.0 or 2.4");
-    CHECK(Mw2DefaultFor(1) == MW2_WDDM_2_0, "the RK3588 stays at 2.0 until a board run of WddmProbe 0x2400");
+    CHECK(Mw2DefaultFor(0, 22631) == MW2_WDDM_DEFAULT && Mw2DefaultFor(0, 26100) == MW2_WDDM_DEFAULT,
+          "not an RK3588: the common default");
+    CHECK(Mw2DefaultFor(1, 26100) == MW2_WDDM_2_4 && Mw2DefaultFor(1, 26300) == MW2_WDDM_2_4, "the RK3588 from 24H2: 2.4");
+    CHECK(Mw2DefaultFor(1, 22631) == MW2_WDDM_2_0 && Mw2DefaultFor(1, 0) == MW2_WDDM_2_0, "before, or not told: 2.0");
+    check_rk3588_24();
     check_node();
     check_defer();
     printf("%d checks, %d failed\n", checks, fails);

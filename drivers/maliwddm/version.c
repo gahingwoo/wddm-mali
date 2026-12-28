@@ -59,7 +59,9 @@
  *   - Boots are counted, not loads: a second load in the same boot (an
  *     installer, a device restart) neither judges nor arms, and another
  *     build's misses do not count (WddmProbeArmedBuild).
- *   - Not on the RK3588 (Mw2NoFallback): its default never falls back, as
+ *   - The RK3588's default is 2.4 on Windows 26100 and later, and falls
+ *     back to 2.0 in the same way (Mw2DefaultLandsOnBase).
+ *   - 2.0 on the RK3588 (Mw2NoFallback) never falls back, as
  *     1.3 is no working desktop there. The misses are counted, nothing
  *     more, and a boot whose arming does not read back is 2.0 too. A driver
  *     that crashes at 2.0 does so at every boot, until Windows recovery.
@@ -148,6 +150,16 @@ static NTSTATUS OpenParams(ACCESS_MASK Access, HANDLE *Key)
         return STATUS_OBJECT_NAME_NOT_FOUND;
     InitializeObjectAttributes(&oa, &ParamsPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     return ZwCreateKey(Key, Access, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+}
+
+/* The build of the running Windows (26100 for 24H2); 0 when it is not told. */
+static ULONG OsBuild(void)
+{
+    RTL_OSVERSIONINFOW v;
+
+    RtlZeroMemory(&v, sizeof(v));
+    v.dwOSVersionInfoSize = sizeof(v);
+    return NT_SUCCESS(RtlGetVersion(&v)) ? v.dwBuildNumber : 0;
 }
 
 static ULONG ParamRead(PCWSTR Name, ULONG Default)
@@ -332,7 +344,7 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     /* The decision itself is wddm2plan.h's, checked by tests/wddm2-host. */
     in.Want = ParamRead(L"WddmProbe", 0);
     MwWddmRk3588 = Rk3588Enumerated();
-    in.Default = Mw2DefaultFor(MwWddmRk3588);
+    in.Default = Mw2DefaultFor(MwWddmRk3588, OsBuild());
     level = FindLevel(Mw2Wanted(in.Want, in.Default));
     in.Known = level != NULL;
     in.Armed = ParamRead(L"WddmProbeArmed", 0);
@@ -404,6 +416,24 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
                     ParamWrite(L"WddmProbeFellToDefault", din.Default);
                 }
             }
+        }
+    }
+    /* The RK3588's 2.4 default fell back, in this boot or an earlier one of
+     * this build: its base, 2.0, takes over (wddm2plan.h). WddmProbeFellBack
+     * stays 0x2400 until another package tries 2.4 again. */
+    if ((out.FallBack || out.Result == MW_PROBE_STAYED_BACK) &&
+        Mw2DefaultLandsOnBase(MwWddmRk3588, in.Want, in.Default)) {
+        const MW_WDDM_LEVEL *d = FindLevel(MW2_WDDM_DEFAULT_RK3588);
+        if (d != NULL) {
+            in.Default = MW2_WDDM_DEFAULT_RK3588;
+            in.NoBack = Mw2NoFallback(MwWddmRk3588, in.Default);
+            in.Known = 1;
+            if (out.FallBack)
+                in.Armed = 0;
+            Mw2BootDecide(&in, &out);
+            level = d;
+            MwWddmFellToDefault = TRUE;
+            ParamWrite(L"WddmProbeFellToDefault", in.Default);
         }
     }
     if (out.Arm) {
