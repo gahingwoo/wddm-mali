@@ -159,6 +159,7 @@ typedef struct vdec_stats {
     unsigned session_runs;      /* vdpu383.sys's decodes through sessions (all processes), 0 if unknown */
     unsigned ip;                /* the decoder: 383 (RK3576 VDPU383) or 381 (RK3588 VDPU381; AV1 there on its AV1 decoder) */
     unsigned async;             /* pictures queued to a worker thread (D3D10UMD_VDEC_ASYNC) */
+    uint64_t mem, mem_peak;     /* bytes of decoder buffers this process has now, and had at most; textures not */
     unsigned resets;            /* decoder states started afresh after pictures that failed in a row */
     /* the waits for queued pictures that did wait (vdec_sync*), in us;
      * wait_hist[b] those shorter than VDEC_WAIT_BUCKET_US << b, the last
@@ -212,6 +213,14 @@ int vdec_picture_to_p010(const vdec_picture *pic, uint8_t *dst, unsigned dst_str
  * RK3588 for AV1 its separate AV1 decoder answering (\\.\VPU981, ip 981;
  * the KMD path asks through VDEC_KMD_VERSION_VPU981). */
 int vdec_codec_available(vdec_codec codec);
+
+/*
+ * 1 when pictures of this size are offered to applications. large is
+ * UmdVideoLarge (maliwddm_abi.h): 0 up to 4096x2304, as ever; 1 what the
+ * chip is said to decode, upright pictures too; 2 on the RK3576 also H.264
+ * beyond that, which neither mainline nor MPP refuses and nobody promises.
+ */
+int vdec_size_offered(vdec_codec codec, unsigned width, unsigned height, unsigned large);
 
 /*
  * The escape to maliwddm for VDEC_PATH_KMD (vdec_kmd.h): data is a

@@ -101,6 +101,16 @@ run: vdec-host queues errors importers
 	  ./vdec-host $(D)/$$s --frames $$f $$o --kmd --zero-copy --av1-zero-copy 1 --revoke-at 3 --log z9-$$s.txt; \
 	  ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy --av1-zero-copy 1 --import-fail 1 --log z9-$$s.txt; \
 	done
+	@# large pictures going round 12 and 16 slices, as Media Foundation's: the
+	@# decoder's own buffers for the references only (vdec.c take_over)
+	@set -e; for o in "--mem-max 220" "--ip 381 --mem-max 220"; do \
+	  for z in "" "--zero-copy" "--kmd --zero-copy" "--kmd --zero-copy --async" "--kmd --zero-copy --async --revoke-at 3" "--zero-copy --import-fail 1"; do \
+	    for n in 12 16; do \
+	      echo "== box-4500x3000-high.264 $$o $$z --slices $$n"; \
+	      ./vdec-host $(D)/box-4500x3000-high.264 --frames 12 $$o $$z --slices $$n --log zl-box.txt; \
+	    done; \
+	  done; \
+	done
 	@# queued pictures (D3D10UMD_VDEC_ASYNC): H.264 into a texture through the
 	@# KMD goes to the backend's worker; the same register files, an eviction
 	@# while queued
@@ -116,4 +126,4 @@ run: vdec-host queues errors importers
 	done
 
 clean:
-	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan vdec-errors vdec-importers reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt z9-*.txt vdec-host-reglog.txt
+	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan vdec-errors vdec-importers reglog-*.txt zl-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt z9-*.txt vdec-host-reglog.txt

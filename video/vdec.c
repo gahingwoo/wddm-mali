@@ -127,6 +127,10 @@ typedef pthread_t vdec_thread;
 #define VDEC_MAX_REFS       16          /* a picture's references, H.264's the most */
 #define VDEC_MAX_SIZE       8192        /* what the register builders take; sizes in bytes stay in 32 bits */
 
+/* Pictures of more samples than this (what every codec was offered up to
+ * before vdec_size_offered) share their surfaces: large_pictures(). */
+#define VDEC_LARGE          (4096u * 2304u)
+
 typedef struct vdec_buf {
     unsigned dev;               /* 0: the VDPU383/VDPU381; 981: the RK3588's AV1 decoder */
     unsigned handle;
@@ -865,6 +869,15 @@ int vdec_codec_available(vdec_codec codec)
 
 /* ------------------------------------------------------------ buffers */
 
+static void count_mem(int64_t bytes)
+{
+    GLOCK();
+    g_stats.mem += (uint64_t)bytes;
+    if (g_stats.mem > g_stats.mem_peak)
+        g_stats.mem_peak = g_stats.mem;
+    GUNLOCK();
+}
+
 static int buf_alloc_on(unsigned dev, uint32_t size, vdec_buf *b)
 {
     memset(b, 0, sizeof(*b));
@@ -880,6 +893,7 @@ static int buf_alloc_on(unsigned dev, uint32_t size, vdec_buf *b)
         b->dma = g_fake_dma;
         g_fake_dma += size + 4096;
         GUNLOCK();
+        count_mem(b->size);
         return 0;
     }
     {
@@ -900,6 +914,7 @@ static int buf_alloc_on(unsigned dev, uint32_t size, vdec_buf *b)
             g_stats.iommu = 1;
             GUNLOCK();
         }
+        count_mem(b->size);
         return 0;
     }
 }
@@ -913,6 +928,7 @@ static void buf_free(vdec_buf *b)
 {
     if (!b->handle)
         return;
+    count_mem(-(int64_t)b->size);
     if (g_path == VDEC_PATH_MEM) {
         free(b->cpu);
     } else {
@@ -985,6 +1001,11 @@ static int stream_room(vdec *d, unsigned need, unsigned keep, char *err, size_t 
 
 static int target_fits(const vdec *d, unsigned hor, unsigned ver, unsigned rows_align);
 
+static int large_pictures(const vdec *d)
+{
+    return d->width * d->height > VDEC_LARGE;
+}
+
 /* H.264 and HEVC: the geometry of this picture; a change drops every
  * surface. Surfaces as vdpu383test's: luma stride 64-aligned, chroma right
  * after the luma, co-located motion vectors behind room for 4:2:2. */
@@ -1044,6 +1065,43 @@ static void set_meta(vdec *d, unsigned i)
     if (i < V383_AV1_MAX_SURFACES) {
         d->as[i].colmv_dma = m ? m + d->colmv_off : 0;
         d->as[i].cdf_dma = m ? m + d->cdf_off : 0;
+    }
+}
+
+/*
+ * H.264 and HEVC, large pictures: before surface idx is decoded into, the
+ * memory of a surface that is not a reference any more. A player goes round
+ * all the slices of its texture (Media Foundation 12 to 16 of them for 3
+ * references), and what the decoder keeps beside each, the motion vectors
+ * for later pictures (13.7 MB on the VDPU383 at 4500x3000), would be there
+ * once for each slice. With this it is there for the references, the
+ * picture being decoded and no more. in_use: the surface indices the
+ * picture names, a bit each; DXVA lists every picture that may still be
+ * referred to, not only this one's. What was in the memory is read by
+ * nobody: queued pictures run in order, so those that read it are done when
+ * this one is decoded.
+ */
+static void take_over(vdec *d, unsigned idx, const uint32_t *in_use)
+{
+    unsigned i;
+
+    if (!large_pictures(d) || idx >= VDEC_MAX_SURFACES || d->surf[idx].handle)
+        return;
+    for (i = 0; i < VDEC_MAX_SURFACES; i++) {
+        if (i == idx || !d->surf[i].handle || (in_use[i / 32] >> (i % 32) & 1))
+            continue;
+        d->surf[idx] = d->surf[i];
+        memset(&d->surf[i], 0, sizeof(d->surf[i]));
+        /* the decoder's own picture there, if its texture could not be
+         * used, goes along */
+        if (d->fb[i].handle && !d->fb[idx].handle) {
+            d->fb[idx] = d->fb[i];
+            memset(&d->fb[i], 0, sizeof(d->fb[i]));
+        }
+        d->vs[i].dma = d->vs[i].colmv_dma = 0;
+        d->vs[idx].dma = d->zc == 1 ? 0 : d->surf[idx].dma;
+        d->vs[idx].colmv_dma = d->surf[idx].dma + d->colmv_off;
+        return;
     }
 }
 
@@ -2093,6 +2151,31 @@ static int async_queue(vdec *d, const V383_RegFile *rf, const vdec_fake_pic *fak
 
 /* ----------------------------------------------------------- decoder */
 
+/*
+ * Sizes, by decoder. What each is said to decode:
+ *   RK3588  H.264 7680x4320 at 30, HEVC and VP9 7680x4320 at 60 (Radxa's
+ *           and Forlinx's tables of the chip)
+ *   RK3576  H.264 4096x2304 at 60 (Rockchip's brief datasheet: level 5.1),
+ *           HEVC and VP9 7680x4320 at 30 (tables of the chip; the brief
+ *           datasheet says no more than 4K at 120)
+ *   AV1     left at 4096x2304: the RK3588's AV1 decoder does no more
+ *           (mainline drivers/media/platform/verisilicon/rockchip_vpu_hw.c)
+ * Mainline's rkvdec gives both chips' decoders 65520x65520 for H.264
+ * (rkvdec.c, vdpu381 and vdpu383), and MPP sizes the RK3576's H.264 row
+ * buffers for pictures wider than 4096 (hal_h264d_vdpu383.c): the RK3576 is
+ * not refused more there, only not promised.
+ */
+int vdec_size_offered(vdec_codec codec, unsigned width, unsigned height, unsigned large)
+{
+    if (width <= 4096 && height <= 2304)
+        return 1;
+    if (!large || codec == VDEC_CODEC_AV1 || !vdec_available() || width > VDEC_MAX_SIZE || height > VDEC_MAX_SIZE)
+        return 0;
+    if (g_ip == 383 && codec == VDEC_CODEC_H264 && large < 2)
+        return width <= 4096 && height <= 4096 && width * height <= VDEC_LARGE;
+    return width * height <= 8192u * 4352u;
+}
+
 vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_options *opt,
                   char *err, size_t errlen)
 {
@@ -2544,6 +2627,7 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
 {
     V383_H264Input bi;
     V383_RegFile rf;
+    uint32_t in_use[VDEC_MAX_SURFACES / 32] = { 0 };
     unsigned idx, i, need, rc, w, h, fmo;
 
     picture_enter(d);
@@ -2571,6 +2655,10 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
         goto fail;
 
     idx = V383_PIC_INDEX(pp->CurrPic);
+    for (i = 0; i < 16; i++)
+        if (!V383_PIC_UNUSED(pp->RefFrameList[i]))
+            in_use[V383_PIC_INDEX(pp->RefFrameList[i]) / 32] |= 1u << (V383_PIC_INDEX(pp->RefFrameList[i]) % 32);
+    take_over(d, idx, in_use);
     if (ensure_surface_pic(d, idx, 0, err, errlen) || place_current(d, idx, err, errlen))
         goto fail;
     /* A reference this process never decoded (a stream that starts on a
@@ -2632,6 +2720,7 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
 {
     V383_HevcInput bi;
     V383_RegFile rf;
+    uint32_t in_use[VDEC_MAX_SURFACES / 32] = { 0 };
     unsigned idx, i, need, w, h, cb;
     int rc;
 
@@ -2670,6 +2759,10 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
         goto fail;
 
     idx = V383_PIC_INDEX(pp->CurrPic);
+    for (i = 0; i < 15; i++)
+        if (pp->RefPicList[i].bPicEntry != 0xFF)
+            in_use[V383_PIC_INDEX(pp->RefPicList[i]) / 32] |= 1u << (V383_PIC_INDEX(pp->RefPicList[i]) % 32);
+    take_over(d, idx, in_use);
     if (ensure_surface_pic(d, idx, 0, err, errlen) || place_current(d, idx, err, errlen))
         goto fail;
     for (i = 0; i < 15; i++)

@@ -47,6 +47,12 @@
  * (vdpu383test selftest). Imported textures do not count. */
 #define V383_MAX_PER_FILE   (1024u * 1024 * 1024)
 
+/* The largest texture that is imported, all its slices together. Media
+ * Foundation makes 16 of them: 329 MB at 4500x3000, 802 MB at 7680x4320. It
+ * takes IO addresses only, of which there are 4 GiB; the memory is the
+ * display driver's. */
+#define V383_MAX_IMPORT     (1024u * 1024 * 1024)
+
 /* The address registers (MPP's vdpu383_com.h: Vdpu383RegCommonAddr,
  * the RCB offsets, Vdpu383RegH26xAddr and the VP9/AV1 forms of 170..185). */
 V383_INLINE int v383_is_addr_reg(unsigned r)

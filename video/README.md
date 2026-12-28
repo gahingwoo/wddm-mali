@@ -80,7 +80,7 @@ eb608a3d7a834bded9899e55bd69cf18a35eb9392a2fa0d5e7dde82d0e01fecb  lib/vpu981_av1
 b9e25833c2fd27dca7b3b8eeeab9bac5bb0f0c9c13e8262e6b3055f3e91a2c41  lib/vpu981_av1_cdf.h
 f5046dd88aa77f67d742c84ffcb1656650c8aae9ad789df129afcae338be8d6f  lib/vpu981_av1_regs.h
 27ba85c115ecf370f5ce19b2ce93d75e631792f46d918cdf7e0501f8bfe9c25d  vdpu383_ioctl.h
-3fa8c0e74b6d48c3520d1f1c9735f9f7ed6b65839e272363a789135b56c0c930  vdpu383_check.h
+d886e0a2350e36e62db48bdc2626f1acbd914d385ece1b8b72d6e1d96ecab0e4  vdpu383_check.h
 fa934aab5719c7271eab227328871a62f1f8f735fb50560fc46d5cdb4c362760  vdpu383_import.h
 ```
 
@@ -122,8 +122,9 @@ yuv420p`) with the md5 vdectest prints as `output md5`:
 | `testsrc-176x144-p2.ivf` | `6c28734c...` | as the profile 0 stream with `-pix_fmt yuv420p10le -profile:v 2`, 12 frames | `1e56b1f80912db63a7b730aad203c092` (yuv420p10le) |
 | `testsrc-352x288-10bit.av1.ivf` | `f0db4a03...` | `-pix_fmt yuv420p10le -c:v libaom-av1 -cpu-used 8 -crf 35 -g 12 -tile-columns 1 -tile-rows 0 -row-mt 0 -f ivf` at 352x288, 12 frames shown (13 decoded, 2 tiles); the RK3588 AV1 decoder's 10-bit case | `58f0273c2a90cc22238b45d3628b7554` (yuv420p10le, libdav1d and libaom) |
 | `testsrc-352x288-2tiles.av1.ivf` | `21022137...` | `-c:v libaom-av1 -cpu-used 6 -b:v 300k -g 12 -tile-columns 1 -tile-rows 0 -row-mt 0 -f ivf` at 352x288, 12 frames shown (13 decoded, 4 hidden, 3 shown again, 2 tiles) | `b67b6b2e6f33e3ff19a88ee653571362` |
+| `box-4500x3000-high.264`, `.mp4` | `9b668bb2...`, `c3c1ed59...` | a 640x480 `testsrc2` moving over a still `gradients` background, 4500x3000 at 30: `-c:v libx264 -preset medium -profile:v high -level 6.0 -bf 2 -refs 3 -g 60 -crf 40 -bsf:v filter_units=remove_types=6`, 12 frames; the size of Windows Setup's film (docs/dev/VIDEO-DECODE.md, Large pictures) | `707ada6fc198b2be877deb1539000dce` |
 
-All made with `-f lavfi -i testsrc=size=WxH:rate=25 -frames:v N -pix_fmt yuv420p`.
+The others made with `-f lavfi -i testsrc=size=WxH:rate=25 -frames:v N -pix_fmt yuv420p`.
 
 ## Register logs
 

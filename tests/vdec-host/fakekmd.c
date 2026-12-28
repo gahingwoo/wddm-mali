@@ -224,6 +224,9 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         VDPU383_IMPORT_OUT *o = (VDPU383_IMPORT_OUT *)d;
         fk_export_rec *x = find_export(in.token);
         fk_buf *b;
+        /* driver.c V383Import */
+        if (in.pages > V383_MAX_IMPORT / 4096)
+            return ST_INVALID_PARAMETER;
         /* maliwddm VdecCallback: no such export, another process's token,
          * imported already by another import, too few pages */
         if (!x || x->pid != pid)

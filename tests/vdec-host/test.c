@@ -45,6 +45,10 @@
  * does. 2 with --decoder-rows N: also into a texture with fewer rows than
  * the decoder's, which 1 leaves alone.
  *
+ * --slices N (H.264): the pictures go round N surface indices, as Media
+ * Foundation goes round its texture's slices, not into the lowest free one.
+ * --mem-max MB: the decoder's own buffers never take more.
+ *
  * --kmd: every call goes through maliwddm's escape (video/vdec_kmd.h) to a
  * session of vdpu383.sys, both faked (fakekmd.c) with the drivers' own
  * checks: the register log must be the same, every decode accepted. Then,
@@ -93,6 +97,8 @@ static unsigned max_w, max_h;
 static unsigned status_of[MAX_SLOTS];
 static vdec_picture last_pic[MAX_SLOTS];
 static unsigned pictures, outputs, failures;
+static unsigned slices, next_slice, mem_max;    /* --slices, --mem-max */
+static unsigned slice_of[MAX_SLOTS];            /* --slices: 1 + where the parser's slot is */
 
 /* --zero-copy: the texture array, one slice per DXVA index */
 #define TEX_SLICES 32
@@ -223,9 +229,10 @@ static int decoded(unsigned slot, unsigned status, int rc, const vdec_picture *o
         CHECK(zero_copy && out->data == NULL && out->stride == tex_stride && out->luma_rows == tex_rows);
         last_pic[slot].data = tex + slot * tex_layer;
         zc_in++;
-    } else if (opts.av1_zero_copy) {
-        /* one output for all of them: valid until the next call, so the
-         * caller's copy, as the frontend makes it */
+    } else if (opts.av1_zero_copy || out->width * out->height > 4096 * 2304) {
+        /* one output for all of them, or a surface another picture takes
+         * over: valid until the next call, so the caller's copy, as the
+         * frontend makes it */
         static uint8_t *copy[MAX_SLOTS];
         size_t n = (size_t)out->stride * out->luma_rows * 3 / 2;
 
@@ -324,6 +331,34 @@ static void check_output(int slot, unsigned w, unsigned h)
 
 /* ---------------------------------------------------------------- H.264 */
 
+/* --slices: the parser's slots, each picture in the next slice that holds
+ * none it still needs */
+static void spread(V383_DXVA_PicParams_H264 *pp)
+{
+    unsigned cur = V383_PIC_INDEX(pp->CurrPic), i, j;
+
+    if (!slices)
+        return;
+    if (!V383_PP_GET(pp, V383_PP_FIELD_PIC_FLAG, 1) || !slice_of[cur]) {
+        slice_of[cur] = 0;
+        for (i = 0; i < slices; i++, next_slice++) {
+            for (j = 0; j < MAX_SLOTS && slice_of[j] != 1 + next_slice % slices; j++)
+                ;
+            if (j == MAX_SLOTS)
+                break;
+        }
+        CHECK(i < slices);
+        slice_of[cur] = 1 + next_slice++ % slices;
+    }
+    pp->CurrPic.bPicEntry = (unsigned char)((pp->CurrPic.bPicEntry & 0x80) | (slice_of[cur] - 1));
+    for (i = 0; i < 16; i++)
+        if (!V383_PIC_UNUSED(pp->RefFrameList[i])) {
+            CHECK(slice_of[V383_PIC_INDEX(pp->RefFrameList[i])] != 0);
+            pp->RefFrameList[i].bPicEntry = (unsigned char)((pp->RefFrameList[i].bPicEntry & 0x80) |
+                                                           (slice_of[V383_PIC_INDEX(pp->RefFrameList[i])] - 1));
+        }
+}
+
 static int h264_cb(void *ctx, const H264Picture *pic)
 {
     V383_DXVA_PicParams_H264 pp = pic->pp;
@@ -335,6 +370,7 @@ static int h264_cb(void *ctx, const H264Picture *pic)
     if (make_decoder(VDEC_CODEC_H264, pic->width, pic->height))
         return -1;
     pp.StatusReportFeedbackNumber = pic->decode_index + 1;
+    spread(&pp);
     give_target(V383_PIC_INDEX(pp.CurrPic), pic->decode_index, pic->width, pic->height);
     rc = vdec_h264_decode(dec, &pp, &pic->qm, pic->stream, (unsigned)pic->stream_len, &out, err, sizeof err);
     if (!rc)
@@ -345,6 +381,8 @@ static int h264_cb(void *ctx, const H264Picture *pic)
 static void h264_out(void *ctx, int slot, unsigned decode_index, int poc)
 {
     (void)ctx; (void)decode_index; (void)poc;
+    if (slices && slot >= 0 && slot < MAX_SLOTS && slice_of[slot])
+        slot = (int)slice_of[slot] - 1;
     check_output(slot, last_pic[slot].width, last_pic[slot].height);
 }
 
@@ -747,6 +785,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--revoke-at") && i + 1 < argc) revoke_at = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ip") && i + 1 < argc) ip = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--async")) async_mode = 1;
+        else if (!strcmp(argv[i], "--slices") && i + 1 < argc) slices = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mem-max") && i + 1 < argc) mem_max = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ten-bit")) ten_bit = 1;
         else if (!strcmp(argv[i], "--av1-zero-copy") && i + 1 < argc) opts.av1_zero_copy = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--decoder-rows") && i + 1 < argc) decoder_rows = (unsigned)atoi(argv[++i]);
@@ -928,7 +968,29 @@ int main(int argc, char **argv)
             CHECK(st.last_import_error == 1168 && st.last_import_pages == tex_pages);
         }
     }
+    {
+        /* the sizes offered: codec, size, UmdVideoLarge from which on it is
+         * (3: never), on the RK3576 and on the RK3588 */
+        static const struct { vdec_codec c; unsigned w, h, from383, from381; } z[] = {
+            { VDEC_CODEC_H264, 1920, 1088, 0, 0 }, { VDEC_CODEC_H264, 4096, 2304, 0, 0 },
+            { VDEC_CODEC_H264, 2160, 3840, 1, 1 }, { VDEC_CODEC_H264, 2304, 4096, 1, 1 },
+            { VDEC_CODEC_H264, 4112, 2176, 2, 1 }, { VDEC_CODEC_H264, 4512, 3008, 2, 1 },
+            { VDEC_CODEC_H264, 7680, 4320, 2, 1 }, { VDEC_CODEC_H264, 4320, 7680, 2, 1 },
+            { VDEC_CODEC_H264, 8192, 8192, 3, 3 }, { VDEC_CODEC_H264, 8208, 16, 3, 3 },
+            { VDEC_CODEC_HEVC, 4096, 2304, 0, 0 }, { VDEC_CODEC_HEVC, 2160, 3840, 1, 1 },
+            { VDEC_CODEC_HEVC, 7680, 4352, 1, 1 }, { VDEC_CODEC_VP9, 8192, 4320, 1, 1 },
+            { VDEC_CODEC_AV1, 4096, 2304, 0, 0 }, { VDEC_CODEC_AV1, 2160, 3840, 3, 3 },
+            { VDEC_CODEC_HEVC, 0xFFFFFFF0u, 16, 3, 3 }, { VDEC_CODEC_VP9, 16, 0xFFFFFFFFu, 3, 3 },
+        };
+        unsigned k, l;
+        for (k = 0; k < sizeof(z) / sizeof(z[0]); k++)
+            for (l = 0; l < 3; l++)
+                CHECK(vdec_size_offered(z[k].c, z[k].w, z[k].h, l) == (l >= (ip == 383 ? z[k].from383 : z[k].from381)));
+    }
     CHECK(pictures > 0 && outputs > 0);
+    printf("decoder buffers: %.1f MB at most\n", (double)st.mem_peak / 1e6);
+    if (mem_max)
+        CHECK(st.mem_peak > 0 && st.mem_peak <= mem_max * 1000000ull);
     if (want_frames)
         CHECK(outputs == want_frames);
 
