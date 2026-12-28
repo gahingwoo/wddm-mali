@@ -12,7 +12,13 @@
 //            gl40test.exe [...] --dump-tess expected.txt
 //            Each step of the tessellation with GEOM_DUMP=file set (u_geom.c),
 //            then every step compared with the file another driver wrote.
-//   Linux:   gl40test [--no-speed | --info | --dump-tess]      (EGL, no window; CI runs this)
+//            gl40test.exe [...] --godot
+//            The calls of Godot 4.8 up to its first frames
+//            gl40test.exe [...] --long percent
+//            Draws that take a GPU seconds, each with its time. 100: 20 million
+//            triangles, a million points, 251 patches of level 64
+//   Linux:   gl40test [--no-speed | --info | --dump-tess | --long]
+//            (EGL, no window; CI runs this)
 //
 // One line for each test: PASS, FAIL with what was found, or SKIP when the
 // context is too old. Then a few timings, in milliseconds a frame. Exit
@@ -65,6 +71,7 @@
     X(VERTEXATTRIBPOINTER, VertexAttribPointer)                                \
     X(ENABLEVERTEXATTRIBARRAY, EnableVertexAttribArray)                        \
     X(DISABLEVERTEXATTRIBARRAY, DisableVertexAttribArray)                      \
+    X(VERTEXATTRIBDIVISOR, VertexAttribDivisor)                                \
     X(GENQUERIES, GenQueries) X(BEGINQUERY, BeginQuery) X(ENDQUERY, EndQuery)  \
     X(BEGINQUERYINDEXED, BeginQueryIndexed)                                    \
     X(ENDQUERYINDEXED, EndQueryIndexed)                                        \
@@ -608,6 +615,60 @@ static bool t_xfb()
     return n == 10 || bad("PRIMITIVES_WRITTEN is %u, expected 10", n);
 }
 
+// 4096 instances, a point each: a long draw comes in pieces, and neither
+// gl_InstanceID nor the attributes that go by it may show where they begin.
+static bool t_instances()
+{
+    static uint8_t one[4096], third[1366];
+    for (int i = 0; i < 4096; i++)
+        one[i] = (uint8_t)(i * 7);
+    for (int i = 0; i < 1366; i++)
+        third[i] = (uint8_t)(i * 5);
+    if (!program(G330, STAGES({GL_VERTEX_SHADER,
+        "layout(location = 0) in float one; layout(location = 1) in float third; out vec3 c;"
+        "void main() { c = vec3(one, third, float((gl_InstanceID >> 4) & 255) / 255.0); gl_PointSize = 1.0;"
+        " gl_Position = vec4((vec2(gl_InstanceID & 63, gl_InstanceID >> 6) + 0.5) / 32.0 - 1.0, 0.0, 1.0); }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    buffer(GL_ARRAY_BUFFER, sizeof one, one);
+    glVertexAttribPointer(0, 1, GL_UNSIGNED_BYTE, GL_TRUE, 1, NULL);
+    glVertexAttribDivisor(0, 1);
+    buffer(GL_ARRAY_BUFFER, sizeof third, third);
+    glVertexAttribPointer(1, 1, GL_UNSIGNED_BYTE, GL_TRUE, 1, NULL);
+    glVertexAttribDivisor(1, 3);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    target();
+    glDrawArraysInstanced(GL_POINTS, 0, 1, 4096);
+    for (GLuint i = 0; i < 2; i++) {
+        glDisableVertexAttribArray(i);
+        glVertexAttribDivisor(i, 0);
+    }
+    read();
+    for (int i = 0; i < 4096; i++)
+        if (!is(i & 63, i >> 6, one[i], third[i / 3], (i >> 4) & 255, 1))
+            return false;
+    return true;
+}
+
+// 6400 triangles on 64 pixels, a hundred on each: the last one shows.
+static bool t_order()
+{
+    if (!program(G330, STAGES({GL_VERTEX_SHADER,
+        "out vec3 c; void main() { int t = gl_VertexID / 3, k = gl_VertexID % 3; c = vec3(float(t / 64) / 255.0, float(t % 64) / 255.0, 1.0);"
+        " vec2 p = vec2(float(t % 64) + (k == 1 ? 1.1 : 0.1), k == 2 ? 1.1 : 0.1);"
+        " gl_Position = vec4(p / 32.0 - 1.0, 0.0, 1.0); }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    target();
+    glDrawArrays(GL_TRIANGLES, 0, 19200);
+    read();
+    for (int i = 0; i < 64; i++)
+        if (!is(i, 0, 99, i, 255, 1))
+            return false;
+    return is(5, 1, 0, 0, 0);
+}
+
 // ---- 4.0 ------------------------------------------------------------------
 
 static const char VS_PATCH[] =
@@ -684,6 +745,28 @@ static bool t_tess_cover()
             }
     }
     return true;
+}
+
+// A driver may read the size of a draw on the CPU while a query runs.
+static bool t_tess_query()
+{
+    glPatchParameteri(GL_PATCH_VERTICES, 4);
+    char tes[900];
+    snprintf(tes, sizeof tes, "layout(quads, equal_spacing, ccw) in; %s out vec3 c; void main() { c = vec3(1.0); gl_Position = at(gl_TessCoord.xy); }", TES_QUAD);
+    if (!program(G400, STAGES({GL_VERTEX_SHADER, VS_PATCH},
+        {GL_TESS_CONTROL_SHADER, "layout(vertices = 4) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; "
+         LV("3.0, 3.0, 3.0, 3.0", "3.0, 3.0") " }"},
+        {GL_TESS_EVALUATION_SHADER, tes}, {GL_FRAGMENT_SHADER, FS_COLOR})))
+        return false;
+    GLuint q;
+    glGenQueries(1, &q);
+    target();
+    glBeginQuery(GL_SAMPLES_PASSED, q);
+    glDrawArrays(GL_PATCHES, 0, 4);
+    glEndQuery(GL_SAMPLES_PASSED);
+    const GLuint n = query_result(q);
+    read();
+    return n == 1024 ? is(32, 32, 255, 255, 255) : bad("%u samples, expected 1024", n);
 }
 
 // Vertex, tessellation, geometry and capture together.
@@ -1256,6 +1339,70 @@ static int compare_dumps(const char *got, const char *expected)
     return bad_steps ? 1 : 0;
 }
 
+// ---- Long work ------------------------------------------------------------
+
+// --long: draws that take a GPU seconds. Windows resets one that needs more
+// than two for a single submission. Each primitive covers one pixel, so the
+// samples counted say whether all were drawn, and once.
+static bool long_draw(const char *what, GLuint p, GLenum mode, int count, int instances, uint64_t expect)
+{
+    if (!p) {
+        printf("FAIL %s: %s\n", what, why);
+        return false;
+    }
+    while (glGetError() != GL_NO_ERROR)
+        ;
+    target();
+    glFinish();
+    GLuint q;
+    GLuint64 n = 0;
+    glGenQueries(1, &q);
+    const double t = now_ms();
+    glBeginQuery(GL_SAMPLES_PASSED, q);
+    glDrawArraysInstanced(mode, 0, count, instances);
+    glEndQuery(GL_SAMPLES_PASSED);
+    glGetQueryObjectui64v(q, GL_QUERY_RESULT, &n);
+    const double ms = now_ms() - t;
+    const GLenum e = glGetError();
+    const bool ok = n == expect && e == GL_NO_ERROR;
+    printf("%s %-44s %8.1f ms, %llu samples, expected %llu, GL error 0x%x\n", ok ? "PASS" : "FAIL", what, ms,
+           (unsigned long long)n, (unsigned long long)expect, e);
+    return ok;
+}
+
+static int run_long(int percent)
+{
+    // A triangle on the centre of pixel t, less than a pixel large. A loop
+    // makes the shader as long as an application's.
+#define SMALL "vec4 small(int t, int k) { t &= 4095; float s = 0.0; for (int i = 0; i < 16; i++) s += sin(float(t + i));" \
+              " return vec4((vec2(t & 63, t >> 6) + 0.5 + vec2(k == 1 ? 0.6 : -0.4, k == 2 ? 0.6 : -0.4)) / 32.0 - 1.0, s * 1e-9, 1.0); }"
+    const int instances = 200 * percent, points = 10000 * percent, patches = percent * 5 / 2 + 1;
+    int fails = 0;
+    fails += !long_draw("instances of 1000 triangles", program(G330, STAGES(
+        {GL_VERTEX_SHADER, "out vec3 c; " SMALL " void main() { c = vec3(1.0); gl_Position = small(gl_InstanceID * 1000 + gl_VertexID / 3, gl_VertexID % 3); }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})), GL_TRIANGLES, 3000, instances, (uint64_t)instances * 1000);
+    fails += !long_draw("one draw of as many triangles", program(G330, STAGES(
+        {GL_VERTEX_SHADER, "out vec3 c; " SMALL " void main() { c = vec3(1.0); gl_Position = small(gl_VertexID / 3, gl_VertexID % 3); }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})), GL_TRIANGLES, instances * 3000, 1, (uint64_t)instances * 1000);
+    fails += !long_draw("a geometry shader that drops every other", program(G330, STAGES(
+        {GL_VERTEX_SHADER, "flat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0.0); }"},
+        {GL_GEOMETRY_SHADER, "layout(points) in; layout(triangle_strip, max_vertices = 3) out; flat in int id[]; out vec3 c; " SMALL
+         " void main() { if ((id[0] & 1) == 0) for (int k = 0; k < 3; k++) { c = vec3(1.0); gl_Position = small(id[0], k); EmitVertex(); } }"},
+        {GL_FRAGMENT_SHADER, FS_COLOR})), GL_POINTS, points, 1, (uint64_t)points / 2);
+    if (version >= 40) {
+        glPatchParameteri(GL_PATCH_VERTICES, 4);
+        fails += !long_draw("patches of level 64", program(G400, STAGES(
+            {GL_VERTEX_SHADER, "void main() { gl_Position = vec4(vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1) * 2.0 - 1.0, 0.0, 1.0); }"},
+            {GL_TESS_CONTROL_SHADER, "layout(vertices = 4) out; void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; "
+             "gl_TessLevelOuter = float[4](64.0, 64.0, 64.0, 64.0); gl_TessLevelInner = float[2](64.0, 64.0); }"},
+            {GL_TESS_EVALUATION_SHADER, "layout(quads, equal_spacing, ccw) in; out vec3 c; vec4 at(vec2 p) { return mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, p.x),"
+             " mix(gl_in[2].gl_Position, gl_in[3].gl_Position, p.x), p.y); } void main() { c = vec3(1.0); gl_Position = at(gl_TessCoord.xy); }"},
+            {GL_FRAGMENT_SHADER, FS_COLOR})), GL_PATCHES, patches * 4, 1, (uint64_t)patches * S * S);
+    }
+    printf("LONG %d percent: %d failed\n", percent, fails);
+    return fails;
+}
+
 // ---- The list -------------------------------------------------------------
 
 static const struct {
@@ -1274,8 +1421,11 @@ static const struct {
     {33, "timer query", t_timer},
     {33, "flat colours, both provoking vertices", t_flat_provoking},
     {33, "transform feedback with a full buffer", t_xfb},
+    {33, "instance IDs and attributes of a long draw", t_instances},
+    {33, "the order in a long draw", t_order},
     {40, "tessellation: primitive counts", t_tess_counts},
     {40, "tessellation: every pixel covered once", t_tess_cover},
+    {40, "tessellation in an occlusion query", t_tess_query},
     {40, "tessellation + geometry + capture", t_tess_gs_xfb},
     {40, "geometry shader instances, vertex streams", t_gs_instances_streams},
     {40, "indirect draw with a geometry shader", t_indirect},
@@ -1292,6 +1442,7 @@ static const struct {
 #define LOAD(T, n) gl##n = (PFNGL##T##PROC)glproc("gl" #n);
 #define LOADALL FUNCS(LOAD)
 static bool only_info;
+static int long_percent;
 
 static int run_all()
 {
@@ -1334,6 +1485,8 @@ static int run_all()
         glFinish();
         return dump_tess[0] ? compare_dumps(file, dump_tess) : 0;
     }
+    if (long_percent)
+        return version >= 33 ? run_long(long_percent) : (printf("FAIL --long wants OpenGL 3.3\n"), 100);
     for (const auto &t : tests) {
         if (version < t.version) {
             printf("SKIP %d.%d %s\n", t.version / 10, t.version % 10, t.name);
@@ -1384,6 +1537,7 @@ static int contexts(HDC dc, CreateContext_t create, MakeCurrent_t current, Creat
     static const struct {
         const char *what;
         int version, profile; // asked for; 0: not said
+        bool forward = false; // WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB
     } ways[] = {
         {"wglCreateContext", 0, 0},
         {"attributes without a version", 1, 0},
@@ -1391,6 +1545,7 @@ static int contexts(HDC dc, CreateContext_t create, MakeCurrent_t current, Creat
         {"3.1 core", 31, CORE}, // there are no profiles before 3.2
         {"3.2", 32, 0}, {"3.2 core", 32, CORE}, {"3.2 compatibility", 32, COMPAT},
         {"3.3", 33, 0}, {"3.3 core", 33, CORE}, {"3.3 compatibility", 33, COMPAT},
+        {"3.3 core, forward compatible", 33, CORE, true},
         {"4.0", 40, 0}, {"4.0 core", 40, CORE}, {"4.0 compatibility", 40, COMPAT},
         {"4.1 core", 41, CORE}, {"4.6 compatibility", 46, COMPAT},
     };
@@ -1411,7 +1566,15 @@ static int contexts(HDC dc, CreateContext_t create, MakeCurrent_t current, Creat
     }
     for (const auto &w : ways) {
         const bool later = w.version >= 32;
-        const int a[] = {0x2091, w.version / 10, 0x2092, w.version % 10, w.profile ? 0x9126 : 0, w.profile, 0};
+        int a[9] = {0x2091, w.version / 10, 0x2092, w.version % 10}, n = 4;
+        if (w.profile) {
+            a[n++] = 0x9126;
+            a[n++] = w.profile;
+        }
+        if (w.forward) {
+            a[n++] = 0x2094;
+            a[n++] = 2;
+        }
         static const int none[] = {0};
         HGLRC c = w.version == 0 ? create(dc) : attribs(dc, NULL, w.version == 1 ? none : a);
         const bool wanted = !later || w.version <= top;
@@ -1442,7 +1605,8 @@ static int contexts(HDC dc, CreateContext_t create, MakeCurrent_t current, Creat
             const int version = major * 10 + minor;
             snprintf(got, sizeof got, "%.60s, glBegin %s%s", (const char *)glGetString(GL_VERSION), old ? "works" : "refused",
                      !old || !pixels ? "" : red ? " and draws" : " but draws nothing");
-            ok = ok && version == (later ? top : 31) && old == !core && (!old || !pixels || red);
+            // The highest there is, for whoever says no version too
+            ok = ok && version == top && old == !core && (!old || !pixels || red);
         } else if (c) {
             ok = false;
             snprintf(got, sizeof got, "a context that does not become current");
@@ -1457,9 +1621,83 @@ static int contexts(HDC dc, CreateContext_t create, MakeCurrent_t current, Creat
     return wrong;
 }
 
+// What Godot 4.8 does (platform/windows): a window to find out the version,
+// closed again, then its own, whose pixel format it sets twice. The entry
+// points are the DLL's own, which GDI's SetPixelFormat() ends up in.
+static int like_godot(const char *which)
+{
+    typedef int(WINAPI * Choose)(HDC, const PIXELFORMATDESCRIPTOR *);
+    typedef BOOL(WINAPI * Set)(HDC, int, const PIXELFORMATDESCRIPTOR *);
+    typedef BOOL(WINAPI * Swap)(HDC);
+    typedef BOOL(WINAPI * Interval)(int);
+    const bool sys = _stricmp(which, "system") == 0;
+    CreateContext_t create = (CreateContext_t)(void *)GetProcAddress(gl, "wglCreateContext");
+    MakeCurrent_t current = (MakeCurrent_t)(void *)GetProcAddress(gl, "wglMakeCurrent");
+    DeleteContext_t destroy = (DeleteContext_t)(void *)GetProcAddress(gl, "wglDeleteContext");
+    Choose choose = sys ? ChoosePixelFormat : (Choose)(void *)GetProcAddress(gl, "wglChoosePixelFormat");
+    Set set = sys ? SetPixelFormat : (Set)(void *)GetProcAddress(gl, "wglSetPixelFormat");
+    Swap swap = sys ? SwapBuffers : (Swap)(void *)GetProcAddress(gl, "wglSwapBuffers");
+    static const int core33[] = {0x2091, 3, 0x2092, 3, 0x9126, 1, 0x2094, 2, 0};
+    PIXELFORMATDESCRIPTOR pfd = {sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 24};
+    pfd.cDepthBits = 24;
+    int wrong = 0;
+    int window = 0;
+    const auto step = [&](const char *name, bool ok) {
+        printf("%s %s, %s\n", ok ? "PASS" : "FAIL", window ? "its window" : "the first window", name);
+        wrong += !ok;
+        return ok;
+    };
+
+    for (; window < 2; window++) {
+        HWND w = CreateWindowExA(WS_EX_APPWINDOW, "mali-gl40test", "", WS_OVERLAPPEDWINDOW, 60, 60, 400, 300, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        HDC dc = GetDC(w);
+        const int pf = choose(dc, &pfd);
+        if (!step("ChoosePixelFormat", pf != 0) || !step("SetPixelFormat", set(dc, pf, &pfd)))
+            return wrong;
+        if (window) {
+            step("SetPixelFormat again with the same", choose(dc, &pfd) == pf && set(dc, pf, &pfd));
+            step("SetPixelFormat with another is refused", !set(dc, pf == 1 ? 2 : 1, &pfd));
+        }
+        HGLRC old = create(dc);
+        if (!step("wglCreateContext", old != NULL) || !step("wglMakeCurrent", current(dc, old)))
+            return wrong;
+        CreateAttribs_t attribs = (CreateAttribs_t)glproc("wglCreateContextAttribsARB");
+        HGLRC rc = attribs ? attribs(dc, NULL, core33) : NULL;
+        if (!step("a 3.3 core context, forward compatible", rc != NULL))
+            return wrong;
+        current(dc, NULL);
+        destroy(old);
+        if (!step("wglMakeCurrent with it", current(dc, rc)))
+            return wrong;
+        LOADALL
+        GLint major = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        step("its version", major >= 3);
+        if (window) {
+            Interval interval = (Interval)glproc("wglSwapIntervalEXT");
+            step("wglSwapIntervalEXT", interval && interval(0));
+            ShowWindow(w, SW_SHOW);
+            int shown = 0;
+            for (int i = 0; i < 10; i++) {
+                glClearColor(0.1f, 0.1f, 0.2f, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                shown += swap(dc) != 0;
+            }
+            step("ten frames", shown == 10 && glGetError() == GL_NO_ERROR);
+        }
+        current(NULL, NULL);
+        destroy(rc);
+        ReleaseDC(w, dc);
+        DestroyWindow(w);
+    }
+    printf("like Godot: %d wrong\n", wrong);
+    return wrong;
+}
+
 int main(int argc, char **argv)
 {
     int top = 0;
+    bool godot = false;
     bool pixels = true;
     const char *which = "system";
     int demo = 0;
@@ -1473,6 +1711,10 @@ int main(int argc, char **argv)
             top = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-pixels") == 0)
             pixels = false;
+        else if (strcmp(argv[i], "--godot") == 0)
+            godot = true;
+        else if (strcmp(argv[i], "--long") == 0 && i + 1 < argc)
+            long_percent = atoi(argv[++i]);
         else if (strcmp(argv[i], "--info") == 0)
             only_info = true;
         else if (strcmp(argv[i], "--dump-tess") == 0)
@@ -1508,6 +1750,8 @@ int main(int argc, char **argv)
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "mali-gl40test";
     RegisterClassA(&wc);
+    if (godot)
+        return like_godot(which);
     HWND w = CreateWindowA("mali-gl40test", "mali-gl40test", WS_OVERLAPPEDWINDOW, 40, 40, demo ? 900 : 200, demo ? 700 : 200, NULL, NULL, wc.hInstance, NULL);
     HDC dc = GetDC(w);
     PIXELFORMATDESCRIPTOR pfd = {};
@@ -1606,6 +1850,8 @@ int main(int argc, char **argv)
             speed = false;
         else if (strcmp(argv[i], "--info") == 0)
             only_info = true;
+        else if (strcmp(argv[i], "--long") == 0 && i + 1 < argc)
+            long_percent = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dump-tess") == 0)
             dump_tess = i + 1 < argc ? argv[++i] : "";
     EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
