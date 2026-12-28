@@ -247,6 +247,10 @@ static int g_zc_env = -1;               /* D3D10UMD_VDEC_ZEROCOPY: -1 unset, 0 o
 static unsigned g_import_retry = 64;    /* D3D10UMD_VDEC_IMPORT_RETRY */
 static unsigned g_fake_import_fail;     /* D3D10UMD_VDEC_FAKE_IMPORT_FAIL: the fake refuses this many imports */
 static unsigned g_fake_delay_us;        /* D3D10UMD_VDEC_FAKE_DELAY_US: a queued picture of the fake takes this long */
+static int g_fake_no_wait;              /* D3D10UMD_VDEC_FAKE_NO_WAIT: the waits for one texture return at once,
+                                         * so that a test can show it would see one that is missing */
+static int g_fake_any_layout;           /* D3D10UMD_VDEC_FAKE_EXPORT: a software renderer's textures as targets,
+                                         * whose rows and slices are not aligned as the decoder needs */
 static vdec_import *g_imports;
 static uint32_t g_fake_dma = 0x10000000u;
 static vdec_stats g_stats;
@@ -630,6 +634,10 @@ int vdec_available(void)
             const char *rt = getenv("D3D10UMD_VDEC_IMPORT_RETRY");
             const char *ff = getenv("D3D10UMD_VDEC_FAKE_IMPORT_FAIL");
             const char *fd = getenv("D3D10UMD_VDEC_FAKE_DELAY_US");
+            const char *nw = getenv("D3D10UMD_VDEC_FAKE_NO_WAIT");
+            const char *fe = getenv("D3D10UMD_VDEC_FAKE_EXPORT");
+            g_fake_no_wait = g_fake && nw && nw[0] == '1';
+            g_fake_any_layout = g_fake && !g_escape_test && fe && fe[0] == '1';
             if (fd && atoi(fd) > 0)
                 g_fake_delay_us = (unsigned)atoi(fd);
             if (zc && (zc[0] == '0' || zc[0] == '1'))
@@ -1060,12 +1068,15 @@ static int ensure_surface(vdec *d, unsigned i, char *err, size_t errlen)
 static int target_fits(const vdec *d, unsigned hor, unsigned ver, unsigned rows_align)
 {
     const vdec_target *t = &d->tgt;
+    const unsigned pitch = g_fake_any_layout ? 16 : 64, start = g_fake_any_layout ? 16 : 256;
 
+    if (g_fake_any_layout)
+        hor = align_up(d->width ? d->width : d->max_w, 16);
     /* 10 bit: the texture is P010, the decoder writes NV15 */
     if (!d->have_tgt || !t->token || !g_can_import || d->opt.no_zero_copy || d->opt.ten_bit || g_zc_env == 0)
         return 0;
-    return t->stride % 64 == 0 && t->stride >= hor && t->stride <= 16384 && t->luma_rows >= ver &&
-           t->luma_rows % rows_align == 0 && t->luma_rows <= 16384 && t->offset % 256 == 0 &&
+    return t->stride % pitch == 0 && t->stride >= hor && t->stride <= 16384 && t->luma_rows >= ver &&
+           t->luma_rows % rows_align == 0 && t->luma_rows <= 16384 && t->offset % start == 0 &&
            t->offset + (uint64_t)t->stride * t->luma_rows * 3 / 2 <= (uint64_t)t->pages * 4096;
 }
 
@@ -1727,7 +1738,7 @@ void vdec_sync_texture(uint64_t token, uint64_t offset, uint64_t size, int write
     wait_for w;
     int known = 0;
 
-    if (!token || !vdec_busy())
+    if (!token || !vdec_busy() || g_fake_no_wait)
         return;
     memset(&w, 0, sizeof(w));
     w.refs = write != 0;

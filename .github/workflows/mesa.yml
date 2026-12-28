@@ -546,6 +546,32 @@ jobs:
           $env:D3D10UMD_VDEC_ASYNC = '1'
           $decasync = Run-Exe 'decodeasync' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --vp"
           $srvasync = Run-Exe 'srvasync' 'vdectest.exe' "`"$dll`" `"$stream`" --fake --srv"
+          # 0400: the pictures decoded into the textures themselves
+          # (D3D10UMD_VDEC_FAKE_EXPORT: softpipe's memory instead of
+          # maliwddm's export) by a worker that takes 4 ms for each, so a
+          # draw, a copy or a blit that does not wait for the picture it
+          # reads sees the one before. The run without the waits
+          # (D3D10UMD_VDEC_FAKE_NO_WAIT) has to go wrong, or these tests
+          # would prove nothing.
+          $env:D3D10UMD_VDEC_FAKE_EXPORT = '1'
+          $env:D3D10UMD_VDEC_FAKE_DELAY_US = '4000'
+          $waits = @()
+          foreach ($w in @(@{ k = 'waitvp'; a = '--vp' }, @{ k = 'waitsrv'; a = '--srv' }, @{ k = 'waitsrvlate'; a = '--srv-late' },
+                           @{ k = 'waitchrtex'; a = '--chromium-tex --open' }, @{ k = 'waitcopy'; a = '--srv'; e = 'D3D10UMD_NV12_ALIAS'; v = '0' },
+                           @{ k = 'waitvpnew'; a = '--vp'; e = 'D3D10UMD_UMDVIDEO'; v = '8388610' },
+                           @{ k = 'waitall'; a = '--srv'; e = 'D3D10UMD_VDEC_SYNC_ALL'; v = '1' },
+                           @{ k = 'waitnone'; a = '--srv'; e = 'D3D10UMD_VDEC_FAKE_NO_WAIT'; v = '1' })) {
+            $old = $null
+            if ($w.e) { $old = [Environment]::GetEnvironmentVariable($w.e); Set-Item "Env:$($w.e)" $w.v }
+            Remove-Item C:\mali\log\vdectest* -ErrorAction SilentlyContinue
+            $c = Run-Exe $w.k 'vdectest.exe' "`"$dll`" `"$stream`" --fake $($w.a)"
+            if ($w.e) { if ($null -eq $old) { Remove-Item "Env:$($w.e)" } else { Set-Item "Env:$($w.e)" $old } }
+            $lines = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | ForEach-Object { Get-Content $_.FullName })
+            $lines | Select-String 'video:' | Select-Object -First 30 | ForEach-Object { $_.Line }
+            $q = @($lines | Select-String 'video: (\d+) pictures queued' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+            $waits += [pscustomobject]@{ Tag = $w.k; Exit = $c; Queued = ($q | Measure-Object -Maximum).Maximum }
+          }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_EXPORT, Env:D3D10UMD_VDEC_FAKE_DELAY_US
           Remove-Item Env:D3D10UMD_VDEC_ASYNC
           # 0083: the decoder texture as FFmpeg makes it (BIND_DECODER |
           # BIND_SHADER_RESOURCE, 0x208) with R8/R8G8 views over its slices,
@@ -681,6 +707,14 @@ jobs:
           if ($vpnewsrv -ne 0 -or $t['vpnewsrv'] -notmatch 'fake pattern: MATCH') { throw "decoding with UmdVideoProcessor 1 failed ($vpnewsrv)" }
           if ($t['decode'] -notmatch 'through the video processor: MATCH') { throw 'the decoded picture through the video processor did not match' }
           if ($decasync -ne 0 -or $t['decodeasync'] -notmatch 'fake pattern: MATCH' -or $t['decodeasync'] -notmatch 'frames out 12') { throw "queued decode through ID3D11VideoContext failed ($decasync)" }
+          if ($waits.Count -ne 8) { throw "expected 8 runs with queued pictures, got $($waits.Count)" }
+          foreach ($w in $waits) {
+            $o = (Get-Content "vdec-$($w.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            $good = $w.Exit -eq 0 -and $o -match 'fake pattern: MATCH' -and $o -match 'frames out 12'
+            if ($o -notmatch 'frames out 12' -or $w.Queued -lt 12) { throw "$($w.Tag): $($w.Queued) pictures queued, expected every one of 12" }
+            if ($w.Tag -eq 'waitnone' -and $good) { throw 'the test does not see a missing wait' }
+            if ($w.Tag -ne 'waitnone' -and -not $good) { throw "$($w.Tag): a queued picture was read before it was decoded, or the decode failed ($($w.Exit))" }
+          }
           foreach ($r in @(@{ k = 'srv'; c = $srv }, @{ k = 'srvasync'; c = $srvasync }, @{ k = 'srvlate'; c = $srvlate }, @{ k = 'srvzc0'; c = $srvzc0 },
                            @{ k = 'srvcopy'; c = $srvcopy }, @{ k = 'srvcopylate'; c = $srvcopylate })) {
             $o = $t[$r.k]

@@ -114,7 +114,10 @@ UMD environment variables, for tests:
 | `D3D10UMD_VDEC_ZEROCOPY=0` | force the copy path |
 | `D3D10UMD_UMDVIDEO=<n>` | `UmdVideo` when no KMD answers (CI) |
 | `D3D10UMD_VDEC_FAKE_IP=381` | with the fake: build the RK3588 VDPU381's register file (CI) |
-| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 and HEVC zero copy pictures to a worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 and HEVC zero copy pictures to their decoder's worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_VDEC_SYNC_ALL=1` | every entry point waits for every queued picture, as before Mesa patch 0400 (the file `C:\mali\vdec-sync-all` does the same, in a browser too) |
+| `D3D10UMD_VDEC_FAKE_EXPORT=1` | with the fake: decode into a software renderer's textures (CI) |
+| `D3D10UMD_VDEC_FAKE_DELAY_US=<n>`, `D3D10UMD_VDEC_FAKE_NO_WAIT=1` | with the fake: a queued picture takes this long; the waits for one texture do nothing, to show that a test sees it (CI) |
 | `D3D10UMD_VDEC_PROFILE=<file>` | per decoder, append the mean time per picture: application, backend, call, and the driver's split (decoder, interrupt to thread) from vdpu383.sys interface 6 |
 
 ## 3. Codec status
@@ -152,6 +155,21 @@ R16/R16G16 plane views and are video processor input. With the setting off
 software. Default stays 0. AV1 on the RK3588's AV1 decoder needs no unpack:
 that decoder writes P010 into the decoder's own surfaces and each picture is
 copied (Mesa patch 0109).
+
+### Queued pictures
+
+With `UmdVideoAsync` 1 an H.264 or HEVC picture that goes into the
+application's texture is queued (up to three per decoder) and
+`DecoderEndFrame` returns. Each decoder has a queue and a worker thread;
+vdpu383.sys takes the calls of all of them in turn. What reads or writes a
+texture waits for the pictures concerned and no others (`Video.h`
+`VideoWaitPictures`, `VideoWaitDraw`, `VideoWaitShared`; `vdec.h`
+`vdec_sync_texture`): draws for the NV12 views bound to them, copies and
+blits for their source and destination, a flush, an event query and a
+present for shared textures (not in Chromium's GPU process, which keeps
+them to itself), a texture opened from another device for all. The last
+lines of a decoder in the UMD log have
+`N pictures queued; N waits for one, mean, 99%, longest`.
 
 ## 4. Tests and CI
 

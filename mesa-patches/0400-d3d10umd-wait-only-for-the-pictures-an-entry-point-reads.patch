@@ -1,0 +1,1386 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: wait only for the pictures an entry point reads
+
+Every entry point but the maps waited for every picture the process had
+queued to the decoder (0106). A browser draws its page in the same process:
+setting a sampler, or drawing a button, waited for pictures nobody was
+going to read yet.
+
+An entry point now waits for what it reads or writes itself:
+
+- draws and dispatches for the pictures in the layers of the NV12 views
+  bound to them;
+- copies, updates and blts, DXGI's and the video processor's, for those in
+  the source's layers and, for the destination, also for those that refer
+  to it, as does the destruction of a texture;
+- a flush, the end of a query and a present for the pictures in shared
+  textures, which another process may read next. Not in Chromium's GPU
+  process, which makes its decoder textures shared but keeps them to
+  itself;
+- setting state, making and destroying other objects, maps and answers of
+  queries for none.
+
+What is left (devices, opened resources, the kernel thunks) waits for all,
+as before. So does a read of a texture opened from another device: which
+of the decoder's textures it is is not known there.
+
+C:\mali\vdec-sync-all, or D3D10UMD_VDEC_SYNC_ALL=1, brings the old wait
+back, to compare. When a decoder is destroyed the log has the number of
+waits, their mean, 99th percentile and longest.
+
+D3D10UMD_VDEC_FAKE_EXPORT=1 with the fake decoder lets it write into a
+software renderer's textures, so that CI runs queued decodes through the
+D3D11 runtime.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index a93153e..7777b23 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -309,7 +309,7 @@ EffectiveMsaa(unsigned setting)
+  * the renderers and the utility processes have other --type values, or
+  * none, and keep what they had.
+  */
+-static bool
++bool
+ IsChromiumGpuProcess(void)
+ {
+    static const char *const names[] = {
+diff --git a/src/gallium/frontends/d3d10umd/Compute.cpp b/src/gallium/frontends/d3d10umd/Compute.cpp
+index d63ea01..15447ed 100644
+--- a/src/gallium/frontends/d3d10umd/Compute.cpp
++++ b/src/gallium/frontends/d3d10umd/Compute.cpp
+@@ -487,7 +487,7 @@ static VOID APIENTRY
+ CreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_HSHADER hShader,
+                     D3D10DDI_HRTSHADER)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -555,7 +555,7 @@ CreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_HSHADE
+ static VOID APIENTRY
+ CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+ 
+@@ -577,7 +577,7 @@ static VOID APIENTRY
+ CsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT Start, UINT Num, const D3D10DDI_HRESOURCE *ph,
+                      const UINT *pFirst, const UINT *pNum)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    SetConstantBuffers1(MESA_SHADER_COMPUTE, hDevice, Start, Num, ph, pFirst, pNum);
+ }
+ 
+@@ -631,7 +631,7 @@ static VOID APIENTRY
+ CreateUnorderedAccessView(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *p,
+                           D3D11DDI_HUNORDEREDACCESSVIEW hView, D3D11DDI_HRTUNORDEREDACCESSVIEW)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_screen *screen = pDevice->screen;
+@@ -713,7 +713,7 @@ CreateUnorderedAccessView(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEUNOR
+ static VOID APIENTRY
+ DestroyUnorderedAccessView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    UnorderedAccessView *v = CastUnorderedAccessView(hView);
+@@ -733,7 +733,7 @@ static VOID APIENTRY
+ CsSetUnorderedAccessViews(D3D10DDI_HDEVICE hDevice, UINT Start, UINT Num,
+                           const D3D11DDI_HUNORDEREDACCESSVIEW *ph, const UINT *pInitialCounts)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+ 
+@@ -807,7 +807,7 @@ static VOID APIENTRY
+ ClearUnorderedAccessViewUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView,
+                              const UINT Values[4])
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    UnorderedAccessView *v = CastUnorderedAccessView(hView);
+    uint8_t texel[16];
+@@ -825,7 +825,7 @@ static VOID APIENTRY
+ ClearUnorderedAccessViewFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hView,
+                               const FLOAT Values[4])
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    UnorderedAccessView *v = CastUnorderedAccessView(hView);
+    uint8_t texel[16] = {};
+@@ -902,7 +902,7 @@ static VOID APIENTRY
+ CopyStructureCount(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT Offset,
+                    D3D11DDI_HUNORDEREDACCESSVIEW hSrc)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -1028,7 +1028,7 @@ Launch(D3D10DDI_HDEVICE hDevice, struct pipe_grid_info *grid)
+ static VOID APIENTRY
+ Dispatch(D3D10DDI_HDEVICE hDevice, UINT X, UINT Y, UINT Z)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_grid_info grid;
+ 
+@@ -1045,7 +1045,7 @@ Dispatch(D3D10DDI_HDEVICE hDevice, UINT X, UINT Y, UINT Z)
+ static VOID APIENTRY
+ DispatchIndirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT Offset)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_resource *args = CastPipeResource(hArgs);
+    struct pipe_grid_info grid;
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+index fcd1690..4b5ec32 100644
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -703,7 +703,7 @@ static VOID APIENTRY
+ ClearView11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE viewType, VOID *hView,
+             const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Debug.cpp b/src/gallium/frontends/d3d10umd/Debug.cpp
+index 5d74756..30481b7 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.cpp
++++ b/src/gallium/frontends/d3d10umd/Debug.cpp
+@@ -644,8 +644,26 @@ DebugRecentEntries(void)
+    }
+ }
+ 
++/* C:\mali\vdec-sync-all, or D3D10UMD_VDEC_SYNC_ALL=1: every entry point
++ * waits for every queued decode, as before 0400, to compare. Not maps: the
++ * decoder writes only textures that cannot be mapped, while the runtime maps
++ * the application's decoder buffers for every picture. */
++static bool
++WaitForEveryPicture(void)
++{
++   static int state = -1;
++
++   if (state < 0) {
++      const char *v = getenv("D3D10UMD_VDEC_SYNC_ALL");
++      state = (v && v[0] == '1') || GetFileAttributesA("C:\\mali\\vdec-sync-all") != INVALID_FILE_ATTRIBUTES;
++      if (state)
++         DebugPrintf("video: every entry point waits for every queued decode\n");
++   }
++   return state != 0;
++}
++
+ void
+-DebugTraceEntry(const char *function)
++DebugTraceEntry(const char *function, int own_wait)
+ {
+    static volatile LONG lines = 0;
+    HANDLE file;
+@@ -654,15 +672,11 @@ DebugTraceEntry(const char *function)
+    DWORD done;
+    unsigned k = (unsigned)(InterlockedIncrement(&recent_next) - 1) % DEBUG_RECENT;
+ 
+-   /* Every entry point but the video ones: queued decodes finish first,
+-    * so nothing reads a texture the decoder is still writing (vdec.h,
+-    * vdec_sync: returns at once when nothing is queued). Not for maps:
+-    * the decoder writes only USAGE_DEFAULT textures without CPU access
+-    * (zero copy, 0082), which cannot be mapped, while the runtime maps
+-    * the application's decoder buffers (bitstream, picture parameters)
+-    * for every picture, so waiting there would serialise the decoder
+-    * again (FFmpeg, board 2026-12-20). */
+-   if (strcmp(function, "ResourceMap") != 0 && strcmp(function, "ResourceUnmap") != 0)
++   /* Queued decodes finish first, so nothing reads a texture the decoder
++    * is still writing (vdec.h), but in the entry points that wait for what
++    * they read themselves. */
++   if (vdec_busy() && (!own_wait || (WaitForEveryPicture() && strcmp(function, "ResourceMap") != 0 &&
++                                     strcmp(function, "ResourceUnmap") != 0)))
+       vdec_sync();
+    recent[k].function = function;
+    recent[k].tick = GetTickCount();
+diff --git a/src/gallium/frontends/d3d10umd/Debug.h b/src/gallium/frontends/d3d10umd/Debug.h
+index e28533f..6326a57 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.h
++++ b/src/gallium/frontends/d3d10umd/Debug.h
+@@ -61,9 +61,11 @@ AssertFail(const char *expr, const char *file, unsigned line, const char *functi
+ 
+ 
+ /* Every entry point, to the file log only and only while it is on; see
+- * DebugTraceEntry. */
++ * DebugTraceEntry. own_wait: the entry point waits itself for the queued
++ * decodes it has to do with, or has to do with none (Video.h,
++ * VideoWaitPictures); otherwise it waits for all of them here. */
+ void
+-DebugTraceEntry(const char *function);
++DebugTraceEntry(const char *function, int own_wait);
+ 
+ /* An entry point's time, for the "frame" lines of the slow-operation log
+  * (FrameClock in Debug.cpp). DebugFrameEnter returns 0 while it is off. */
+@@ -77,7 +79,8 @@ DebugFrameLeave(void);
+ void
+ DebugFrameEnd(void);
+ 
+-#define LOG_ENTRYPOINT() DebugEntryScope debug_entry_scope(__func__)
++#define LOG_ENTRYPOINT() DebugEntryScope debug_entry_scope(__func__, false)
++#define LOG_ENTRYPOINT_OWN_WAIT() DebugEntryScope debug_entry_scope(__func__, true)
+ 
+ /* The last entry points of the process, to the log (RelocateDeviceFuncs). */
+ void
+@@ -97,10 +100,10 @@ DebugRecentEntries(void);
+ struct DebugEntryScope {
+    unsigned long long timed;
+ 
+-   explicit DebugEntryScope(const char *function)
++   DebugEntryScope(const char *function, bool own_wait)
+       : timed(DebugFrameEnter(function))
+    {
+-      DebugTraceEntry(function);
++      DebugTraceEntry(function, own_wait);
+    }
+    ~DebugEntryScope()
+    {
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 380b74e..943819d 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -714,7 +714,8 @@ AmortizedProcessing(Device *pDevice, int64_t min_ns)
+ void APIENTRY
+ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
++   VideoWaitShared();
+    mali_mem_ddi(MALI_DDI_FLUSH);
+    CastDevice(hDevice)->flush_count++;
+ 
+@@ -1107,7 +1108,7 @@ SetTextFilterSize(D3D10DDI_HDEVICE hDevice,  // IN
+                   UINT Width,                // IN
+                   UINT Height)               // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    LOG_UNSUPPORTED(Width != 1 || Height != 1);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index cf93a16..7826d19 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -235,7 +235,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+      UINT VertexCount,           // IN
+      UINT StartVertexLocation)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+@@ -271,7 +271,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+             UINT StartIndexLocation,   // IN
+             INT BaseVertexLocation)    // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+@@ -337,7 +337,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+               UINT StartVertexLocation,      // IN
+               UINT StartInstanceLocation)    // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+@@ -382,7 +382,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+                      INT BaseVertexLocation,     // IN
+                      UINT StartInstanceLocation) // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    Device *pDevice = CastDevice(hDevice);
+@@ -454,7 +454,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+ void APIENTRY
+ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_draw_info info;
+@@ -587,7 +587,7 @@ DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+                       D3D10DDI_HRESOURCE hBufferForArgs,   // IN
+                       UINT AlignedByteOffsetForArgs)       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_resource *res = IndirectArgsBuffer(pDevice, hBufferForArgs, AlignedByteOffsetForArgs,
+@@ -631,7 +631,7 @@ DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+                              D3D10DDI_HRESOURCE hBufferForArgs,   // IN
+                              UINT AlignedByteOffsetForArgs)       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_resource *res = IndirectArgsBuffer(pDevice, hBufferForArgs, AlignedByteOffsetForArgs,
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index ec43e17..d39676a 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -35,6 +35,7 @@
+ #include "DxgiFns.h"
+ #include "Format.h"
+ #include "State.h"
++#include "Video.h"
+ 
+ #include "Debug.h"
+ 
+@@ -63,7 +64,7 @@ static HRESULT
+ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
+ {
+ 
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    MaliSlowScope slow("present");
+    slow.fmt = "flags 0x%llx, interval %llu";
+@@ -74,6 +75,9 @@ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
+    device->flush_count++;     /* below; Query.cpp */
+    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
+ 
++   VideoWaitShared();
++   VideoWaitPictures(pSrcResource, 0, ~0u, false);
++
+    Resource *pDstResource = CastResource(pPresentData->hDstResource);
+ 
+    DebugPrintf("Present: flags 0x%x interval %u, src primary 0x%x, dst %p primary 0x%x\n",
+@@ -601,7 +605,7 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
+ HRESULT
+ BltFrom(DXGI_DDI_ARG_BLT *Blt, const UINT *pFrom)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    /* Counted (m5test perf): DXGI uses it for a present between surfaces of
+     * different sizes, formats or sample counts, for one into a window's
+     * redirection surface. It was not carried out until 2026-11-27, and
+@@ -629,6 +633,8 @@ BltFrom(DXGI_DDI_ARG_BLT *Blt, const UINT *pFrom)
+    unsigned dst_layer = pDst->MipLevels ? Blt->DstSubresource / pDst->MipLevels : 0;
+    struct pipe_blit_info info;
+ 
++   VideoWaitPictures(pDst, dst_layer, 1, true);
++   VideoWaitPictures(pSrc, src_layer, 1, false);
+    memset(&info, 0, sizeof info);
+    info.src.resource = src;
+    info.src.level = src_level;
+diff --git a/src/gallium/frontends/d3d10umd/InputAssembly.cpp b/src/gallium/frontends/d3d10umd/InputAssembly.cpp
+index 96df1ff..ce6f60a 100644
+--- a/src/gallium/frontends/d3d10umd/InputAssembly.cpp
++++ b/src/gallium/frontends/d3d10umd/InputAssembly.cpp
+@@ -55,7 +55,7 @@ void APIENTRY
+ IaSetTopology(D3D10DDI_HDEVICE hDevice,                        // IN
+               D3D10_DDI_PRIMITIVE_TOPOLOGY PrimitiveTopology)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+ 
+@@ -132,7 +132,7 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,
+ {
+    static const float dummy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+ 
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    unsigned i;
+@@ -239,7 +239,7 @@ IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice,   // IN
+                  DXGI_FORMAT Format,         // IN
+                  UINT Offset)                // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_resource *resource = CastPipeResource(hBuffer);
+@@ -307,7 +307,7 @@ CreateElementLayout(
+    D3D10DDI_HELEMENTLAYOUT hElementLayout,                           // IN
+    D3D10DDI_HRTELEMENTLAYOUT hRTElementLayout)                       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    ElementLayout *pElementLayout = CastElementLayout(hElementLayout);
+    memset(pElementLayout, 0, sizeof *pElementLayout);
+@@ -376,7 +376,7 @@ void APIENTRY
+ DestroyElementLayout(D3D10DDI_HDEVICE hDevice,                 // IN
+                      D3D10DDI_HELEMENTLAYOUT hElementLayout)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+ }
+ 
+@@ -396,7 +396,7 @@ void APIENTRY
+ IaSetInputLayout(D3D10DDI_HDEVICE hDevice,               // IN
+                  D3D10DDI_HELEMENTLAYOUT hInputLayout)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    pDevice->element_layout = CastElementLayout(hInputLayout);
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index c6f6944..3cca3df 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -83,7 +83,7 @@ CreateRenderTargetView(
+    D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,                           // IN
+    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView)                       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_resource *resource = CastPipeResource(pCreateRenderTargetView->hDrvResource);
+    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+@@ -104,6 +104,8 @@ CreateRenderTargetView(
+       SetError(hDevice, E_INVALIDARG);
+       return;
+    }
++   if (pPlanar && pPlanar->nv12)
++      CastDevice(hDevice)->nv12_target = true;
+    pipe_resource_reference(&desc.texture, resource);
+    desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);
+ 
+@@ -173,7 +175,7 @@ void APIENTRY
+ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
+                         D3D10DDI_HRENDERTARGETVIEW hRenderTargetView)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    mali_mem_ddi(MALI_DDI_DESTROY_RTV);
+ 
+    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+@@ -209,7 +211,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+                       D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
+                       FLOAT pColorRGBA[4])                           // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_DRAW_NS);
+ 
+    ClearRenderTargetRects(hDevice, hRenderTargetView, pColorRGBA, NULL, 0);
+@@ -259,6 +261,10 @@ ClearRenderTargetRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRen
+    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
+    union pipe_color_union clear_color;
+ 
++   /* it may be an NV12 texture queued decodes have to do with */
++   if (CastDevice(hDevice)->nv12_target)
++      VideoWaitDraw(CastDevice(hDevice));
++
+    /*
+     * DX10 always uses float clear color but gallium does not.
+     * Conversion should just be ordinary conversion. Actual clamping will
+@@ -367,7 +373,7 @@ CreateDepthStencilView(
+    D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView,                           // IN
+    D3D10DDI_HRTDEPTHSTENCILVIEW hRTDepthStencilView)                       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_resource *resource = CastPipeResource(pCreateDepthStencilView->hDrvResource);
+    DepthStencilView *pDSView = CastDepthStencilView(hDepthStencilView);
+@@ -426,7 +432,7 @@ void APIENTRY
+ DestroyDepthStencilView(D3D10DDI_HDEVICE hDevice,                       // IN
+                         D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    DepthStencilView *pDSView = CastDepthStencilView(hDepthStencilView);
+ 
+@@ -452,7 +458,7 @@ ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,                      // IN
+                       FLOAT Depth,                                   // IN
+                       UINT8 Stencil)                                 // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    struct pipe_surface *surface = CastPipeDepthStencilView(hDepthStencilView);
+@@ -637,7 +643,7 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
+ {
+    unsigned i;
+ 
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -714,7 +720,7 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
+ {
+    unsigned i;
+ 
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -772,7 +778,7 @@ void APIENTRY
+ DestroyBlendState(D3D10DDI_HDEVICE hDevice,           // IN
+                   D3D10DDI_HBLENDSTATE hBlendState)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    BlendState *pBlendState = CastBlendState(hBlendState);
+@@ -797,7 +803,7 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
+               const FLOAT pBlendFactor[4],   // IN
+               UINT SampleMask)               // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    void *state = CastPipeBlendState(hState);
+@@ -868,7 +874,7 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
+                  UINT ClearTargets,                                     // IN
+                  D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView)          // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+ 
+@@ -1036,7 +1042,7 @@ CreateDepthStencilState(
+    D3D10DDI_HDEPTHSTENCILSTATE hDepthStencilState,             // IN
+    D3D10DDI_HRTDEPTHSTENCILSTATE hRTDepthStencilState)         // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    DepthStencilState *pDepthStencilState = CastDepthStencilState(hDepthStencilState);
+@@ -1114,7 +1120,7 @@ void APIENTRY
+ DestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,                         // IN
+                          D3D10DDI_HDEPTHSTENCILSTATE hDepthStencilState)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    DepthStencilState *pDepthStencilState = CastDepthStencilState(hDepthStencilState);
+@@ -1147,7 +1153,7 @@ SetDepthStencilState(D3D10DDI_HDEVICE hDevice,           // IN
+                      D3D10DDI_HDEPTHSTENCILSTATE hState, // IN
+                      UINT StencilRef)                    // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 457b6f4..2b945bc 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "Query.h"
+ #include "State.h"
++#include "Video.h"
+ 
+ #include "Debug.h"
+ 
+@@ -215,7 +216,7 @@ CreateQuery(D3D10DDI_HDEVICE hDevice,                          // IN
+             D3D10DDI_HQUERY hQuery,                            // IN
+             D3D10DDI_HRTQUERY hRTQuery)                        // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -264,7 +265,7 @@ void APIENTRY
+ DestroyQuery(D3D10DDI_HDEVICE hDevice, // IN
+              D3D10DDI_HQUERY hQuery)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Query *pQuery = CastQuery(hQuery);
+@@ -292,7 +293,7 @@ void APIENTRY
+ QueryBegin(D3D10DDI_HDEVICE hDevice,   // IN
+            D3D10DDI_HQUERY hQuery)     // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -324,7 +325,8 @@ void APIENTRY
+ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
+          D3D10DDI_HQUERY hQuery)    // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
++   VideoWaitShared();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -441,7 +443,7 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+              UINT DataSize,                                 // IN
+              UINT Flags)                                    // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    mali_mem_ddi(MALI_DDI_QUERY_DATA);
+    AmortizedProcessing(CastDevice(hDevice), AMORTIZED_SUBMIT_NS);
+ 
+@@ -613,7 +615,7 @@ SetPredication(D3D10DDI_HDEVICE hDevice,  // IN
+                D3D10DDI_HQUERY hQuery,    // IN
+                BOOL PredicateValue)       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -722,7 +724,7 @@ CheckCounter(
+    __out_ecount_part_z_opt (*pDescriptionLength, *pDescriptionLength) LPSTR pDescription,   // OUT
+    __inout_opt UINT* pDescriptionLength)                                                    // OUT
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+ }
+diff --git a/src/gallium/frontends/d3d10umd/Rasterizer.cpp b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+index 205b58d..42e30b7 100644
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.cpp
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+@@ -55,7 +55,7 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
+              UINT ClearViewports,                                             // IN
+              __in_ecount (NumViewports) const D3D10_DDI_VIEWPORT *pViewports) // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    struct pipe_viewport_state states[PIPE_MAX_VIEWPORTS];
+@@ -123,7 +123,7 @@ SetScissorRects(D3D10DDI_HDEVICE hDevice,                            // IN
+                 UINT ClearScissorRects,                              // IN
+                 __in_ecount (NumRects) const D3D10_DDI_RECT *pRects) // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    struct pipe_scissor_state states[PIPE_MAX_VIEWPORTS];
+@@ -228,7 +228,7 @@ CreateRasterizerState(
+     D3D10DDI_HRASTERIZERSTATE hRasterizerState,             // IN
+     D3D10DDI_HRTRASTERIZERSTATE hRTRasterizerState)         // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
+@@ -293,7 +293,7 @@ void APIENTRY
+ DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,                     // IN
+                        D3D10DDI_HRASTERIZERSTATE hRasterizerState)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -343,7 +343,7 @@ void APIENTRY
+ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
+                    D3D10DDI_HRASTERIZERSTATE hRasterizerState) // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index a6de4ee..6cf6baf 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -170,6 +170,22 @@ Nv12ZeroCopySetup(Device *pDevice, struct pipe_context *pipe, Resource *pResourc
+    unsigned gem;
+ 
+    pResource->nv12_zc = false;
++   if (getenv("D3D10UMD_VDEC_FAKE_EXPORT")) {
++      uint8_t *map;
++
++      u_box_3d(0, 0, 0, 1, 1, 1, &box);
++      map = (uint8_t *)pipe->texture_map(pipe, pResource->resource, 0,
++                                         PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED, &box, &transfer);
++      if (transfer) {
++         unsigned stride = transfer->stride;
++         uint64_t layer_stride = transfer->layer_stride;
++
++         pipe->texture_unmap(pipe, transfer);
++         transfer = NULL;
++         if (VideoNv12FakeExport(pResource, map, stride, layer_stride))
++            return;
++      }
++   }
+    memset(&whandle, 0, sizeof whandle);
+    whandle.type = WINSYS_HANDLE_TYPE_KMS;
+    if (!screen->resource_get_handle ||
+@@ -343,7 +359,7 @@ SIZE_T APIENTRY
+ CalcPrivateResourceSize(D3D10DDI_HDEVICE hDevice,                                // IN
+                         __in const D3D10DDIARG_CREATERESOURCE *pCreateResource)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    return sizeof(Resource);
+ }
+ 
+@@ -478,7 +494,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+                D3D10DDI_HRESOURCE hResource,                            // IN
+                D3D10DDI_HRTRESOURCE hRTResource)                        // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    MaliSlowScope slow("create-resource");
+    slow.fmt = "%llux%llu, DXGI format %llu";
+    slow.a = pCreateResource->pMipInfoList[0].TexelWidth;
+@@ -1083,7 +1099,7 @@ void APIENTRY
+ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+                 D3D10DDI_HRESOURCE hResource)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    MaliSlowScope slow("destroy-resource");
+    SlowResource(slow, hResource, "%llux%llu, %llu subresources",
+                 CastResource(hResource)->NumSubResources);
+@@ -1098,6 +1114,10 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+       pResource->counted = 0;
+    }
+ 
++   /* Queued decodes into it, or that refer to it. */
++   if (pResource->resource)
++      VideoWaitPictures(pResource, 0, pResource->resource->array_size, true);
++
+    if (pResource->so_target) {
+       pipe_so_target_reference(&pResource->so_target, NULL);
+    }
+@@ -1198,7 +1218,7 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
+             UINT Flags,                                              // IN
+             __out D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)   // OUT
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    /* What was drawn is gone with the adapter: no contents to give. */
+    if (DeviceLost(hDevice))
+       return;
+@@ -1295,7 +1315,7 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
+               D3D10DDI_HRESOURCE hResource,  // IN
+               UINT SubResource)              // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    MaliSlowScope slow("unmap");
+    SlowResource(slow, hResource, "%llux%llu, subresource %llu", SubResource);
+ 
+@@ -1434,7 +1454,7 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
+              D3D10DDI_HRESOURCE hDstResource,   // IN
+              D3D10DDI_HRESOURCE hSrcResource)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    MaliSlowScope slow("copy-resource");
+    SlowResource(slow, hDstResource, "%llux%llu", 0);
+ 
+@@ -1457,6 +1477,9 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
+    assert(dst_resource->last_level == src_resource->last_level);
+    assert(dst_resource->array_size == src_resource->array_size);
+ 
++   VideoWaitPictures(pDstResource, 0, dst_resource->array_size, true);
++   VideoWaitPictures(pSrcResource, 0, src_resource->array_size, false);
++
+    compatible = areResourcesCompatible(src_resource, dst_resource) ||
+                 areResourcesBitIdentical(src_resource, dst_resource);
+ 
+@@ -1515,7 +1538,7 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
+                    UINT SrcSubResource,                     // IN
+                    __in_opt const D3D10_DDI_BOX *pSrcBox)   // IN (optional)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    MaliSlowScope slow("copy-region");
+    SlowResource(slow, hDstResource, "into %llux%llu, subresource %llu", DstSubResource);
+ 
+@@ -1535,6 +1558,9 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
+    unsigned src_level = SrcSubResource % (src_resource->last_level + 1);
+    unsigned src_layer = SrcSubResource / (src_resource->last_level + 1);
+ 
++   VideoWaitPictures(pDstResource, DstZ + dst_layer, 1, true);
++   VideoWaitPictures(pSrcResource, src_layer, 1, false);
++
+    struct pipe_box src_box;
+    if (pSrcBox) {
+       src_box.x = pSrcBox->left;
+@@ -1607,7 +1633,7 @@ ResourceResolveSubResource(D3D10DDI_HDEVICE hDevice,        // IN
+                            UINT SrcSubResource,             // IN
+                            DXGI_FORMAT ResolveFormat)       // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    /* A resolve on the GPU, by a blit from the multisampled resource:
+     * Panfrost averages the samples. Only reached with UmdMsaa 4, which is
+     * the only way the device offers more than one sample. */
+@@ -1664,7 +1690,7 @@ BOOL APIENTRY
+ ResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice,       // IN
+                       D3D10DDI_HRESOURCE hResource)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    /* ignore */
+ 
+@@ -1689,7 +1715,7 @@ void APIENTRY
+ ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,      // IN
+                              D3D10DDI_HRESOURCE hResource)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    /* Not actually necessary */
+ }
+@@ -1716,7 +1742,7 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
+                             UINT RowPitch,                           // IN
+                             UINT DepthPitch)                         // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    MaliSlowScope slow("update-subres");
+    uint64_t count_t0 = mali_count_now();
+    SlowResource(slow, hDstResource, "into %llux%llu, subresource %llu", DstSubResource);
+@@ -1757,8 +1783,10 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
+                               &box,
+                               &transfer);
+    } else {
+-      if (pDstResource->nv12)
++      if (pDstResource->nv12) {
++         VideoWaitPictures(pDstResource, box.z, box.depth, true);
+          VideoNv12BeforeWrite(pipe, pDstResource, box.z);
++      }
+       map = pipe->texture_map(pipe,
+                               dst_resource,
+                               level,
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index 3df16e8..7ac8097 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -421,7 +421,7 @@ void APIENTRY
+ CsSetShaderResources(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                      const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    SetShaderResources(MESA_SHADER_COMPUTE, hDevice, Offset, NumViews, phShaderResourceViews);
+ }
+ 
+@@ -429,7 +429,7 @@ void APIENTRY
+ CsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+               const D3D10DDI_HSAMPLER *phSamplers)
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    SetSamplers(MESA_SHADER_COMPUTE, hDevice, Offset, NumSamplers, phSamplers);
+ }
+ 
+@@ -472,7 +472,7 @@ void APIENTRY
+ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
+               D3D10DDI_HSHADER hShader)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+@@ -661,7 +661,7 @@ CreateSampler(D3D10DDI_HDEVICE hDevice,                        // IN
+               D3D10DDI_HSAMPLER hSampler,                      // IN
+               D3D10DDI_HRTSAMPLER hRTSampler)                  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    SamplerState *pSamplerState = CastSamplerState(hSampler);
+@@ -728,7 +728,7 @@ void APIENTRY
+ DestroySampler(D3D10DDI_HDEVICE hDevice,     // IN
+                D3D10DDI_HSAMPLER hSampler)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    SamplerState *pSamplerState = CastSamplerState(hSampler);
+@@ -754,7 +754,7 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
+                    D3D10DDI_HRTSHADER hRTShader,                              // IN
+                    __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+@@ -790,7 +790,7 @@ void APIENTRY
+ VsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
+             D3D10DDI_HSHADER hShader)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -824,7 +824,7 @@ VsSetShaderResources(D3D10DDI_HDEVICE hDevice,
+                      __in_ecount (NumViews)
+                      const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetShaderResources(MESA_SHADER_VERTEX, hDevice, Offset, NumViews, phShaderResourceViews);
+ 
+@@ -848,7 +848,7 @@ VsSetConstantBuffers(D3D10DDI_HDEVICE hDevice,
+                      UINT NumBuffers,                                               // IN
+                      __in_ecount (NumBuffers) const D3D10DDI_HRESOURCE *phBuffers)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetConstantBuffers(MESA_SHADER_VERTEX,
+                       hDevice, StartBuffer, NumBuffers, phBuffers);
+@@ -871,7 +871,7 @@ VsSetSamplers(D3D10DDI_HDEVICE hDevice,                                       //
+               UINT NumSamplers,                                               // IN
+               __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetSamplers(MESA_SHADER_VERTEX, hDevice, Offset, NumSamplers, phSamplers);
+ 
+@@ -895,7 +895,7 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
+                      D3D10DDI_HRTSHADER hRTShader,                            // IN
+                      __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures) // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+@@ -937,7 +937,7 @@ void APIENTRY
+ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
+             D3D10DDI_HSHADER hShader)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+@@ -989,7 +989,7 @@ GsSetShaderResources(D3D10DDI_HDEVICE hDevice,
+                      __in_ecount (NumViews)
+                      const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetShaderResources(MESA_SHADER_GEOMETRY, hDevice, Offset, NumViews, phShaderResourceViews);
+ }
+@@ -1012,7 +1012,7 @@ GsSetConstantBuffers(D3D10DDI_HDEVICE hDevice,
+                      UINT NumBuffers,                                               // IN
+                      __in_ecount (NumBuffers) const D3D10DDI_HRESOURCE *phBuffers)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetConstantBuffers(MESA_SHADER_GEOMETRY,
+                       hDevice, StartBuffer, NumBuffers, phBuffers);
+@@ -1035,7 +1035,7 @@ GsSetSamplers(D3D10DDI_HDEVICE hDevice,                                       //
+               UINT NumSamplers,                                               // IN
+               __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetSamplers(MESA_SHADER_GEOMETRY, hDevice, Offset, NumSamplers, phSamplers);
+ }
+@@ -1060,7 +1060,7 @@ CalcPrivateGeometryShaderWithStreamOutput(
+    __in const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateGeometryShaderWithStreamOutput,   // IN
+    __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)                                              // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    return sizeof(Shader);
+ }
+ 
+@@ -1084,7 +1084,7 @@ CreateGeometryShaderWithStreamOutput(
+    D3D10DDI_HRTSHADER hRTShader,                                                                         // IN
+    __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)                                              // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+@@ -1187,7 +1187,7 @@ SoSetTargets(D3D10DDI_HDEVICE hDevice,                                     // IN
+ {
+    unsigned i;
+ 
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -1264,7 +1264,7 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
+                   D3D10DDI_HRTSHADER hRTShader,                            // IN
+                   __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures) // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+@@ -1301,7 +1301,7 @@ void APIENTRY
+ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
+             D3D10DDI_HSHADER hShader)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+@@ -1333,7 +1333,7 @@ PsSetShaderResources(D3D10DDI_HDEVICE hDevice,
+                      __in_ecount (NumViews)
+                      const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetShaderResources(MESA_SHADER_FRAGMENT, hDevice, Offset, NumViews, phShaderResourceViews);
+ }
+@@ -1356,7 +1356,7 @@ PsSetConstantBuffers(D3D10DDI_HDEVICE hDevice,
+                      UINT NumBuffers,                                               // IN
+                      __in_ecount (NumBuffers) const D3D10DDI_HRESOURCE *phBuffers)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetConstantBuffers(MESA_SHADER_FRAGMENT,
+                       hDevice, StartBuffer, NumBuffers, phBuffers);
+@@ -1378,7 +1378,7 @@ PsSetSamplers(D3D10DDI_HDEVICE hDevice,                                       //
+               UINT NumSamplers,                                               // IN
+               __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers)  // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    SetSamplers(MESA_SHADER_FRAGMENT, hDevice, Offset, NumSamplers, phSamplers);
+ }
+@@ -1404,7 +1404,7 @@ ShaderResourceViewReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
+                                        D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView,  // IN
+                                        D3D10DDI_HRESOURCE hResource)                      // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    /* Not actually necessary */
+ }
+@@ -1472,7 +1472,7 @@ CreateShaderResourceView(
+    D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView,                             // IN
+    D3D10DDI_HRTSHADERRESOURCEVIEW hRTShaderResourceView)                         // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+@@ -1577,7 +1577,7 @@ CreateShaderResourceView1(
+    D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView,                             // IN
+    D3D10DDI_HRTSHADERRESOURCEVIEW hRTShaderResourceView)                         // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+@@ -1706,7 +1706,7 @@ void APIENTRY
+ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           // IN
+                           D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)   // IN
+ {
+-   LOG_ENTRYPOINT();
++   LOG_ENTRYPOINT_OWN_WAIT();
+    mali_mem_ddi(MALI_DDI_DESTROY_SRV);
+ 
+    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 11b03ce..81977e1 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -178,6 +178,7 @@ struct Device
+     * stale plane layers of all this device's NV12 textures. */
+    struct ShaderResourceView *bound_srvs[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+    unsigned nv12_stale;
++   bool nv12_target;            /* a render target view of an NV12 texture was made (VideoWaitDraw) */
+ 
+    void *empty_fs;
+    void *empty_vs;
+@@ -335,6 +336,9 @@ ErrorTheRuntimeTakes(HRESULT hr)
+  */
+ #define SetError(hDevice, hr) SetErrorAt((hDevice), (hr), __func__)
+ 
++/* Adapter.cpp */
++bool IsChromiumGpuProcess(void);
++
+ extern "C" bool d3d10_device_lost(void *hRTDevice);
+ 
+ static inline void
+@@ -521,6 +525,7 @@ struct Resource
+    void *nv12_rt_device;
+    uint64_t vdec_token;
+    unsigned vdec_pages, vdec_export_tries;
++   uint8_t *nv12_fake;          /* D3D10UMD_VDEC_FAKE_EXPORT: the texture's memory */
+ };
+ 
+ /* Run-time switches, each a file under C:\mali whose existence brings the
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index df5b033..b8753c1 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -566,6 +566,10 @@ VideoDestroyVideoDecoder(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE hDecode)
+                "plane views aliasing %u, plane textures for %u, %u layers read back for them\n",
+                g_zc_made, g_zc_made_srv, g_zc_failed, g_zc_failed_shared, g_zc_cpu, g_zc_shared, g_zc_off,
+                plane_aliases, planes, plane_reads);
++   if (st.async)
++      DebugPrintf("video: %u pictures queued; %u waits for one, mean %u us, 99%% under %u us, longest %u us\n",
++                  st.async, st.waits, st.waits ? (unsigned)(st.wait_us_total / st.waits) : 0,
++                  vdec_wait_p99_us(&st), st.wait_us_max);
+    vdec_destroy(d->dec);
+    free(d->bitstream);
+    free(d->tiles);
+@@ -875,6 +879,30 @@ VideoNv12ZeroCopyForget(Resource *r)
+    r->nv12_zc = false;
+ }
+ 
++bool
++VideoNv12FakeExport(Resource *r, uint8_t *map, unsigned stride, uint64_t layer_stride)
++{
++   static volatile LONG tokens = 0;
++   const char *v = getenv("D3D10UMD_VDEC_FAKE_EXPORT");
++   vdec_stats st;
++
++   if (!v || v[0] != '1' || !map)
++      return false;
++   vdec_get_stats(&st);
++   if (!st.fake || st.path != VDEC_PATH_MEM)
++      return false;
++   if (!layer_stride)
++      layer_stride = (uint64_t)stride * r->resource->height0;
++   r->nv12_fake = map;
++   r->nv12_stride = stride;
++   r->nv12_layer_stride = layer_stride;
++   r->nv12_offset = 0;
++   r->vdec_token = 0xFA4E0000u + (uint64_t)InterlockedIncrement(&tokens);
++   r->vdec_pages = (unsigned)((layer_stride * r->resource->array_size + 4095) / 4096);
++   r->nv12_zc = true;
++   return true;
++}
++
+ /* After maliwddm took the pages back (eviction): the allocation's export
+  * again, for vdec to refresh its import (vdec_refresh_fn). */
+ static uint64_t
+@@ -884,7 +912,7 @@ ZeroCopyRefresh(void *ctx, unsigned *pages)
+    unsigned long long token = 0;
+    unsigned n = 0;
+ 
+-   if (!r->nv12_zc || d3d10_vdec_export(r->nv12_rt_device, r->nv12_gem, &token, &n) != 0 || !token)
++   if (!r->nv12_zc || r->nv12_fake || d3d10_vdec_export(r->nv12_rt_device, r->nv12_gem, &token, &n) != 0 || !token)
+       return 0;
+    r->vdec_token = token;
+    r->vdec_pages = n;
+@@ -925,9 +953,66 @@ ZeroCopyTarget(VideoOutputView *v, vdec_target *t)
+    t->luma_rows = r->nv12_luma_height;
+    t->refresh = ZeroCopyRefresh;
+    t->refresh_ctx = r;
++   t->shared = r->shared_rt_resource != NULL;
++   t->fake_map = r->nv12_fake;
+    return true;
+ }
+ 
++/* ------------------------------------------------- waits for pictures */
++
++void
++VideoWaitPictures(Resource *r, unsigned layer, unsigned layers, bool write)
++{
++   if (!vdec_busy() || !r || !r->nv12 || !r->resource)
++      return;
++   if (r->nv12_zc) {
++      /* no export yet: nothing has been decoded into it */
++      if (r->vdec_token)
++         vdec_sync_texture(r->vdec_token, r->nv12_offset + (uint64_t)layer * r->nv12_layer_stride,
++                           layers >= r->resource->array_size ? ~0ull : (uint64_t)layers * r->nv12_layer_stride,
++                           write);
++   } else if (r->shared_rt_resource) {
++      /* Opened from another device of this process or another process: its
++       * memory may be a texture the decoder writes, which one is not known
++       * here. */
++      vdec_sync();
++   }
++}
++
++void
++VideoWaitDraw(Device *pDevice)
++{
++   if (!vdec_busy())
++      return;
++   /* a view of an NV12 texture as a render target: any of them may be bound */
++   if (pDevice->nv12_target) {
++      vdec_sync();
++      return;
++   }
++   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++)
++      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; i++) {
++         ShaderResourceView *v = pDevice->bound_srvs[s][i];
++         if (v && v->nv12)
++            VideoWaitPictures(v->nv12, v->nv12_first_layer, v->nv12_layers, false);
++      }
++}
++
++/* Chromium's GPU process keeps the decoder's textures to itself, though it
++ * makes them shared: another device of its own that opens one waits when it
++ * reads it (VideoWaitPictures), and nobody else has it. */
++void
++VideoWaitShared(void)
++{
++   static int alone = -1;
++
++   if (!vdec_busy())
++      return;
++   if (alone < 0)
++      alone = IsChromiumGpuProcess();
++   if (!alone)
++      vdec_sync_shared();
++}
++
+ /* The GPU is done with the texture before the decoder writes it: a map for
+  * writing waits for every batch that reads or writes it (a linear texture
+  * maps in place, and its buffer, shared, is never swapped for another). */
+@@ -1007,6 +1092,8 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
+          /* Its plane views, if it has any, read it back when used. */
+          VideoNv12MarkStale(d->target->resource, d->target->slice);
+       } else if (rc == 0) {
++         /* another decoder's queued pictures there, or that refer to it */
++         VideoWaitPictures(d->target->resource, d->target->slice, 1, true);
+          ok = CopyToTarget(pDevice, d, d->target, &pic);
+          if (!ok)
+             snprintf(err, sizeof err, "the output view is not an %s texture (or no memory to unpack into)",
+diff --git a/src/gallium/frontends/d3d10umd/Video.h b/src/gallium/frontends/d3d10umd/Video.h
+index 2533a50..f2ad120 100644
+--- a/src/gallium/frontends/d3d10umd/Video.h
++++ b/src/gallium/frontends/d3d10umd/Video.h
+@@ -29,12 +29,32 @@ UINT VideoNv12FormatSupport(struct Device *pDevice);
+ /* The same for DXGI_FORMAT_P010: 0 unless 10-bit decode is on (UmdVideo10Bit). */
+ UINT VideoP010FormatSupport(struct Device *pDevice);
+ 
++/*
++ * Queued decodes (video/vdec.c, UmdVideoAsync): a picture may still be on
++ * its way into its texture after DecoderEndFrame. Before something reads
++ * layers of a texture, or writes them (also while a queued picture refers
++ * to them), the pictures concerned are waited for. Nothing to wait for:
++ * returns at once.
++ *
++ * VideoWaitDraw: what the views bound to a draw or a dispatch read.
++ * VideoWaitShared: pictures other processes may be told of next (a flush,
++ * the end of an event query, a present).
++ */
++void VideoWaitPictures(struct Resource *pResource, unsigned layer, unsigned layers, bool write);
++void VideoWaitDraw(struct Device *pDevice);
++void VideoWaitShared(void);
++
+ /* Zero copy (docs/VIDEO-DECODE.md V3b): whether an NV12 texture made with
+  * these flags is made for the decoder to write into (linear, Resource.cpp),
+  * and what goes when such a texture is destroyed. */
+ bool VideoNv12ZeroCopyWanted(struct Device *pDevice, UINT BindFlags, UINT Usage, UINT MiscFlags,
+                              UINT MapFlags);
+ void VideoNv12ZeroCopyForget(struct Resource *pResource);
++/* D3D10UMD_VDEC_FAKE_EXPORT=1 with the fake decoder (CI, softpipe): the
++ * texture's memory stands in for maliwddm's export, so that decodes into
++ * the texture, queued ones too, run without the kernel driver. map: slice
++ * 0's first byte, a pointer that stays. False when that is not on. */
++bool VideoNv12FakeExport(struct Resource *pResource, uint8_t *map, unsigned stride, uint64_t layer_stride);
+ /* Resource.cpp could not set such a texture up (it is copied into). */
+ void VideoNv12ZeroCopySetupFailed(UINT BindFlags, UINT MiscFlags);
+ 
+diff --git a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+index 3aa1cc5..627a5af 100644
+--- a/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
++++ b/src/gallium/frontends/d3d10umd/VideoProcessor.cpp
+@@ -990,11 +990,17 @@ VideoVideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hVp,
+    VideoProcessorOutputView *ov = CastVpOutputView(hOutput);
+    const char *why = NULL;
+ 
+-   /* its input may be a picture still being decoded (vdec.h) */
+-   vdec_sync();
+    (void)OutputFrame;
+    if (!ov || !ov->resource || !ov->resource->resource)
+       return E_INVALIDARG;
++   /* its inputs may be pictures still being decoded, its output a picture
++    * a queued one refers to */
++   VideoWaitPictures(ov->resource, ov->slice, 1, true);
++   for (UINT i = 0; i < StreamCount; i++) {
++      const VideoProcessorInputView *in = pStreams[i].Enable ? CastInputView(pStreams[i].hInputSurface) : NULL;
++      if (in)
++         VideoWaitPictures(in->resource, in->slice, 1, false);
++   }
+    if (VideoProcessorNew())
+       return BlitNew(pDevice, vp, ov, StreamCount, pStreams);
+ 
+@@ -1296,13 +1302,15 @@ RefreshStale(struct pipe_context *pipe, Resource *r, unsigned first, unsigned co
+          VideoNv12Refresh(pipe, r, l);
+ }
+ 
+-/* Before a draw: the plane views bound to it whose layers are stale. */
++/* Before a draw: the queued decodes into what it reads, then the plane
++ * views bound to it whose layers are stale. */
+ void
+ VideoNv12BeforeDraw(Device *pDevice)
+ {
+    static const mesa_shader_stage stages[] = { MESA_SHADER_VERTEX, MESA_SHADER_GEOMETRY,
+                                                MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE };
+ 
++   VideoWaitDraw(pDevice);
+    if (!pDevice->nv12_stale)
+       return;
+    for (unsigned s = 0; s < ARRAY_SIZE(stages); s++)
