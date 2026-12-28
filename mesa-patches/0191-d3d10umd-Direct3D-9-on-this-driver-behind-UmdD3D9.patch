@@ -35,6 +35,8 @@ And in the imported files:
   reads is not made ready for the draw;
 - A4R4G4B4, X4R4G4B4, X1R5G5B5 and D32F were promised and could not be made;
   A8L8 has its alpha;
+- the blend state says it is for four targets always, not only when their
+  write masks differ: Panfrost drew into the first alone;
 - D3DLOCK_DISCARD of a buffer gives it new memory instead of waiting;
 - SetLOD keeps the smaller mip levels;
 - no multisampling is reported yet.
@@ -1079,7 +1081,26 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
  }
  
  static unsigned
-@@ -1584,7 +1407,7 @@ D3D9CreateBlendState(D3D9Device *device)
+@@ -1569,14 +1392,15 @@ D3D9CreateBlendState(D3D9Device *device)
+    const unsigned first_mask = D3D9ColorWriteMaskToPipe(
+       device->render_states[color_write_states[0]]);
+    state.rt[0].colormask = first_mask;
++   /* How many targets this describes, the same for all or not: Panfrost
++    * writes to none past it (patch 0172 for Direct3D 10 and 11). */
++   state.max_rt = ARRAYSIZE(color_write_states) - 1;
+    for (UINT i = 1; i < ARRAYSIZE(color_write_states); ++i) {
+       state.rt[i] = state.rt[0];
+       state.rt[i].colormask = D3D9ColorWriteMaskToPipe(
+          device->render_states[color_write_states[i]]);
+-      if (state.rt[i].colormask != first_mask) {
++      if (state.rt[i].colormask != first_mask)
+          state.independent_blend_enable = 1;
+-         state.max_rt = ARRAYSIZE(color_write_states) - 1;
+-      }
+    }
+ 
+    return device->pipe->create_blend_state(device->pipe, &state);
+@@ -1584,7 +1408,7 @@ D3D9CreateBlendState(D3D9Device *device)
  
  static void *
  D3D9CreateRasterizerState(D3D9Device *device, bool depth_clamp,
@@ -1088,7 +1109,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
  {
     struct pipe_context *pipe = device->pipe;
     struct pipe_rasterizer_state state;
-@@ -1631,11 +1454,11 @@ D3D9CreateRasterizerState(D3D9Device *device, bool depth_clamp,
+@@ -1631,11 +1455,11 @@ D3D9CreateRasterizerState(D3D9Device *device, bool depth_clamp,
     state.fill_back = PIPE_POLYGON_MODE_FILL;
     state.line_width = 1.0f;
     state.point_size = D3D9PointSize(device);
@@ -1104,7 +1125,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        state.sprite_coord_enable = 0xff;
     return pipe->create_rasterizer_state(pipe, &state);
  }
-@@ -1674,7 +1497,8 @@ D3D9CreateDepthStencilState(D3D9Device *device)
+@@ -1674,7 +1498,8 @@ D3D9CreateDepthStencilState(D3D9Device *device)
                          device->render_states[D3DDDIRS_ZFUNC] :
                          D3DCMP_LESSEQUAL);
     state.alpha_enabled =
@@ -1114,7 +1135,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     state.alpha_func =
        D3D9CompareToPipe(device->render_states[D3DRS_ALPHAFUNC] ?
                          device->render_states[D3DRS_ALPHAFUNC] :
-@@ -1758,7 +1582,8 @@ D3D9BindViewport(D3D9Device *device)
+@@ -1758,7 +1583,8 @@ D3D9BindViewport(D3D9Device *device)
     state.scale[1] = -half_height;
     state.scale[2] = max_z - min_z;
     /* D3D9 defines pixel centers at integer window coordinates. */
@@ -1124,7 +1145,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     state.translate[1] = half_height + (float)device->viewport.Y + 0.5f;
     state.translate[2] = min_z;
     device->pipe->set_viewport_states(device->pipe, 0, 1, &state);
-@@ -1844,10 +1669,9 @@ D3D9RenderStateFloat(UINT value)
+@@ -1844,10 +1670,9 @@ D3D9RenderStateFloat(UINT value)
  }
  
  static void *
@@ -1137,7 +1158,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     const unsigned *ranges = shader ? shader->translated_vs_const_ranges : NULL;
     const unsigned size = shader ? shader->translated_vs_const_used_size : 0;
     const unsigned max_consts = size / sizeof(uint32_t[4]);
-@@ -2085,9 +1909,7 @@ D3D9TextureLastLevel(D3D9Device *device, UINT stage, D3D9Resource *texture,
+@@ -2085,9 +1910,7 @@ D3D9TextureLastLevel(D3D9Device *device, UINT stage, D3D9Resource *texture,
  {
     const UINT mip_filter =
        device->texture_stage_states[stage][D3DDDITSS_MIPFILTER];
@@ -1148,7 +1169,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        texture->pipe_resource->last_level;
  }
  
-@@ -2300,6 +2122,15 @@ D3D9CreateTextureBinding(D3D9Device *device, UINT stage,
+@@ -2300,6 +2123,15 @@ D3D9CreateTextureBinding(D3D9Device *device, UINT stage,
        view.swizzle_b = PIPE_SWIZZLE_X;
        view.swizzle_a = PIPE_SWIZZLE_1;
     }
@@ -1164,7 +1185,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     if (texture->format == D3D9_FMT_R16F ||
         texture->format == D3D9_FMT_R32F) {
        view.swizzle_g = PIPE_SWIZZLE_1;
-@@ -2350,7 +2181,8 @@ D3D9CreateTextureBinding(D3D9Device *device, UINT stage,
+@@ -2350,7 +2182,8 @@ D3D9CreateTextureBinding(D3D9Device *device, UINT stage,
  }
  
  static bool
@@ -1174,7 +1195,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
                             struct pipe_sampler_view **sampler_views,
                             UINT *ps_sampler_count,
                             UINT *vs_sampler_count)
-@@ -2359,8 +2191,6 @@ D3D9BindTranslatedTextures(D3D9Device *device, void **sampler_states,
+@@ -2359,8 +2192,6 @@ D3D9BindTranslatedTextures(D3D9Device *device, void **sampler_states,
     UINT vs_count = 0;
     const D3D9Object *ps = device ?
        (const D3D9Object *)device->pixel_shader : NULL;
@@ -1183,7 +1204,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     const uint16_t ps_sampler_mask =
        (ps && ps->kind == D3D9_OBJECT_SHADER) ?
        ps->translated_ps_sampler_mask : 0;
-@@ -2374,7 +2204,7 @@ D3D9BindTranslatedTextures(D3D9Device *device, void **sampler_states,
+@@ -2374,7 +2205,7 @@ D3D9BindTranslatedTextures(D3D9Device *device, void **sampler_states,
     }
  
     for (UINT i = 0; i < NINE_MAX_SAMPLERS_PS; ++i) {
@@ -1192,7 +1213,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
           continue;
  
        bool ok = false;
-@@ -2411,7 +2241,7 @@ D3D9BindTranslatedTextures(D3D9Device *device, void **sampler_states,
+@@ -2411,7 +2242,7 @@ D3D9BindTranslatedTextures(D3D9Device *device, void **sampler_states,
  
     for (UINT i = 0; i < NINE_MAX_SAMPLERS_VS; ++i) {
        const UINT texture_stage = D3DVERTEXTEXTURESAMPLER0 + i;
@@ -1201,7 +1222,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
           continue;
  
        bool ok = false;
-@@ -2663,36 +2493,6 @@ D3D9UploadWorkerUserVertexBuffers(
+@@ -2663,36 +2494,6 @@ D3D9UploadWorkerUserVertexBuffers(
           return false;
  
        if (!vbuffer->is_user_buffer) {
@@ -1238,7 +1259,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
           continue;
        }
  
-@@ -2729,9 +2529,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -2729,9 +2530,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
                  UINT index_size, const void *user_indices,
                  bool runtime_transformed_vertices)
  {
@@ -1248,7 +1269,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     const enum mesa_prim mode = D3D9PrimitiveToPipe(primitive_type);
     const UINT vertex_count =
        D3D9PrimitiveVertexCount(primitive_type, primitive_count);
-@@ -2745,8 +2542,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -2745,8 +2543,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
        return E_INVALIDARG;
  
     D3D9Object fixed_function_vs_shader;
@@ -1257,7 +1278,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     if (device->vertex_shader_func || device->pixel_shader) {
        HRESULT shader_state_hr = D3D9UpdateTranslatedShaderState(device);
        if (FAILED(shader_state_hr))
-@@ -2755,80 +2550,24 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -2755,80 +2551,24 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
  
     void *translated_ps = D3D9TranslatedPsState(device);
     void *translated_vs = D3D9TranslatedVsState(device);
@@ -1345,7 +1366,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
  
     struct pipe_vertex_element elements[PIPE_MAX_ATTRIBS];
     uint32_t stream_mask = 0;
-@@ -2881,72 +2620,29 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -2881,72 +2621,29 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
  
     const UINT instance_count = D3D9DrawInstanceCount(device);
     D3D9AutoUploadResources worker_vertex_uploads;
@@ -1428,7 +1449,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
         (!constants && translated_vs_needs_constants)) {
        if (blend)
           pipe->delete_blend_state(pipe, blend);
-@@ -2954,8 +2650,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -2954,8 +2651,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
           pipe->delete_rasterizer_state(pipe, rasterizer);
        if (dsa)
           pipe->delete_depth_stencil_alpha_state(pipe, dsa);
@@ -1437,7 +1458,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        free(constants);
        return E_FAIL;
     }
-@@ -2981,8 +2675,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -2981,8 +2676,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
           pipe->delete_depth_stencil_alpha_state(pipe, dsa);
           pipe->delete_rasterizer_state(pipe, rasterizer);
           pipe->delete_blend_state(pipe, blend);
@@ -1446,7 +1467,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
           free(constants);
           return E_FAIL;
        }
-@@ -3000,8 +2692,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -3000,8 +2693,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
        pipe->delete_rasterizer_state(pipe, rasterizer);
        pipe->delete_blend_state(pipe, blend);
        free(fs_constants);
@@ -1455,7 +1476,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        free(constants);
        return E_FAIL;
     }
-@@ -3013,8 +2703,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -3013,8 +2704,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
        pipe->delete_blend_state(pipe, blend);
        pipe->delete_vertex_elements_state(pipe, dynamic_vertex_elements);
        free(fs_constants);
@@ -1464,7 +1485,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        free(constants);
        return E_INVALIDARG;
     }
-@@ -3035,19 +2723,14 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -3035,19 +2724,14 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
                              device->render_states[D3DRS_MULTISAMPLEMASK]);
     pipe->bind_vs_state(pipe, translated_vs);
     pipe->bind_fs_state(pipe, translated_ps);
@@ -1486,7 +1507,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        pipe->set_framebuffer_state(pipe, &fb);
        pipe->delete_depth_stencil_alpha_state(pipe, dsa);
        pipe->delete_rasterizer_state(pipe, rasterizer);
-@@ -3060,8 +2743,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -3060,8 +2744,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
        pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT, 0, NULL);
        pipe->set_constant_buffer(pipe, MESA_SHADER_VERTEX, 0, NULL);
        free(fs_constants);
@@ -1495,7 +1516,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
        free(constants);
        return E_FAIL;
     }
-@@ -3106,8 +2787,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -3106,8 +2788,6 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
                                  translated_vs_texture_count);
     pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT, 0, NULL);
     pipe->set_constant_buffer(pipe, MESA_SHADER_VERTEX, 0, NULL);
@@ -1504,7 +1525,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
     pipe->bind_vs_state(pipe, NULL);
     pipe->bind_fs_state(pipe, NULL);
     pipe->bind_depth_stencil_alpha_state(pipe, NULL);
-@@ -3119,11 +2798,9 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
+@@ -3119,11 +2799,9 @@ D3D9DrawDiffuse(D3D9Device *device, D3DPRIMITIVETYPE primitive_type,
     pipe->delete_rasterizer_state(pipe, rasterizer);
     pipe->delete_blend_state(pipe, blend);
     free(fs_constants);
@@ -1517,7 +1538,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Draw.cpp b/src/gallium/frontends
  }
  
  HRESULT APIENTRY
-@@ -3207,5 +2884,11 @@ D3D9DrawIndexedPrimitive2(HANDLE hDevice,
+@@ -3207,5 +2885,11 @@ D3D9DrawIndexedPrimitive2(HANDLE hDevice,
  void
  D3D9DestroyDrawState(D3D9Device *device)
  {

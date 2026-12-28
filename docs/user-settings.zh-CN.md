@@ -12,7 +12,7 @@
 | `UsbcDp` | 1 或 2 | `RKCP7410` | TaishanPi 4M：USB-C 接显示器；1 要在上电前插好，2 可以随时插（固件要比 v1.1-tspi4m.1 新） |
 | `UmdVideo10Bit` | 1 | `RKCP7402`、`RKCP7410` | 用芯片解码 10 bit 的 HEVC、VP9、AV1 视频。TaishanPi 4M 测过，RK3576 的板子还没有 |
 | `UmdVideoProcessor` | 1 | `RKCP7402`、`RKCP7410` | 浏览器或播放器让驱动转换视频颜色时更准确，mpv 的 `d3d11vpp` 滤镜也能用。没有上板测试过 |
-| `UmdD3D9` | 1 | `RKCP7402`、`RKCP7410`、`RKCP6402` | Direct3D 9 的程序和游戏、WPF 程序用 GPU 画图。没有上板测试过。不用重启，之后启动的程序就会用 |
+| `UmdD3D9` | 1 | `RKCP7402`、`RKCP7410`、`RKCP6402` | Direct3D 9 的程序和游戏、WPF 程序用 GPU 画图。只在 TaishanPi 4M 上试过测试画面和一个 WPF 窗口，没有试过游戏。不用重启，之后启动的程序就会用 |
 | `GpuDvfsPreset` | 3 | `RKCP7410` | TaishanPi 4M：GPU 更凉、更慢（最高 594 MHz）。没有上板测试过 |
 
 以管理员身份打开命令提示符来设置，然后重启：

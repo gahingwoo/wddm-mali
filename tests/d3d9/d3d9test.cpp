@@ -875,6 +875,33 @@ static void t_mrt()
     drop(t);
 }
 
+// Added to what is there, each target with its own write mask.
+static void t_mrt_mask()
+{
+    IDirect3DTexture9 *t = nullptr;
+    IDirect3DSurface9 *s = nullptr;
+    T(dev->CreateTexture(128, 128, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &t, nullptr));
+    if (t)
+        T(t->GetSurfaceLevel(0, &s));
+    T(dev->SetRenderTarget(1, s));
+    clear();
+    T(dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE));
+    T(dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE));
+    T(dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE));
+    T(dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_GREEN));
+    T(dev->SetRenderState(D3DRS_COLORWRITEENABLE1, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_BLUE));
+    with_shaders("vs20", "vs_2_0", "psmrt", "ps_2_0");
+    T(dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE));
+    T(dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf));
+    T(dev->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xf));
+    T(dev->SetRenderTarget(1, nullptr));
+    T(dev->SetTexture(0, t));
+    T(dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+    quad(64, 0, 128, 128, ~0u);
+    drop(s);
+    drop(t);
+}
+
 static void t_cube()
 {
     clear();
@@ -1011,7 +1038,7 @@ static const Case kCases[] = {
     {"alphatest", t_alphatest, .5}, {"blend", t_blend, .2}, {"depth", t_depth, .5}, {"stencil", t_stencil, .2},
     {"fog", t_fog, 1}, {"points", t_points, 1}, {"lines", t_lines, .5}, {"clipplane", t_clipplane, 1},
     {"cull-scissor", t_cull_scissor, .2}, {"buffers", t_buffers, .5}, {"instancing", t_instancing, .5},
-    {"render-texture", t_render_texture, 1.5}, {"mrt", t_mrt, 1}, {"cube", t_cube, 2},
+    {"render-texture", t_render_texture, 1.5}, {"mrt", t_mrt, 1}, {"mrt-mask", t_mrt_mask, 1}, {"cube", t_cube, 2},
     {"vertex-texture", t_vertex_texture, 1}, {"copies", t_copies, 1}, {"srgb", t_srgb, .5},
     {"autogen", t_autogen, 1},
 };
