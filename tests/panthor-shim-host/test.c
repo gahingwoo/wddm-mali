@@ -210,6 +210,7 @@ static int whold_flush(unsigned why) { (void)why; return 0; }
 static void whold_begin(void) { }
 static void whold_ask(unsigned dev, uint64_t seq, int wait) { (void)dev; (void)seq; (void)wait; }
 static unsigned hold_max(void) { return 0; }
+static unsigned hold_enough(unsigned max) { return max; }
 static int list_named(void) { return 0; }
 static uint64_t wseq_last(void) { return wseq; }
 

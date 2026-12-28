@@ -1260,12 +1260,13 @@ jobs:
             try { & $loop -Tag "cs-$g" -Exe cst\cstest.exe -Argl "`"$dll`" nocheck" -Runs 24 -Seconds 240 } catch { $fail += "$_"; Write-Host $_ }
             Remove-Item Env:D3D10UMD_UMDDDI, Env:D3D10UMD_KMT_WDDM, Env:D3D10UMD_UMDCOMPUTE
           }
-          # The program is told, in CreateDevice (40) and later. With its
+          # The program is told, in CreateDevice (40) and later (it makes some
+          # 135 requests; since 0273 a clear makes none of its own). With its
           # submissions refused (N-) the queue cannot be made again: dwm.exe
           # crashed in the draw after that.
           $env:MALIKM_FAKE_GPU = 'g610'
           $again = 0
-          foreach ($n in @('40', '100', '120', '140') + (60..170 | Where-Object { $_ % 5 -eq 0 } | ForEach-Object { "$_-" })) {
+          foreach ($n in @('40', '100', '120', '130') + (60..170 | Where-Object { $_ % 5 -eq 0 } | ForEach-Object { "$_-" })) {
             $env:MALIKM_FAKE_LOST = "$n"
             $o = (& .\out\triangle.exe $dll 2>&1 | Out-String)
             Write-Host "== lost at $n, exit ${LASTEXITCODE}: $(($o -split "`n" | Select-String -Pattern 'FAIL|set up again|re-init') -join ' / ')"

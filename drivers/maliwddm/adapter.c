@@ -2745,6 +2745,8 @@ static ULONG UmdFlags(MW_ADAPTER *A)
         f |= MW_UMD_FLAG_GL_ASYNC;
     if (MwSetting(A, L"UmdStreamLinear", 1) != 0)
         f |= MW_UMD_FLAG_STREAM_LINEAR;
+    if (MwSetting(A, L"UmdCheapBatches", 1) != 0)
+        f |= MW_UMD_FLAG_CHEAP_BATCH;
     if (MwSetting(A, L"UmdUploadBatch", 1) != 0)
         f |= MW_UMD_FLAG_UPLOAD_BATCH;
     {
@@ -2753,6 +2755,8 @@ static ULONG UmdFlags(MW_ADAPTER *A)
         if (hold > MW_MAX_COMMANDS / 2)
             hold = MW_MAX_COMMANDS / 2;
         f |= hold << MW_UMD_FLAG_HOLD_SHIFT;
+        if (MwSetting(A, L"UmdHoldRamp", 1) != 0)
+            f |= MW_UMD_FLAG_HOLD_RAMP;
         if (MwSetting(A, L"UmdHoldScope", 1) == 2)
             f |= MW_UMD_FLAG_HOLD_ALL;
         if (list != 0)

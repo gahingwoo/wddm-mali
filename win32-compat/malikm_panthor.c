@@ -2166,7 +2166,7 @@ ptw_hold(uint32_t group, const MW_CSF_COMMAND *cmds, uint32_t first, uint32_t n,
    memcpy(&whold.cmd[whold.chains], &cmds[first], (n - first) * sizeof(*cmds));
    whold.chains += 2 * (n - first);
    whold.batches++;
-   return whold.batches >= max ? whold_flush(MW_UMD_WHY_FULL) : 0;
+   return whold.batches >= hold_enough(max) ? whold_flush(MW_UMD_WHY_FULL) : 0;
 }
 
 static int pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len);

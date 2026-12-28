@@ -1,0 +1,364 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost, d3d10umd: fewer batches for a frame, and cheaper ones
+
+CPU samples of dwm.exe on the Mali-G610 while a window is dragged, 23
+batches a frame.
+
+- 40 % of them ended with "State change": the blitter's rasterizer state
+  names the last vertex as the provoking one, Direct3D's the first, and a
+  batch has one. A blit into the framebuffer that is being drawn, and a
+  clear, split it. The blitter's rectangles have the same flat inputs in
+  every vertex, so they join whatever the batch has.
+- A clear of a whole target with nothing drawn into it yet is the batch's
+  clear, without a draw and the blitter's saving and restoring of state.
+- For each shared buffer of each batch four file handles were opened and
+  closed (sync files of a dma-buf). Over maliwddm nothing waits for them.
+- Pushed constants were read from write-combined constant buffers a word at
+  a time, the hottest place of the driver. Now 64 bytes at a time.
+- The entry-point trace, once full, costs a read and no atomic operation.
+
+The first three with maliwddm's UmdCheapBatches (on unless 0).
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/meson.build b/src/gallium/drivers/panfrost/meson.build
+index 2c66725..5c53840 100644
+--- a/src/gallium/drivers/panfrost/meson.build
++++ b/src/gallium/drivers/panfrost/meson.build
+@@ -17,6 +17,7 @@ files_panfrost = files(
+   'pan_resource.h',
+   'pan_stream.h',
+   'pan_upload.h',
++  'pan_wc_read.h',
+   'pan_context.c',
+   'pan_blend_cso.c',
+   'pan_blit.c',
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index cbda819..629ee98 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -12,6 +12,7 @@
+ #include "pipe/p_defines.h"
+ #include "pipe/p_state.h"
+ #include "util/macros.h"
++#include "util/mali_count.h"
+ #include "util/u_draw.h"
+ #include "util/u_helpers.h"
+ #include "util/u_memory.h"
+@@ -44,6 +45,7 @@
+ #include "pan_shader.h"
+ #include "pan_texture.h"
+ #include "pan_util.h"
++#include "pan_wc_read.h"
+ #include "pan_desc.h"
+ #include "pan_trace.h"
+ #include "panfrost_tracepoints.h"
+@@ -1709,6 +1711,7 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+       return 0;
+ 
+    uint32_t *push_cpu = (uint32_t *)push_transfer.cpu;
++   struct pan_wc_line line = {0};
+    *push_constants = push_transfer.gpu;
+ 
+    pan_fau_foreach_reloc(fau, i) {
+@@ -1759,9 +1762,12 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+ 
+             if (!rsrc->bo->ptr.cpu)
+                panfrost_bo_mmap(rsrc->bo);
+-            mapped_ubo = rsrc->bo->ptr.cpu
+-                            ? (const uint8_t *)rsrc->bo->ptr.cpu + cb->buffer_offset
+-                            : NULL;
++            if (rsrc->bo->ptr.cpu) {
++               push_cpu[i] = pan_wc_read32(&line, (const uint8_t *)rsrc->bo->ptr.cpu +
++                                                     cb->buffer_offset + src.offset);
++               continue;
++            }
++            mapped_ubo = NULL;
+          } else {
+             assert(cb->user_buffer && "a constant buffer with nothing behind it");
+             mapped_ubo = cb->user_buffer
+@@ -3671,6 +3677,15 @@ panfrost_compatible_batch_state(struct panfrost_batch *batch,
+    bool coord = (rast->sprite_coord_mode == PIPE_SPRITE_COORD_LOWER_LEFT);
+    bool first = rast->flatshade_first;
+ 
++   /* The blitter draws rectangles whose flat inputs are the same in every
++    * vertex, so either will do, and its rasterizer state always says last.
++    * Direct3D's says first: each copy or upload into the framebuffer that is
++    * being drawn split the batch twice. On v9 the tiler descriptor is written
++    * at the first draw, before the others have chosen.
++    */
++   if (PAN_ARCH >= 10 && ctx->blitter->running && mali_cheap_batches())
++      return true;
++
+    /* gl_PointCoord orientation only matters when drawing points, but
+     * provoking vertex doesn't matter for points.
+     */
+diff --git a/src/gallium/drivers/panfrost/pan_csf.c b/src/gallium/drivers/panfrost/pan_csf.c
+index f1f3696..09a0f0f 100644
+--- a/src/gallium/drivers/panfrost/pan_csf.c
++++ b/src/gallium/drivers/panfrost/pan_csf.c
+@@ -8,6 +8,7 @@
+ 
+ #include "drm-uapi/panthor_drm.h"
+ 
++#include "util/mali_count.h"
+ #include "genxml/cs_builder.h"
+ 
+ #include "gen_macros.h"
+@@ -617,6 +618,25 @@ csf_emit_batch_end(struct panfrost_batch *batch)
+    return 0;
+ }
+ 
++/* A shared buffer whose order needs nothing from here. Over maliwddm a
++ * device's batches run in the order they are submitted, and dxgkrnl orders
++ * the devices that share the buffer. The sync files Linux needs for it were
++ * four opened and closed file handles for each such buffer in each batch.
++ */
++#ifdef _WIN32
++int malikm_in_order(void);
++#endif
++static bool
++csf_bo_in_order(const struct panfrost_bo *bo)
++{
++#ifdef _WIN32
++   return (bo->kmod_bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED)) &&
++          mali_cheap_batches() && malikm_in_order();
++#else
++   return false;
++#endif
++}
++
+ static int
+ csf_submit_collect_wait_ops(struct panfrost_batch *batch,
+                             struct util_dynarray *syncops,
+@@ -649,6 +669,9 @@ csf_submit_collect_wait_ops(struct panfrost_batch *batch,
+        */
+       struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+ 
++      if (csf_bo_in_order(bo))
++         continue;
++
+       ret = panthor_kmod_bo_get_sync_point(bo->kmod_bo, &bo_sync_handle,
+                                            &bo_sync_point,
+                                            !(flags & PAN_BO_ACCESS_WRITE));
+@@ -748,6 +771,8 @@ csf_attach_sync_points(struct panfrost_batch *batch, uint32_t vm_sync_handle,
+       struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+ 
+       bo->gpu_access |= flags & (PAN_BO_ACCESS_RW);
++      if (csf_bo_in_order(bo))
++         continue;
+       ret = panthor_kmod_bo_attach_sync_point(bo->kmod_bo, vm_sync_handle,
+                                               vm_sync_signal_point,
+                                               flags & PAN_BO_ACCESS_WRITE);
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index fdd51f2..4d49c9a 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -976,6 +976,44 @@ panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
+                                 ctx->pipe_framebuffer.height);
+ }
+ 
++bool
++panfrost_clear_surface(struct panfrost_context *ctx,
++                       const struct pipe_surface *dst,
++                       const union pipe_color_union *color)
++{
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
++   struct pipe_framebuffer_state key = {0};
++   struct panfrost_batch *batch;
++
++   if (util_format_is_pure_integer(dst->format) || dst->first_layer != dst->last_layer)
++      return false;
++
++   if (ctx->pipe_framebuffer.nr_cbufs == 1 &&
++       pipe_surface_equal(&ctx->pipe_framebuffer.cbufs[0], dst)) {
++      /* The framebuffer that is bound, with its depth buffer if it has one. */
++      key = ctx->pipe_framebuffer;
++   } else {
++      /* As util_blitter_clear_render_target would bind it, and as a
++       * frontend binds the surface alone. */
++      pipe_surface_size(dst, &key.width, &key.height);
++      key.nr_cbufs = 1;
++      key.cbufs[0] = *dst;
++   }
++
++   batch = panfrost_get_batch(ctx, &key);
++   if (!batch)
++      return ctx->lost;
++   if (batch->draw_count || batch->compute_count)
++      return false;
++
++   pan_pack_color(dev->blendable_formats, batch->clear_color[0], color,
++                  dst->format, false);
++   batch->clear |= PIPE_CLEAR_COLOR0;
++   batch->resolve |= PIPE_CLEAR_COLOR0;
++   panfrost_batch_union_scissor(batch, 0, 0, key.width, key.height);
++   return true;
++}
++
+ /* Given a new bounding rectangle (scissor), let the job cover the union of the
+  * new and old bounding rectangles */
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 538adb4..7760e36 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -236,6 +236,12 @@ struct panfrost_bo *
+ panfrost_batch_get_shared_memory(struct panfrost_batch *batch, unsigned size,
+                                  unsigned workgroup_count);
+ 
++/* Clear all of a surface when its tiles are, without a draw: when nothing is
++ * drawn into it yet in the batch it has. False: it has to be drawn. */
++bool panfrost_clear_surface(struct panfrost_context *ctx,
++                            const struct pipe_surface *dst,
++                            const union pipe_color_union *color);
++
+ void panfrost_batch_clear(struct panfrost_batch *batch, unsigned buffers,
+                           const union pipe_color_union *color, double depth,
+                           unsigned stencil);
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index cef1bb6..e07ae88 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -95,6 +95,11 @@ panfrost_clear_render_target(struct pipe_context *pipe,
+    enum pipe_format dst_view_format = util_format_linear(dst->format);
+    pan_legalize_format(ctx, rdst, dst_view_format, true, false);
+ 
++   if (mali_cheap_batches() && dstx == 0 && dsty == 0 &&
++       width == pipe_surface_width(dst) && height == pipe_surface_height(dst) &&
++       panfrost_clear_surface(ctx, dst, color))
++      return;
++
+    panfrost_blitter_save(
+       ctx, (render_condition_enabled ? PAN_RENDER_COND : PAN_RENDER_BASE) | PAN_SAVE_FRAGMENT_CONSTANT);
+    util_blitter_clear_render_target(ctx->blitter, dst, color, dstx, dsty, width,
+diff --git a/src/gallium/drivers/panfrost/pan_wc_read.h b/src/gallium/drivers/panfrost/pan_wc_read.h
+new file mode 100644
+index 0000000..678c09e
+--- /dev/null
++++ b/src/gallium/drivers/panfrost/pan_wc_read.h
+@@ -0,0 +1,40 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Words from write-combined memory, a cache line's worth at a time.
++ *
++ * A pushed constant is read from the CPU mapping of the constant buffer. On
++ * Windows that is write-combined: each load goes to the memory, whatever its
++ * size, and the words a shader wants are mostly next to each other. The
++ * aligned 64 bytes are within one page, so within the mapping.
++ */
++#ifndef PAN_WC_READ_H
++#define PAN_WC_READ_H
++
++#include <stdint.h>
++#include <string.h>
++
++struct pan_wc_line {
++   const uint8_t *at;           /* NULL: nothing read yet */
++   uint8_t data[64];
++};
++
++static inline uint32_t
++pan_wc_read32(struct pan_wc_line *line, const uint8_t *p)
++{
++   const uint8_t *at = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)63);
++   uint32_t v;
++
++   if (((uintptr_t)p & 63) > 60) {
++      memcpy(&v, p, 4);         /* over the edge of a line */
++      return v;
++   }
++   if (line->at != at) {
++      memcpy(line->data, at, sizeof(line->data));
++      line->at = at;
++   }
++   memcpy(&v, line->data + (p - at), 4);
++   return v;
++}
++
++#endif
+diff --git a/src/gallium/frontends/d3d10umd/Debug.cpp b/src/gallium/frontends/d3d10umd/Debug.cpp
+index 30481b7..4a6a137 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.cpp
++++ b/src/gallium/frontends/d3d10umd/Debug.cpp
+@@ -682,6 +682,8 @@ DebugTraceEntry(const char *function, int own_wait)
+    recent[k].tick = GetTickCount();
+    recent[k].thread = GetCurrentThreadId();
+ 
++   if (lines > DEBUG_TRACE_MAX)
++      return;                   /* a plain read: this is in every call */
+    file = DebugLogFile();
+    if (file == INVALID_HANDLE_VALUE)
+       return;
+diff --git a/src/util/mali_count.c b/src/util/mali_count.c
+index 9373eea..b661251 100644
+--- a/src/util/mali_count.c
++++ b/src/util/mali_count.c
+@@ -5,6 +5,7 @@
+ 
+ #ifdef _WIN32
+ #include <windows.h>
++#include <stdlib.h>
+ 
+ static struct {
+    volatile LONG64 calls, bytes, ticks;
+@@ -32,6 +33,17 @@ mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
+       InterlockedAdd64(&counts[kind].ticks, (LONG64)(mali_count_now() - t0));
+ }
+ 
++bool
++mali_cheap_batches(void)
++{
++   static int env = -2;
++   if (env == -2) {
++      const char *e = getenv("MALI_CHEAP_BATCHES");
++      env = e && *e ? (atoi(e) != 0) : -1;
++   }
++   return env >= 0 ? env : (mali_count_flags() & MALI_COUNT_FLAG_CHEAP_BATCH) != 0;
++}
++
+ static volatile LONG whys[MALI_WHYS];
+ 
+ void
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index e0e32e1..f1287dc 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -19,6 +19,7 @@
+ #ifndef MALI_COUNT_H
+ #define MALI_COUNT_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -48,6 +49,7 @@ enum mali_count_kind {
+ #define MALI_COUNT_FLAG_GL_ASYNC   0x10u /* UmdGlPresent: SwapBuffers does not wait for the frame */
+ #define MALI_COUNT_FLAG_STREAM_LINEAR 0x40u /* UmdStreamLinear: large textures the CPU overwrites become linear */
+ #define MALI_COUNT_FLAG_UPLOAD_BATCH 0x80u /* UmdUploadBatch: uploads into one compressed texture are one batch */
++#define MALI_COUNT_FLAG_CHEAP_BATCH 0x1000000u /* UmdCheapBatches, see mali_cheap_batches() */
+ #define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
+ /* Why a batch ended (MW_UMD_WHY_*), by count; m5test stats and perf. The
+@@ -113,6 +115,12 @@ void mali_mem_get(struct mali_mem *out);
+ uint32_t mali_count_flags(void);
+ void mali_count_set_flags(uint32_t flags);
+ 
++/* maliwddm's UmdCheapBatches, on unless 0: a blit's draw does not split the
++ * batch it joins, a target is cleared when its tiles are, and shared buffers
++ * need no sync files. MALI_CHEAP_BATCHES=0 or 1 in the environment overrides
++ * it for one process. */
++bool mali_cheap_batches(void);
++
+ #else
+ 
+ static inline uint64_t mali_count_now(void) { return 0; }
+@@ -121,6 +129,7 @@ static inline void mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
+    (void)kind; (void)bytes; (void)t0;
+ }
+ static inline uint32_t mali_count_flags(void) { return ~0u; }
++static inline bool mali_cheap_batches(void) { return false; }
+ static inline void mali_why_add(unsigned why, uint32_t n) { (void)why; (void)n; }
+ #define MALI_MEM_BIG (1024 * 1024)
+ enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };

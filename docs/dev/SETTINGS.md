@@ -46,13 +46,15 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
 | `UmdCopyBatch` | 1 | A GPU copy becomes a draw in the open batch, with no flush. |
 | `UmdHoldBatches` | 8 | How many batches of a Direct3D device go to the kernel driver as one render, up to 16. 0 or 1: each on its own. [PERF.md](PERF.md#submits) |
+| `UmdHoldRamp` | 1 | After a Flush 2 batches go together, then 4, then `UmdHoldBatches`, so that the GPU starts on a frame sooner. 0: always `UmdHoldBatches`. |
 | `UmdHoldScope` | 1 | 1: `UmdHoldBatches` in dwm.exe only. 2: in every Direct3D process. |
 | `UmdListNamed` | 1 | 1: dwm.exe's renders list the buffers their jobs name, not every live one. 2: in every process. 0: nowhere. WDDM 2.x only. [PERF.md](PERF.md#submits) |
+| `UmdCheapBatches` | 1 | A blit or copy joins the batch it draws into, a clear of a whole target is no draw, and shared buffers get no sync files (Mesa patch 0273). 0: as before. |
 | `UmdUploadBatch` | 1 | Uploads into one compressed texture are one batch, sent when something reads it. 0: each is submitted at once. |
 | `UmdStreamLinear` | 1 | A texture of 1 MiB or more that the CPU overwrites whole becomes linear at the second time, from 16 MiB (not a render target) at the first. 0: at the eighth, as Mesa does. [PERF.md](PERF.md#frames-from-system-memory) |
 | `UmdGlPresent` | 0 | 1: an OpenGL program's `SwapBuffers` does not wait for the GPU; a thread draws the frame into the window when it is done. On the G52 a question whether one buffer is in use then also no longer waits for the whole queue. Up to one frame more delay. Not run on a board. See [PERF.md](PERF.md#opengl). |
 
-The last ten reach running processes within about two seconds.
+The last twelve reach running processes within about two seconds.
 
 ### Video decode
 
@@ -237,7 +239,7 @@ variables are not read.
 |---|---|
 | `D3D10UMD_UMDDDI`, `D3D10UMD_UMDMSAA`, `D3D10UMD_UMDVIDEO`, `D3D10UMD_UMDFL11` | Stand-ins for the settings above when no kernel driver answers (CI). |
 | `D3D10UMD_COPYBATCH` | Per-process override of `UmdCopyBatch`. |
-| `MALI_HOLD_BATCHES`, `MALI_LIST_NAMED` | Per-process overrides of `UmdHoldBatches` and `UmdListNamed`. |
+| `MALI_HOLD_BATCHES`, `MALI_HOLD_RAMP`, `MALI_LIST_NAMED`, `MALI_CHEAP_BATCHES` | Per-process overrides of `UmdHoldBatches`, `UmdHoldRamp`, `UmdListNamed` and `UmdCheapBatches`. |
 | `D3D10UMD_UPLOADBATCH` | Per-process override of `UmdUploadBatch`. |
 | `D3D10UMD_STREAMLINEAR` | Per-process override of `UmdStreamLinear`. |
 | `D3D10UMD_VDEC_FAKE=1` | Build the decoder's register file and write a known pattern instead of decoding. |

@@ -310,11 +310,13 @@ static void print_umd(const MW_ESCAPE_STATS_DATA *a, const MW_ESCAPE_STATS_DATA 
     }
     printf("  UMD (all processes%s; switches 0x%x: 1 GPU copies allowed, 2 one-copy read-back,"
            " 4 merged submits, 8 copies batched, 16 OpenGL presents without a wait, 0x40 large textures linear, 0x80 uploads batched;"
-           " %u batches held%s, lists %s):\n",
+           " %u batches held%s%s, lists %s, batches %s):\n",
            a ? ", this interval" : ", since the start", b->UmdFlags & 0xff, MW_UMD_FLAG_HOLD(b->UmdFlags),
            (b->UmdFlags & MW_UMD_FLAG_HOLD_ALL) ? " everywhere" : " in dwm.exe",
+           (b->UmdFlags & MW_UMD_FLAG_HOLD_RAMP) ? ", fewer at first" : "",
            !(b->UmdFlags & MW_UMD_FLAG_LIST_NAMED) ? "full" :
-           (b->UmdFlags & MW_UMD_FLAG_LIST_NAMED_ALL) ? "short" : "short in dwm.exe");
+           (b->UmdFlags & MW_UMD_FLAG_LIST_NAMED_ALL) ? "short" : "short in dwm.exe",
+           (b->UmdFlags & MW_UMD_FLAG_CHEAP_BATCH) ? "cheap" : "as before");
     for (int k = 0; k < MW_UMD_KINDS; k++) {
         unsigned long long calls = b->Umd[k].Calls - (a ? a->Umd[k].Calls : 0);
         unsigned long long bytes = b->Umd[k].Bytes - (a ? a->Umd[k].Bytes : 0);

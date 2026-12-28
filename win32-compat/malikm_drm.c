@@ -259,7 +259,7 @@ trace_on(void)
 static int
 call(int fd, DWORD code, void *buf, DWORD len)
 {
-   HANDLE h = fd_handle(fd);
+   HANDLE h;
    DWORD got = 0;
 
    if (fake_on() || wddm_on()) {
@@ -274,6 +274,7 @@ call(int fd, DWORD code, void *buf, DWORD len)
       }
       return 0;
    }
+   h = fd_handle(fd);
    if (h == INVALID_HANDLE_VALUE) {
       if (trace_on())
          fprintf(stderr, "malikm: fd %d has no handle\n", fd);
@@ -2297,6 +2298,7 @@ typedef char wumd_flag_copy_batch[(MALI_COUNT_FLAG_COPY_BATCH == MW_UMD_FLAG_COP
 typedef char wumd_flag_gl_async[(MALI_COUNT_FLAG_GL_ASYNC == MW_UMD_FLAG_GL_ASYNC) ? 1 : -1];
 typedef char wumd_flag_stream[(MALI_COUNT_FLAG_STREAM_LINEAR == MW_UMD_FLAG_STREAM_LINEAR) ? 1 : -1];
 typedef char wumd_flag_upload[(MALI_COUNT_FLAG_UPLOAD_BATCH == MW_UMD_FLAG_UPLOAD_BATCH) ? 1 : -1];
+typedef char wumd_flag_cheap[(MALI_COUNT_FLAG_CHEAP_BATCH == MW_UMD_FLAG_CHEAP_BATCH) ? 1 : -1];
 typedef char wumd_whys_match[(MALI_WHYS == MW_UMD_WHYS && MALI_WHY_OTHER == MW_UMD_WHY_OTHER) ? 1 : -1];
 typedef char wumd_flag_valid[(MALI_COUNT_FLAG_VALID == MW_UMD_FLAG_VALID) ? 1 : -1];
 
@@ -2543,7 +2545,9 @@ static struct {
  * same order as so many renders.
  *
  * Held is a batch only while nobody can ask about it. It goes
- *   - when UmdHoldBatches of them are here, or the lists are full;
+ *   - when UmdHoldBatches of them are here, or the lists are full. The first
+ *     ones after a Flush go sooner, 2, then 4 (UmdHoldRamp): the GPU then
+ *     starts on a frame while the CPU still records it;
  *   - at a Flush, a present or the end of a query: Panfrost's flush ends in
  *     malikm_kick;
  *   - before any call of the runtime's for this device (wselect_rt), so
@@ -2572,9 +2576,11 @@ static struct whold {
    MW_COMMAND cmd[MW_MAX_COMMANDS];
    struct whold_bo *bos;
    uint32_t n, cap;
+   unsigned ramp;               /* renders sent as "enough" since the last Flush */
 } wholds[WDEV_MAX];
 #define whold wholds[wactive - wdevs]
 static volatile LONG wheld;     /* devices with something held */
+static volatile LONG wramped;   /* some device has sent "enough" since its Flush */
 
 static void
 whold_drop(void)
@@ -2643,6 +2649,18 @@ env_number(const char *name, int *cache)
       *cache = e && *e ? atoi(e) : -1;
    }
    return *cache;
+}
+
+/* Enough batches for a render: max, fewer for the first two of a frame. */
+static unsigned
+hold_enough(unsigned max)
+{
+   static int env = -2;
+   const unsigned first = 2u << (whold.ramp < 4 ? whold.ramp : 4);
+
+   if (env_number("MALI_HOLD_RAMP", &env) >= 0 ? !env : !(mali_count_flags() & MW_UMD_FLAG_HOLD_RAMP))
+      return max;
+   return first < max ? first : max;
 }
 
 /* How many batches go together; 0, each on its own. */
@@ -2767,6 +2785,11 @@ whold_flush(unsigned why)
    uint64_t gen = whold.gen, slow_t0;
    NTSTATUS st;
 
+   if (why == MW_UMD_WHY_FULL && gen) {
+      whold.ramp++;
+      wramped = 1;
+   } else if (why != MW_UMD_WHY_FULL)
+      whold.ramp = 0;           /* a Flush, a present, a wait: another frame */
    if (!gen)
       return 0;
    if (wactive->lost) {
@@ -2918,7 +2941,7 @@ whold_add(const struct wchain *c, unsigned chains, unsigned max)
       whold.chains++;
    }
    whold.batches++;
-   return whold.batches >= max ? whold_flush(MW_UMD_WHY_FULL) : 0;
+   return whold.batches >= hold_enough(max) ? whold_flush(MW_UMD_WHY_FULL) : 0;
 }
 
 /* One batch, or one of its chains: held, or one render. Under wddm_lock. */
@@ -2943,17 +2966,27 @@ wsubmit(const struct wchain *c, unsigned chains)
    return r < 0 ? r : wsubmit_now(c, chains);
 }
 
+/* A device's submissions run in the order they are made, and dxgkrnl orders
+ * the devices that share a buffer: maliwddm. Panfrost then needs no sync
+ * files for its shared buffers (mesa-patches/0273). */
+int
+malikm_in_order(void)
+{
+   return wddm_on() && !fake_on();
+}
+
 /* A Flush of Panfrost's: what is held for this screen's device goes. */
 void
 malikm_kick(int fd)
 {
-   if (!wheld)
+   if (!wheld && !wramped)
       return;
    AcquireSRWLockExclusive(&wddm_lock);
    wddm_held = 1;
    wselect_fd(fd);
    wmerge_flush();
    (void)whold_flush(MW_UMD_WHY_KICK);
+   wramped = 0;
    wunlock();
 }
 

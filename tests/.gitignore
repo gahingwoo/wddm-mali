@@ -9,3 +9,4 @@
 /heap-host/pan_tiler_heap.inc
 /minmax-host/mali_minmax.inc
 /upload-host/pan_upload.inc
+/wcread-host/pan_wc_read.inc

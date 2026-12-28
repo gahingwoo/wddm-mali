@@ -1778,6 +1778,22 @@ t_hold(void)
    }
    CHECK(k.renders == r0 + 2 && k_last.cmds == 16);
 
+   /* UmdHoldRamp: 2, then 4, then 8; a Flush starts again. */
+   flags(HOLD(8u) | MW_UMD_FLAG_HOLD_RAMP);
+   for (int f = 0; f < 2; f++) {
+      const uint64_t r1 = k.renders;
+      static const uint8_t at[20] = {0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3};
+      malikm_kick(d.fd);
+      for (int i = 0; i < 20; i++) {
+         CHECK(draw(&d) == 0);
+         CHECK(k.renders == r1 + at[i]);
+      }
+      malikm_kick(d.fd);
+      CHECK(k.renders == r1 + 4 && k_last.cmds == 12);
+   }
+   flags(HOLD(8u));
+   r0 = k.renders - 2;
+
    /* A buffer held work names is busy; one it does not is not, and a wait
     * for that one sends nothing. */
    k_run();

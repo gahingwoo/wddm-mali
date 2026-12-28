@@ -28,6 +28,8 @@
 //      after
 //  11  small uploads into one texture, some before and some after a draw
 //      that samples it
+//  12  clears of a whole target before, between and after draws, and one
+//      that is all there is to it
 //
 // upload: what dwm.exe does with the frames of a program that draws without
 // the GPU. 7 textures in turn (default 5760x3840 BGRA8, 84 MB each: 600 MB
@@ -484,6 +486,39 @@ static void upload_checks(void)
     }
 }
 
+static void clear_checks(void)
+{
+    ID3D11Texture2D *a = rt64(), *b = rt64(), *x = rt64();
+    ID3D11RenderTargetView *av = rtv(a), *bv = rtv(b), *xv = rtv(x);
+    ID3D11ShaderResourceView *bs = srv(b);
+    Readback r;
+
+    clear(av, RED);
+    draw(av, 64, 64, 0, 0, 32, 64, BLUE);
+    clear(bv, YELLOW);                  // another target in between
+    copy(a, 0, 48, 48, b, 0, 0, 0, 16, 16);
+    draw(av, 64, 64, 40, 0, 8, 8, WHITE);
+    readback(a, 0, r);
+    Want w[] = {{8, 8, BLUE}, {36, 20, RED}, {50, 50, YELLOW}, {42, 2, WHITE}};
+    expect(12, "clear, draw, copy, draw", r, w, 4);
+    clear(av, GREEN);
+    draw(av, 64, 64, 4, 4, 4, 4, CYAN);
+    clear(bv, MAGENTA);                 // and nothing is drawn into it
+    draw(xv, 64, 64, 0, 0, 64, 64, 0, bs);
+    clear(bv, GREY);
+    readback(a, 0, r);
+    Want w2[] = {{0, 0, GREEN}, {5, 5, CYAN}, {50, 50, GREEN}};
+    expect(12, "a clear over all of it, then a draw", r, w2, 3);
+    readback(x, 0, r);
+    Want w3[] = {{0, 0, MAGENTA}, {63, 63, MAGENTA}};
+    expect(12, "a clear alone, sampled before the next one", r, w3, 2);
+    readback(b, 0, r);
+    Want w4[] = {{0, 0, GREY}, {63, 63, GREY}};
+    expect(12, "the next one", r, w4, 2);
+    bs->Release(); av->Release(); bv->Release(); xv->Release();
+    a->Release(); b->Release(); x->Release();
+}
+
 static void upload_bench(UINT W, UINT H, int frames)
 {
     enum { N = 7 };
@@ -720,6 +755,7 @@ int main(int argc, char **argv)
 
     checks();
     upload_checks();
+    clear_checks();
     if (frames)
         bench(frames);
     if (uploads)

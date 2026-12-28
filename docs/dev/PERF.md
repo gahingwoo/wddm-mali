@@ -176,8 +176,19 @@ process what ended the batches.
   takes such a buffer away is what Microsoft describes for WDDM 2.0; it has
   not been provoked here.
 
-On the RK3588 the first build of this had no effect: it held only the job
-manager's chains. The way for streams has not run on a board.
+On the RK3588 (2560x1440, a window dragged for 6 s, three runs each) this
+took dwm.exe from 6860 to 7946 submits to 935 to 1040, and its CPU from 80
+to 83 % of a core to 67 to 70 %. Presents stayed at about 42 a second.
+
+CPU samples of those runs, dwm.exe's main thread: a frame it composes takes
+12.7 ms, of which dwmcore 7.3, this driver 1.9 and the kernel 0.9; a third of
+the kernel's part was opening and closing file handles for sync files. For
+the first 7 ms nothing reaches the driver. In 139 of 385 wake-ups the thread
+runs for 3 ms and composes nothing. 23 batches a frame: 11 end because
+another reads what they drew, 9 did because blits and clears did not fit the
+batch they drew into. `UmdCheapBatches` takes the last kind and the handles
+away, and `UmdHoldRamp` lets the GPU start sooner. Neither has run on a
+board.
 
 ## Frames from system memory
 

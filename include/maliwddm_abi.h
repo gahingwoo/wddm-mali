@@ -354,6 +354,10 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
  * every live one. 1 in dwm.exe, 2 (LIST_NAMED_ALL) in every process. */
 #define MW_UMD_FLAG_LIST_NAMED  0x400000
 #define MW_UMD_FLAG_LIST_NAMED_ALL 0x800000
+#define MW_UMD_FLAG_CHEAP_BATCH 0x1000000 /* UmdCheapBatches (on unless 0): blits join the batch they draw
+                                         * into, whole clears are no draws, shared buffers no sync files */
+#define MW_UMD_FLAG_HOLD_RAMP   0x2000000 /* UmdHoldRamp (on unless 0): after a Flush 2 batches go, then 4,
+                                         * then UmdHoldBatches */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 /* Why Panfrost ended a batch, 0 to 9, and how renders were put together, by
