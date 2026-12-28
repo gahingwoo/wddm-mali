@@ -47,7 +47,7 @@ DebugPrintf(const char *format, ...)
    vprintf(format, ap);
    va_end(ap);
 }
-void DebugTraceEntry(const char *f) { }
+void DebugTraceEntry(const char *f, int own_wait) { }
 void AssertFail(const char *e, const char *f, unsigned l, const char *fn) { printf("%s:%u %s\n", f, l, e); abort(); }
 void dx10_shader_dump_tokens(const unsigned *code) { }
 #ifndef SM5_SPIRV
