@@ -285,11 +285,56 @@ static long fk_escape_locked(void *ctx, int with_device, void *data, unsigned si
  * the driver's sequential queue takes them. */
 static pthread_mutex_t fk_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static pthread_cond_t fk_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t hold_token;
+static unsigned hold_pass;
+
+void fk_hold(uint64_t token, unsigned pass)
+{
+    pthread_mutex_lock(&fk_lock);
+    hold_token = token;
+    hold_pass = pass;
+    pthread_mutex_unlock(&fk_lock);
+}
+
+void fk_release(void)
+{
+    pthread_mutex_lock(&fk_lock);
+    hold_token = 0;
+    pthread_cond_broadcast(&fk_cond);
+    pthread_mutex_unlock(&fk_lock);
+}
+
+/* Does this escape decode with an address in the held import? */
+static int held(const void *data, unsigned size)
+{
+    const VDEC_KMD_CALL *c = (const VDEC_KMD_CALL *)data;
+    const VDPU383_RUN_IN *in = (const VDPU383_RUN_IN *)(const void *)c->Data;
+    unsigned i, r;
+
+    if (!hold_token || size < sizeof(*c) || c->Ioctl != IOCTL_VDPU383_RUN)
+        return 0;
+    for (i = 0; i < FK_BUFS; i++)
+        if (bufs[i].used && bufs[i].import && bufs[i].token == hold_token)
+            for (r = 0; r < V383_NUM_REGS; r++)
+                if ((in->write_mask[r / 32] & (1u << (r % 32))) && in->regs[r] >= bufs[i].dma &&
+                    in->regs[r] - bufs[i].dma < bufs[i].size)
+                    return 1;
+    return 0;
+}
+
 long fk_escape(void *ctx, int with_device, void *data, unsigned size)
 {
     long st;
 
     pthread_mutex_lock(&fk_lock);
+    if (held(data, size)) {
+        if (hold_pass)
+            hold_pass--;
+        else
+            while (hold_token)
+                pthread_cond_wait(&fk_cond, &fk_lock);
+    }
     st = fk_escape_locked(ctx, with_device, data, size);
     pthread_mutex_unlock(&fk_lock);
     return st;

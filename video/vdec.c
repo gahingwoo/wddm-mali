@@ -82,9 +82,43 @@
 #endif
 #include "vdpu383/lib/vpu981_av1.h"
 
+/* Locks and threads. GLOCK: the device, the imports. ALOCK, the condition
+ * variable: the decoders' queues ("async" below). Never both, except that a
+ * thread holding neither may take either. */
+#ifdef _WIN32
+static SRWLOCK g_lock = SRWLOCK_INIT;
+static SRWLOCK g_alock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_acond = CONDITION_VARIABLE_INIT;
+typedef HANDLE vdec_thread;
+#define VDEC_TLS __declspec(thread)
+#define GLOCK() AcquireSRWLockExclusive(&g_lock)
+#define GUNLOCK() ReleaseSRWLockExclusive(&g_lock)
+#define ALOCK() AcquireSRWLockExclusive(&g_alock)
+#define AUNLOCK() ReleaseSRWLockExclusive(&g_alock)
+#define AWAIT() SleepConditionVariableSRW(&g_acond, &g_alock, INFINITE, 0)
+#define AWAKE() WakeAllConditionVariable(&g_acond)
+#define ATOMIC_ADD(p, n) ((void)InterlockedExchangeAdd((volatile LONG *)(p), (n)))
+#define ATOMIC_READ(p) (*(volatile LONG *)(p))
+#else
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_alock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_acond = PTHREAD_COND_INITIALIZER;
+typedef pthread_t vdec_thread;
+#define VDEC_TLS __thread
+#define GLOCK() pthread_mutex_lock(&g_lock)
+#define GUNLOCK() pthread_mutex_unlock(&g_lock)
+#define ALOCK() pthread_mutex_lock(&g_alock)
+#define AUNLOCK() pthread_mutex_unlock(&g_alock)
+#define AWAIT() pthread_cond_wait(&g_acond, &g_alock)
+#define AWAKE() pthread_cond_broadcast(&g_acond)
+#define ATOMIC_ADD(p, n) ((void)__atomic_fetch_add((p), (n), __ATOMIC_SEQ_CST))
+#define ATOMIC_READ(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#endif
+
 #define VDEC_MAX_SURFACES   128         /* DXVA Index7Bits */
 #define VDEC_MIN_STREAM     (4u << 20)
 #define VDEC_SLOTS          3
+#define VDEC_MAX_REFS       16          /* a picture's references, H.264's the most */
 #define VDEC_MAX_SIZE       8192        /* what the register builders take; sizes in bytes stay in 32 bits */
 
 typedef struct vdec_buf {
@@ -108,6 +142,12 @@ typedef struct vdec_import {
     vdec_refresh_fn refresh;
     void *refresh_ctx;
 } vdec_import;
+
+/* Where and what the fake decoder writes for one picture. */
+typedef struct vdec_fake_pic {
+    uint8_t *dst;
+    unsigned hor, ver, ten_bit, p010, idx, status;
+} vdec_fake_pic;
 
 struct vdec {
     vdec_codec codec;
@@ -155,19 +195,32 @@ struct vdec {
     unsigned out_size, ref_size;
     /*
      * Asynchronous decode (D3D10UMD_VDEC_ASYNC, async_* below): H.264
-     * pictures that go straight into the application's texture are queued
-     * to a worker thread instead of waited for, so the next picture is
-     * prepared while the decoder runs. Each queued picture needs its own
-     * auxiliary buffer, bitstream and run structures: VDEC_SLOTS sets,
-     * aux, strm, run_in and run_out above being the current one's. busy:
-     * queued or running. Slot 0 is the one a synchronous decoder uses.
+     * and HEVC pictures that go straight into the application's texture are
+     * queued to a worker thread of this decoder's instead of waited for, so
+     * the next picture is prepared while the decoder runs. Each queued
+     * picture needs its own auxiliary buffer, bitstream and run structures:
+     * VDEC_SLOTS sets, aux, strm, run_in and run_out above being the
+     * current one's. busy: queued or running. Slot 0 is the one a
+     * synchronous decoder uses. pic[0] is where the picture goes, pic[1..]
+     * the pictures it refers to, each pic_size bytes from that IO address:
+     * what a wait for one texture looks at.
      */
     struct vdec_slot {
         vdec_buf aux, strm;
         VDPU383_RUN_IN *in;
         VDPU383_RUN_OUT *out;
-        volatile int busy;
-    } slot[3];
+        int busy;
+        uint32_t pic[1 + VDEC_MAX_REFS], pic_size;
+        unsigned npic, shared;
+        vdec_fake_pic fake;
+    } slot[VDEC_SLOTS];
+    uint32_t ref[VDEC_MAX_REFS];        /* of the picture being built (ensure_surface) */
+    unsigned nref;
+    /* the queue: slots in order, guarded by ALOCK */
+    unsigned q[VDEC_SLOTS], q_head, q_count;
+    int halt, quit, worker_up;          /* halt: the head picture's texture was taken back */
+    vdec_thread worker;
+    struct vdec *next;                  /* g_decoders: those with a worker */
     unsigned cur;                       /* slot[] in use for the picture being built */
     int slots_used;                     /* slots other than 0 have been set up */
     volatile unsigned async_errors;
@@ -193,6 +246,7 @@ static int g_av1d = -1;
 static int g_zc_env = -1;               /* D3D10UMD_VDEC_ZEROCOPY: -1 unset, 0 off, 1 on */
 static unsigned g_import_retry = 64;    /* D3D10UMD_VDEC_IMPORT_RETRY */
 static unsigned g_fake_import_fail;     /* D3D10UMD_VDEC_FAKE_IMPORT_FAIL: the fake refuses this many imports */
+static unsigned g_fake_delay_us;        /* D3D10UMD_VDEC_FAKE_DELAY_US: a queued picture of the fake takes this long */
 static vdec_import *g_imports;
 static uint32_t g_fake_dma = 0x10000000u;
 static vdec_stats g_stats;
@@ -205,7 +259,6 @@ static int g_escape_test;
 #ifdef _WIN32
 static HANDLE g_dev = INVALID_HANDLE_VALUE;
 static HANDLE g_dev981 = INVALID_HANDLE_VALUE;     /* \\.\VPU981, VDEC_PATH_DIRECT */
-static SRWLOCK g_lock = SRWLOCK_INIT;
 #endif
 
 static const char *const codec_names[VDEC_CODEC_COUNT] = { "h264", "hevc", "vp9", "av1" };
@@ -329,7 +382,7 @@ static int kmd_call(unsigned version, unsigned code, const void *in, unsigned in
     c->OutSize = out_size;
     if (in_size)
         memcpy(c->Data, in, in_size);
-    g_kmd_calls++;
+    ATOMIC_ADD(&g_kmd_calls, 1);
     st = g_escape(g_escape_ctx, 1, c, (unsigned)sizeof(*c));
     if (st < 0)
         *error = nt_to_win32(st);
@@ -463,7 +516,7 @@ static int kmt_open(void)
 
 /* One vdpu383.sys call, by the path in use: 1 on success. The Win32 error
  * of a failure in g_last_error. */
-static unsigned g_last_error;
+static VDEC_TLS unsigned g_last_error;
 
 static int dev_call_on(unsigned dev, unsigned code, const void *in, unsigned in_size, void *out,
                        unsigned out_size, unsigned *got)
@@ -561,9 +614,7 @@ static void fake_ip(void)
 
 int vdec_available(void)
 {
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&g_lock);
-#endif
+    GLOCK();
     if (g_state == 0) {
         const char *log = getenv("D3D10UMD_VDEC_REGLOG");
         const char *path = getenv("D3D10UMD_VDEC_PATH");
@@ -578,6 +629,9 @@ int vdec_available(void)
             const char *zc = getenv("D3D10UMD_VDEC_ZEROCOPY");
             const char *rt = getenv("D3D10UMD_VDEC_IMPORT_RETRY");
             const char *ff = getenv("D3D10UMD_VDEC_FAKE_IMPORT_FAIL");
+            const char *fd = getenv("D3D10UMD_VDEC_FAKE_DELAY_US");
+            if (fd && atoi(fd) > 0)
+                g_fake_delay_us = (unsigned)atoi(fd);
             if (zc && (zc[0] == '0' || zc[0] == '1'))
                 g_zc_env = zc[0] - '0';
             if (rt && atoi(rt) > 0)
@@ -623,9 +677,7 @@ int vdec_available(void)
         }
         g_stats.path = (unsigned)g_path;
     }
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_lock);
-#endif
+    GUNLOCK();
     return g_state == 1;
 }
 
@@ -759,13 +811,9 @@ int vdec_codec_available(vdec_codec codec)
         return 1;
     if (codec != VDEC_CODEC_AV1)
         return 1;
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&g_lock);
-#endif
+    GLOCK();
     ok = av1d_available();
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_lock);
-#endif
+    GUNLOCK();
     return ok;
 }
 
@@ -781,9 +829,11 @@ static int buf_alloc_on(unsigned dev, uint32_t size, vdec_buf *b)
         if (!b->cpu)
             return -1;
         b->handle = 1;
-        b->dma = g_fake_dma;
         b->size = size;
+        GLOCK();
+        b->dma = g_fake_dma;
         g_fake_dma += size + 4096;
+        GUNLOCK();
         return 0;
     }
     {
@@ -799,8 +849,11 @@ static int buf_alloc_on(unsigned dev, uint32_t size, vdec_buf *b)
         b->dma = out.dma;
         b->size = out.size;
         b->cpu = (uint8_t *)(uintptr_t)out.user_va;
-        if (out.flags & VDPU383_ALLOC_IOVA)
+        if (out.flags & VDPU383_ALLOC_IOVA) {
+            GLOCK();
             g_stats.iommu = 1;
+            GUNLOCK();
+        }
         return 0;
     }
 }
@@ -841,6 +894,8 @@ static int buf_alloc_zero(uint32_t size, vdec_buf *b)
 }
 
 static void async_drain(vdec *d);
+static void async_wait_others(vdec *d, uint32_t dma, uint32_t size);
+static void count_error(void);
 
 static void free_surfaces(vdec *d)
 {
@@ -988,9 +1043,14 @@ static int ensure_surface_pic(vdec *d, unsigned i, int picture, char *err, size_
     return 0;
 }
 
+/* Surface i as a reference of the picture being built. */
 static int ensure_surface(vdec *d, unsigned i, char *err, size_t errlen)
 {
-    return ensure_surface_pic(d, i, 1, err, errlen);
+    if (ensure_surface_pic(d, i, 1, err, errlen))
+        return -1;
+    if (d->nref < VDEC_MAX_REFS)
+        d->ref[d->nref++] = d->vs[i].dma;
+    return 0;
 }
 
 /* ------------------------------------------------------ zero copy */
@@ -1058,9 +1118,7 @@ static vdec_import *import_get(const vdec_target *t)
 {
     vdec_import *im;
 
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&g_lock);
-#endif
+    GLOCK();
     for (im = g_imports; im; im = im->next)
         if (im->token == t->token)
             break;
@@ -1099,9 +1157,7 @@ static vdec_import *import_get(const vdec_target *t)
         im->refresh = t->refresh;
         im->refresh_ctx = t->refresh_ctx;
     }
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_lock);
-#endif
+    GUNLOCK();
     return im && im->handle ? im : NULL;
 }
 
@@ -1113,9 +1169,7 @@ static void imports_refresh(void)
 
     if (g_path == VDEC_PATH_MEM)
         return;
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&g_lock);
-#endif
+    GLOCK();
     for (im = g_imports; im; im = im->next) {
         VDPU383_IMPORT_IN in;
         VDPU383_IMPORT_OUT out;
@@ -1141,9 +1195,7 @@ static void imports_refresh(void)
             g_stats.last_import_pages = pages;
         }
     }
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_lock);
-#endif
+    GUNLOCK();
 }
 
 void vdec_forget(uint64_t token)
@@ -1152,18 +1204,16 @@ void vdec_forget(uint64_t token)
 
     if (!token)
         return;
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&g_lock);
-#endif
+    /* queued pictures that go into it or refer to it, first */
+    vdec_sync_texture(token, 0, ~0ull, 1);
+    GLOCK();
     for (pp = &g_imports; *pp; pp = &(*pp)->next)
         if ((*pp)->token == token) {
             im = *pp;
             *pp = im->next;
             break;
         }
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_lock);
-#endif
+    GUNLOCK();
     if (im && im->handle && g_path != VDEC_PATH_MEM) {
         VDPU383_FREE_IN in;
         in.handle = im->handle;
@@ -1225,12 +1275,16 @@ static int place_current(vdec *d, unsigned idx, char *err, size_t errlen)
 
     d->in_tgt = 0;
     d->cur_imp = NULL;
+    d->nref = 0;                        /* the caller names the references next */
     if (d->zc != 1)
         return 0;
     if (d->have_tgt && t->stride == d->hor && t->luma_rows == d->ver && target_fits(d, d->hor, d->ver, 1)) {
         vdec_import *im = import_get(t);
         if (im && t->offset + (uint64_t)d->hor * d->ver * 3 / 2 <= im->size && (!g_fake || im->fake)) {
             set_picture(d, idx, im->dma + (uint32_t)t->offset);
+            /* another decoder's queued picture there, or one that reads
+             * it, comes first; this decoder's own stay in order */
+            async_wait_others(d, im->dma + (uint32_t)t->offset, d->hor * d->ver * 3 / 2);
             d->in_tgt = 1;
             d->cur_imp = im;
             return 0;
@@ -1377,53 +1431,44 @@ static void reglog(const vdec *d, const V383_RegFile *rf)
 /* ------------------------------------------------------------ async */
 
 /*
- * D3D10UMD_VDEC_ASYNC=1 (or the KMD's switch, vdec_set_async): H.264
- * pictures decoded into the application's texture are queued to one worker
- * thread of the process, which makes the IOCTL_VDPU383_RUN calls in order.
- * The decoder still decodes one picture at a time, in order, so a picture
- * referring to the previous one finds it finished.
+ * D3D10UMD_VDEC_ASYNC=1 (or the KMD's switch, vdec_set_async): H.264 and
+ * HEVC pictures decoded into the application's texture are queued to a
+ * worker thread of their decoder, which makes the IOCTL_VDPU383_RUN calls in
+ * order, so a picture referring to the previous one finds it finished.
+ * Two decoders do not wait for each other here: vdpu383.sys takes their
+ * calls in turn.
  *
- * Before anything else may read a texture the decoder writes, the frontend
- * calls vdec_sync(): every entry point but the video ones (Debug.cpp
- * DebugTraceEntry), the video processor's Blt, and here a decoder's
- * destruction or new geometry, and a picture that is not zero copy (its
- * data is read by the caller as soon as this returns).
+ * Who waits, and for what:
+ *
+ *   vdec_sync_texture()  the pictures going into a part of one texture
+ *                        (and for a write there, those that refer to it):
+ *                        what a draw or a copy that reads it needs
+ *   vdec_sync_shared()   the pictures going into textures other processes
+ *                        may have open, before a flush
+ *   vdec_sync()          all of the process
+ *   async_drain()        a decoder's own, before its destruction, a new
+ *                        geometry, or a picture its caller reads at once
+ *   async_wait_others()  other decoders' that use the texture a picture
+ *                        is about to go into
  *
  * A texture the display driver took back while queued (VDPU383_RUN_REVOKED)
- * stops the worker with that picture at the head; the next thread that
- * waits (the application's: the refresh calls back into the frontend)
+ * stops that decoder's worker with the picture at the head; the next thread
+ * that waits (the application's: the refresh calls back into the frontend)
  * refreshes the imports and lets the worker run it again.
  *
  * A picture that fails once queued cannot fail the call that queued it: it
  * counts in vdec_stats.errors and async_errors.
  */
-#define VDEC_QUEUE 8
-
 static int g_async = -1;                /* -1 not read yet */
-static struct { vdec *d; unsigned slot; } g_q[VDEC_QUEUE];
-static unsigned g_q_head, g_q_count;
-static volatile long g_inflight;        /* queued or running, for vdec_sync()'s fast path */
-static int g_halt;                      /* the head picture's texture was taken back */
-static int g_worker_up;
-#ifdef _WIN32
-static SRWLOCK g_alock = SRWLOCK_INIT;
-static CONDITION_VARIABLE g_acond = CONDITION_VARIABLE_INIT;
-static DWORD g_worker_tid;
-static __declspec(thread) int t_no_sync;
-#define ALOCK() AcquireSRWLockExclusive(&g_alock)
-#define AUNLOCK() ReleaseSRWLockExclusive(&g_alock)
-#define AWAIT() SleepConditionVariableSRW(&g_acond, &g_alock, INFINITE, 0)
-#define AWAKE() WakeAllConditionVariable(&g_acond)
-#else
-static pthread_mutex_t g_alock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_acond = PTHREAD_COND_INITIALIZER;
-static pthread_t g_worker_tid;
-static __thread int t_no_sync;
-#define ALOCK() pthread_mutex_lock(&g_alock)
-#define AUNLOCK() pthread_mutex_unlock(&g_alock)
-#define AWAIT() pthread_cond_wait(&g_acond, &g_alock)
-#define AWAKE() pthread_cond_broadcast(&g_acond)
-#endif
+static vdec *g_decoders;                /* with a worker; guarded by ALOCK */
+static long g_inflight;                 /* queued or running, for the waits' fast path */
+static unsigned g_halted;               /* decoders with halt set; guarded by ALOCK */
+static VDEC_TLS int t_no_sync;
+
+static void count_error(void)
+{
+    ATOMIC_ADD(&g_stats.errors, 1);
+}
 
 static int async_on(void)
 {
@@ -1440,50 +1485,117 @@ void vdec_set_async(int on)
         g_async = on ? 1 : 0;
 }
 
-static void async_run_one(vdec *d, unsigned sl)
+/* A row of NV15: n 10-bit samples, a at even positions, b at odd ones. */
+static void nv15_fill_row(uint8_t *row, unsigned n, unsigned a, unsigned b)
 {
-    struct vdec_slot *k = &d->slot[sl];
+    unsigned i;
 
-    memset(k->out, 0, sizeof(*k->out));
-    if (g_path == VDEC_PATH_MEM)        /* the fake: the pattern was written when queued */
-        return;
-    if (!dev_call(IOCTL_VDPU383_RUN, k->in, sizeof(*k->in), k->out, sizeof(*k->out), NULL))
-        k->out->result = VDPU383_RUN_BUSY;      /* the call itself failed */
+    memset(row, 0, (n * 10 + 7) / 8);
+    for (i = 0; i < n; i++) {
+        unsigned v = (i & 1) ? b : a, bit = i * 10;
+        row[bit >> 3] |= (uint8_t)(v << (bit & 7));
+        row[(bit >> 3) + 1] |= (uint8_t)(v >> (8 - (bit & 7)));
+    }
 }
 
+/* The fake decoder's pattern, where the picture went. */
+static void fake_pattern(const vdec_fake_pic *f)
+{
+    size_t luma = (size_t)f->hor * f->ver;
+    uint8_t *c = f->dst + luma;
+    size_t i;
+
+    if (f->p010) {
+        /* P010 (the AV1 decoder's 10-bit output): the pattern's samples in
+         * the upper ten bits of each word */
+        uint16_t l = (uint16_t)(vdec_fake_10(vdec_fake_luma(f->status)) << 6);
+        uint16_t cb = (uint16_t)(vdec_fake_10(vdec_fake_chroma(f->idx)) << 6);
+        uint16_t cr = (uint16_t)(vdec_fake_10(vdec_fake_chroma_v(f->idx)) << 6);
+        uint16_t *w = (uint16_t *)(void *)f->dst;
+
+        for (i = 0; i < luma / 2; i++)
+            w[i] = l;
+        w = (uint16_t *)(void *)c;
+        for (i = 0; i + 1 < luma / 4; i += 2) {
+            w[i] = cb;
+            w[i + 1] = cr;
+        }
+        return;
+    }
+    if (f->ten_bit) {
+        /* the same pattern in 10-bit samples, every row as many as fit */
+        unsigned n = f->hor * 8 / 10, y;
+        for (y = 0; y < f->ver; y++)
+            nv15_fill_row(f->dst + (size_t)y * f->hor, n, vdec_fake_10(vdec_fake_luma(f->status)),
+                          vdec_fake_10(vdec_fake_luma(f->status)));
+        for (y = 0; y < f->ver / 2; y++)
+            nv15_fill_row(c + (size_t)y * f->hor, n & ~1u, vdec_fake_10(vdec_fake_chroma(f->idx)),
+                          vdec_fake_10(vdec_fake_chroma_v(f->idx)));
+        return;
+    }
+
+    memset(f->dst, vdec_fake_luma(f->status), luma);
+    for (i = 0; i + 1 < luma / 2; i += 2) {
+        c[i] = vdec_fake_chroma(f->idx);
+        c[i + 1] = vdec_fake_chroma_v(f->idx);
+    }
+}
+
+static void async_run_one(struct vdec_slot *k)
+{
+    memset(k->out, 0, sizeof(*k->out));
+    if (g_path == VDEC_PATH_MEM) {
+        k->out->result = VDPU383_RUN_OK;
+        if (g_fake_delay_us) {
+#ifdef _WIN32
+            Sleep((g_fake_delay_us + 999) / 1000);
+#else
+            struct timespec t = { g_fake_delay_us / 1000000, (long)(g_fake_delay_us % 1000000) * 1000 };
+            nanosleep(&t, NULL);
+#endif
+        }
+    } else if (!dev_call(IOCTL_VDPU383_RUN, k->in, sizeof(*k->in), k->out, sizeof(*k->out), NULL)) {
+        k->out->result = VDPU383_RUN_BUSY;      /* the call itself failed */
+    }
+    if (g_fake && k->out->result == VDPU383_RUN_OK)
+        fake_pattern(&k->fake);
+}
+
+/* A decoder's worker, until async_stop_worker(). */
 #ifdef _WIN32
 static DWORD WINAPI async_worker(void *arg)
 #else
 static void *async_worker(void *arg)
 #endif
 {
-    (void)arg;
+    vdec *d = (vdec *)arg;
+
     t_no_sync = 1;
+    ALOCK();
     for (;;) {
-        vdec *d;
-        unsigned sl;
+        struct vdec_slot *k;
         const VDPU383_RUN_OUT *o;
 
-        ALOCK();
-        while (g_q_count == 0 || g_halt)
+        while (!d->quit && (d->q_count == 0 || d->halt))
             AWAIT();
-        d = g_q[g_q_head].d;
-        sl = g_q[g_q_head].slot;
+        if (d->quit)
+            break;
+        k = &d->slot[d->q[d->q_head]];
         AUNLOCK();
 
-        async_run_one(d, sl);
-        o = d->slot[sl].out;
+        async_run_one(k);
+        o = k->out;
 
         ALOCK();
         if (o->result == VDPU383_RUN_REVOKED) {
-            g_halt = 1;                 /* the head stays; see async_wait() */
+            d->halt = 1;                /* the head stays; see async_wait() */
+            g_halted++;
             AWAKE();
-            AUNLOCK();
             continue;
         }
-        g_stats.hw_us_total += o->elapsed_us;
+        ATOMIC_ADD(&g_stats.hw_us_total, o->elapsed_us);
         if (o->result != VDPU383_RUN_OK) {
-            g_stats.errors++;
+            count_error();
             d->async_errors++;
         }
         if (g_profile && o->regs[VDPU383_TIMING_MAGIC] == VDPU383_TIMING_MAGIC_VALUE) {
@@ -1493,93 +1605,227 @@ static void *async_worker(void *arg)
             d->prof.drv += o->regs[VDPU383_TIMING_DRIVER_US];
             d->prof.nt++;
         }
-        d->slot[sl].busy = 0;
-        g_q_head = (g_q_head + 1) % VDEC_QUEUE;
-        g_q_count--;
-#ifdef _WIN32
-        InterlockedDecrement(&g_inflight);
-#else
-        __sync_fetch_and_sub(&g_inflight, 1);
-#endif
+        k->busy = 0;
+        d->q_head = (d->q_head + 1) % VDEC_SLOTS;
+        d->q_count--;
+        ATOMIC_ADD(&g_inflight, -1);
         AWAKE();
-        AUNLOCK();
     }
-#ifndef _WIN32
-    return NULL;
-#else
+    AUNLOCK();
+#ifdef _WIN32
     return 0;
+#else
+    return NULL;
 #endif
 }
 
-/* Wait, g_alock held, until done(ctx); a stopped worker is restarted
- * here after the imports are refreshed (outside the lock). */
-static void async_wait(int (*done)(void *), void *ctx)
+/* Wait, ALOCK held, until done(ctx); stopped workers are restarted here
+ * after the imports are refreshed (outside the lock). */
+static void async_wait(int (*done)(const void *), const void *ctx)
 {
     while (!done(ctx)) {
-        if (g_halt) {
+        if (g_halted) {
+            vdec *d;
+
             AUNLOCK();
             t_no_sync++;
             imports_refresh();
             t_no_sync--;
             ALOCK();
-            g_halt = 0;
+            for (d = g_decoders; d; d = d->next)
+                d->halt = 0;
+            g_halted = 0;
             AWAKE();
-            continue;
         }
-        AWAIT();
+        if (!done(ctx))
+            AWAIT();
     }
 }
 
-static int q_empty(void *ctx)
+static int queue_empty(const void *ctx)
 {
-    (void)ctx;
-    return g_q_count == 0;
+    return ((const vdec *)ctx)->q_count == 0;
 }
 
-static int slot_free(void *ctx)
+static int slot_free(const void *ctx)
 {
-    return !((struct vdec_slot *)ctx)->busy;
+    return !((const struct vdec_slot *)ctx)->busy;
+}
+
+/* What a wait is for: no queued picture (of a decoder other than not_of)
+ * goes into one of the ranges of IO addresses, or with refs refers to it;
+ * with shared, none goes into a shared texture; with all, none at all. */
+typedef struct wait_for {
+    const vdec *not_of;
+    unsigned all, shared, refs, n;
+    struct { uint64_t lo, hi; } r[2];
+} wait_for;
+
+static int pictures_done(const void *ctx)
+{
+    const wait_for *w = (const wait_for *)ctx;
+    const vdec *d;
+    unsigned i, p, n;
+
+    for (d = g_decoders; d; d = d->next) {
+        if (d == w->not_of)
+            continue;
+        for (i = 0; i < d->q_count; i++) {
+            const struct vdec_slot *k = &d->slot[d->q[(d->q_head + i) % VDEC_SLOTS]];
+
+            if (w->all || (w->shared && k->shared))
+                return 0;
+            for (p = 0; p < (w->refs ? k->npic : 1u); p++)
+                for (n = 0; n < w->n; n++)
+                    if (k->pic[p] < w->r[n].hi && (uint64_t)k->pic[p] + k->pic_size > w->r[n].lo)
+                        return 0;
+        }
+    }
+    return 1;
+}
+
+/* The wait, and how long it took (vdec_stats.wait_*). */
+static void wait_pictures(const wait_for *w)
+{
+    ALOCK();
+    if (!pictures_done(w)) {
+        double t = now_us(), us;
+        unsigned b = 0;
+
+        async_wait(pictures_done, w);
+        us = now_us() - t;
+        g_stats.waits++;
+        g_stats.wait_us_total += (uint64_t)us;
+        if (us > g_stats.wait_us_max)
+            g_stats.wait_us_max = (unsigned)us;
+        while (b + 1 < VDEC_WAIT_BUCKETS && us >= (double)(VDEC_WAIT_BUCKET_US << b))
+            b++;
+        g_stats.wait_hist[b]++;
+    }
+    AUNLOCK();
 }
 
 void vdec_sync(void)
 {
-    if (!g_inflight || t_no_sync)
+    wait_for w;
+
+    if (!vdec_busy())
+        return;
+    memset(&w, 0, sizeof(w));
+    w.all = 1;
+    wait_pictures(&w);
+}
+
+int vdec_busy(void)
+{
+    return ATOMIC_READ(&g_inflight) != 0 && !t_no_sync;
+}
+
+void vdec_sync_texture(uint64_t token, uint64_t offset, uint64_t size, int write)
+{
+    const vdec_import *im;
+    wait_for w;
+    int known = 0;
+
+    if (!token || !vdec_busy())
+        return;
+    memset(&w, 0, sizeof(w));
+    w.refs = write != 0;
+    GLOCK();
+    for (im = g_imports; im && w.n < 2; im = im->next)
+        if (im->token == token && ++known && im->handle && offset < im->size) {
+            w.r[w.n].lo = im->dma + offset;
+            w.r[w.n].hi = im->dma + (size < im->size - offset ? offset + size : im->size);
+            w.n++;
+        }
+    GUNLOCK();
+    /* an export the imports do not know (its texture is being exported
+     * again just now): every picture */
+    w.all = !known;
+    if (w.n || w.all)
+        wait_pictures(&w);
+}
+
+void vdec_sync_shared(void)
+{
+    wait_for w;
+
+    if (!vdec_busy())
+        return;
+    memset(&w, 0, sizeof(w));
+    w.shared = 1;
+    wait_pictures(&w);
+}
+
+static void async_wait_others(vdec *d, uint32_t dma, uint32_t size)
+{
+    wait_for w;
+
+    if (!vdec_busy())
+        return;
+    memset(&w, 0, sizeof(w));
+    w.not_of = d;
+    w.refs = 1;
+    w.n = 1;
+    w.r[0].lo = dma;
+    w.r[0].hi = (uint64_t)dma + size;
+    wait_pictures(&w);
+}
+
+/* d's queued pictures done. */
+static void async_drain(vdec *d)
+{
+    if (!d->worker_up)
         return;
     ALOCK();
-    async_wait(q_empty, NULL);
+    async_wait(queue_empty, d);
     AUNLOCK();
 }
 
-/* d's queued pictures done (all of the process's, which is simpler). */
-static void async_drain(vdec *d)
+static int async_start_worker(vdec *d)
 {
-    (void)d;
-    if (g_inflight && !t_no_sync) {
-        ALOCK();
-        async_wait(q_empty, NULL);
-        AUNLOCK();
-    }
-}
-
-static int async_start_worker(void)
-{
-    if (g_worker_up)
+    if (d->worker_up)
         return 0;
 #ifdef _WIN32
-    {
-        HANDLE h = CreateThread(NULL, 0, async_worker, NULL, 0, &g_worker_tid);
-        if (!h)
-            return -1;
-        SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-        CloseHandle(h);
-    }
-#else
-    if (pthread_create(&g_worker_tid, NULL, async_worker, NULL))
+    d->worker = CreateThread(NULL, 0, async_worker, d, 0, NULL);
+    if (!d->worker)
         return -1;
-    pthread_detach(g_worker_tid);
+    SetThreadPriority(d->worker, THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+    if (pthread_create(&d->worker, NULL, async_worker, d))
+        return -1;
 #endif
-    g_worker_up = 1;
+    d->worker_up = 1;
+    ALOCK();
+    d->next = g_decoders;
+    g_decoders = d;
+    AUNLOCK();
     return 0;
+}
+
+/* Its queue is empty. */
+static void async_stop_worker(vdec *d)
+{
+    vdec **p;
+
+    if (!d->worker_up)
+        return;
+    ALOCK();
+    for (p = &g_decoders; *p; p = &(*p)->next)
+        if (*p == d) {
+            *p = d->next;
+            break;
+        }
+    d->quit = 1;
+    AWAKE();
+    AUNLOCK();
+#ifdef _WIN32
+    WaitForSingleObject(d->worker, INFINITE);
+    CloseHandle(d->worker);
+#else
+    pthread_join(d->worker, NULL);
+#endif
+    d->worker_up = 0;
 }
 
 /* Whether this decoder's pictures may be queued at all: H.264 and HEVC,
@@ -1626,11 +1872,9 @@ static int async_next_slot(vdec *d, char *err, size_t errlen)
     }
     n = (d->cur + 1) % VDEC_SLOTS;
     k = &d->slot[n];
-    if (k->busy) {
-        ALOCK();
-        async_wait(slot_free, k);
-        AUNLOCK();
-    }
+    ALOCK();
+    async_wait(slot_free, k);
+    AUNLOCK();
     d->cur = n;
     d->aux = k->aux;
     d->strm = k->strm;
@@ -1640,12 +1884,12 @@ static int async_next_slot(vdec *d, char *err, size_t errlen)
 }
 
 /* Queue the current slot's run. */
-static int async_queue(vdec *d, const V383_RegFile *rf)
+static int async_queue(vdec *d, const V383_RegFile *rf, const vdec_fake_pic *fake)
 {
     struct vdec_slot *k = &d->slot[d->cur];
     VDPU383_RUN_IN *in = k->in;
 
-    if (async_start_worker())
+    if (async_start_worker(d))
         return -1;
     k->strm = d->strm;
     memset(in, 0, sizeof(*in));
@@ -1655,18 +1899,19 @@ static int async_queue(vdec *d, const V383_RegFile *rf)
     in->link_ip_enable = 0;
     in->timeout_ms = 2000;
     in->flags = VDPU383_RUN_RESET_ON_ERROR;
+    k->pic[0] = d->cur_imp->dma + (uint32_t)d->tgt.offset;
+    memcpy(&k->pic[1], d->ref, d->nref * sizeof(d->ref[0]));
+    k->npic = 1 + d->nref;
+    k->pic_size = d->hor * d->ver * 3 / 2;
+    k->shared = d->tgt.shared;
+    if (g_fake)
+        k->fake = *fake;
     ALOCK();
-    while (g_q_count == VDEC_QUEUE)
-        async_wait(slot_free, k);       /* never: VDEC_SLOTS < VDEC_QUEUE */
     k->busy = 1;
-    g_q[(g_q_head + g_q_count) % VDEC_QUEUE].d = d;
-    g_q[(g_q_head + g_q_count) % VDEC_QUEUE].slot = d->cur;
-    g_q_count++;
-#ifdef _WIN32
-    InterlockedIncrement(&g_inflight);
-#else
-    __sync_fetch_and_add(&g_inflight, 1);
-#endif
+    /* never full: a slot is queued once, and there are as many places */
+    d->q[(d->q_head + d->q_count) % VDEC_SLOTS] = d->cur;
+    d->q_count++;
+    ATOMIC_ADD(&g_inflight, 1);
     AWAKE();
     AUNLOCK();
     return 0;
@@ -1861,6 +2106,7 @@ void vdec_destroy(vdec *d)
     if (!d)
         return;
     async_drain(d);
+    async_stop_worker(d);
     prof_report(d);
     free_surfaces(d);
     if (d->slots_used) {
@@ -1934,7 +2180,7 @@ static int run(vdec *d, const V383_RegFile *rf, char *err, size_t errlen)
         set_err(err, errlen, "IOCTL_VDPU383_RUN failed (%u)", g_last_error, 0);
         return -1;
     }
-    g_stats.hw_us_total += out->elapsed_us;
+    ATOMIC_ADD(&g_stats.hw_us_total, out->elapsed_us);
     if (out->result == VDPU383_RUN_REVOKED) {
         set_err(err, errlen, "register %u names a texture the display driver took back", out->bad_reg, 0);
         return -2;
@@ -1953,61 +2199,20 @@ static int run(vdec *d, const V383_RegFile *rf, char *err, size_t errlen)
     return 0;
 }
 
-/* A row of NV15: n 10-bit samples, a at even positions, b at odd ones. */
-static void nv15_fill_row(uint8_t *row, unsigned n, unsigned a, unsigned b)
+/* The fake decoder's picture: where the current one goes. */
+static vdec_fake_pic fake_pic(const vdec *d, const uint8_t *pic, unsigned idx, unsigned status_report)
 {
-    unsigned i;
+    vdec_fake_pic f;
 
-    memset(row, 0, (n * 10 + 7) / 8);
-    for (i = 0; i < n; i++) {
-        unsigned v = (i & 1) ? b : a, bit = i * 10;
-        row[bit >> 3] |= (uint8_t)(v << (bit & 7));
-        row[(bit >> 3) + 1] |= (uint8_t)(v >> (8 - (bit & 7)));
-    }
-}
-
-/* The fake decoder's pattern, where the picture went. */
-static void fake_pattern(vdec *d, const uint8_t *pic, unsigned idx, unsigned status_report)
-{
-    uint8_t *s = d->in_tgt ? d->cur_imp->fake + d->tgt.offset : (uint8_t *)pic;
-    size_t luma = (size_t)d->hor * d->ver;
-    uint8_t *c = s + luma;
-    size_t i;
-
-    if (d->opt.ten_bit && d->dev == 981) {
-        /* P010 (the AV1 decoder's 10-bit output): the pattern's samples in
-         * the upper ten bits of each word */
-        uint16_t l = (uint16_t)(vdec_fake_10(vdec_fake_luma(status_report)) << 6);
-        uint16_t cb = (uint16_t)(vdec_fake_10(vdec_fake_chroma(idx)) << 6);
-        uint16_t cr = (uint16_t)(vdec_fake_10(vdec_fake_chroma_v(idx)) << 6);
-        uint16_t *w = (uint16_t *)(void *)s;
-
-        for (i = 0; i < luma / 2; i++)
-            w[i] = l;
-        w = (uint16_t *)(void *)c;
-        for (i = 0; i + 1 < luma / 4; i += 2) {
-            w[i] = cb;
-            w[i + 1] = cr;
-        }
-        return;
-    }
-    if (d->opt.ten_bit) {
-        /* the same pattern in 10-bit samples, every row as many as fit */
-        unsigned n = d->hor * 8 / 10, y;
-        for (y = 0; y < d->ver; y++)
-            nv15_fill_row(s + (size_t)y * d->hor, n, vdec_fake_10(vdec_fake_luma(status_report)),
-                          vdec_fake_10(vdec_fake_luma(status_report)));
-        for (y = 0; y < d->ver / 2; y++)
-            nv15_fill_row(c + (size_t)y * d->hor, n & ~1u, vdec_fake_10(vdec_fake_chroma(idx)),
-                          vdec_fake_10(vdec_fake_chroma_v(idx)));
-        return;
-    }
-
-    memset(s, vdec_fake_luma(status_report), luma);
-    for (i = 0; i + 1 < luma / 2; i += 2) {
-        c[i] = vdec_fake_chroma(idx);
-        c[i + 1] = vdec_fake_chroma_v(idx);
-    }
+    memset(&f, 0, sizeof(f));
+    f.dst = d->in_tgt ? d->cur_imp->fake + d->tgt.offset : (uint8_t *)(uintptr_t)pic;
+    f.hor = d->hor;
+    f.ver = d->ver;
+    f.ten_bit = d->opt.ten_bit;
+    f.p010 = d->opt.ten_bit && d->dev == 981;
+    f.idx = idx;
+    f.status = status_report;
+    return f;
 }
 
 /* The register file is built: log it, run it (or write the fake pattern),
@@ -2018,13 +2223,17 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
     const uint8_t *pic = d->zc == 1 ? d->fb[idx].cpu : d->surf[idx].cpu;
 
     double t_built = g_profile ? now_us() : 0, t_ran;
+    vdec_fake_pic fake;
+
+    memset(&fake, 0, sizeof(fake));
+    if (g_fake)
+        fake = fake_pic(d, pic, idx, status_report);
 
     reglog(d, rf);
     d->pictures++;
-    if (async_codec(d) && d->in_tgt && !async_queue(d, rf)) {
-        /* queued: the worker runs it; the caller reads nothing of it */
-        if (g_fake)
-            fake_pattern(d, pic, idx, status_report);
+    if (async_codec(d) && d->in_tgt && !async_queue(d, rf, &fake)) {
+        /* queued: the worker runs it (and writes the fake's pattern then,
+         * so that a test sees a wait that is missing) */
         if (g_profile) {
             t_ran = now_us();
             if (d->prof.exit)
@@ -2033,9 +2242,9 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
             d->prof.call += t_ran - t_built;
             d->prof.n++;
         }
-        g_stats.pictures++;
-        g_stats.zero_copy++;
-        g_stats.async++;
+        ATOMIC_ADD(&g_stats.pictures, 1);
+        ATOMIC_ADD(&g_stats.zero_copy, 1);
+        ATOMIC_ADD(&g_stats.async, 1);
         out->in_target = 1;
         out->data = NULL;
         out->stride = d->hor;
@@ -2085,10 +2294,10 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
     }
     /* the fake: the pattern, after the KMD (a test's) took the decode */
     if (g_fake)
-        fake_pattern(d, pic, idx, status_report);
-    g_stats.pictures++;
+        fake_pattern(&fake);
+    ATOMIC_ADD(&g_stats.pictures, 1);
     if (d->in_tgt)
-        g_stats.zero_copy++;
+        ATOMIC_ADD(&g_stats.zero_copy, 1);
     out->in_target = (unsigned)d->in_tgt;
     out->data = d->in_tgt ? NULL : pic;
     out->stride = d->hor;
@@ -2191,7 +2400,7 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
 fail:
     if (d)
         d->have_tgt = 0;
-    g_stats.errors++;
+    count_error();
     return -1;
 }
 
@@ -2287,7 +2496,7 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
 fail:
     if (d)
         d->have_tgt = 0;
-    g_stats.errors++;
+    count_error();
     return -1;
 }
 
@@ -2396,7 +2605,7 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
 fail:
     if (d)
         d->have_tgt = 0;
-    g_stats.errors++;
+    count_error();
     return -1;
 }
 
@@ -2592,7 +2801,7 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
 fail:
     if (d)
         d->have_tgt = 0;
-    g_stats.errors++;
+    count_error();
     return -1;
 }
 

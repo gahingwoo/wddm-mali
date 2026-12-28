@@ -17,6 +17,17 @@ PARSE = $(P)/h264parse.c $(P)/hevcparse.c $(P)/vp9parse.c $(P)/av1parse.c $(P)/m
 vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
 	$(CC) $(CFLAGS) -o $@ test.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
 
+# queues.c: which waits wait for which queued pictures; `make queues`, and
+# once more with the thread sanitizer
+vdec-queues: queues.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(LIB) $(PARSE)
+	$(CC) $(CFLAGS) -o $@ queues.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
+vdec-queues-tsan: queues.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(LIB) $(PARSE)
+	$(CC) -O1 -g -fsanitize=thread -std=gnu11 -Wall -Wextra -pthread -o $@ queues.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
+queues: vdec-queues vdec-queues-tsan
+	./vdec-queues $(D)/testsrc-176x144-high.264
+	@# without address space randomisation, which the sanitizer cannot take on ARM64
+	TSAN_OPTIONS=halt_on_error=1 setarch -R ./vdec-queues-tsan $(D)/testsrc-176x144-high.264
+
 # broken.c: the pictures of the same streams with their values replaced by
 # edges and noise; `make broken` (RUNS pictures each, about a minute)
 RUNS ?= 4000
@@ -29,7 +40,7 @@ broken: vdec-broken
 	done
 
 # reglog.md5: one line per run, "stream frames md5 [options]".
-run: vdec-host
+run: vdec-host queues
 	@echo "== --nv15"; ./vdec-host --nv15
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o"; ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --log reglog-$$s.txt; \
@@ -80,4 +91,4 @@ run: vdec-host
 	done
 
 clean:
-	rm -f vdec-host vdec-broken reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt
+	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt

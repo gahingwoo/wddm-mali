@@ -113,6 +113,9 @@ typedef struct vdec_picture {
 #define VDEC_PATH_KMD       2   /* through maliwddm, MW_ESCAPE_VDEC_CALL */
 #define VDEC_PATH_MEM       3   /* the fake in ordinary memory (CI) */
 
+#define VDEC_WAIT_BUCKETS   10
+#define VDEC_WAIT_BUCKET_US 250u
+
 typedef struct vdec_stats {
     unsigned pictures;          /* decoded by this process */
     unsigned errors;            /* run failed, timed out or reported an error */
@@ -132,7 +135,13 @@ typedef struct vdec_stats {
     unsigned kmd_calls;         /* escapes to maliwddm made by this process */
     unsigned session_runs;      /* vdpu383.sys's decodes through sessions (all processes), 0 if unknown */
     unsigned ip;                /* the decoder: 383 (RK3576 VDPU383) or 381 (RK3588 VDPU381; AV1 there on its AV1 decoder) */
-    unsigned async;             /* pictures queued to the worker thread (D3D10UMD_VDEC_ASYNC) */
+    unsigned async;             /* pictures queued to a worker thread (D3D10UMD_VDEC_ASYNC) */
+    /* the waits for queued pictures that did wait (vdec_sync*), in us;
+     * wait_hist[b] those shorter than VDEC_WAIT_BUCKET_US << b, the last
+     * the rest */
+    unsigned waits, wait_us_max;
+    uint64_t wait_us_total;
+    unsigned wait_hist[VDEC_WAIT_BUCKETS];
 } vdec_stats;
 
 /*
@@ -152,6 +161,7 @@ typedef struct vdec_target {
     vdec_refresh_fn refresh;
     void *refresh_ctx;
     uint8_t *fake_map;
+    unsigned shared;            /* 1: other processes may have it open (vdec_sync_shared) */
 } vdec_target;
 
 /* 1 when a decoder can be opened in this process (the device or the fake);
@@ -244,14 +254,43 @@ void vdec_h264_destroy(vdec *d);
 void vdec_get_stats(vdec_stats *s);
 
 /*
- * Asynchronous decode (vdec.c, D3D10UMD_VDEC_ASYNC): vdec_sync() returns
- * when every queued picture is in its texture. The frontend calls it
- * before anything that may read a decoded texture: every entry point but
- * the video ones. Nothing to wait for: returns at once. vdec_set_async(1)
- * turns it on as the environment variable does (the KMD's switch).
+ * Asynchronous decode (vdec.c, D3D10UMD_VDEC_ASYNC; vdec_set_async(1) turns
+ * it on as the environment variable does, the KMD's switch): pictures are
+ * queued, each decoder has a worker thread. Before anything may read or
+ * write a decoded texture, one of these; each returns at once when there is
+ * nothing to wait for:
+ *
+ *   vdec_sync_texture  the queued pictures that go into size bytes from
+ *                      offset of the allocation token names; with write, for
+ *                      something about to be written there, also those that
+ *                      refer to a picture there
+ *   vdec_sync_shared   those that go into a texture with vdec_target.shared:
+ *                      before the frontend hands work to another process
+ *   vdec_sync          all of the process's
+ *
+ * vdec_busy: whether any picture is queued, cheap enough for every draw.
  */
+int vdec_busy(void);
 void vdec_sync(void);
+void vdec_sync_texture(uint64_t token, uint64_t offset, uint64_t size, int write);
+void vdec_sync_shared(void);
 void vdec_set_async(int on);
+
+/* The 99th percentile of the waits, as the upper end of its bucket in us
+ * (0: no waits), at most the longest. */
+static inline unsigned vdec_wait_p99_us(const vdec_stats *s)
+{
+    unsigned b, seen = 0, want = s->waits - s->waits / 100;
+
+    if (!s->waits)
+        return 0;
+    for (b = 0; b + 1 < VDEC_WAIT_BUCKETS; b++) {
+        seen += s->wait_hist[b];
+        if (seen >= want)
+            return VDEC_WAIT_BUCKET_US << b < s->wait_us_max ? VDEC_WAIT_BUCKET_US << b : s->wait_us_max;
+    }
+    return s->wait_us_max;
+}
 
 /* The bytes a decoder buffer of the application holds from offset on, at
  * most the size it says it wrote: offset and size are the application's

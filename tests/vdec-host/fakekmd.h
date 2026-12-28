@@ -51,6 +51,10 @@ void fk_set_ip(unsigned ip);
 void fk_set_av1d(int on);
 /* Each decode sleeps this long (to test queued decodes). */
 void fk_set_run_delay_us(unsigned us);
+/* Hold the decodes that name an address in the import of this token, all but
+ * the first pass of them, until fk_release(): other decodes go on. */
+void fk_hold(uint64_t token, unsigned pass);
+void fk_release(void);
 /* any live buffer of the process (for the tests that name it from elsewhere) */
 int fk_any_buffer(const fk_process *p, uint32_t *dma, uint32_t *size, unsigned *handle);
 
