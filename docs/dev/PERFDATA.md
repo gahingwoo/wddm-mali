@@ -60,7 +60,7 @@ Read from `dxgkrnl.sys` 10.0.22621.2428 and `Taskmgr.exe` 10.0.22621.2361
   registry trace (`QAI_24`, `QAI_25`, `PerfNodeIn`, `PerfAdapterIn`,
   `PerfNodeMhz`, `PerfTempDeciC`).
 
-dxdiag reports "Dedicated Memory: 0 MB, Shared Memory: 1024 MB" because
+dxdiag reports "Dedicated Memory: 0 MB, Shared Memory" with the segment's size because
 the one memory segment is an aperture segment.
 
 ## 3. WDDM 2.4 as a probe

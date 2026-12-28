@@ -9,13 +9,32 @@
  */
 #include "maliwddm.h"
 #include "wddm2.h"
+#include "segment_calc.h"
 
 /* ---- the segment ---- */
+
+/* Bytes, the same for as long as the driver is loaded for this adapter:
+ * dxgkrnl asks for the segment once at each start. PASSIVE_LEVEL the first
+ * time. */
+ULONG64 MwSegmentSize(MW_ADAPTER *A)
+{
+    if (A->SegmentBytes == 0) {
+        PPHYSICAL_MEMORY_RANGE r = MmGetPhysicalMemoryRanges();
+        ULONG64 ram = 0;
+
+        for (ULONG i = 0; r != NULL && r[i].NumberOfBytes.QuadPart != 0; i++)
+            ram += (ULONG64)r[i].NumberOfBytes.QuadPart;
+        if (r != NULL)
+            ExFreePool(r);
+        A->SegmentBytes = MwSegmentSizeFor(ram, MwSetting(A, L"GpuSegmentMB", 0));
+        MwLog(A, L"SegmentMB", (ULONG)(A->SegmentBytes >> 20));
+    }
+    return A->SegmentBytes;
+}
 
 NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
 {
     DXGK_QUERYSEGMENTOUT3 *out = (DXGK_QUERYSEGMENTOUT3 *)Info->pOutputData;
-    UNREFERENCED_PARAMETER(A);
 
     if (Info->OutputDataSize < sizeof(*out))
         return STATUS_BUFFER_TOO_SMALL;
@@ -26,8 +45,8 @@ NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     DXGK_SEGMENTDESCRIPTOR3 *d = &out->pSegmentDescriptor[0];
     RtlZeroMemory(d, sizeof(*d));
     d->BaseAddress.QuadPart = MK_VA_START;  /* nominal: nothing uses aperture offsets */
-    d->Size = MW_SEGMENT_SIZE;
-    d->CommitLimit = MW_SEGMENT_SIZE;
+    d->Size = (SIZE_T)MwSegmentSize(A);
+    d->CommitLimit = (SIZE_T)MwSegmentSize(A);
     d->Flags.Aperture = TRUE;
     /* DXGK_SEGMENTFLAGS: CpuVisible "has no meaning for an aperture segment",
      * except for a primary whose UMD has not set UseAlternateVA, which is
@@ -72,7 +91,6 @@ NTSTATUS MwQuerySegment4(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     DXGK_SEGMENTDESCRIPTOR4 *d;
     const MW2_PLAN *p = &MwPlan;
     SIZE_T stride;
-    UNREFERENCED_PARAMETER(A);
 
     if (out == NULL || Info->OutputDataSize < sizeof(*out))
         return STATUS_BUFFER_TOO_SMALL;
@@ -93,8 +111,8 @@ NTSTATUS MwQuerySegment4(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     RtlZeroMemory(out->pSegmentDescriptor, stride * p->NbSegment);
     d = (DXGK_SEGMENTDESCRIPTOR4 *)out->pSegmentDescriptor;
     d->BaseAddress.QuadPart = MK_VA_START;
-    d->Size = MW_SEGMENT_SIZE;
-    d->CommitLimit = MW_SEGMENT_SIZE;
+    d->Size = (SIZE_T)MwSegmentSize(A);
+    d->CommitLimit = (SIZE_T)MwSegmentSize(A);
     d->Flags.Aperture = p->SegAperture;
     d->Flags.CpuVisible = p->SegCpuVisible;         /* the shared primary, as above */
     d->Flags.CacheCoherent = p->SegCacheCoherent;
@@ -224,7 +242,7 @@ void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D)
     D->Bytes = (mw_u64)A->MemBytes;
     D->PeakBytes = (mw_u64)A->MemPeakBytes;
     D->ResidentBytes = (mw_u64)A->MemResidentBytes;
-    D->SegmentSize = MW_SEGMENT_SIZE;
+    D->SegmentSize = MwSegmentSize(A);
     D->Count = (mw_u32)A->MemCount;
     D->ResidentCount = (mw_u32)A->MemResidentCount;
     D->Creates = (mw_u32)A->MemCreates;
@@ -287,7 +305,7 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
     MW_ALLOCATION *alloc;
     ULONG pages;
 
-    if (In->Size == 0 || In->Size > MW_SEGMENT_SIZE)
+    if (In->Size == 0 || In->Size > MwSegmentSize(A))
         return STATUS_INVALID_PARAMETER;
     /* A compressed primary nobody was allowed to make, or too small for its
      * size: the UMD then makes a linear one. */

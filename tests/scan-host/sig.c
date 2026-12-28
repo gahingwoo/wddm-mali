@@ -331,6 +331,26 @@ static void order(int r88, ULONG vp)
         CHECK(H->Scrambling == (k == 3), "PLL %d, scrambler %d: taken for %s", k & 1, k >> 1, H->Scrambling ? "on" : "off");
         CHECK(nwr == 0 && (ctl_reads == 0 || (k & 1)), "the controller is touched with the PLL off");
     }
+    /* What the firmware left: a mode above 340 MHz without scrambling is set
+     * again, one the driver cannot set (Fw), a scrambled one, one at 340 MHz
+     * or below, and one to a sink without SCDC are not. */
+    H->WireKind = MW_WIRE_HDMI;
+    H->Wire.Clock = 533280;
+    H->ScrambleSetting = H->Sink.Scdc = 1;
+    H->Scrambling = FALSE;
+    CHECK(MwHdmiScrambleMissing(&A), "4K left without scrambling");
+    H->Wire.Fw = 1;
+    CHECK(!MwHdmiScrambleMissing(&A), "a timing that cannot be set again");
+    H->Wire.Fw = 0;
+    H->Scrambling = TRUE;
+    CHECK(!MwHdmiScrambleMissing(&A), "scrambled already");
+    H->Scrambling = FALSE;
+    H->Wire.Clock = 340000;
+    CHECK(!MwHdmiScrambleMissing(&A), "340 MHz needs none");
+    H->Wire.Clock = 533280;
+    H->Sink.Scdc = 0;
+    CHECK(!MwHdmiScrambleMissing(&A), "no SCDC");
+    memset(&H->Wire, 0, sizeof(H->Wire));
     H->Scrambling = TRUE;
     nwr = 0;
     phy_status = 0;

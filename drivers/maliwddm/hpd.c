@@ -1374,8 +1374,17 @@ children:
         ReadEdid(A);
     else
         UpdateEdid(A, NULL, 0);
-    if (H->Switch && !H->Dsi)
+    if (H->Switch && !H->Dsi) {
         MwHdmiScrambleAdopt(A);
+        /* The firmware left a mode above 340 MHz without scrambling (the
+         * RK3576's up to 0.7.2): no monitor shows it. Its timing on the wire
+         * is forgotten, so that the first commit sets the mode, scrambled.
+         * Only one that can be set again (a known timing). */
+        if (MwHdmiScrambleMissing(A)) {
+            RtlZeroMemory(&H->Wire, sizeof(H->Wire));
+            MwLog(A, L"Scr_Missing", 1);
+        }
+    }
     MwLog(A, L"Hpd_Dsi", H->Dsi);
     MwLog(A, L"Hpd_Expose", H->Expose);
     MwLog(A, L"Hpd_Switch", H->Switch);

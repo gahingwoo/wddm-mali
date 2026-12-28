@@ -2,3 +2,4 @@
 *-host/*-host
 /jobqueue-host/queue.inc
 /dditable-host/table.inc
+/segment-host/drv.inc

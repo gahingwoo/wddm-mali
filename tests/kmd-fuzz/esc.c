@@ -252,6 +252,7 @@ ULONG MwSetting(MW_ADAPTER *a, PCWSTR Name, ULONG Default)
     return settings >> (h % 32) & 1 ? !Default : Default;
 }
 void MwSetSetting(MW_ADAPTER *a, PCWSTR Name, ULONG Value) { (void)a; (void)Name; (void)Value; set_writes++; }
+ULONG64 MwSegmentSize(MW_ADAPTER *a) { return 1024ull << 20; }
 ULONG MwUmdVideo(MW_ADAPTER *a) { return MwSetting(a, L"UmdVideo", 1); }
 ULONG MwUmdVideoZeroCopy(MW_ADAPTER *a) { return MwSetting(a, L"UmdVideoZeroCopy", 1); }
 
