@@ -25,8 +25,15 @@ vdec-queues-tsan: queues.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec
 	$(CC) -O1 -g -fsanitize=thread -std=gnu11 -Wall -Wextra -pthread -o $@ queues.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
 queues: vdec-queues vdec-queues-tsan
 	./vdec-queues $(D)/testsrc-176x144-high.264
+	./vdec-queues $(D)/testsrc-176x144-high.264 $(D)/testsrc-352x288-2tiles.av1.ivf
 	@# without address space randomisation, which the sanitizer cannot take on ARM64
 	TSAN_OPTIONS=halt_on_error=1 setarch -R ./vdec-queues-tsan $(D)/testsrc-176x144-high.264
+
+# importers.c: maliwddm's list of who imported an export
+vdec-importers: importers.c ../../drivers/maliwddm/vdecimporters.h
+	$(CC) $(CFLAGS) -o $@ importers.c
+importers: vdec-importers
+	./vdec-importers
 
 # errors.c: pictures that fail, and what is told of them; `make errors`
 vdec-errors: errors.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(LIB) $(PARSE)
@@ -46,7 +53,7 @@ broken: vdec-broken
 	done
 
 # reglog.md5: one line per run, "stream frames md5 [options]".
-run: vdec-host queues errors
+run: vdec-host queues errors importers
 	@echo "== --nv15"; ./vdec-host --nv15
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o"; ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --log reglog-$$s.txt; \
@@ -82,6 +89,18 @@ run: vdec-host queues errors
 	  ./vdec-host $(D)/$$s --frames $$f $$o --kmd --zero-copy --revoke-at 3 --log kzc-$$s.txt; \
 	done
 
+	@# the RK3588's AV1 decoder into the texture (UmdVideoAv1ZeroCopy): 0
+	@# never, 1 where the rows are its, 2 also a texture with fewer; the
+	@# eviction; the pictures it cannot place; a refused import
+	@set -e; grep -v '^#' reglog.md5 | grep -- '--ip 981' | while read s f m o; do \
+	  for z in "" "--av1-zero-copy 1" "--av1-zero-copy 2" "--av1-zero-copy 1 --tex-rows-align 8" \
+	           "--av1-zero-copy 1 --tex-rows-align 8 --decoder-rows 300" "--av1-zero-copy 2 --tex-rows-align 8 --decoder-rows 300"; do \
+	    echo "== $$s $$o --zero-copy $$z"; ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy $$z --log z9-$$s.txt; \
+	    ./vdec-host $(D)/$$s --frames $$f $$o --kmd --zero-copy $$z --log z9-$$s.txt; \
+	  done; \
+	  ./vdec-host $(D)/$$s --frames $$f $$o --kmd --zero-copy --av1-zero-copy 1 --revoke-at 3 --log z9-$$s.txt; \
+	  ./vdec-host $(D)/$$s --frames $$f $$o --zero-copy --av1-zero-copy 1 --import-fail 1 --log z9-$$s.txt; \
+	done
 	@# queued pictures (D3D10UMD_VDEC_ASYNC): H.264 into a texture through the
 	@# KMD goes to the backend's worker; the same register files, an eviction
 	@# while queued
@@ -97,4 +116,4 @@ run: vdec-host queues errors
 	done
 
 clean:
-	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan vdec-errors reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt vdec-host-reglog.txt
+	rm -f vdec-host vdec-broken vdec-queues vdec-queues-tsan vdec-errors vdec-importers reglog-*.txt zc-*.txt zf-*.txt zr-*.txt kmd-*.txt kzc-*.txt ka-*.txt kar-*.txt za-*.txt z9-*.txt vdec-host-reglog.txt

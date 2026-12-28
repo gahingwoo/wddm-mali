@@ -17,9 +17,16 @@
  *   threads          four decoders in four threads, every picture checked
  *                    after a wait for its slice alone
  *
+ * With an AV1 stream (352x288) as well, on the RK3588, whose AV1 decoder is
+ * another device with addresses of its own:
+ *
+ *   both             a texture imported into both decoders: an AV1 picture
+ *                    waits for the queued H.264 one whose place it takes;
+ *                    evicted, it is refreshed in both; let go of in both
+ *
  * A wait that should have returned and did not ends in the alarm: FAIL.
  *
- *   vdec-queues STREAM(H.264)
+ *   vdec-queues STREAM(H.264) [STREAM(AV1)]
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -33,6 +40,7 @@
 #include <unistd.h>
 
 #include "../../tools/windows/vdectest/h264parse.h"
+#include "../../tools/windows/vdectest/av1parse.h"
 #include "../../video/vdec.h"
 #include "fakekmd.h"
 
@@ -129,6 +137,18 @@ static unsigned status_of(const Stream *s, unsigned n)
     return s->tag + n % num_pics + 1;
 }
 
+static uint64_t refresh(void *ctx, unsigned *pages)
+{
+    Stream *s = ctx;
+    static uint64_t given;
+
+    /* maliwddm: the export the allocation has, or a new one */
+    if (s->token != given)
+        s->token = given = fk_export(&proc, s->pages, s->mem);
+    *pages = s->pages;
+    return s->token;
+}
+
 /* The next picture into a slice of texture t (the surface index, unless
  * slice says otherwise); its slice. */
 static unsigned decode_into(Stream *s, const Stream *t, int slice, unsigned shared)
@@ -150,6 +170,8 @@ static unsigned decode_into(Stream *s, const Stream *t, int slice, unsigned shar
     g.luma_rows = t->rows;
     g.fake_map = t->mem;
     g.shared = shared;
+    g.refresh = refresh;
+    g.refresh_ctx = (void *)(uintptr_t)t;
     vdec_set_target(s->dec, &g);
     if (vdec_h264_decode(s->dec, &pp, &p->qm, p->data, p->len, &out, err, sizeof(err))) {
         printf("decode: %s\n", err);
@@ -238,6 +260,137 @@ static void *one_of_four(void *arg)
     return NULL;
 }
 
+/* ------------------------------------------------------ both decoders */
+
+static Av1Picture av1_pic;              /* the key picture */
+static uint8_t *av1_data;
+static unsigned av1_len;
+
+static int av1_record(void *ctx, const Av1Picture *p)
+{
+    unsigned i;
+
+    (void)ctx;
+    if (av1_data)
+        return 0;
+    av1_pic = *p;
+    for (i = 0; i < p->num_tiles; i++)
+        if (p->tiles[i].DataOffset + p->tiles[i].DataSize > av1_len)
+            av1_len = p->tiles[i].DataOffset + p->tiles[i].DataSize;
+    av1_data = malloc(av1_len);
+    memcpy(av1_data, p->tile_data, av1_len);
+    return 0;
+}
+
+static void av1_drop(void *ctx, int slot, unsigned w, unsigned h, unsigned index, int existing)
+{
+    (void)ctx; (void)slot; (void)w; (void)h; (void)index; (void)existing;
+}
+
+typedef struct Av1Job {
+    vdec *dec;
+    Stream *t;
+    unsigned status;
+    int rc, back;
+    vdec_picture out;
+} Av1Job;
+
+static void *av1_decode(void *arg)
+{
+    Av1Job *j = arg;
+    V383_DXVA_PicParams_AV1 pp = av1_pic.pp;
+    vdec_target g;
+    char err[160] = "";
+
+    memset(&g, 0, sizeof(g));
+    g.token = j->t->token;
+    g.pages = j->t->pages;
+    g.stride = j->t->stride;
+    g.luma_rows = j->t->rows;
+    g.fake_map = j->t->mem;
+    g.refresh = refresh;
+    g.refresh_ctx = j->t;
+    pp.StatusReportFeedbackNumber = j->status;
+    vdec_set_target(j->dec, &g);
+    j->rc = vdec_av1_decode(j->dec, &pp, av1_pic.tiles, av1_pic.num_tiles, av1_data, av1_len, &j->out, err,
+                            sizeof(err));
+    if (j->rc)
+        printf("AV1: %s\n", err);
+    __atomic_store_n(&j->back, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static int both(const char *path)
+{
+    static uint8_t file[1 << 20];
+    Av1Parser *p = calloc(1, sizeof(*p));
+    FILE *f = fopen(path, "rb");
+    vdec_options o;
+    pthread_t th;
+    fk_counters k;
+    vdec_stats st;
+    Av1Job j;
+    Stream *a;
+    char err[160] = "";
+    size_t n;
+
+    if (!f || !p)
+        return 1;
+    n = fread(file, 1, sizeof(file), f);
+    fclose(f);
+    av1_init(p, av1_drop, NULL);
+    if (av1_run(p, file, n, 0, av1_record, NULL) || !av1_data) {
+        printf("no AV1 pictures: %s\n", p->err);
+        return 1;
+    }
+    step = "both";
+    width = av1_pic.pp.width;           /* one texture for both */
+    height = av1_pic.pp.height;
+    a = stream_new(0x10);
+    memset(&o, 0, sizeof(o));
+    o.av1_zero_copy = 1;
+    CHECK(vdec_av1d_zero_copy_possible());
+    memset(&j, 0, sizeof(j));
+    j.dec = vdec_create(VDEC_CODEC_AV1, width, height, &o, err, sizeof(err));
+    j.t = a;
+    j.status = 0x77;
+    CHECK(j.dec != NULL);
+    vdec_destroy(a->dec);               /* the H.264 stream is smaller than its texture */
+    a->dec = vdec_create(VDEC_CODEC_H264, width, height, NULL, err, sizeof(err));
+    fk_hold(a->token, 0);
+    decode_into(a, a, 0, 0);
+    CHECK(pthread_create(&th, NULL, av1_decode, &j) == 0);
+    usleep(50000);
+    CHECK(__atomic_load_n(&j.back, __ATOMIC_SEQ_CST) == 0);
+    fk_release();
+    pthread_join(th, NULL);
+    CHECK(j.rc == 0 && j.out.in_target && has(a, 0, 0x77));
+    vdec_get_stats(&st);
+    fk_get(&k);
+    CHECK(st.imports == 2 && k.imports_live == 2);
+    fk_gone(a->token);                  /* evicted */
+    j.status = 0x78;
+    av1_decode(&j);
+    CHECK(j.rc == 0 && j.out.in_target && has(a, 0, 0x78));
+    a->next = 0;
+    decode_into(a, a, 1, 0);
+    vdec_sync();
+    CHECK(has(a, 1, status_of(a, 0)));
+    vdec_get_stats(&st);
+    CHECK(st.errors == 0 && st.refreshes == 2 && st.imports == 2);
+    vdec_forget(a->token);
+    fk_get(&k);
+    CHECK(k.imports_live == 0);
+    vdec_destroy(j.dec);
+    stream_free(a);
+    av1_free(p);
+    free(p);
+    free(av1_data);
+    printf("both decoders on one texture: %u imports, %u refreshed, %u failures\n", st.imports, st.refreshes,
+           failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     static uint8_t file[1 << 20];
@@ -267,8 +420,12 @@ int main(int argc, char **argv)
     alarm(20);
     setenv("D3D10UMD_VDEC_FAKE", "1", 1);
     setenv("D3D10UMD_VDEC_ASYNC", "1", 1);
+    fk_set_ip(argc > 2 ? 381 : 383);
+    fk_set_av1d(argc > 2);
     vdec_set_escape(fk_escape, &proc);
     CHECK(vdec_available());
+    if (argc > 2)
+        return both(argv[2]);
 
     step = "other-decoder";
     a = stream_new(0x10);

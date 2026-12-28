@@ -36,7 +36,7 @@ typedef struct fk_buf {
 
 typedef struct fk_export_rec {
     int used;
-    unsigned pid, pages, import_handle;     /* 0: no import holds it */
+    unsigned pid, pages, import_handle[2];  /* 0: no import holds it; the VDPU's, the AV1 decoder's */
     uint64_t token;
     uint8_t *mem;
 } fk_export_rec;
@@ -120,8 +120,8 @@ static fk_export_rec *find_export(uint64_t token)
 static void release_import(fk_buf *b)
 {
     fk_export_rec *x = find_export(b->token);
-    if (x && x->import_handle == b->handle)
-        x->import_handle = 0;
+    if (x && x->import_handle[b->dev == 981] == b->handle)
+        x->import_handle[b->dev == 981] = 0;
 }
 
 /* A decode takes this long (--async tests): the worker thread queues up. */
@@ -224,13 +224,11 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         VDPU383_IMPORT_OUT *o = (VDPU383_IMPORT_OUT *)d;
         fk_export_rec *x = find_export(in.token);
         fk_buf *b;
-        if (dev == 981)
-            return ST_NOT_SUPPORTED;    /* the UMD imports into the VDPU381's session only */
         /* maliwddm VdecCallback: no such export, another process's token,
          * imported already by another import, too few pages */
         if (!x || x->pid != pid)
             return ST_NOT_FOUND;
-        if (x->import_handle && x->import_handle != in.handle)
+        if (x->import_handle[dev == 981] && x->import_handle[dev == 981] != in.handle)
             return ST_SHARING_VIOLATION;
         if (in.pages != x->pages)
             return ST_INVALID_PARAMETER;
@@ -243,6 +241,7 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
             if (!(b = slot()))
                 return ST_NO_MEMORY;
             b->pid = pid;
+            b->dev = dev;
             b->import = 1;
             b->handle = ++next_handle;
             b->dma = place(in.pages * 4096u);
@@ -251,7 +250,7 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
         }
         b->token = in.token;
         b->cpu = x->mem;
-        x->import_handle = b->handle;
+        x->import_handle[dev == 981] = b->handle;
         memset(o, 0, sizeof(*o));
         o->handle = b->handle;
         o->dma = b->dma;
@@ -273,6 +272,10 @@ static long session_call(unsigned pid, unsigned dev, VDEC_KMD_CALL *c)
             usleep(fk_delay_us);
         r = v38x_check_addrs(ip, in->regs, in->write_mask, lookup, NULL, &bad);
         cnt.last_timeout_ms = in->timeout_ms;
+        if (ip == 981) {
+            cnt.last_out_luma = in->regs[326];
+            cnt.last_out_chroma = in->regs[328];
+        }
         if (r == VDPU383_RUN_OK && fail_count && (!fail_token || names_import(in, fail_token))) {
             if (fail_skip) {
                 fail_skip--;
@@ -456,13 +459,13 @@ uint64_t fk_export(const fk_process *p, unsigned pages, uint8_t *mem)
 void fk_gone(uint64_t token)
 {
     fk_export_rec *x = find_export(token);
-    unsigned i;
+    unsigned i, d;
 
     if (!x)
         return;
-    if (x->import_handle)
-        for (i = 0; i < FK_BUFS; i++)
-            if (bufs[i].used && bufs[i].import && bufs[i].handle == x->import_handle)
+    for (d = 0; d < 2; d++)
+        for (i = 0; i < FK_BUFS && x->import_handle[d]; i++)
+            if (bufs[i].used && bufs[i].import && bufs[i].handle == x->import_handle[d])
                 bufs[i].dead = 1;   /* V383ImportRevoke: entries cleared, addresses kept */
     x->used = 0;
 }

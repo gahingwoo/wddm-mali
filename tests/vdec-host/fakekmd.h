@@ -42,6 +42,7 @@ void fk_exit(const fk_process *p);
 typedef struct fk_counters {
     unsigned calls, runs, refused_runs, revoked_runs, refused_escapes, sessions, imports_live;
     unsigned last_bad_reg, last_result, last_timeout_ms, failed_runs;
+    unsigned last_out_luma, last_out_chroma;   /* where the AV1 decoder was told to put its picture */
 } fk_counters;
 void fk_get(fk_counters *c);
 /* The decoder the fake says it runs (VDPU383_INFO.ip): 383 (default) or

@@ -43,7 +43,9 @@ board test are in [docs/dev/VIDEO-DECODE.md](../docs/dev/VIDEO-DECODE.md).
   tree); vdec.c sends AV1 there on the RK3588. The checks of
   the application's parameters (`v383_*_check_params()`) and what the
   builders do after a failed frame (`*_failed()`) are from woa-rockchip
-  32bf66f. Keep the files identical to that tree; one is ahead of it:
+  32bf66f. `lib/vpu981_av1.*` with `out_rows` (an output with fewer rows
+  than whole blocks) is from its branch `video-better`. Keep the files
+  identical to that tree; one is ahead of it:
   `lib/vdpu383_hevc.c` takes HEVC Main 10 (the check in
   `v383_hevc_build` alone), as woa-rockchip f3da101 (branch
   `parity-rk3576`). sha256 at the copy:
@@ -72,8 +74,8 @@ e0e62f53651b80e9009b41df1e83958067f84cd3b0ded9ef6afaf00d3d698568  lib/vdpu383_vp
 0c9c86a36952b2c196daf5618aee013aeb729bf130b55431ab0eed07fa1a1826  lib/vdpu383_av1.c
 1a63a4a2afe91f9abfb010570a8716d4c2dbf9abd5c71fe8097e09b06b71a40e  lib/vdpu383_av1.h
 a4294a22a13b5fa5eadbd1ab5ec8452a7a89e6937bf318a72d7f1abb0a9976d2  lib/vdpu383_av1_cdf.c
-1279a5fa73cd6fc1b21b931b9e8d673a1ba6e818e7460ecea0d7471247949f41  lib/vpu981_av1.c
-76167070c2b6d447ce6e8600536bf939650775328fbf8bedf75ce3ee9b8c554b  lib/vpu981_av1.h
+c287d9c08028c3a9768f10d4dff75579b100343546177205a39b349123ab66ce  lib/vpu981_av1.c
+817ba282723bf79d8e381df30d2621e5c495b496516685a88f84c8b9d0661377  lib/vpu981_av1.h
 eb608a3d7a834bded9899e55bd69cf18a35eb9392a2fa0d5e7dde82d0e01fecb  lib/vpu981_av1_cdf.c
 b9e25833c2fd27dca7b3b8eeeab9bac5bb0f0c9c13e8262e6b3055f3e91a2c41  lib/vpu981_av1_cdf.h
 f5046dd88aa77f67d742c84ffcb1656650c8aae9ad789df129afcae338be8d6f  lib/vpu981_av1_regs.h

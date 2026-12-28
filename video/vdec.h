@@ -85,9 +85,16 @@ typedef struct vdec_options {
      * decoder's own; never zero copy. Pictures come out as VDEC_FMT_NV15,
      * for vdec_picture_to_p010. AV1 on the RK3588's AV1 decoder
      * (vdec_codec_available): that decoder writes P010 itself, pictures
-     * come out as VDEC_FMT_P010 (in surfaces of the decoder's own, as its
-     * 8-bit ones are). */
+     * come out as VDEC_FMT_P010, in surfaces of the decoder's own or, with
+     * av1_zero_copy, in the application's texture, as its 8-bit ones do. */
     unsigned ten_bit;
+    /* AV1 on the RK3588's AV1 decoder: 1: its pictures, 8 and 10 bit, go
+     * into the application's texture (vdec_set_target) when that has as many
+     * rows as the picture rounded up to 16; 2: also when it has fewer
+     * (Chromium's 1080), which needs a board's word that the decoder writes
+     * no row more. 0: into surfaces of the decoder's own, copied by the
+     * caller. References are the decoder's own pictures in every case. */
+    unsigned av1_zero_copy;
 } vdec_options;
 
 /* vdec_picture.format */
@@ -104,7 +111,7 @@ typedef struct vdec_picture {
     unsigned stride;            /* bytes per row, both planes */
     unsigned luma_rows;         /* rows of luma before the chroma starts */
     unsigned width, height;     /* the picture (H.264: macroblocks * 16; HEVC, VP9, AV1: as coded) */
-    unsigned format;            /* VDEC_FMT_*; NV15 and P010 are never in_target */
+    unsigned format;            /* VDEC_FMT_*; NV15 is never in_target */
     unsigned number;            /* the decoder's pictures in decode order, from 1 (vdec_result) */
 } vdec_picture;
 
@@ -275,6 +282,10 @@ unsigned vdec_error_count(void);
 /* 1 when zero copy can be used in this process: the decoder opens, its
  * driver imports (or the fake), D3D10UMD_VDEC_ZEROCOPY is not 0. */
 int vdec_zero_copy_possible(void);
+
+/* 1 when vdec_options.av1_zero_copy can be used: the RK3588's AV1 decoder
+ * is there and imports textures. */
+int vdec_av1d_zero_copy_possible(void);
 
 /* The target of the next vdec_*_decode call only; NULL for none. */
 void vdec_set_target(vdec *d, const vdec_target *t);
