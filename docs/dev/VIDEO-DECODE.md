@@ -223,6 +223,8 @@ beside a good one that stays exact; mesa.yml `failq3`, `failq5` and
   interface as mpv.exe and ffplay.exe; and that `UmdVideo` 0, an unlisted
   process and a missing `\\.\VDPU383` give no decoder.
 
+- `tools/windows/broken-streams.ps1`: damaged streams of every codec through
+  FFmpeg on the board, beside a good film whose MD5 has to stay right.
 - [tools/video-drops](../../tools/video-drops): one film in all four codecs,
   with and without sound, in Edge or Chrome, with dropped frames, stalls and
   decode times written down. For the board; CI only checks that it measures.
