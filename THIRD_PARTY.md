@@ -8,6 +8,7 @@ holds the code below. The texts are in [LICENSES.txt](LICENSES.txt).
 | `maliwddm.sys` | written here; register sequences from mainline Linux | GPL-2.0 |
 | `maliumd_*.dll`, `maligl_*.dll`, `malivk_arm64.dll`, `malicl_arm64.dll` | Mesa 26.2.0 with `mesa-patches`, `mesa-patches/vulkan` or `mesa-patches-cl` | MIT, a few files under other permissive licences (each file's SPDX line) |
 | the same DLLs | `win32-compat`, `include` | GPL-2.0, written here |
+| `maliumd_*.dll` | Direct3D 9: `src/gallium/frontends/d3d10umd/D3D9*` of [virtio-win-mesa](https://github.com/arehnman/virtio-win-mesa) at 76c095bb (Mesa patch 0190), its shader translator from Mesa's former Gallium Nine | MIT |
 | `maliumd_*.dll` | `video`: Rockchip MPP, mainline Linux and Alliance for Open Media parts | see [video/README.md](video/README.md) |
 | `malicl_arm64.dll` | LLVM and Clang 20, libclc | Apache-2.0 with LLVM exceptions |
 | `malicl_arm64.dll` | SPIRV-Tools | Apache-2.0 |

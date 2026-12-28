@@ -7,6 +7,11 @@ MIT
 
 The user-mode DLLs (Mesa 26.2.0)
     Copyright (C) 1999-2007 Brian Paul and the authors named in each file
+Direct3D 9 in maliumd (from virtio-win-mesa)
+    Copyright 2026 Ake Rehnman
+Its shader translator (from Mesa's Gallium Nine)
+    Copyright 2011 Joakim Sindholt <opensource@zhasha.com>
+    Copyright 2013 Christoph Bumiller
 The video decoder library, video/lib (from Rockchip MPP)
     Copyright (c) 2015-2026 Rockchip Electronics Co., Ltd.
 
