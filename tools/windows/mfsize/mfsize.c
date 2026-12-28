@@ -6,6 +6,7 @@
  *   mfsize FILE.mp4 umd DLL [hash]    a user-mode driver by itself (CI: this
  *                                     repository's, on softpipe, with the fake decoder)
  *   mfsize FILE.mp4 none [hash]       no device: the software decoder
+ *   mfsize selftest                   how long the hash of a 4500x3000 picture takes
  *
  * Every size the decoder asks the driver about, the decoder and the
  * textures it makes and the pictures it submits are said and counted, by
@@ -13,6 +14,11 @@
  * process; they go on to the driver. hash: every picture is read back and
  * goes into one FNV-1a hash, its shown part as NV12. H.264 and HEVC decoding
  * is exact, so real and none must print the same one.
+ *
+ * A mapped texture is uncached memory on a board: read a byte at a time, one
+ * 4500x3000 picture took 0.8 s there, and the run looked hung. Each row is
+ * copied first. A run without a new picture for 60 s says so and ends (exit
+ * 3).
  *
  * What it found about msmpeg2vdec.dll is in docs/dev/VIDEO-DECODE.md
  * (Large pictures).
@@ -175,13 +181,81 @@ static void add(const BYTE *p, size_t n)
       hash = (hash ^ *p++) * 0x100000001b3ull;
 }
 
+static double now_ms(void)
+{
+   LARGE_INTEGER t, f;
+   QueryPerformanceCounter(&t);
+   QueryPerformanceFrequency(&f);
+   return (double)t.QuadPart * 1000 / (double)f.QuadPart;
+}
+
 static void add_nv12(const BYTE *p, size_t pitch, size_t rows)
 {
+   static BYTE row[16384];
    UINT y;
-   for (y = 0; y < show_h; y++)
-      add(p + y * pitch, show_w);
-   for (y = 0; y < show_h / 2; y++)
-      add(p + (rows + y) * pitch, show_w);
+
+   if (show_w > sizeof row)
+      return;
+   for (y = 0; y < show_h + show_h / 2; y++) {
+      memcpy(row, p + (y < show_h ? y : rows + y - show_h) * pitch, show_w);
+      add(row, show_w);
+   }
+}
+
+/* The hash of a picture in memory that is not cached, as a board's textures
+ * are and a runner's are not. */
+static int selftest(void)
+{
+   const size_t pitch = 4544, rows = 3008, n = pitch * rows * 3 / 2;
+   BYTE *cached = (BYTE *)malloc(n), *wc = (BYTE *)VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE);
+   unsigned long long a, b;
+   double t0, t1, t2, t3;
+   size_t i;
+
+   if (!cached || !wc)
+      return 1;
+   for (i = 0; i < n; i++)
+      cached[i] = (BYTE)(i * 7 + i / pitch);
+   memcpy(wc, cached, n);
+   show_w = 4500;
+   show_h = 3000;
+   add_nv12(cached, pitch, rows);
+   a = hash;
+   hash = 0xcbf29ce484222325ull;
+   t0 = now_ms();
+   add_nv12(wc, pitch, rows);
+   t1 = now_ms();
+   b = hash;
+   for (i = 0; i < 300; i++)
+      add(cached + i * pitch, show_w);
+   t2 = now_ms();
+   for (i = 0; i < 300; i++)
+      add(wc + i * pitch, show_w);
+   t3 = now_ms();
+   printf("selftest: uncached picture %.0f ms (a byte at a time it would be %.0f ms, cached %.0f ms), hashes %s\n", t1 - t0,
+          (t3 - t2) * 15, (t2 - t1) * 15, a == b ? "equal" : "DIFFER");
+   return a == b && t1 - t0 < 300 ? 0 : 1;
+}
+
+static volatile LONG progress;
+
+static DWORD WINAPI watchdog(void *p)
+{
+   LONG last = -1;
+   int still = 0;
+
+   (void)p;
+   for (;;) {
+      Sleep(1000);
+      if (progress != last) {
+         last = progress;
+         still = 0;
+      } else if (++still == 60) {
+         printf("result: STUCK: no new picture for 60 s after %ld, %u submitted\n", last, submitted);
+         fflush(stdout);
+         TerminateProcess(GetCurrentProcess(), 3);
+      }
+   }
 }
 
 static HRESULT add_texture(ID3D11Device *dev, ID3D11DeviceContext *ctx, IMFDXGIBuffer *x)
@@ -264,10 +338,13 @@ int main(int argc, char **argv)
    HRESULT hr;
    WCHAR path[MAX_PATH];
    unsigned samples = 0, on_gpu = 0;
+   double reading = 0, t;
    const char *mode = argc > 2 ? argv[2] : "";
    int none = !strcmp(mode, "none"), real = !strcmp(mode, "real"), want_hash = !strcmp(argv[argc - 1], "hash");
    HMODULE module = NULL;
 
+   if (argc == 2 && !strcmp(argv[1], "selftest"))
+      return selftest();
    umd = !strcmp(mode, "umd") && argc > 3;
    setvbuf(stdout, NULL, _IONBF, 0);
    if (!none && !real && !umd) {
@@ -275,6 +352,7 @@ int main(int argc, char **argv)
       return 1;
    }
    printf("mfsize %s %s\n", argv[1], mode);
+   CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
    CoInitializeEx(NULL, COINIT_MULTITHREADED);
    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
    if (FAILED(hr)) {
@@ -336,8 +414,11 @@ int main(int argc, char **argv)
          hr = IMFSample_GetBufferByIndex(s, 0, &m);
          if (SUCCEEDED(hr) && SUCCEEDED(IMFMediaBuffer_QueryInterface(m, &IID_IMFDXGIBuffer, (void **)&x)))
             on_gpu++;
+         t = now_ms();
          if (want_hash && m)
             hr = x ? add_texture(dev, ctx, x) : add_memory(m, reader);
+         reading += now_ms() - t;
+         progress++;
          if (x)
             IMFDXGIBuffer_Release(x);
          if (m)
@@ -358,6 +439,6 @@ int main(int argc, char **argv)
           ((((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime) + (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime)) / 10000,
           (unsigned long long)(pm.PeakPagefileUsage - before.PagefileUsage) >> 20);
    if (want_hash)
-      printf("hash: %u pictures %016llx\n", samples, hash);
+      printf("hash: %u pictures %016llx (%.0f ms of the time for reading them back)\n", samples, hash, reading);
    ExitProcess(SUCCEEDED(hr) && samples ? 0 : 2);
 }

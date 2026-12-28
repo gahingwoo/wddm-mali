@@ -223,6 +223,24 @@ int vdec_codec_available(vdec_codec codec);
 int vdec_size_offered(vdec_codec codec, unsigned width, unsigned height, unsigned large);
 
 /*
+ * Before an H.264 decoder larger than 4096x2304 is given to an application:
+ * can the decoder do that size? A grey picture of it, made here, is decoded
+ * and looked at, once per size in a process; it ends after 2 s when the
+ * decoder never answers. 1, or 0 with the reason in err. Smaller sizes and
+ * other codecs: 1 at once.
+ *
+ * It has to be asked there: Media Foundation's H.264 decoder goes to
+ * software when CreateVideoDecoder fails, and at no error after that
+ * (tools/windows/mfsize).
+ */
+int vdec_large_tried(vdec_codec codec, unsigned width, unsigned height, char *err, size_t errlen);
+
+/* That picture's slice, behind 00 00 01: an IDR picture of mbs macroblocks,
+ * each predicted from nothing or from grey neighbours with nothing added.
+ * Its bytes (mbs + 10 are enough), 0 when cap is too small. */
+unsigned vdec_grey_slice(unsigned mbs, uint8_t *out, unsigned cap);
+
+/*
  * The escape to maliwddm for VDEC_PATH_KMD (vdec_kmd.h): data is a
  * VDEC_KMD_CALL of size bytes, with_device 0 for VDEC_KMD_PROBE on the
  * adapter alone; returns the escape's NTSTATUS. On Windows it is
