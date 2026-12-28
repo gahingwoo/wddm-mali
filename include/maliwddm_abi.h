@@ -339,6 +339,9 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
 #define MW_UMD_FLAG_GL_ASYNC    0x10    /* UmdGlPresent (off unless 1): SwapBuffers
                                          * does not wait for the frame (docs/PERF.md, "OpenGL") */
+#define MW_UMD_FLAG_STREAM_LINEAR 0x40  /* UmdStreamLinear (on unless 0): a large texture the CPU
+                                         * overwrites whole becomes linear at once (docs/dev/PERF.md,
+                                         * "Frames from system memory") */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {

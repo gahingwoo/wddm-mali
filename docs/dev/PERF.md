@@ -144,6 +144,25 @@ healthy state both IOMMU instances report paging enabled (status `0x19`).
 `T_FlipsScanned`, `T_CopyWhy*`). `T_FlipCopyUsAvg` near 25000 means every
 flip is being copied, which is the symptom of scan-out being off.
 
+## Frames from system memory
+
+A program that plays a video without the GPU gives dwm.exe a swap chain in
+system memory, and dwm.exe writes every frame into a texture with
+`UpdateSubresource`. Two dumps of Windows' setup show it for the intro
+video: 7 shared sections of 2880x1920 BGRA in WWAHost.exe at 1920x1080,
+and in dwm.exe at 3840x2160 textures of 5760x3840, 84 MB each.
+
+Panfrost compresses such a texture (AFBC). An upload then takes a staging
+buffer of the full size, new while the GPU still reads the last, the
+CPU's copy into it, and a draw that compresses it. After 8 complete
+overwrites Mesa makes the texture linear, but with 7 textures that is after
+56 frames. `UmdStreamLinear` (Mesa patch 0260) does it at the first
+overwrite of 16 MiB and more, at the second of 1 MiB and more. What remains
+is one copy by the CPU, in place. `copytest hw upload` measures it. Not run
+on a board.
+
+The cure is a video that never leaves the GPU: see `UmdVideo`.
+
 ## DWM's copies
 
 DWM keeps its rotating back buffers whole by copying the regions that

@@ -2720,6 +2720,8 @@ static ULONG UmdFlags(MW_ADAPTER *A)
     /* Off unless 1, not run on a board. */
     if (MwSetting(A, L"UmdGlPresent", 0) == 1)
         f |= MW_UMD_FLAG_GL_ASYNC;
+    if (MwSetting(A, L"UmdStreamLinear", 1) != 0)
+        f |= MW_UMD_FLAG_STREAM_LINEAR;
     return f;
 }
 
