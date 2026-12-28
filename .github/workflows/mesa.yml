@@ -642,6 +642,25 @@ jobs:
             Write-Host "===== ${tag}: $($f[0]) $($f[3..9] -join ' '): register log md5 $md5, vdpu383test's $($f[2])"
             $codecRuns += [pscustomobject]@{ Tag = $tag; Stream = $f[0]; Frames = $f[1]; Want = $f[2]; Got = $md5; Exit = $c }
           }
+          # 0402: the RK3588's AV1 decoder into the texture itself
+          # (UmdVideoAv1ZeroCopy, bits 24 and 25), 8 and 10 bit, softpipe's
+          # memory standing in for the export; with 0 every picture copied.
+          $env:D3D10UMD_VDEC_FAKE_IP = '381'
+          $env:D3D10UMD_VDEC_FAKE_AV1D = '1'
+          $env:D3D10UMD_VDEC_FAKE_EXPORT = '1'
+          $av1zc = @()
+          foreach ($a in @(@{ k = 'av1zc8'; f = 'testsrc-352x288-2tiles.av1.ivf'; v = 16777218; into = $true },
+                           @{ k = 'av1zc10'; f = 'testsrc-352x288-10bit.av1.ivf'; v = 20971522; into = $true },
+                           @{ k = 'av1zc0'; f = 'testsrc-352x288-10bit.av1.ivf'; v = 4194306; into = $false })) {
+            $env:D3D10UMD_UMDVIDEO = "$($a.v)"
+            $before = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | ForEach-Object { $_.Name })
+            $c = Run-Exe $a.k 'vdectest.exe' "`"$dll`" `"$((Resolve-Path tests\data\$($a.f)).Path)`" --fake"
+            $l = @(Get-ChildItem C:\mali\log -Filter 'vdectest*' | Where-Object { $before -notcontains $_.Name } | ForEach-Object { Get-Content $_.FullName } | Select-String 'video:.* destroyed after|video:.*decoder .* created' | ForEach-Object { $_.Line })
+            $l | ForEach-Object { Write-Host $_ }
+            $n = if (($l -join "`n") -match 'destroyed after (\d+) frames, 0 errors, (\d+) into the texture') { @([int]$Matches[1], [int]$Matches[2]) } else { @(-1, -1) }
+            $av1zc += [pscustomobject]@{ Tag = $a.k; Exit = $c; Ok = $n[0] -gt 0 -and $n[1] -eq $(if ($a.into) { $n[0] } else { 0 }) }
+          }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_AV1D, Env:D3D10UMD_VDEC_FAKE_EXPORT
           # 0108: UmdVideo10Bit lists HEVC Main 10 and VP9 profile 2 with P010
           # on the VDPU381; on the VDPU383 (the RK3576) also AV1 Main.
           $env:D3D10UMD_UMDVIDEO = '4194306'
@@ -725,6 +744,10 @@ jobs:
             if ($o -notmatch 'frames out 12' -or $w.Queued -lt 12) { throw "$($w.Tag): $($w.Queued) pictures queued, expected every one of 12" }
             if ($w.Tag -eq 'waitnone' -and $good) { throw 'the test does not see a missing wait' }
             if ($w.Tag -ne 'waitnone' -and -not $good) { throw "$($w.Tag): a queued picture was read before it was decoded, or the decode failed ($($w.Exit))" }
+          }
+          foreach ($a in $av1zc) {
+            $o = (Get-Content "vdec-$($a.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($a.Exit -ne 0 -or -not $a.Ok -or $o -notmatch 'fake pattern: MATCH' -or $o -notmatch 'frames out 12') { throw "$($a.Tag): AV1 into the texture failed ($($a.Exit))" }
           }
           foreach ($f in $fails) {
             $o = (Get-Content "vdec-$($f.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"

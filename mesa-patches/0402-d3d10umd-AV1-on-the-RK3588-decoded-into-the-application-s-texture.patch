@@ -1,0 +1,139 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: AV1 on the RK3588 decoded into the application's texture
+
+The RK3588's AV1 decoder keeps its references in tiled pictures of its own
+and has a post-processor that writes the shown picture, film grain included,
+as NV12 or P010 at an address and pitch of our choice. That was always a
+surface of the decoder's, which the CPU then copied into the texture.
+
+With UmdVideoAv1ZeroCopy (bits 24 and 25 of the KMD's word) it is the
+texture. 1: where the texture has the rows the decoder is used to, a
+multiple of 16; 2: also with fewer, Chromium's 1080. 0, the default: as
+before. P010 textures are then made for the decoder to write, as NV12 ones
+are; the 10-bit pictures of the other decoders are still unpacked into
+them.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 53cedd5..3064bc6 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -587,7 +587,8 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+     * chroma, at one pitch. A map then hands out exactly what D3D promises
+     * for NV12, a whole-resource copy copies both planes, and the decoder
+     * writes both planes with two uploads. P010 (10-bit decode, Video.cpp)
+-    * the same as one R16_UNORM texture; never zero copy.
++    * the same as one R16_UNORM texture; zero copy with the RK3588's
++    * AV1 decoder only.
+     */
+    const bool p010 = pCreateResource->Format == DXGI_FORMAT_P010;
+    bool nv12 = pCreateResource->Format == DXGI_FORMAT_NV12 || p010;
+@@ -605,9 +606,8 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+          return;
+       }
+       templat.format = p010 ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R8_UNORM;
+-      if (!p010)
+-         nv12_zc = VideoNv12ZeroCopyWanted(pDevice, pCreateResource->BindFlags, pCreateResource->Usage,
+-                                           pCreateResource->MiscFlags, pCreateResource->MapFlags);
++      nv12_zc = VideoNv12ZeroCopyWanted(pDevice, p010, pCreateResource->BindFlags, pCreateResource->Usage,
++                                        pCreateResource->MiscFlags, pCreateResource->MapFlags);
+    } else if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
+       assert(pCreateResource->ResourceDimension == D3D10DDIRESOURCE_BUFFER);
+       templat.format = PIPE_FORMAT_R8_UINT;
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 83e52e0..530550b 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -496,7 +496,8 @@ struct Resource
+     * map hands out Y then interleaved UV at one pitch, as D3D lays NV12
+     * out (Video.cpp). DXGI_FORMAT_P010 the same with R16_UNORM (p010):
+     * everything said of NV12 holds for it, with 16-bit samples, R16 and
+-    * R16G16 plane views, and no zero copy (the decoder writes NV15). */
++    * R16G16 plane views, and zero copy only with the RK3588's AV1
++    * decoder (the others write NV15). */
+    bool nv12;
+    bool p010;
+    unsigned nv12_luma_height;
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index 63645c0..db3a77a 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -107,6 +107,10 @@ ProcessIs(const char *const *names, unsigned count)
+  *               or, on the RK3576, HEVC, VP9 and AV1 on its VDPU383.
+  *   bit 23      UmdVideoProcessor: the video processor of VideoBlit.cpp,
+  *               with NV12 and P010 as its output.
++ *   bits 24-25  UmdVideoAv1ZeroCopy: the RK3588's AV1 decoder writes into
++ *               the application's texture, 1 where it has the rows the
++ *               decoder likes, 2 also Chromium's 1080 (vdec.h
++ *               vdec_options.av1_zero_copy).
+  * A UMD from before these bits sees a value above 3 and offers nothing.
+  */
+ #define VIDEO_CODECS_ALL 0xFu
+@@ -114,7 +118,7 @@ ProcessIs(const char *const *names, unsigned count)
+ #define VIDEO_ASYNC (1u << 21)          /* maliwddm_abi.h MW_UMD_VIDEO_ASYNC: queued decodes (vdec.c) */
+ #define VIDEO_TEN_BIT (1u << 22)        /* maliwddm_abi.h MW_UMD_VIDEO_10BIT: HEVC Main 10, VP9 profile 2 */
+ #define VIDEO_PROCESSOR (1u << 23)      /* maliwddm_abi.h MW_UMD_VIDEO_PROCESSOR: VideoBlit.cpp */
+-static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp;
++static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp, g_video_av1_zc;
+ static bool g_video_zero_copy = true;
+ static bool g_video_ten_bit;
+ static bool g_video_processor;
+@@ -157,6 +161,7 @@ VideoEffective(unsigned setting)
+    g_video_codecs = (setting >> 8) & VIDEO_CODECS_ALL;
+    g_video_av1_synth = (setting >> 16) & 1;
+    g_video_vp9_mpp = (setting >> 18) & 3;
++   g_video_av1_zc = (setting >> 24) & 3;        /* maliwddm_abi.h MW_UMD_VIDEO_AV1_ZERO_COPY */
+    g_video_zero_copy = !(setting & VIDEO_NO_ZERO_COPY);
+    g_video_ten_bit = (setting & VIDEO_TEN_BIT) != 0;
+    g_video_processor = (setting & VIDEO_PROCESSOR) != 0;
+@@ -547,6 +552,7 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+    opt.vp9_options = g_video_vp9_mpp;
+    opt.no_zero_copy = g_video_zero_copy ? 0 : 1;
+    opt.ten_bit = p->ten_bit ? 1 : 0;
++   opt.av1_zero_copy = g_video_av1_zc;
+    d->next = pDevice->decoders;
+    d->dec = vdec_create(p->codec, d->width, d->height, &opt, err, sizeof err);
+    if (!d->dec) {
+@@ -554,11 +560,13 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
+       return E_OUTOFMEMORY;
+    }
+    pDevice->decoders = d;
++   const bool av1d = p->codec == VDEC_CODEC_AV1 && vdec_av1d_zero_copy_possible();
+    DebugPrintf("video: %s decoder %ux%u created (AV1 stream form %u, VP9 options 0x%x, zero copy %s)\n",
+                p->name, d->width, d->height, opt.av1_synth, opt.vp9_options,
++               !g_video_zero_copy ? "off (UmdVideoZeroCopy 0)" :
++               av1d ? (g_video_av1_zc ? "possible (AV1 decoder)" : "off (UmdVideoAv1ZeroCopy 0)") :
+                p->ten_bit ? (p->codec == VDEC_CODEC_AV1 ? "never (10 bit: P010 copied)"
+                                                         : "never (10 bit: NV15 unpacked into P010)") :
+-               !g_video_zero_copy ? "off (UmdVideoZeroCopy 0)" :
+                vdec_zero_copy_possible() ? "possible" : "not with this vdpu383.sys");
+    return S_OK;
+ }
+@@ -887,8 +895,12 @@ CopyToTarget(Device *pDevice, VideoDecoder *d, VideoOutputView *v, const vdec_pi
+ /* ---------------------------------------------------------- zero copy */
+ 
+ bool
+-VideoNv12ZeroCopyWanted(Device *pDevice, UINT BindFlags, UINT Usage, UINT MiscFlags, UINT MapFlags)
++VideoNv12ZeroCopyWanted(Device *pDevice, bool p010, UINT BindFlags, UINT Usage, UINT MiscFlags, UINT MapFlags)
+ {
++   /* P010: only the RK3588's AV1 decoder writes it (the others NV15). */
++   if (p010 && (!g_video_av1_zc || !vdec_av1d_zero_copy_possible()))
++      return false;
++
+    /* A decoder output with no CPU access. Shader resource views alias it
+     * or are plane textures read back from it when used
+     * (VideoProcessor.cpp), so they do not stand in the way. Shared is
+diff --git a/src/gallium/frontends/d3d10umd/Video.h b/src/gallium/frontends/d3d10umd/Video.h
+index 1cc8d94..214d725 100644
+--- a/src/gallium/frontends/d3d10umd/Video.h
++++ b/src/gallium/frontends/d3d10umd/Video.h
+@@ -53,7 +53,7 @@ void VideoForgetResource(struct Device *pDevice, struct Resource *pResource);
+ /* Zero copy (docs/VIDEO-DECODE.md V3b): whether an NV12 texture made with
+  * these flags is made for the decoder to write into (linear, Resource.cpp),
+  * and what goes when such a texture is destroyed. */
+-bool VideoNv12ZeroCopyWanted(struct Device *pDevice, UINT BindFlags, UINT Usage, UINT MiscFlags,
++bool VideoNv12ZeroCopyWanted(struct Device *pDevice, bool p010, UINT BindFlags, UINT Usage, UINT MiscFlags,
+                              UINT MapFlags);
+ void VideoNv12ZeroCopyForget(struct Resource *pResource);
+ /* D3D10UMD_VDEC_FAKE_EXPORT=1 with the fake decoder (CI, softpipe): the
