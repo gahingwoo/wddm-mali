@@ -309,8 +309,12 @@ static void print_umd(const MW_ESCAPE_STATS_DATA *a, const MW_ESCAPE_STATS_DATA 
         return;
     }
     printf("  UMD (all processes%s; switches 0x%x: 1 GPU copies allowed, 2 one-copy read-back,"
-           " 4 merged submits, 8 copies batched, 16 OpenGL presents without a wait):\n",
-           a ? ", this interval" : ", since the start", b->UmdFlags & 0xff);
+           " 4 merged submits, 8 copies batched, 16 OpenGL presents without a wait, 0x40 large textures linear;"
+           " %u batches held%s, lists %s):\n",
+           a ? ", this interval" : ", since the start", b->UmdFlags & 0xff, MW_UMD_FLAG_HOLD(b->UmdFlags),
+           (b->UmdFlags & MW_UMD_FLAG_HOLD_ALL) ? " everywhere" : " in dwm.exe",
+           !(b->UmdFlags & MW_UMD_FLAG_LIST_NAMED) ? "full" :
+           (b->UmdFlags & MW_UMD_FLAG_LIST_NAMED_ALL) ? "short" : "short in dwm.exe");
     for (int k = 0; k < MW_UMD_KINDS; k++) {
         unsigned long long calls = b->Umd[k].Calls - (a ? a->Umd[k].Calls : 0);
         unsigned long long bytes = b->Umd[k].Bytes - (a ? a->Umd[k].Bytes : 0);
@@ -366,6 +370,34 @@ static void print_umd(const MW_ESCAPE_STATS_DATA *a, const MW_ESCAPE_STATS_DATA 
                 printf(" %s %llu/%llums", tag[k], calls, hz ? ticks * 1000ull / hz : 0);
         }
         printf("\n");
+        {
+            /* What ended its batches, and what sent the held ones. */
+            static const char *const why[MW_UMD_WHYS] = {
+                "flush", "query", "copy", "upload", "map", "read by another", "written by another", "slots", "state",
+                "other", "sent along", "enough", "flush", "wait", "runtime", "",
+            };
+            const unsigned *w = b->UmdWhy[i], *v = q ? a->UmdWhy[q - a->UmdProc] : NULL;
+            unsigned ended = 0, sent = 0;
+
+            for (int k = 0; k < MW_UMD_WHYS; k++) {
+                unsigned n = w[k] - (v ? v[k] : 0);
+                if (k < MW_UMD_WHY_ALONG)
+                    ended += n;
+                else if (k > MW_UMD_WHY_ALONG)
+                    sent += n;
+            }
+            if (ended == 0 && sent == 0)
+                continue;
+            printf("      %u batches, ended by:", ended);
+            for (int k = 0; k < MW_UMD_WHYS; k++) {
+                unsigned n = w[k] - (v ? v[k] : 0);
+                if (k == MW_UMD_WHY_ALONG && sent)
+                    printf("; held ones in %u renders, %u sent along; sent by:", sent, n);
+                else if (n && k != MW_UMD_WHY_ALONG)
+                    printf(" %s %u", why[k], n);
+            }
+            printf("\n");
+        }
     }
 }
 

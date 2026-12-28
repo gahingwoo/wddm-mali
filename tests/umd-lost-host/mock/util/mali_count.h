@@ -12,6 +12,10 @@
 #define MALI_COUNT_FLAG_COPY_BATCH 0x8u
 #define MALI_COUNT_FLAG_VALID      0x80000000u
 enum { MALI_COUNT_GPU_WAIT = 8 };
+enum { MALI_WHY_OTHER = 9, MALI_WHYS = 16 };
+extern uint32_t mock_why[MALI_WHYS];
+static inline void mali_why_add(unsigned k, uint32_t n) { mock_why[k] += n; }
+static inline void mali_why_take(uint32_t *w) { memcpy(w, mock_why, sizeof(mock_why)); memset(mock_why, 0, sizeof(mock_why)); }
 struct mali_count { uint64_t calls, bytes, ticks; };
 extern uint32_t mock_count_flags;
 enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };

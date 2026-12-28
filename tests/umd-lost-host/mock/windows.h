@@ -68,6 +68,8 @@ typedef struct { int held; } SRWLOCK;
 #define MEM_RELEASE 0x8000
 #define PAGE_READWRITE 4
 #define _stricmp strcasecmp
+#define MAX_PATH 260
+unsigned GetModuleFileNameA(void *m, char *path, unsigned n);
 
 #define InterlockedIncrement(p) __sync_add_and_fetch((p), 1)
 #define InterlockedDecrement(p) __sync_sub_and_fetch((p), 1)
@@ -201,7 +203,7 @@ typedef struct { D3DKMT_HANDLE hContext; struct { UINT EnqueueCpuEvent; } Flags;
 #define D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL 0
 #define D3DDDI_ALLOCATIONPRIORITY_NORMAL 0x78000000
 typedef struct { D3DKMT_HANDLE hDevice; int Priority; D3DKMT_HANDLE hPagingQueue; void *FenceValueCPUVirtualAddress; } D3DKMT_CREATEPAGINGQUEUE;
-typedef struct { D3DKMT_HANDLE hPagingQueue; UINT NumAllocations; const D3DKMT_HANDLE *AllocationList; const UINT *PriorityList; UINT64 PagingFenceValue; } D3DDDI_MAKERESIDENT;
+typedef struct { D3DKMT_HANDLE hPagingQueue; UINT NumAllocations; const D3DKMT_HANDLE *AllocationList; const UINT *PriorityList; UINT64 PagingFenceValue; UINT64 NumBytesToTrim; } D3DDDI_MAKERESIDENT;
 typedef int D3DKMT_DEVICEEXECUTION_STATE;
 #define D3DKMT_DEVICESTATE_EXECUTION 1
 typedef struct { D3DKMT_HANDLE hDevice; int StateType; D3DKMT_DEVICEEXECUTION_STATE ExecutionState; } D3DKMT_GETDEVICESTATE;

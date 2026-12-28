@@ -1,0 +1,288 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost: why a batch ended, and a kick for batches the shim holds
+
+The shim can hold batches of a device back and send them to maliwddm as one
+render (UmdHoldBatches). Whoever may see or wait for the work comes through
+panfrost_flush: it ends in malikm_kick, and so does the result of an
+occlusion query asked for without a wait.
+
+Each submitted batch is counted by what ended it (mali_why_add), for m5test.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index 9aab66b..eab78da 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -88,6 +88,20 @@ panfrost_writes_point_size(struct panfrost_context *ctx)
+    return vs->info.vs.writes_point_size && ctx->active_prim == MESA_PRIM_POINTS;
+ }
+ 
++/* What the shim holds back to send several batches as one goes now
++ * (win32-compat/malikm_drm.c, whold). Everything that others may see or wait
++ * for comes this way: a flush, and a query that is asked without a wait. */
++#ifdef _WIN32
++void malikm_kick(int fd);
++#endif
++static void
++pan_kick(struct panfrost_context *ctx)
++{
++#ifdef _WIN32
++   malikm_kick(panfrost_device_fd(pan_device(ctx->base.screen)));
++#endif
++}
++
+ /* The entire frame is in memory -- send it off to the kernel! */
+ 
+ void
+@@ -101,6 +115,7 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+ 
+    /* Submit all pending jobs */
+    panfrost_flush_all_batches(ctx, "Gallium flush");
++   pan_kick(ctx);
+ 
+    if (fence) {
+       struct pipe_fence_handle *f = panfrost_fence_create(ctx);
+@@ -938,6 +953,8 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+       panfrost_flush_writer(ctx, rsrc, "Occlusion query");
++      if (!wait)
++         pan_kick(ctx);
+       /* Without wait the caller asks again: the answer is "not yet", not a
+        * stop until the GPU is done. */
+       if (!panfrost_bo_wait(rsrc->bo, wait ? INT64_MAX : 0, false) && !wait)
+@@ -967,6 +984,8 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+          if (panfrost_bo_mmap(shared->bo))
+             continue;
+          panfrost_flush_writer(ctx, shared, "Shared occlusion query");
++         if (!wait)
++            pan_kick(ctx);
+          if (!panfrost_bo_wait(shared->bo, wait ? INT64_MAX : 0, false) && !wait)
+             return false;
+          result = (uint64_t *)shared->bo->ptr.cpu;
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index cc926f1..fdd51f2 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -13,6 +13,7 @@
+ #include "util/rounding.h"
+ #include "util/u_framebuffer.h"
+ #include "util/u_pack_color.h"
++#include "util/mali_count.h"
+ #include "util/mali_slow.h"
+ #include "pan_bo.h"
+ #include "pan_context.h"
+@@ -146,7 +147,37 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+ }
+ 
+ static void panfrost_batch_submit(struct panfrost_context *ctx,
+-                                  struct panfrost_batch *batch);
++                                  struct panfrost_batch *batch, unsigned why);
++
++/* MALI_WHY_* of a flush, by the reason its caller gives. */
++static unsigned
++pan_why(const char *reason)
++{
++   static const struct {
++      const char *reason;
++      unsigned why;
++   } t[] = {
++      {"Gallium flush", MALI_WHY_FLUSH},
++      {"Occlusion query", MALI_WHY_QUERY},
++      {"Shared occlusion query", MALI_WHY_QUERY},
++      {"Timestamp query", MALI_WHY_QUERY},
++      {"Time elapsed query", MALI_WHY_QUERY},
++      {"Primitive count query", MALI_WHY_QUERY},
++      {"Copy", MALI_WHY_COPY},
++      {"Blit", MALI_WHY_COPY},
++      {"AFBC write staging blit", MALI_WHY_UPLOAD},
++      {"Synchronized write", MALI_WHY_MAP},
++      {"Synchronized read", MALI_WHY_MAP},
++      {"Shadow resource creation", MALI_WHY_MAP},
++      {"AFBC/AFRC tex read staging blit", MALI_WHY_MAP},
++      {"Resource access with high memory pressure", MALI_WHY_MAP},
++   };
++
++   for (unsigned i = 0; i < ARRAY_SIZE(t); i++)
++      if (!strcmp(reason, t[i].reason))
++         return t[i].why;
++   return MALI_WHY_OTHER;
++}
+ 
+ static struct panfrost_batch *
+ panfrost_get_batch(struct panfrost_context *ctx,
+@@ -176,7 +207,7 @@ panfrost_get_batch(struct panfrost_context *ctx,
+    /* The selected slot is used, we need to flush the batch */
+    if (batch->seqnum) {
+       perf_debug(ctx, "Flushing batch due to seqnum overflow");
+-      panfrost_batch_submit(ctx, batch);
++      panfrost_batch_submit(ctx, batch, MALI_WHY_SLOTS);
+       if (ctx->lost)
+          return NULL;
+    }
+@@ -239,7 +270,7 @@ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
+ 
+    if (batch && batch->draw_count + batch->compute_count > 0) {
+       perf_debug(ctx, "Flushing the current FBO due to: %s", reason);
+-      panfrost_batch_submit(ctx, batch);
++      panfrost_batch_submit(ctx, batch, MALI_WHY_STATE);
+       batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    }
+ 
+@@ -272,7 +303,7 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+ 
+    /* Both reads and writes flush the existing writer */
+    if (writer != NULL && writer != batch)
+-      panfrost_batch_submit(ctx, writer);
++      panfrost_batch_submit(ctx, writer, writes ? MALI_WHY_WRITE : MALI_WHY_READ);
+ 
+    /* Writes (only) flush readers too */
+    if (writes) {
+@@ -286,7 +317,7 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+ 
+          /* Submit if it's a user */
+          if (panfrost_batch_uses_resource(other_batch, rsrc))
+-            panfrost_batch_submit(ctx, other_batch);
++            panfrost_batch_submit(ctx, other_batch, MALI_WHY_WRITE);
+       }
+    }
+ }
+@@ -701,7 +732,7 @@ panfrost_batch_failed(const struct panfrost_batch *batch)
+ 
+ static void
+ panfrost_batch_submit(struct panfrost_context *ctx,
+-                      struct panfrost_batch *batch)
++                      struct panfrost_batch *batch, unsigned why)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_JOB);
+ 
+@@ -752,6 +783,7 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+    panfrost_batch_to_fb_info(batch, &fb, rts, &zs, &s, false);
+    panfrost_emit_tile_map(batch, &fb);
+ 
++   mali_why_add(why, 1);
+    ret = screen->vtbl.submit_batch(batch, &fb);
+    if (ret)
+       mesa_loge("panfrost_batch_submit failed: %d\n", ret);
+@@ -793,12 +825,13 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+ 
+    uint64_t slow_t0 = mali_slow_now();
+    unsigned slow_batches = 0;
++   const unsigned why = pan_why(reason);
+ 
+    if (ctx->lost) {
+       /* None of them is submitted; let go of what they hold. */
+       for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+          if (ctx->batches.slots[i].seqnum)
+-            panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
++            panfrost_batch_submit(ctx, &ctx->batches.slots[i], why);
+       }
+       return;
+    }
+@@ -807,12 +840,12 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+    if (!batch)
+       return;
+ 
+-   panfrost_batch_submit(ctx, batch);
++   panfrost_batch_submit(ctx, batch, why);
+    slow_batches++;
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum) {
+-         panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
++         panfrost_batch_submit(ctx, &ctx->batches.slots[i], why);
+          slow_batches++;
+       }
+    }
+@@ -834,7 +867,7 @@ panfrost_flush_writer(struct panfrost_context *ctx,
+    if (entry) {
+       uint64_t slow_t0 = mali_slow_now();
+       perf_debug(ctx, "Flushing writer due to: %s", reason);
+-      panfrost_batch_submit(ctx, entry->data);
++      panfrost_batch_submit(ctx, entry->data, pan_why(reason));
+       MALI_SLOW(slow_t0, "flush-writer", "reason \"%s\"", reason);
+       if (pan_device(ctx->base.screen)->arch >= 10)
+          u_trace_context_process(&ctx->trace_context, false);
+@@ -858,7 +891,7 @@ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
+          continue;
+ 
+       perf_debug(ctx, "Flushing user due to: %s", reason);
+-      panfrost_batch_submit(ctx, batch);
++      panfrost_batch_submit(ctx, batch, pan_why(reason));
+       slow_batches++;
+    }
+    MALI_SLOW(slow_t0, "flush-users", "%u batches, reason \"%s\"", slow_batches, reason);
+diff --git a/src/util/mali_count.c b/src/util/mali_count.c
+index fb49ff8..9373eea 100644
+--- a/src/util/mali_count.c
++++ b/src/util/mali_count.c
+@@ -32,6 +32,22 @@ mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
+       InterlockedAdd64(&counts[kind].ticks, (LONG64)(mali_count_now() - t0));
+ }
+ 
++static volatile LONG whys[MALI_WHYS];
++
++void
++mali_why_add(unsigned why, uint32_t n)
++{
++   if (why < MALI_WHYS)
++      InterlockedExchangeAdd(&whys[why], (LONG)n);
++}
++
++void
++mali_why_take(uint32_t out[MALI_WHYS])
++{
++   for (unsigned k = 0; k < MALI_WHYS; k++)
++      out[k] = (uint32_t)InterlockedExchange(&whys[k], 0);
++}
++
+ void
+ mali_count_take(struct mali_count out[MALI_COUNT_KINDS])
+ {
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index d6f6685..54f58a6 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -49,6 +49,22 @@ enum mali_count_kind {
+ #define MALI_COUNT_FLAG_STREAM_LINEAR 0x40u /* UmdStreamLinear: large textures the CPU overwrites become linear */
+ #define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
++/* Why a batch ended (MW_UMD_WHY_*), by count; m5test stats and perf. The
++ * kinds from 10 on are the shim's (win32-compat/malikm_drm.c). */
++enum mali_why {
++   MALI_WHY_FLUSH = 0,          /* the frontend's flush */
++   MALI_WHY_QUERY = 1,
++   MALI_WHY_COPY = 2,           /* a copy or blit outside the open batches */
++   MALI_WHY_UPLOAD = 3,         /* the staging blit of a compressed texture */
++   MALI_WHY_MAP = 4,            /* the CPU reads or writes what it uses */
++   MALI_WHY_READ = 5,           /* another batch reads what it draws */
++   MALI_WHY_WRITE = 6,          /* another batch draws into what it uses */
++   MALI_WHY_SLOTS = 7,          /* no slot free for another batch */
++   MALI_WHY_STATE = 8,          /* too many draws, or a state a batch has once */
++   MALI_WHY_OTHER = 9,
++};
++#define MALI_WHYS 16
++
+ struct mali_count {
+    uint64_t calls, bytes, ticks;
+ };
+@@ -67,6 +83,10 @@ void mali_count_take(struct mali_count out[MALI_COUNT_KINDS]);
+ /* Back into the sums: a take whose report did not get through. */
+ void mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS]);
+ 
++/* n batches ended for this reason; the counts since the last take. */
++void mali_why_add(unsigned why, uint32_t n);
++void mali_why_take(uint32_t out[MALI_WHYS]);
++
+ /* What holds GPU memory, as far as the winsys cannot see it (m5test mem): the
+  * frontend's textures of 1 MiB and more, and how Panfrost's BO cache answered
+  * for buffers of that size. */
+@@ -100,6 +120,7 @@ static inline void mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
+    (void)kind; (void)bytes; (void)t0;
+ }
+ static inline uint32_t mali_count_flags(void) { return ~0u; }
++static inline void mali_why_add(unsigned why, uint32_t n) { (void)why; (void)n; }
+ #define MALI_MEM_BIG (1024 * 1024)
+ enum { MALI_MEM_HIT = 0, MALI_MEM_BUSY = 1, MALI_MEM_NONE = 2 };
+ /* Calls of the runtime, and into it: textures of MALI_MEM_BIG and up apart. */

@@ -1013,6 +1013,9 @@ struct wbo {
     * h names no allocation; 2, the allocation could not be locked any more
     * and only cpu is. */
    int dummy;
+   /* VidMm was asked to keep it resident and did (w_make_resident). */
+   int resident;
+   uint64_t held;       /* the held renders (whold.gen) that name it */
    /* What Panfrost has it for: MW_UMDMEM_*, by the label it gave it. */
    uint8_t labelled, kind;
    /* A Direct3D texture of this process opened on a Vulkan device
@@ -1205,6 +1208,27 @@ wring_poll(void)
    }
 }
 
+/* Is submission seq done? Two system calls at most: Panfrost asks for each
+ * buffer it might use again, and wring_poll asks for up to WRING events. The
+ * newest one too: a reset may have thrown the older ones away. */
+static HANDLE wring_event_for(uint64_t seq);
+static int
+wring_done(uint64_t seq)
+{
+   HANDLE ev;
+
+   if (seq <= wring.done)
+      return 1;
+   ev = wring_event_for(seq);
+   if (!ev)
+      return 0;
+   if (WaitForSingleObject(ev, 0) != WAIT_OBJECT_0 &&
+       (ev == wring.ev[wring.n - 1] || WaitForSingleObject(wring.ev[wring.n - 1], 0) != WAIT_OBJECT_0))
+      return 0;
+   wring_poll();
+   return seq <= wring.done;
+}
+
 /* The event to wait on for the submission numbered seq: its own, or the
  * next newer one there is. NULL if none is kept. */
 static HANDLE
@@ -1304,6 +1328,7 @@ static struct wdev {
    /* The runtime moved the function table (malikm_note_removed), which it
     * does when it removes a device: ask before the next call. */
    int suspect;
+   uint32_t unresident;         /* buffers of it that are not known to be resident */
 } wdevs[WDEV_MAX] = {{1}};
 static struct wdev *wactive = &wdevs[0];
 static __declspec(thread) struct wdev *wbinding;
@@ -1350,9 +1375,11 @@ wload(const struct wstate *s)
  * device: the next one in its place counts on from there (wdev_forget). */
 static uint64_t sdone[WDEV_MAX];
 
-/* Under wddm_lock. A chain kept for merging (wmerge) stays with its device. */
+/* Under wddm_lock. A chain kept for merging (wmerge) stays with its device,
+ * and so do held batches (whold). */
 static void wmerge_flush(void);
 static void wmerge_drop(void);
+static int whold_flush(unsigned why);
 
 static void
 wselect(struct wdev *d)
@@ -1473,6 +1500,7 @@ wselect_rt(void *hRTDevice)
          /* The runtime's own calls (presents, primaries, shared surfaces)
           * come after every chain this device has: a kept one goes now. */
          wmerge_flush();
+         (void)whold_flush(MW_UMD_WHY_RUNTIME);
          return 1;
       }
    }
@@ -1872,6 +1900,10 @@ w_create(D3DDDI_ALLOCATIONINFO *ai)
  */
 static int wneeds_residency = -1;
 static volatile LONG wres_made, wres_failed;
+/* Until this time (GetTickCount64) memory is short: the last MakeResident
+ * was over the budget. list_named then lists everything again. */
+static ULONGLONG wres_tight;
+#define WRES_TIGHT_MS 10000
 
 /* 0; -1 when there is no room (a render that names it, or a job that touches
  * it, will fail); -2 when nothing can be made resident on this device. */
@@ -1929,6 +1961,8 @@ w_make_resident(D3DKMT_HANDLE h)
    } else {
       st = kmt.MakeResident(&mr);
    }
+   if (st < 0 || mr.NumBytesToTrim)
+      wres_tight = GetTickCount64() + WRES_TIGHT_MS;
    if (st >= 0 && d->rq_fence && mr.PagingFenceValue) {
       /* STATUS_PENDING: the pages come in through the paging queue. */
       uint64_t t0 = os_time_get_nano();
@@ -2262,6 +2296,7 @@ typedef char wumd_flag_merge[(MALI_COUNT_FLAG_MERGE_SUBMIT == MW_UMD_FLAG_MERGE_
 typedef char wumd_flag_copy_batch[(MALI_COUNT_FLAG_COPY_BATCH == MW_UMD_FLAG_COPY_BATCH) ? 1 : -1];
 typedef char wumd_flag_gl_async[(MALI_COUNT_FLAG_GL_ASYNC == MW_UMD_FLAG_GL_ASYNC) ? 1 : -1];
 typedef char wumd_flag_stream[(MALI_COUNT_FLAG_STREAM_LINEAR == MW_UMD_FLAG_STREAM_LINEAR) ? 1 : -1];
+typedef char wumd_whys_match[(MALI_WHYS == MW_UMD_WHYS && MALI_WHY_OTHER == MW_UMD_WHY_OTHER) ? 1 : -1];
 typedef char wumd_flag_valid[(MALI_COUNT_FLAG_VALID == MW_UMD_FLAG_VALID) ? 1 : -1];
 
 /* What this process holds GPU memory for, over all its devices, to maliwddm
@@ -2366,10 +2401,13 @@ wumd_report(int force)
       d.Delta[k].Bytes = c[k].bytes;
       d.Delta[k].Ticks = c[k].ticks;
    }
+   mali_why_take(d.Why);
    /* A KMD from before MW_ESCAPE_UMD refuses it: the switches stay on, as
     * they were before they existed. */
    if (w_escape(&d, sizeof(d)) < 0) {
       mali_count_give_back(c);
+      for (unsigned w = 0; w < MW_UMD_WHYS; w++)
+         mali_why_add(w, d.Why[w]);
       return;
    }
    if (d.Flags & MW_UMD_FLAG_VALID)
@@ -2492,11 +2530,125 @@ static struct {
 } wmerges[WDEV_MAX];
 #define wmerge wmerges[wactive - wdevs]
 
+/*
+ * Batches held back, to go to the KMD as one render (UmdHoldBatches,
+ * MW_UMD_FLAG_HOLD; in dwm.exe, or everywhere with UmdHoldScope 2).
+ *
+ * Panfrost ends a batch whenever another one needs what it draws. In dwm.exe
+ * each copied region and each upload is one, some 25 a frame while a window
+ * is dragged, and each was a pfnRenderCb with an event, a DMA buffer, a
+ * patch and two interrupts. A render can carry MW_MAX_COMMANDS chains, which
+ * the KMD runs one after the other, each when the one before is done: the
+ * same order as so many renders.
+ *
+ * Held is a batch only while nobody can ask about it. It goes
+ *   - when UmdHoldBatches of them are here, or the lists are full;
+ *   - at a Flush, a present or the end of a query: Panfrost's flush ends in
+ *     malikm_kick;
+ *   - before any call of the runtime's for this device (wselect_rt), so
+ *     before a surface is presented, shared or given back;
+ *   - before a wait for the GPU (wddm_idle), or for a buffer it names.
+ * "Is this buffer busy", with no time to wait, is answered with yes; asked
+ * WHOLD_ASKS times it goes too, so that a program that polls gets on.
+ *
+ * It counts as submission wseq + 1. A buffer closed meanwhile keeps its
+ * allocation until that one is done (wdead), and is listed by its
+ * allocation, not by its number, which may be another buffer's by then.
+ */
+#define WHOLD_ASKS 64
+struct whold_bo {
+   D3DKMT_HANDLE h;
+   uint8_t write, shared;
+};
+static struct whold {
+   uint64_t gen;                /* not 0: something is held */
+   unsigned chains, batches, asks;
+   MW_COMMAND cmd[MW_MAX_COMMANDS];
+   struct whold_bo *bos;
+   uint32_t n, cap;
+} wholds[WDEV_MAX];
+#define whold wholds[wactive - wdevs]
+static volatile LONG wheld;     /* devices with something held */
+
+static void
+whold_drop(void)
+{
+   if (whold.gen)
+      InterlockedDecrement(&wheld);
+   whold.gen = 0;
+   whold.chains = whold.batches = whold.asks = 0;
+   whold.n = 0;
+}
+
+static int
+is_dwm(void)
+{
+   static int dwm = -1;
+   if (dwm < 0) {
+      char path[MAX_PATH] = "";
+      const char *base = path;
+      GetModuleFileNameA(NULL, path, sizeof(path) - 1);
+      for (const char *c = path; *c; c++)
+         if (*c == '\\' || *c == '/')
+            base = c + 1;
+      dwm = !_stricmp(base, "dwm.exe");
+   }
+   return dwm;
+}
+
+/* The environment's number for this process, or -1. */
+static int
+env_number(const char *name, int *cache)
+{
+   if (*cache == -2) {
+      const char *e = getenv(name);
+      *cache = e && *e ? atoi(e) : -1;
+   }
+   return *cache;
+}
+
+/* How many batches go together; 0, each on its own. */
+static unsigned
+hold_max(void)
+{
+   static int env = -2;
+   const uint32_t f = mali_count_flags();
+   unsigned n;
+
+   if (!ddi.on || sstate)
+      return 0;
+   if (env_number("MALI_HOLD_BATCHES", &env) >= 0)
+      n = (unsigned)env;
+   else if (f == 0xFFFFFFFFu || !(f & MW_UMD_FLAG_VALID) || !((f & MW_UMD_FLAG_HOLD_ALL) || is_dwm()))
+      return 0;
+   else
+      n = MW_UMD_FLAG_HOLD(f);
+   return n < 2 ? 0 : n > MW_MAX_COMMANDS / 2 ? MW_MAX_COMMANDS / 2 : n;
+}
+
+/* A render lists only what its jobs name, and buffers that are not known to
+ * be resident. Never where the list is what makes them so (WDDM 1.x), and
+ * not while memory is short. */
+static int
+list_named(void)
+{
+   static int env = -2;
+   const uint32_t f = mali_count_flags();
+
+   if (wneeds_residency != 1 || (wres_tight && GetTickCount64() < wres_tight))
+      return 0;
+   if (env_number("MALI_LIST_NAMED", &env) >= 0)
+      return env != 0;
+   return f != 0xFFFFFFFFu && (f & MW_UMD_FLAG_VALID) && (f & MW_UMD_FLAG_LIST_NAMED) &&
+          ((f & MW_UMD_FLAG_LIST_NAMED_ALL) || (ddi.on && is_dwm()));
+}
+
 /* The current device goes, or its place is taken: so does the chain. */
 static void
 wmerge_drop(void)
 {
    wmerge.pending = 0;
+   whold_drop();
 }
 
 static int
@@ -2543,12 +2695,222 @@ open_read(void)
    return on;
 }
 
-/* One render with these chains, in order: their BOs first, then every other
- * live BO. Under wddm_lock. */
+/* The other live BOs behind the n the jobs name (see wsubmit_now); returns
+ * how many there are then. Those with listed == mark or held == gen are among
+ * the named ones. With list_named only the ones not known to be resident. */
+static uint32_t
+list_others(uint32_t n, uint64_t mark, uint64_t gen)
+{
+   const int few = list_named();
+
+   if (few && !wactive->unresident)
+      return n;
+   for (uint32_t i = 0; i < wbo_cap && n < walloc_size; i++) {
+      struct wbo *bo = &wbo[i];
+      if (!bo->h || bo->released || bo->primary || bo->rt_resource || (few && bo->resident) ||
+          (mark && bo->listed == mark) || (gen && bo->held == gen))
+         continue;
+      memset(&walloc[n], 0, sizeof(walloc[n]));
+      walloc[n].hAllocation = bo->h;
+      walloc[n].WriteOperation = 1;
+      n++;
+   }
+   return n;
+}
+
+/* Everything held goes, as one render. Under wddm_lock, with its device
+ * current. */
+static int
+whold_flush(unsigned why)
+{
+   uint32_t n, named, shared = 0;
+   unsigned chains, batches;
+   uint64_t gen = whold.gen, slow_t0;
+   NTSTATUS st;
+
+   if (!gen)
+      return 0;
+   if (wactive->lost) {
+      whold_drop();
+      return 0;
+   }
+   if (!w_have_buffers()) {
+      whold_drop();
+      return -MK_EIO;
+   }
+   memset(submit_note_shared, 0, sizeof(submit_note_shared));
+   for (n = 0; n < whold.n; n++) {
+      memset(&walloc[n], 0, sizeof(walloc[n]));
+      walloc[n].hAllocation = whold.bos[n].h;
+      walloc[n].WriteOperation = whold.bos[n].write;
+      if (whold.bos[n].shared) {
+         if (shared < SUBMIT_NOTE_SHARED)
+            submit_note_shared[shared] = whold.bos[n].h;
+         shared++;
+      }
+   }
+   named = n;
+   n = list_others(n, 0, gen);
+   chains = whold.chains;
+   batches = whold.batches;
+   memcpy(wcmd, whold.cmd, chains * sizeof(MW_COMMAND));
+   whold_drop();
+   mali_why_add(why, 1);
+   mali_why_add(MW_UMD_WHY_ALONG, batches - 1);
+   slow_t0 = mali_slow_now();
+   st = w_render((UINT)(chains * sizeof(MW_COMMAND)), n);
+   submit_note(1, named, n, shared, st);
+   MALI_SLOW(slow_t0, "submit", "pfnRenderCb, %u batches in %u chains, %u BOs named, %u listed",
+             batches, chains, named, n);
+   /* The number is taken, also by one that failed: buffers have it. */
+   wseq++;
+   if (st < 0) {
+      DebugPrintf("hold: a render of %u batches failed: 0x%08lx\n", batches, (unsigned long)st);
+      (void)w_probe_lost("held batches");
+      return -MK_EIO;
+   }
+   if (ddi.last_event && !ddi.last_unsignalled)
+      wring_push(wseq, ddi.last_event);
+   return 0;
+}
+
+/* A number no BO has in "listed". */
+static uint64_t
+wmark_next(void)
+{
+   static uint64_t mark;
+   return ++mark;
+}
+
+/* How many allocations these chains add to the held ones. */
+static uint32_t
+whold_new(const struct wchain *c, unsigned chains)
+{
+   const uint64_t mark = wmark_next();
+   uint32_t more = 0;
+
+   for (unsigned k = 0; k < chains; k++) {
+      for (uint32_t i = 0; i < c[k].n; i++) {
+         struct wbo *bo = wddm_bo(c[k].bos[i]);
+         if (bo->listed == mark || (whold.gen && bo->held == whold.gen))
+            continue;
+         bo->listed = mark;
+         more++;
+      }
+   }
+   return more;
+}
+
+/* Hold these chains, a batch. -MK_E2BIG: they are for a render of their own. */
+static int
+whold_add(const struct wchain *c, unsigned chains, unsigned max)
+{
+   static uint64_t gens;
+   uint32_t more;
+   int r;
+
+   for (unsigned k = 0; k < chains; k++)
+      for (uint32_t i = 0; i < c[k].n; i++)
+         if (!wddm_bo(c[k].bos[i]))
+            return -MK_ENOENT;
+   more = whold_new(c, chains);
+   if (more > walloc_size || (size_t)chains * sizeof(MW_COMMAND) > wcmd_size)
+      return -MK_E2BIG;
+   if (whold.gen && (whold.n + more > walloc_size || whold.chains + chains > MW_MAX_COMMANDS ||
+                     (size_t)(whold.chains + chains) * sizeof(MW_COMMAND) > wcmd_size)) {
+      r = whold_flush(MW_UMD_WHY_FULL);
+      if (r < 0)
+         return r;
+      /* All of them are new now, and the runtime's lists are others. */
+      more = whold_new(c, chains);
+      if (more > walloc_size || (size_t)chains * sizeof(MW_COMMAND) > wcmd_size)
+         return -MK_E2BIG;
+   }
+   if (whold.n + more > whold.cap) {
+      uint32_t cap = whold.n + more < 256 ? 256 : 2 * (whold.n + more);
+      struct whold_bo *b = realloc(whold.bos, cap * sizeof(*b));
+      if (!b) {
+         r = whold_flush(MW_UMD_WHY_FULL);
+         return r < 0 ? r : -MK_E2BIG;
+      }
+      whold.bos = b;
+      whold.cap = cap;
+   }
+   if (!whold.gen) {
+      whold.gen = ++gens;
+      InterlockedIncrement(&wheld);
+   }
+   for (unsigned k = 0; k < chains; k++) {
+      for (uint32_t i = 0; i < c[k].n; i++) {
+         struct wbo *bo = wddm_bo(c[k].bos[i]);
+         uint32_t at = whold.n;
+         bo->used = wseq + 1;
+         if (bo->held == whold.gen || bo->released)
+            continue;
+         bo->held = whold.gen;
+         /* A runtime resource closed and opened again is the same
+          * allocation under another number, and one is listed once. */
+         if (bo->rt_resource)
+            for (at = 0; at < whold.n && whold.bos[at].h != bo->h; at++)
+               ;
+         if (at < whold.n)
+            continue;
+         whold.bos[whold.n].h = bo->h;
+         whold.bos[whold.n].write = !(bo->opened && open_read());
+         whold.bos[whold.n].shared = bo->rt_resource != NULL;
+         whold.n++;
+      }
+      whold.cmd[whold.chains].Type = MW_CMD_JOB;
+      whold.cmd[whold.chains].Slot = c[k].slot;
+      whold.cmd[whold.chains].Jc = c[k].jc;
+      whold.chains++;
+   }
+   whold.batches++;
+   return whold.batches >= max ? whold_flush(MW_UMD_WHY_FULL) : 0;
+}
+
+/* One batch, or one of its chains: held, or one render. Under wddm_lock. */
+static int wsubmit_now(const struct wchain *c, unsigned chains);
 static int
 wsubmit(const struct wchain *c, unsigned chains)
 {
-   static uint64_t mark;
+   unsigned max;
+   int r;
+
+   if (wactive->lost)
+      return sstate ? -MK_ENODEV : 0;
+   if (!w_have_buffers())
+      return -MK_EIO;
+   max = hold_max();
+   if (max) {
+      r = whold_add(c, chains, max);
+      if (r != -MK_E2BIG)
+         return r;
+   }
+   r = whold_flush(MW_UMD_WHY_FULL);    /* the setting changed, or c is too large for company */
+   return r < 0 ? r : wsubmit_now(c, chains);
+}
+
+/* A Flush of Panfrost's: what is held for this screen's device goes. */
+void
+malikm_kick(int fd)
+{
+   if (!wheld)
+      return;
+   AcquireSRWLockExclusive(&wddm_lock);
+   wddm_held = 1;
+   wselect_fd(fd);
+   wmerge_flush();
+   (void)whold_flush(MW_UMD_WHY_KICK);
+   wunlock();
+}
+
+/* One render with these chains, in order: their BOs first, then every other
+ * live BO. Under wddm_lock. */
+static int
+wsubmit_now(const struct wchain *c, unsigned chains)
+{
+   uint64_t mark;
    uint32_t n = 0, named, shared_named = 0;
    unsigned slow_slot = c[0].slot;
    uint64_t slow_t0;
@@ -2560,7 +2922,7 @@ wsubmit(const struct wchain *c, unsigned chains)
       return -MK_EIO;
    if ((size_t)chains * sizeof(MW_COMMAND) > wcmd_size)
       return -MK_E2BIG;
-   mark++;
+   mark = wmark_next();
    memset(submit_note_shared, 0, sizeof(submit_note_shared));
    for (unsigned k = 0; k < chains; k++) {
       for (uint32_t i = 0; i < c[k].n; i++) {
@@ -2605,16 +2967,7 @@ wsubmit(const struct wchain *c, unsigned chains)
     * at creation does, w_make_resident), but every allocation it names
     * must be resident; leaving runtime resources out names fewer. */
    named = n;
-   for (uint32_t i = 0; i < wbo_cap && n < walloc_size; i++) {
-      struct wbo *bo = &wbo[i];
-      if (!bo->h || bo->released || bo->primary || bo->rt_resource || bo->listed == mark)
-         continue;
-      bo->listed = mark;
-      memset(&walloc[n], 0, sizeof(walloc[n]));
-      walloc[n].hAllocation = bo->h;
-      walloc[n].WriteOperation = 1;
-      n++;
-   }
+   n = list_others(n, mark, 0);
    if (trace_on() && n != named)
       fprintf(stderr, "malikm-wddm: submit names %u BOs, %u more listed for residency\n",
               named, n - named);
@@ -2710,6 +3063,7 @@ wddm_idle(const char *why)
    unsigned long long t0;
 
    wmerge_flush();              /* nothing is waited for that was never submitted */
+   (void)whold_flush(MW_UMD_WHY_WAIT);
    if (wactive->lost) {
       wdead_flush();
       return 0;
@@ -2792,6 +3146,13 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
    uint64_t slow_t0 = mali_slow_now();
    int ret;
 
+   if (whold.gen) {
+      /* A question about what was submitted: held batches came after the
+       * fence it is about (malikm_kick) and are left alone. */
+      if (timeout_ns == 0 && ddi.on && ddi.last_event && !ddi.last_unsignalled && !wactive->lost)
+         return w_wait_event(ddi.last_event, 0) == 0 ? 0 : busy;
+      (void)whold_flush(MW_UMD_WHY_WAIT);
+   }
    if (wactive->lost || !wait_keeps_timeout() || !ddi.on || timeout_ns == MALIKM_TIMEOUT_INFINITE ||
        timeout_ns >= 10000000000ll) {
       ret = wddm_idle(why);
@@ -4507,6 +4868,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          wbo_cap = cap;
       }
       wbo[h - 1] = (struct wbo){ai.hAllocation, where.Size, where.GpuVa, NULL};
+      wbo[h - 1].resident = room == 0 && wneeds_residency == 1;
+      wactive->unresident += !wbo[h - 1].resident;
       if (shared == SHARED_PRESENT) {
          /* A BO of this device's own; only the handle goes back. */
          wbo[h - 1].present = 1;
@@ -4564,12 +4927,18 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          return -MK_ENOENT;
       if (wactive->lost)
          return 0;
+      if (whold.gen && bo->held == whold.gen) {
+         if (a->timeout_ns == 0 && ++whold.asks < WHOLD_ASKS)
+            return -MK_ETIMEDOUT;
+         (void)whold_flush(MW_UMD_WHY_WAIT);
+         if (wactive->lost)
+            return 0;
+      }
       if (wait_keeps_timeout() && ddi.on) {
          /* Is the last submission that named this BO done? */
          uint64_t slow_t0 = mali_slow_now();
          HANDLE ev;
-         wring_poll();
-         if (bo->used <= wring.done)
+         if (wring_done(bo->used))
             return 0;
          if (a->timeout_ns == 0)
             return -MK_ETIMEDOUT;
@@ -4679,6 +5048,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          memset(bo, 0, sizeof(*bo));
          return 0;
       }
+      wactive->unresident -= !bo->resident && wactive->unresident;
       if (bo->cpu) {
          uint64_t slow_t0 = mali_slow_now();
          w_unlock(bo->h);
@@ -4715,7 +5085,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          wdead = n;
          wdead_cap = cap;
       }
-      wdead[wdead_n++] = (struct wdead){bo->h, wseq, bo->size};
+      wdead[wdead_n++] = (struct wdead){bo->h, wseq + (whold.gen != 0), bo->size};
       wdead_bytes += bo->size;
       wmem.closed++;
       memset(bo, 0, sizeof(*bo));

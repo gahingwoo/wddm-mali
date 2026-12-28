@@ -1189,6 +1189,7 @@ struct _MW_ADAPTER {
     ULONG UmdReports;
     MW_UMD_COUNT Umd[MW_UMD_KINDS];
     MW_UMD_PROC UmdProc[MW_UMD_PROCS];
+    ULONG UmdWhy[MW_UMD_PROCS][MW_UMD_WHYS];
     ULONG UmdProcNext;
     ULONG GpuClk;               /* (parent << 8) | divider last written here; 0 the firmware's */
     /* Clocks above 600 MHz (adapter.c, GpuClkWrite): the GpuClkHigh

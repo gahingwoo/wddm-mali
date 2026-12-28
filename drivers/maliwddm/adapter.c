@@ -2745,17 +2745,34 @@ static ULONG UmdFlags(MW_ADAPTER *A)
         f |= MW_UMD_FLAG_GL_ASYNC;
     if (MwSetting(A, L"UmdStreamLinear", 1) != 0)
         f |= MW_UMD_FLAG_STREAM_LINEAR;
+    {
+        /* 32 commands a render, two a batch: 16 at most. */
+        ULONG hold = MwSetting(A, L"UmdHoldBatches", 8), list = MwSetting(A, L"UmdListNamed", 1);
+        if (hold > MW_MAX_COMMANDS / 2)
+            hold = MW_MAX_COMMANDS / 2;
+        f |= hold << MW_UMD_FLAG_HOLD_SHIFT;
+        if (MwSetting(A, L"UmdHoldScope", 1) == 2)
+            f |= MW_UMD_FLAG_HOLD_ALL;
+        if (list != 0)
+            f |= MW_UMD_FLAG_LIST_NAMED;
+        if (list == 2)
+            f |= MW_UMD_FLAG_LIST_NAMED_ALL;
+    }
     return f;
 }
 
-static NTSTATUS UmdReport(MW_ADAPTER *A, MW_ESCAPE_UMD_DATA *D)
+static NTSTATUS UmdReport(MW_ADAPTER *A, MW_ESCAPE_UMD_DATA *D, UINT Size)
 {
     ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     MW_UMD_PROC *e = NULL;
     MW_UMD_COUNT in[MW_UMD_KINDS];
+    mw_u32 why[MW_UMD_WHYS] = {0};
+    ULONG at;
 
     /* The caller's buffer, read once. */
     RtlCopyMemory(in, D->Delta, sizeof(in));
+    if (Size >= sizeof(*D))
+        RtlCopyMemory(why, D->Why, sizeof(why));
     ExAcquireFastMutex(&A->UmdLock);
     A->UmdReports++;
     for (ULONG i = 0; i < MW_UMD_PROCS && e == NULL; i++)
@@ -2766,9 +2783,13 @@ static NTSTATUS UmdReport(MW_ADAPTER *A, MW_ESCAPE_UMD_DATA *D)
         e = &A->UmdProc[A->UmdProcNext];
         A->UmdProcNext = (A->UmdProcNext + 1) % MW_UMD_PROCS;
         RtlZeroMemory(e, sizeof(*e));
+        RtlZeroMemory(A->UmdWhy[e - A->UmdProc], sizeof(A->UmdWhy[0]));
         e->Pid = pid;
     }
     e->Reports++;
+    at = (ULONG)(e - A->UmdProc);
+    for (ULONG k = 0; k < MW_UMD_WHYS; k++)
+        A->UmdWhy[at][k] += why[k];
     for (ULONG k = 0; k < MW_UMD_KINDS; k++) {
         A->Umd[k].Calls += in[k].Calls;
         A->Umd[k].Bytes += in[k].Bytes;
@@ -2888,7 +2909,7 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
         D->WaitOtherCount = A->WaitOtherCount;
         D->WaitOtherMaxUs = TicksToUs(A, A->WaitOtherMaxTicks);
     }
-    if (Size >= sizeof(MW_ESCAPE_STATS_DATA)) {
+    if (Size >= RTL_SIZEOF_THROUGH_FIELD(MW_ESCAPE_STATS_DATA, UmdProc)) {
         D->ScanState = ScanState(A);
         D->FlipsScanned = A->FlipsScanned;
         D->FlipsRotCopied = A->RotFlipCopies;
@@ -2914,6 +2935,8 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
         D->UmdReports = A->UmdReports;
         RtlCopyMemory(D->Umd, A->Umd, sizeof(D->Umd));
         RtlCopyMemory(D->UmdProc, A->UmdProc, sizeof(D->UmdProc));
+        if (Size >= sizeof(MW_ESCAPE_STATS_DATA))
+            RtlCopyMemory(D->UmdWhy, A->UmdWhy, sizeof(D->UmdWhy));
         ExReleaseFastMutex(&A->UmdLock);
         D->UmdFlags = UmdFlags(A);
     }
@@ -3154,9 +3177,9 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             return STATUS_INVALID_PARAMETER;
         return MwHitchEscape((MW_ESCAPE_HITCH_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_UMD:
-        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_UMD_DATA))
+        if (Esc->PrivateDriverDataSize < MW_ESCAPE_UMD_V1_SIZE)
             return STATUS_INVALID_PARAMETER;
-        return UmdReport(a, (MW_ESCAPE_UMD_DATA *)Esc->pPrivateDriverData);
+        return UmdReport(a, (MW_ESCAPE_UMD_DATA *)Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
     case MW_ESCAPE_STATS:
         if (Esc->PrivateDriverDataSize < (UINT)FIELD_OFFSET(MW_ESCAPE_STATS_DATA, Vsyncs))
             return STATUS_INVALID_PARAMETER;

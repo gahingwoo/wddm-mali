@@ -342,13 +342,44 @@ typedef struct _MW_ESCAPE_AFBC_DATA {
 #define MW_UMD_FLAG_STREAM_LINEAR 0x40  /* UmdStreamLinear (on unless 0): a large texture the CPU
                                          * overwrites whole becomes linear at once (docs/dev/PERF.md,
                                          * "Frames from system memory") */
+/* UmdHoldBatches (default 8, 0 or 1 off): this many of a device's batches go
+ * to the KMD as one render (docs/dev/PERF.md, "Submits"). In dwm.exe, or
+ * with UmdHoldScope 2 (HOLD_ALL) in every process. */
+#define MW_UMD_FLAG_HOLD(f)     (((f) >> 16) & 0x1Fu)
+#define MW_UMD_FLAG_HOLD_SHIFT  16
+#define MW_UMD_FLAG_HOLD_ALL    0x200000
+/* UmdListNamed (default 1): a render lists the buffers its jobs name, not
+ * every live one. 1 in dwm.exe, 2 (LIST_NAMED_ALL) in every process. */
+#define MW_UMD_FLAG_LIST_NAMED  0x400000
+#define MW_UMD_FLAG_LIST_NAMED_ALL 0x800000
 #define MW_UMD_FLAG_VALID       0x80000000u
+
+/* Why Panfrost ended a batch, 0 to 9, and how renders were put together, by
+ * count (the UMD's mali_count.h, MALI_WHY_*). */
+#define MW_UMD_WHY_FLUSH        0       /* the application's Flush, a present, the end of a query */
+#define MW_UMD_WHY_QUERY        1       /* a query's result asked for */
+#define MW_UMD_WHY_COPY         2       /* a copy or blit that is not part of the open batches */
+#define MW_UMD_WHY_UPLOAD       3       /* an upload into a compressed texture */
+#define MW_UMD_WHY_MAP          4       /* the CPU reads or writes what the batch uses */
+#define MW_UMD_WHY_READ         5       /* another batch reads what this one draws */
+#define MW_UMD_WHY_WRITE        6       /* another batch draws into what this one uses */
+#define MW_UMD_WHY_SLOTS        7       /* too many batches open */
+#define MW_UMD_WHY_STATE        8       /* too many draws, or a state a batch has once */
+#define MW_UMD_WHY_OTHER        9
+#define MW_UMD_WHY_ALONG        10      /* batches that went along in another's render */
+#define MW_UMD_WHY_FULL         11      /* held batches sent: enough of them */
+#define MW_UMD_WHY_KICK         12      /* ... a Flush */
+#define MW_UMD_WHY_WAIT         13      /* ... a wait for the GPU */
+#define MW_UMD_WHY_RUNTIME      14      /* ... a call of the runtime's */
+#define MW_UMD_WHYS             16
 
 typedef struct _MW_ESCAPE_UMD_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_UMD */
     mw_u32 Flags;                       /* out: MW_UMD_FLAG_* */
     MW_UMD_COUNT Delta[MW_UMD_KINDS];   /* in */
+    mw_u32 Why[MW_UMD_WHYS];            /* in; not there from an older UMD */
 } MW_ESCAPE_UMD_DATA;
+#define MW_ESCAPE_UMD_V1_SIZE   (2 * sizeof(mw_u32) + MW_UMD_KINDS * sizeof(MW_UMD_COUNT))
 
 #define MW_UMD_PROCS            12
 typedef struct _MW_UMD_PROC {
@@ -570,6 +601,7 @@ typedef struct _MW_ESCAPE_STATS_DATA {
     mw_u32 UmdFlags;                    /* MW_UMD_FLAG_* the KMD hands out now */
     MW_UMD_COUNT Umd[MW_UMD_KINDS];
     MW_UMD_PROC UmdProc[MW_UMD_PROCS];
+    mw_u32 UmdWhy[MW_UMD_PROCS][MW_UMD_WHYS];   /* MW_UMD_WHY_*, by UmdProc's entries */
 } MW_ESCAPE_STATS_DATA;
 
 /* GPU memory: what is allocated, what VidMm has made resident, and by which

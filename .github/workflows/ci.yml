@@ -270,6 +270,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run
         run: make -C tests/vdec-host run broken
+      - name: The range of an index buffer with NEON (mesa-patches/0271)
+        run: make -C tests/minmax-host run
 
   umd:
     # The UMD for the package: mesa.yml's Panfrost build of the same inputs.

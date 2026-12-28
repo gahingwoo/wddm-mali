@@ -27,6 +27,9 @@
 #include <sys/wait.h>
 
 uint32_t mock_count_flags = 0xFFFFFFFFu;
+uint32_t mock_why[MALI_WHYS];
+static const char *k_exe = "C:\\app\\game.exe";
+unsigned GetModuleFileNameA(void *m, char *path, unsigned n) { (void)m; snprintf(path, n, "%s", k_exe); return (unsigned)strlen(path); }
 static int failures, verbose;
 
 #define CHECK(c) do { if (!(c)) { failures++; \
@@ -230,6 +233,7 @@ k_buffers(void **cmd, UINT *cs, D3DDDI_ALLOCATIONLIST **al, UINT *as, D3DDDI_PAT
    *pl = k.cmd_now[2] = malloc(sizeof(**pl));
 }
 
+static struct { unsigned cmds, allocs; uint64_t jc[32]; uint32_t h[512]; } k_last;     /* the newest render */
 static int32_t
 k_render(const UINT len, UINT nalloc)
 {
@@ -245,6 +249,16 @@ k_render(const UINT len, UINT nalloc)
    for (UINT i = 0; i < nalloc; i++) {
       uint32_t h = ((D3DDDI_ALLOCATIONLIST *)k.cmd_now[1])[i].hAllocation;
       CHECK(h && h < KALLOCS && k.a[h].used);
+   }
+   k_last.cmds = len / sizeof(MW_COMMAND);
+   k_last.allocs = nalloc;
+   CHECK(k_last.cmds <= 32);
+   for (unsigned i = 0; !k.g610 && i < k_last.cmds && i < 32; i++)
+      k_last.jc[i] = ((MW_COMMAND *)k.cmd_now[0])[i].Jc;
+   for (UINT i = 0; i < nalloc; i++) {
+      k_last.h[i] = ((D3DDDI_ALLOCATIONLIST *)k.cmd_now[1])[i].hAllocation;
+      for (UINT j = 0; j < i; j++)
+         CHECK(k_last.h[j] != k_last.h[i]);
    }
    k.renders++;
    k.fence++;
@@ -304,6 +318,9 @@ static MW_UMDMEM k_mem;                 /* the last MW_ESCAPE_UMDMEM */
 /* GpuTimestamps: the G52's clock at each question, or no such parameters. */
 static uint64_t k_stamp;
 static int k_no_stamps;
+static uint32_t k_umd_flags = MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT;
+static uint32_t k_why[MW_UMD_WHYS];
+static UINT64 k_trim;                   /* MakeResident: so much over the budget */
 
 static int32_t
 k_escape(void *data, UINT size)
@@ -346,7 +363,10 @@ k_escape(void *data, UINT size)
       ((MW_ESCAPE_WDDM_DATA *)data)->Needs = k.wddm2 ? MW_WDDM_NEEDS_RESIDENCY : 0;
       return 0;
    case MW_ESCAPE_UMD:
-      ((MW_ESCAPE_UMD_DATA *)data)->Flags = MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT;
+      CHECK(size == sizeof(MW_ESCAPE_UMD_DATA));
+      ((MW_ESCAPE_UMD_DATA *)data)->Flags = k_umd_flags;
+      for (int i = 0; i < MW_UMD_WHYS; i++)
+         k_why[i] += ((MW_ESCAPE_UMD_DATA *)data)->Why[i];
       return 0;
    case MW_ESCAPE_UMDMEM:
       CHECK(size == MW_ESCAPE_UMDMEM_PUT_SIZE && ((MW_ESCAPE_UMDMEM_DATA *)data)->Put == 1);
@@ -513,6 +533,7 @@ cb_resident(HANDLE d, D3DDDI_MAKERESIDENT *m)
 {
    int32_t st = k_resident(m);
    (void)d;
+   m->NumBytesToTrim = k_trim;
    if (st >= 0)
       m->PagingFenceValue = ++k.paging;
    return cb_hr(st);
@@ -1680,6 +1701,247 @@ t_merge_two(void)
    malikm_unbind_d3dddi(RT_DEVICE(2));
 }
 
+#define HOLD(n) (MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT | (n) << MW_UMD_FLAG_HOLD_SHIFT)
+static void
+flags(uint32_t f)
+{
+   mock_count_flags = k_umd_flags = f;
+}
+
+/* d3d-hold, d3d-hold-two: the scenarios above as dwm.exe, with batches held
+ * and short lists: whatever call fails. */
+static void
+s_d3d_hold(void)
+{
+   k_exe = "C:\\Windows\\System32\\dwm.exe";
+   flags(HOLD(8u) | MW_UMD_FLAG_LIST_NAMED);
+   s_d3d();
+}
+
+static void
+s_d3d_hold_two(void)
+{
+   flags(HOLD(3u) | MW_UMD_FLAG_HOLD_ALL | MW_UMD_FLAG_LIST_NAMED | MW_UMD_FLAG_LIST_NAMED_ALL);
+   s_d3d_two();
+}
+
+/* Batches held back (whold): what goes when, in which order, with what. */
+static void
+t_hold(void)
+{
+   struct dev d = {.fd = -1, .i = 1};
+   struct buf old;
+   uint64_t r0;
+   uint32_t h;
+   int found = 0;
+
+   if (k.g610)
+      return;
+   k_exe = "C:\\Windows\\System32\\DWM.EXE";
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1), &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   for (int i = 0; i < 12; i++)
+      CHECK(buf_new(&d, &d.b[i], 8192) == 0);
+
+   /* Off: a render each. */
+   flags(HOLD(0u));
+   r0 = k.renders;
+   for (int i = 0; i < 3; i++)
+      CHECK(draw(&d) == 0);
+   CHECK(k.renders == r0 + 3 && k_last.cmds == 2);
+
+   /* Three, then a Flush: one render, in order. */
+   flags(HOLD(8u));
+   r0 = k.renders;
+   for (int i = 0; i < 3; i++) {
+      struct buf t = d.b[0];
+      d.b[0] = d.b[2 + i];
+      CHECK(draw(&d) == 0);
+      d.b[0] = t;
+   }
+   CHECK(k.renders == r0);
+   malikm_kick(d.fd);
+   CHECK(k.renders == r0 + 1 && k_last.cmds == 6);
+   for (int i = 0; i < 6; i++)
+      CHECK(k_last.jc[i] == d.b[2 + i / 2].va);
+   malikm_kick(d.fd);
+   CHECK(k.renders == r0 + 1);
+
+   /* The eighth takes the seven along. */
+   for (int i = 0; i < 8; i++) {
+      CHECK(k.renders == r0 + 1);
+      CHECK(draw(&d) == 0);
+   }
+   CHECK(k.renders == r0 + 2 && k_last.cmds == 16);
+
+   /* A buffer held work names is busy; one it does not is not, and a wait
+    * for that one sends nothing. */
+   k_run();
+   CHECK(draw(&d) == 0);
+   CHECK(wait_buf(&d, &d.b[1], 0) == ETIMEDOUT);
+   CHECK(wait_buf(&d, &d.b[9], 0) == 0 && wait_buf(&d, &d.b[9], INT64_MAX) == 0);
+   CHECK(k.renders == r0 + 2);
+   CHECK(wait_buf(&d, &d.b[1], INT64_MAX) == 0);
+   CHECK(k.renders == r0 + 3);
+
+   /* A program that polls gets on. */
+   CHECK(draw(&d) == 0);
+   for (h = 0; h < 200 && wait_buf(&d, &d.b[1], 0); h++)
+      if (k.renders != r0 + 3)
+         k_run();
+   CHECK(h < 200 && k.renders == r0 + 4);
+
+   /* The fence of what is sent, with something held after it: no wait, and
+    * nothing is sent for the question. */
+   CHECK(draw(&d) == 0);
+   malikm_kick(d.fd);
+   CHECK(k.renders == r0 + 5);
+   CHECK(draw(&d) == 0);
+   k_run();
+   CHECK(drmSyncobjWait(d.fd, &d.sync, 1, 0, 0, NULL) == 0);
+   CHECK(k.renders == r0 + 5);
+
+   /* Closed while a held batch names it, and its number given to another:
+    * the render lists the old one, still there. */
+   old = d.b[1];
+   for (uint32_t i = 1; i < KALLOCS; i++)
+      if (k.a[i].used && k.a[i].va == old.va)
+         found = (int)i;
+   buf_free(&d, &d.b[1]);
+   CHECK(buf_new(&d, &d.b[1], 8192) == 0 && d.b[1].h == old.h && d.b[1].va != old.va);
+   malikm_kick(d.fd);
+   CHECK(k.renders == r0 + 6 && k_last.allocs && found);
+   h = 0;
+   for (unsigned i = 0; i < k_last.allocs; i++)
+      h += (int)k_last.h[i] == found;
+   CHECK(h == 1);
+   CHECK(malikm_wait_idle(RT_DEVICE(1)) == 0);
+   CHECK(!k.a[found].used);
+
+   /* The same with so many closed that they are given back: not before
+    * the render that names it (k_render looks). */
+   CHECK(draw(&d) == 0);
+   k_run();
+   buf_free(&d, &d.b[1]);
+   for (int i = 0; i < 70; i++) {
+      struct buf t;
+      CHECK(buf_new(&d, &t, 4096) == 0);
+      buf_free(&d, &t);
+   }
+   CHECK(k.renders == r0 + 7);
+   CHECK(buf_new(&d, &d.b[1], 8192) == 0);
+   r0++;
+
+   /* Any call of the runtime's comes after what is held. */
+   CHECK(draw(&d) == 0);
+   (void)malikm_set_display_mode(RT_DEVICE(1), 1);
+   CHECK(k.renders == r0 + 7);
+
+   /* Turned off with something held. */
+   CHECK(draw(&d) == 0);
+   flags(HOLD(0u));
+   CHECK(draw(&d) == 0);
+   CHECK(k.renders == r0 + 9);
+
+   /* More buffers than one list has. */
+   flags(HOLD(16u));
+   for (int i = 0; i < 6; i++) {
+      uint32_t bos[BOS * 3];
+      struct drm_panfrost_submit s = {.jc = d.b[0].va, .bo_handles = (uintptr_t)bos, .requirements = PANFROST_JD_REQ_FS};
+      static struct buf many[6][100];
+      for (int j = 0; j < 100; j++) {
+         CHECK(buf_new(&d, &many[i][j], 4096) == 0);
+         bos[j] = many[i][j].h;
+      }
+      s.bo_handle_count = 100;
+      CHECK(io(&d, DRM_IOCTL_PANFROST_SUBMIT, &s) == 0);
+   }
+   CHECK(k.renders == r0 + 10 && k_last.cmds == 5);
+   malikm_kick(d.fd);
+   CHECK(k.renders == r0 + 11 && k_last.cmds == 1);
+
+   /* What is held when the device goes is not the next one's. */
+   CHECK(draw(&d) == 0);
+   screen_down(&d);
+   malikm_unbind_d3dddi(RT_DEVICE(1));
+   CHECK(wheld == 0 && k.renders == r0 + 11);
+}
+
+/* Not dwm.exe: the default holds nothing there, and lists everything. */
+static void
+t_hold_scope(void)
+{
+   struct dev d = {.fd = -1, .i = 1};
+   uint64_t r0;
+
+   if (k.g610)
+      return;
+   k_exe = "C:\\x\\notdwm.exe";
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1), &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   for (int i = 0; i < 10; i++)
+      CHECK(buf_new(&d, &d.b[i], 8192) == 0);
+   flags(HOLD(8u) | MW_UMD_FLAG_LIST_NAMED);
+   r0 = k.renders;
+   CHECK(draw(&d) == 0 && draw(&d) == 0);
+   CHECK(k.renders == r0 + 2 && k_last.allocs == 10);
+   flags(HOLD(8u) | MW_UMD_FLAG_HOLD_ALL);
+   CHECK(draw(&d) == 0);
+   CHECK(k.renders == r0 + 2);
+   screen_down(&d);
+   malikm_unbind_d3dddi(RT_DEVICE(1));
+}
+
+/* Short lists: only where every buffer was made resident, and not while
+ * memory is short. */
+static void
+t_list(void)
+{
+   struct dev d = {.fd = -1, .i = 1};
+   const unsigned few = k.wddm2 ? 2 : 10;
+
+   if (k.g610)
+      return;
+   CHECK(malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(1), &callbacks, &dxgi_callbacks) == 0);
+   CHECK(screen_up(&d) == 0);
+   malikm_bind_done();
+   for (int i = 0; i < 10; i++)
+      CHECK(buf_new(&d, &d.b[i], 8192) == 0);
+   flags(HOLD(0u));
+   CHECK(draw(&d) == 0 && k_last.allocs == 10);
+   flags(HOLD(0u) | MW_UMD_FLAG_LIST_NAMED | MW_UMD_FLAG_LIST_NAMED_ALL);
+   CHECK(draw(&d) == 0 && k_last.allocs == few);
+   flags(HOLD(4u) | MW_UMD_FLAG_HOLD_ALL | MW_UMD_FLAG_LIST_NAMED | MW_UMD_FLAG_LIST_NAMED_ALL);
+   CHECK(draw(&d) == 0);
+   malikm_kick(d.fd);
+   CHECK(k_last.allocs == few);
+   /* One that is not known to be resident is listed. */
+   if (k.wddm2) {
+      wbo[d.b[5].h - 1].resident = 0;
+      wactive->unresident++;
+      CHECK(draw(&d) == 0);
+      malikm_kick(d.fd);
+      CHECK(k_last.allocs == 3);
+      wbo[d.b[5].h - 1].resident = 1;
+      wactive->unresident--;
+   }
+   /* Over the budget: everything, for ten seconds. */
+   k_trim = 4096;
+   CHECK(buf_new(&d, &d.b[10], 8192) == 0);
+   k_trim = 0;
+   CHECK(draw(&d) == 0);
+   malikm_kick(d.fd);
+   CHECK(k_last.allocs == 11);
+   now_ms += 11000;
+   CHECK(draw(&d) == 0);
+   malikm_kick(d.fd);
+   CHECK(k_last.allocs == (k.wddm2 ? 2 : 11));
+   screen_down(&d);
+   malikm_unbind_d3dddi(RT_DEVICE(1));
+}
+
 /* The VkInstance's own device is lost too, and made again. */
 static void
 t_vk_instance(void)
@@ -1969,7 +2231,8 @@ int
 main(int argc, char **argv)
 {
    static const struct { const char *name; void (*f)(void); int each; } s[] = {
-      {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
+      {"d3d", s_d3d, 1}, {"d3d-moved", s_d3d_moved, 1}, {"d3d-two", s_d3d_two, 1}, {"d3d-hold", s_d3d_hold, 1}, {"d3d-hold-two", s_d3d_hold_two, 1},
+      {"hold", t_hold, 0}, {"hold-scope", t_hold_scope, 0}, {"list", t_list, 0}, {"gl", s_gl, 1}, {"gl-exact", s_gl_exact, 1},
       {"gl-overlap", t_gl_overlap, 0}, {"gl-no-overlap", t_gl_no_overlap, 0}, {"vk", s_vk, 1},
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
       {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0}, {"mem-report", t_mem_report, 0}, {"no-room", t_no_room, 0},

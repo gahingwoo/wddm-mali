@@ -144,6 +144,34 @@ healthy state both IOMMU instances report paging enabled (status `0x19`).
 `T_FlipsScanned`, `T_CopyWhy*`). `T_FlipCopyUsAvg` near 25000 means every
 flip is being copied, which is the symptom of scan-out being off.
 
+## Submits
+
+While a window is dragged at 3840x2160 dwm.exe made about 25 renders a
+frame, each with some 225 buffers in its list (RK3576, 2026-12-28; dxgmms2
+walks that list). Panfrost ends a batch whenever another one needs what it
+draws, and each copied region and each upload into a compressed texture is a
+batch of its own. `m5test stats` and `perf` say by process what ended the
+batches.
+
+- `UmdHoldBatches`: the shim holds batches back and sends up to 8 as one
+  render. The KMD runs its chains one after the other, in the order they
+  came. Held batches go at a Flush, a present, the end of a query, before
+  any other call of the runtime for the device, and before a wait for a
+  buffer they name. What it costs: the GPU starts later, and a fault drops
+  the rest of a longer render. So only dwm.exe by default, whose batches
+  are short; a game's long ones together could come near the 2 s after
+  which Windows resets the GPU.
+- `UmdListNamed`: a render lists the buffers its jobs name. The others are
+  there for jobs that touch a buffer they do not name. At WDDM 2.x the list
+  makes nothing resident: each buffer is made so when it is created
+  (`MakeResident`), and stays until it is destroyed. A buffer for which that
+  did not work is still listed, and for ten seconds after a `MakeResident`
+  over the budget everything is. That VidMm stops the whole device before it
+  takes such a buffer away is what Microsoft describes for WDDM 2.0; it has
+  not been provoked here.
+
+Neither has run on a board.
+
 ## Frames from system memory
 
 A program that plays a video without the GPU gives dwm.exe a swap chain in
@@ -577,8 +605,7 @@ After a TDR:
   Display off and on, sleep and the bugcheck screen are not tested with
   scan-out on.
 - Every render lists every live BO (about 250) and the KMD patches each;
-  about 420 us per render. Listing only the named BOs would cut it but
-  risks eviction faults under memory pressure.
+  about 420 us per render. dwm.exe's no longer do, see "Submits".
 - `UpdateSubresource` on a texture a pending batch reads takes Panfrost's
   shadow path (a wait, a new BO, a CPU copy): 112 us each at 1.3, 240 us
   at 2.0.
