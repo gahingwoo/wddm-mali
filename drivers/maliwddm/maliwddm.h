@@ -1767,6 +1767,7 @@ BOOLEAN MwHdmiReadHpd(MW_ADAPTER *A, ULONG *Raw);
 NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
 ULONG MwHdmiScrambleCheck(MW_ADAPTER *A);  /* hdmi.c: 0 fine, 1 lost, 2 lost and written again */
 void MwHdmiScrambleAdopt(MW_ADAPTER *A);     /* hdmi.c: the mode an earlier start left is a scrambled one */
+BOOLEAN MwHdmiScrambleMissing(MW_ADAPTER *A);    /* hdmi.c: the mode the firmware left needs scrambling and has none */
 NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch);
 /* DisplayOffSignal: would a mode set of T be tried and not refused, and

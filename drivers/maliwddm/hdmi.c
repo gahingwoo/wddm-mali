@@ -880,6 +880,16 @@ void MwHdmiScrambleAdopt(MW_ADAPTER *A)
     MwLog(A, L"Scr_Adopt", 1);
 }
 
+/* After MwHdmiScrambleAdopt: the mode on the wire needs scrambling, has none,
+ * and can be set again with it. */
+BOOLEAN MwHdmiScrambleMissing(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    return !H->R68 && H->WireKind == MW_WIRE_HDMI && !H->Wire.Fw && MwHdmiScrambled(&H->Wire) &&
+           !OneLink(A)->Scrambling && H->ScrambleSetting && H->Sink.Scdc;
+}
+
 /* ---- clocks and resets (HdmiTxIomux, without the board's GPIO) ---- */
 
 static void R88Clocks(MW_HDMI_LINK *L);
