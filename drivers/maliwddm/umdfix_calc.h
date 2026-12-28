@@ -37,7 +37,7 @@ static __inline unsigned long MwUmdFixes(unsigned long Fixes, unsigned long Comp
 }
 
 /* UmdGlVersion, as the UMD is told it. Not set, or a version there is not:
- * no flag, and the UMD goes by the GPU. */
+ * no flag, and the UMD has its own default, 3.1. */
 static __inline unsigned long MwUmdGlFlags(unsigned long Version)
 {
     return Version == 31 ? MW_UMD_FLAG_GL_31 :

@@ -1,0 +1,35 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] wgl: the same pixel format again is no error
+
+Windows refuses to change the pixel format of a window and takes the one it
+has. DrvSetPixelFormat refused both. Godot sets it twice for each window, once
+in window_create() and once in _create_context(), and gave up with "Failed to
+create native OpenGL window".
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index 79f4705..5aaa170 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -534,14 +534,16 @@ DrvSetPixelFormat(HDC hdc, LONG iPixelFormat)
+    fb = stw_framebuffer_from_hdc_locked(hdc);
+    if (fb) {
+       /*
+-       * SetPixelFormat must be called only once.  However ignore
+-       * pbuffers, for which the framebuffer object is created first.
++       * A window's pixel format cannot change. Setting the one it has again
++       * succeeds, as with other drivers: Godot does so for each window. Also
++       * ignore pbuffers, for which the framebuffer object is created first.
+        */
+-      bool bPbuffer = fb->owner == STW_FRAMEBUFFER_PBUFFER;
++      bool ok = fb->owner == STW_FRAMEBUFFER_PBUFFER ||
++                fb->pfi->iPixelFormat == iPixelFormat;
+ 
+       stw_framebuffer_unlock( fb );
+ 
+-      return bPbuffer;
++      return ok;
+    }
+ 
+    const struct stw_pixelformat_info *pfi = stw_pixelformat_get_info(iPixelFormat);

@@ -1,3 +1,6 @@
+diff --git a/chk.sh b/chk.sh
+new file mode 100644
+index 0000000..e69de29
 diff --git a/src/gallium/drivers/llvmpipe/lp_context.c b/src/gallium/drivers/llvmpipe/lp_context.c
 index ecec702..c4b92cc 100644
 --- a/src/gallium/drivers/llvmpipe/lp_context.c
@@ -30,10 +33,10 @@ index ecec702..c4b92cc 100644
        goto fail;
 diff --git a/src/gallium/drivers/llvmpipe/lp_geom.c b/src/gallium/drivers/llvmpipe/lp_geom.c
 new file mode 100644
-index 0000000..078fda2
+index 0000000..10e54b7
 --- /dev/null
 +++ b/src/gallium/drivers/llvmpipe/lp_geom.c
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,176 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Test only, never in a build that ships: with GEOM_TEST=33 or 40 llvmpipe
@@ -47,6 +50,7 @@ index 0000000..078fda2
 +
 +#include <stdio.h>
 +#include <stdlib.h>
++#include <string.h>
 +
 +#include "compiler/nir/nir.h"
 +#include "lp_texture.h"
@@ -133,13 +137,46 @@ index 0000000..078fda2
 +
 +static pipe_draw_func driver_draw;
 +
++/*
++ * GEOM_TEST_CPU_INDIRECT=1: a driver that reads the arguments of an indirect
++ * draw on the CPU, before the GPU has run the grids that write them. It finds
++ * zeroes. "unsaid": the same, and u_geom is not told.
++ */
++static bool
++cpu_indirect(void)
++{
++   return os_get_option("GEOM_TEST_CPU_INDIRECT") != NULL;
++}
++
++static bool
++draws_indirect(struct pipe_context *pipe)
++{
++   const char *s = os_get_option("GEOM_TEST_CPU_INDIRECT");
++   return !s || !strcmp(s, "unsaid");
++}
++
++static uint64_t work, budget;
++
++static void
++spend(struct pipe_context *pipe, uint64_t n)
++{
++   if (work && budget && work + n > budget) {
++      /* The next submission */
++      pipe->flush(pipe, NULL, 0);
++      work = 0;
++   }
++   work += n;
++}
++
 +static void
 +draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
 +     unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
 +     const struct pipe_draw_start_count_bias *ranges, unsigned num_draws,
-+     const struct u_geom_buffer *buffers, unsigned count)
++     const struct u_geom_buffer *buffers, unsigned count, unsigned weight)
 +{
 +   p_atomic_inc(&draws);
++   if (indirect && indirect->buffer && cpu_indirect())
++      return;
 +   /* util_draw_indirect() would come back to u_geom */
 +   if (indirect && indirect->buffer) {
 +      const uint32_t *cmd =
@@ -161,11 +198,17 @@ index 0000000..078fda2
 +bool
 +lp_geom_install(struct pipe_context *pipe)
 +{
++   const char *s = os_get_option("GEOM_TEST_BUDGET");
++   budget = s ? strtoull(s, NULL, 0) : 0;
++
 +   const struct u_geom_driver driver = {
 +      .ubo = 15,
 +      .address = address,
 +      .launch_grid = launch_grid,
 +      .draw = draw,
++      .draws_indirect = draws_indirect,
++      .budget = budget,
++      .spend = spend,
 +   };
 +   driver_draw = pipe->draw_vbo;
 +   return u_geom_install(pipe, &driver);

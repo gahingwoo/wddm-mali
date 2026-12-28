@@ -1,6 +1,6 @@
 # OpenGL 3.3 / 4.0 上板测试：Mali-G52（10 分钟以内）
 
-说明见 [OPENGL-4.md](OPENGL-4.md)。Mali-G610 已经通过；这张单子给 TaishanPi 3M 或 ROCK 4D。
+说明见 [OPENGL-4.md](OPENGL-4.md)。这张单子给 TaishanPi 3M 或 ROCK 4D。
 **不装驱动，不改注册表，不重启。** 只在一个窗口里设环境变量，关掉窗口就恢复原样。
 
 ## 0. 准备（1 分钟）
@@ -31,7 +31,7 @@ gl40test.exe %GL% > 3-gl40.txt
 gl40test.exe %GL% --contexts 40 > 4-contexts40.txt
 ```
 
-通过：`11 passed, 0 failed`（3.3）；`24 passed, 0 failed`（4.0）；`contexts for OpenGL 4.0: 0 wrong`。
+通过：`13 passed, 0 failed`（3.3）；`27 passed, 0 failed`（4.0）；`contexts for OpenGL 4.0: 0 wrong`。
 2 分钟没有新输出就算卡死：按 Ctrl+C，记下最后一行。
 
 ## 3. 球（1 分钟）

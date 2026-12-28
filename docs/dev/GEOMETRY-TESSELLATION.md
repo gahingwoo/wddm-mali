@@ -2,8 +2,8 @@
 
 No Mali has the stages. `src/gallium/auxiliary/geom` (Mesa patch 0160, called
 u_geom here) gives them to a Gallium driver, and so to OpenGL and Direct3D
-together. **Nothing of it has run on a board.** What is not read from a source
-or measured in CI is marked *guess*.
+together. What ran on a board: [OPENGL-4.md](OPENGL-4.md). What is not read
+from a source or measured is marked *guess*.
 
 - What OpenGL gets from it, the test numbers, the setting: [OPENGL-4.md](OPENGL-4.md)
 - How to call it, from a frontend or a driver: [U-GEOM.md](U-GEOM.md)
@@ -37,6 +37,23 @@ expects warps of 32 (ours are 8 and 16): u_geom sums in one thread instead.
 barriers to that: u_geom widens them to the group first. And libpoly looked
 for a static output topology after it had branched on the input topology, and
 so missed it: 0160 flattens the branches first.
+
+## Long work
+
+Windows resets a GPU after two seconds of one submission. Patch 0204 counts
+the shader runs ahead of the rasterizer (a geometry shader's times 1 +
+vertices / 8, a guess) and submits before there are more than `PAN_GEOM_BUDGET`,
+4 million. By the G610's speeds in `gl40test` that is 20 ms of the shortest
+vertex shaders and 110 ms of evaluation shaders. A grid or draw with more is cut:
+
+| | How | The shader's IDs |
+|---|---|---|
+| Grids | rows of workgroups, or parts of one | a base from the uniform buffer is added |
+| Lists of one instance, dynamic topologies | ranges of indices | as they are; not if the fragment shader reads the hardware's `gl_PrimitiveID` |
+| Instances, G610 only | runs of instances | the hardware's first instance (`INSTANCE_OFFSET`) |
+
+In one piece: strips, instanced draws on the G52, draws whose size only the
+GPU knows. A shader that loops for long is not seen either.
 
 ## Work elsewhere
 

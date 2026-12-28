@@ -1,0 +1,69 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] u_geom: no indirect draw for a driver that reads it on the CPU
+
+A small tessellated draw is an indirect one, with the count that a grid of
+the same batch writes. Panfrost on Bifrost, and on the G610 inside an
+occlusion query, reads the arguments on the CPU. It knew nothing of the grid,
+so it neither submitted nor waited for it, found a count of zero and drew
+nothing: "every pixel covered once" on the G52.
+
+Ask the driver, and read the count back in order where it says so, as for a
+large draw.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
+index f940b2a..0878ed3 100644
+--- a/src/gallium/auxiliary/geom/u_geom.c
++++ b/src/gallium/auxiliary/geom/u_geom.c
+@@ -1290,6 +1290,7 @@ draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
+    const uint64_t worst = patches * max_tess_indices(domain, points);
+    const bool read_back =
+       gs || capture || unfill || pass_on ||
++      (g->drv.draws_indirect && !g->drv.draws_indirect(g->pipe)) ||
+       worst * 4 + tess_coords_size(worst, patches) > TESS_WORST_CASE_B;
+ 
+    /* Read back, it has to be known as written, and that orders whatever else
+diff --git a/src/gallium/auxiliary/geom/u_geom.h b/src/gallium/auxiliary/geom/u_geom.h
+index 7d90f77..8fc546a 100644
+--- a/src/gallium/auxiliary/geom/u_geom.h
++++ b/src/gallium/auxiliary/geom/u_geom.h
+@@ -69,6 +69,11 @@ struct u_geom_driver {
+                 const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws, const struct u_geom_buffer *buffers,
+                 unsigned count);
++
++   /* Whether draw() would leave the arguments of an indirect draw to the GPU.
++    * If it reads them on the CPU it must not get one: nobody told it that a
++    * grid of the same draw writes them. NULL: always the GPU. */
++   bool (*draws_indirect)(struct pipe_context *ctx);
+ };
+ 
+ /* After the context's functions are set and before util_blitter_create(). */
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 1b833ad..7a2f14c 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -4102,6 +4102,14 @@ panfrost_geom_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
+ #endif
+ }
+ 
++/* As panfrost_draw_indirect() decides */
++static bool
++panfrost_geom_draws_indirect(struct pipe_context *pipe)
++{
++   return PAN_GPU_SUPPORTS_DRAW_INDIRECT &&
++          !panfrost_occlusion_query_active(pan_context(pipe));
++}
++
+ static bool
+ panfrost_install_geometry(struct pipe_context *pipe)
+ {
+@@ -4110,6 +4118,7 @@ panfrost_install_geometry(struct pipe_context *pipe)
+       .address = panfrost_geom_address,
+       .launch_grid = panfrost_geom_launch_grid,
+       .draw = panfrost_geom_draw,
++      .draws_indirect = panfrost_geom_draws_indirect,
+    };
+    return u_geom_install(pipe, &driver);
+ }

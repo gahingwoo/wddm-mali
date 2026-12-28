@@ -1,24 +1,35 @@
 # OpenGL 3.2 to 4.0
 
-Core contexts are **4.0 on the Mali-G610** and 3.1 on the Mali-G52. Which program
-gets what, and the way back, for users: [OPENGL.md](../OPENGL.md). How it is
-decided, in order (`panfrost_gl_version` in
-`mesa-patches/0200-panfrost-wgl-OpenGL-4.0-by-default-on-the-Mali-G610.patch`):
+OpenGL is 3.1 by default. What a program gets with 4.0, for users:
+[OPENGL.md](../OPENGL.md). How the version is decided, in order
+(`panfrost_gl_version`, `mesa-patches/0200-panfrost-OpenGL-3.3-and-4.0-by-UmdGlVersion.patch`):
 
 1. `PAN_MESA_DEBUG=gl31`, `gl33` or `gl40`, for one process.
 2. `UmdGlVersion` 31, 33 or 40 in maliwddm's settings, read when a process
    makes its first context.
-3. The GPU: 4.0 on v10, else 3.1.
+3. 3.1.
 
-Compatibility contexts: Mesa holds them to `glsl_feature_level_compatibility`,
-which stays at GLSL 1.40, so 3.1. `stw_create_context_attribs` lifts that for a
-context asked for as 3.2 or later, extensions included. `glcompat` lifts it for all.
 `gl40test --contexts 40` checks every way to ask.
+
+## The board runs of 25 December, and since
 
 **On the G610** (TaishanPi 4M, 25 December, f73dca2): `gl40test` passes 11 of 11
 for 3.3 and 24 of 24 for 4.0, twice, and all 91 steps of `--dump-tess` agree with
-the software renderer. The G52 has not run it. The shader stages run through
+the software renderer. The G52 passed 11 and 23. The shader stages run through
 compute shaders: [GEOMETRY-TESSELLATION.md](GEOMETRY-TESSELLATION.md).
+
+What failed there, and the fixes, none of which has run on a board:
+
+| Failed | Cause | Fix | Checked in CI by |
+|---|---|---|---|
+| Godot 4.8: "Failed to create native OpenGL window" | It sets the pixel format of its window twice; Mesa refused the second time | 0201 | `gl40test --godot` |
+| FurMark 2: "OpenGL 3.2 required" | It asks for no version and got 3.1 | 0200 | `--contexts` |
+| GiMark reset the G610 once, a job of 2.2 s | Not proved. A frame took 0.4 s, and nothing kept a submission short | 0204, 0202 | `--long`, and `gl40test` and piglit in tiny pieces |
+| G52, `equal_spacing` | A small tessellated draw is an indirect one. The G52 reads those on the CPU, before the GPU had written it. The G610 does so inside an occlusion query | 0203 | `GEOM_TEST_CPU_INDIRECT` |
+
+GiMark is a test of instancing. It is not known to use a stage of ours, so 0204
+counts plain draws too. Its score of that day, 1835 frames in 20 s, is no
+speed: it ran at 3 a second before the reset, and most likely drew nothing after.
 
 ## What each version asks for
 

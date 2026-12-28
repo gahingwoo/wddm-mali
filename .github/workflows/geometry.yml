@@ -208,7 +208,8 @@ jobs:
           cd piglit
           run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -x '${{ matrix.without || 'nothing' }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
           run ../native
-          GEOM_TEST=${{ matrix.version }} run ../geom
+          # [pieces] in the message: every grid and draw in small pieces
+          GEOM_TEST_BUDGET=${{ contains(github.event.head_commit.message, '[pieces]') && '200' || '0' }} GEOM_TEST=${{ matrix.version }} run ../geom
       - name: Compare
         run: |
           python3 repo/tests/gl/compare.py native.csv geom.csv --known repo/tests/gl/known-${{ matrix.version }}.txt --title '${{ matrix.name }}' | tee compare.txt
@@ -286,7 +287,8 @@ jobs:
           cd piglit
           run() { ./piglit run ${{ matrix.profile }} "$1" -t '${{ matrix.filter }}' -x '${{ matrix.without || 'nothing' }}' -j "$(nproc)" --timeout ${{ matrix.timeout || 300 }} -l quiet > "$1.log" 2>&1 || tail -30 "$1.log"; ./piglit summary csv "$1" > "$1.csv"; ./piglit summary console -s "$1" | tail -16; }
           run ../native
-          GEOM_TEST=${{ matrix.version }} run ../geom
+          # [pieces] in the message: every grid and draw in small pieces
+          GEOM_TEST_BUDGET=${{ contains(github.event.head_commit.message, '[pieces]') && '200' || '0' }} GEOM_TEST=${{ matrix.version }} run ../geom
       - name: Compare
         run: |
           python3 repo/tests/gl/compare.py native.csv geom.csv --known repo/tests/gl/known-${{ matrix.version }}.txt --title '${{ matrix.name }}' | tee compare.txt
@@ -435,6 +437,18 @@ jobs:
       - name: u_geom, OpenGL 4.0, with the primitives a Mali has
         if: always()
         run: GEOM_TEST=40 GEOM_TEST_MALI_PRIMS=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 300 ./gl40test --no-speed
+      - name: u_geom, OpenGL 4.0, in pieces of 50 and of 1000 shader runs
+        if: always()
+        run: for n in 50 1000; do GEOM_TEST_BUDGET=$n GEOM_TEST=40 GEOM_TEST_REPORT=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe timeout 900 ./gl40test --no-speed; done
+      - name: u_geom, OpenGL 4.0, for a driver that reads indirect draws on the CPU
+        if: always()
+        run: |
+          export GEOM_TEST=40 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+          GEOM_TEST_CPU_INDIRECT=1 timeout 300 ./gl40test --no-speed
+          # Without telling u_geom: the failure of the G52 on the board
+          GEOM_TEST_CPU_INDIRECT=unsaid timeout 300 ./gl40test --no-speed > unsaid.txt || true
+          grep -E "FAIL|passed" unsaid.txt
+          grep -q "^FAIL.*covered once: equal_spacing: pixel 16,16 is 0 0 0, expected 48 16 0" unsaid.txt
       - name: Every step of the tessellation, for a board to be compared with
         if: always()
         run: |
@@ -464,6 +478,27 @@ jobs:
           echo "== what a double costs: the same fragment shader, float then double"
           for id in 7402 a867; do
             PAN_GPU_ID=$id PAN_MESA_DEBUG=gl40 BIFROST_MESA_DEBUG=shaderdb LD_PRELOAD=$SHIM ./gl40test 2>&1 | grep -a "FRAGMENT shader" | tail -2
+          done
+      - name: Long work in submissions of a bounded length
+        if: always()
+        run: |
+          B=4194304
+          for id in 7402 a867; do for n in 1000000000000 $B 50; do
+            echo "== GPU $id, PAN_GEOM_BUDGET=$n"
+            P=100; [ $n != 50 ] || P=1
+            PAN_GEOM_STATS=1 PAN_GEOM_BUDGET=$n PAN_GPU_ID=$id PAN_MESA_DEBUG=gl40 LD_PRELOAD=$SHIM timeout 600 ./gl40test --long $P > long.txt 2>&1 || true
+            grep -a -E "^(PASS|FAIL|LONG)|longest" long.txt
+            l=$(sed -n 's/.*longest submission \([0-9]*\) of.*/\1/p' long.txt | sort -n | tail -1)
+            # Nothing runs, so no sample is counted. Without a limit it is one
+            # submission a draw; the G52 cannot cut an instanced draw.
+            case $id$n in
+            *1000000000000) [ $l -gt $((10 * B)) ];;
+            a867$B) [ $l -le $B ];;
+            esac
+          done; done
+          for id in 7402 a867; do
+            r=0; PAN_GEOM_STATS=1 PAN_GEOM_BUDGET=50 PAN_GPU_ID=$id PAN_MESA_DEBUG=gl40 LD_PRELOAD=$SHIM timeout 900 ./gl40test --no-speed > g.txt 2>&1 || r=$?
+            tail -3 g.txt; [ $r -le 30 ]
           done
       - name: The tessellator's machine code for the G610, run without a GPU
         if: always()

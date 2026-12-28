@@ -1,0 +1,24 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] panfrost/csf: the tiler OOM handler waits for its stores
+
+It clears the polygon list and the lists of finished chunks in the tiler
+descriptor and returns to a tiler that reads them. The wait was after the
+cache flush only, and not between the stores and the flush, as it is in
+panvk's handler. Found by reading: no failure is known to come from it.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/drivers/panfrost/pan_csf.c b/src/gallium/drivers/panfrost/pan_csf.c
+index f1f3696..6bcbb71 100644
+--- a/src/gallium/drivers/panfrost/pan_csf.c
++++ b/src/gallium/drivers/panfrost/pan_csf.c
+@@ -376,6 +376,9 @@ csf_oom_handler_init(struct panfrost_context *ctx)
+       cs_store64(&b, zero64, tiler_ctx, 10 * 4);
+       cs_store64(&b, zero64, tiler_ctx, 12 * 4);
+ 
++      /* The tiler reads them as soon as this returns */
++      cs_wait_slot(&b, PANFROST_SB_LS);
++
+       /* We need to flush the texture caches so future preloads see the new
+        * content. */
+       cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,

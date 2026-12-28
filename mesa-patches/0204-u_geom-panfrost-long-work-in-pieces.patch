@@ -1,0 +1,650 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] u_geom, panfrost: long work in pieces
+
+Windows resets a GPU that needs more than two seconds for one submission.
+GpuTest's GiMark did that on the G610: some 0.4 s a frame, and one that took
+2.2 s.
+
+Count the shader runs ahead of the rasterizer, with a weight for geometry
+shaders, and submit the batch before it gets more than a budget of them. A
+grid or a draw that is more by itself comes in pieces: grids by a base that is
+added to the workgroup ID, lists as ranges, instances (on the G610) by the
+instance ID that the hardware starts with. Shaders see the IDs of the whole.
+
+Only with OpenGL 3.3 and later. Not cut: strips, instanced draws on Bifrost,
+draws whose fragment shader reads gl_PrimitiveID from the hardware, indirect
+draws that the GPU reads. They still get a submission of their own.
+
+PAN_GEOM_BUDGET is the most shader runs in a submission, 0 for no limit,
+PAN_GEOM_STATS=1 prints the longest there was.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/auxiliary/geom/geom_nir.c b/src/gallium/auxiliary/geom/geom_nir.c
+index 8ef5f0a..8b9a40c 100644
+--- a/src/gallium/auxiliary/geom/geom_nir.c
++++ b/src/gallium/auxiliary/geom/geom_nir.c
+@@ -143,11 +143,39 @@ lower_params(nir_shader *nir, unsigned ubo)
+    nir->info.first_ubo_is_default_ubo = true;
+ }
+ 
++/* A grid may come in pieces (u_geom.c, dispatch()). The shader does not see
++ * that: its IDs are those of the whole. */
++static bool
++add_grid_base(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const unsigned *params = data; /* ubo, workgroup size */
++   const bool global = intr->intrinsic == nir_intrinsic_load_global_invocation_id;
++
++   if (!global && intr->intrinsic != nir_intrinsic_load_workgroup_id)
++      return false;
++
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def *x = load_param(b, params[0], 32, offsetof(struct geom_ubo, grid_base[0]));
++   nir_def *y = load_param(b, params[0], 32, offsetof(struct geom_ubo, grid_base[1]));
++   if (global)
++      x = nir_imul_imm(b, x, params[1]);
++
++   nir_def *base = nir_u2uN(b, nir_vec3(b, x, y, nir_imm_int(b, 0)),
++                            intr->def.bit_size);
++   nir_def *id = nir_iadd(b, &intr->def, base);
++   nir_def_rewrite_uses_after(&intr->def, id);
++   return true;
++}
++
+ static nir_shader *
+ finish_compute(nir_shader *nir, unsigned ubo, unsigned workgroup_size)
+ {
+    lower_params(nir, ubo);
+ 
++   unsigned grid_params[2] = {ubo, workgroup_size};
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, add_grid_base,
++            nir_metadata_control_flow, grid_params);
++
+    nir->info.stage = MESA_SHADER_COMPUTE;
+    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+    nir->info.workgroup_size[0] = workgroup_size;
+diff --git a/src/gallium/auxiliary/geom/geom_nir.h b/src/gallium/auxiliary/geom/geom_nir.h
+index 8ea68ae..b9cad94 100644
+--- a/src/gallium/auxiliary/geom/geom_nir.h
++++ b/src/gallium/auxiliary/geom/geom_nir.h
+@@ -39,6 +39,8 @@ struct geom_ubo {
+    uint32_t layer; /* the layer drawn, ~0 for all */
+    uint32_t first_index;
+    uint32_t viewport; /* the viewport drawn through, ~0 for all */
++   uint32_t grid_base[2]; /* the first workgroup, for a grid in pieces */
++   uint32_t pad[2];
+    struct geom_vb vb[PIPE_MAX_ATTRIBS];
+ };
+ 
+diff --git a/src/gallium/auxiliary/geom/u_geom.c b/src/gallium/auxiliary/geom/u_geom.c
+index 0878ed3..ea14dca 100644
+--- a/src/gallium/auxiliary/geom/u_geom.c
++++ b/src/gallium/auxiliary/geom/u_geom.c
+@@ -391,9 +391,10 @@ bind_ubo(struct draw *d, mesa_shader_stage to)
+    g->base.set_constant_buffer(g->pipe, to, g->drv.ubo, &cb);
+ }
+ 
++/* weight: how long one thread takes, a vertex shader being 1 */
+ static void
+ dispatch(struct draw *d, void *cs, mesa_shader_stage from, unsigned block,
+-         unsigned x, unsigned y)
++         unsigned x, unsigned y, uint64_t weight)
+ {
+    struct u_geom *g = d->g;
+ 
+@@ -404,21 +405,78 @@ dispatch(struct draw *d, void *cs, mesa_shader_stage from, unsigned block,
+    if (!x || !y)
+       return;
+ 
++   /* Whole rows where one fits, else parts of a row */
++   const uint64_t group = block * weight, row = x * group;
++   const uint64_t budget = g->drv.budget;
++   unsigned columns = x, rows = y;
++   if (budget && row > budget) {
++      columns = CLAMP(budget / group, 1, x);
++      rows = 1;
++   } else if (budget) {
++      rows = CLAMP(budget / row, 1, y);
++   }
++
+    d->compute_used = true;
+    bind_stage(g, from, MESA_SHADER_COMPUTE);
+-   bind_ubo(d, MESA_SHADER_COMPUTE);
+-   if (d->failed)
+-      return;
+    g->base.bind_compute_state(g->pipe, cs);
+ 
+-   const struct pipe_grid_info info = {
+-      .work_dim = 3,
+-      .block = {block, 1, 1},
+-      .grid = {x, y, 1},
+-   };
+-   g->drv.launch_grid(
+-      g->pipe, &info, util_dynarray_begin(&d->buffers),
+-      util_dynarray_num_elements(&d->buffers, struct u_geom_buffer));
++   for (uint64_t y0 = 0; y0 < y; y0 += rows) {
++      for (uint64_t x0 = 0; x0 < x; x0 += columns) {
++         const struct pipe_grid_info info = {
++            .work_dim = 3,
++            .block = {block, 1, 1},
++            .grid = {MIN2(columns, x - x0), MIN2(rows, y - y0), 1},
++         };
++
++         if (g->drv.spend)
++            g->drv.spend(g->pipe, info.grid[0] * group * info.grid[1]);
++
++         d->ubo.grid_base[0] = x0;
++         d->ubo.grid_base[1] = y0;
++         bind_ubo(d, MESA_SHADER_COMPUTE);
++         if (d->failed)
++            return;
++         g->drv.launch_grid(
++            g->pipe, &info, util_dynarray_begin(&d->buffers),
++            util_dynarray_num_elements(&d->buffers, struct u_geom_buffer));
++      }
++   }
++   d->ubo.grid_base[0] = d->ubo.grid_base[1] = 0;
++}
++
++/* The pieces of one draw, `unit` indices staying together. Those of an
++ * instanced draw are for the driver: all of an instance comes before the next,
++ * so ranges would change the order. */
++static void
++cut_draw(const struct u_geom *g, const struct pipe_draw_start_count_bias *draw,
++         unsigned instances, unsigned unit, uint64_t weight,
++         struct util_dynarray *out)
++{
++   const uint64_t budget = g->drv.budget;
++   struct pipe_draw_start_count_bias piece = *draw;
++   unsigned left = draw->count, step = left;
++
++   if (budget && unit && instances == 1 && left * weight > budget)
++      step = MAX2(budget / (weight * unit), 1) * unit;
++
++   do {
++      piece.count = MIN2(step, left);
++      util_dynarray_append(out, piece);
++      piece.start += piece.count;
++      left -= piece.count;
++   } while (left);
++}
++
++/* Indices of a primitive of a list, 0 for the other kinds */
++static unsigned
++list_unit(enum mesa_prim mode)
++{
++   switch (mode) {
++   case MESA_PRIM_POINTS: return 1;
++   case MESA_PRIM_LINES: return 2;
++   case MESA_PRIM_TRIANGLES: return 3;
++   default: return 0;
++   }
+ }
+ 
+ /* No other stage's resources: our own helpers */
+@@ -672,7 +730,36 @@ forward(struct u_geom *g, const struct pipe_draw_info *info, unsigned drawid,
+ {
+    set_layer(g, 0);
+    g->inside = true;
+-   g->base.draw_vbo(g->pipe, info, drawid, indirect, draws, num_draws);
++
++   /* gl_PrimitiveID counts from the start of each draw, and a restart index
++    * may be anywhere */
++   const struct geom_shader *fs = g->shaders[MESA_SHADER_FRAGMENT];
++   const unsigned unit = info->primitive_restart ||
++                               (fs && (fs->reads & GEOM_READS_PRIMITIVE_ID))
++                            ? 0
++                            : list_unit(info->mode);
++   bool cut = false;
++   for (unsigned i = 0; !indirect && i < num_draws; ++i)
++      cut |= g->drv.budget && draws[i].count > g->drv.budget;
++
++   if (!cut) {
++      g->base.draw_vbo(g->pipe, info, drawid, indirect, draws, num_draws);
++   } else {
++      struct pipe_draw_info same_id = *info;
++      same_id.increment_draw_id = false;
++
++      for (unsigned i = 0; i < num_draws; ++i) {
++         struct util_dynarray pieces;
++         util_dynarray_init(&pieces, NULL);
++         cut_draw(g, &draws[i], info->instance_count, unit, 1, &pieces);
++         g->base.draw_vbo(
++            g->pipe, &same_id, drawid + (info->increment_draw_id ? i : 0), NULL,
++            util_dynarray_begin(&pieces),
++            util_dynarray_num_elements(&pieces,
++                                       struct pipe_draw_start_count_bias));
++         util_dynarray_fini(&pieces);
++      }
++   }
+    g->inside = false;
+ }
+ 
+@@ -697,12 +784,13 @@ use_viewport(struct u_geom *g, unsigned i)
+ }
+ 
+ /* The draw at the end, with a vertex shader of ours. writes: what it says of
+- * GEOM_READS_*. */
++ * GEOM_READS_*. unit: see cut_draw(). */
+ static void
+ rasterize(struct draw *d, void *vs, mesa_shader_stage from, unsigned writes,
+           const struct pipe_draw_info *info,
+           const struct pipe_draw_indirect_info *indirect,
+-          const struct pipe_draw_start_count_bias *range)
++          const struct pipe_draw_start_count_bias *range, unsigned unit,
++          uint64_t weight)
+ {
+    struct u_geom *g = d->g;
+ 
+@@ -730,6 +818,11 @@ rasterize(struct draw *d, void *vs, mesa_shader_stage from, unsigned writes,
+    g->base.bind_vertex_elements_state(g->pipe, g->no_velems->cso);
+    d->vertex_used = true;
+ 
++   struct util_dynarray pieces;
++   util_dynarray_init(&pieces, NULL);
++   cut_draw(g, range, info->instance_count, indirect ? 0 : unit, weight,
++            &pieces);
++
+    const unsigned layers =
+       (writes & GEOM_WRITES_LAYER) && g->layers > 1 ? g->layers : 1;
+    const unsigned viewports =
+@@ -750,12 +843,16 @@ rasterize(struct draw *d, void *vs, mesa_shader_stage from, unsigned writes,
+          break;
+       set_layer(g, i / viewports);
+       g->inside = true;
+-      g->drv.draw(g->pipe, info, 0, indirect, range, 1,
++      g->drv.draw(g->pipe, info, 0, indirect, util_dynarray_begin(&pieces),
++                  util_dynarray_num_elements(&pieces,
++                                             struct pipe_draw_start_count_bias),
+                   util_dynarray_begin(&d->buffers),
+                   util_dynarray_num_elements(&d->buffers,
+-                                             struct u_geom_buffer));
++                                             struct u_geom_buffer),
++                  weight);
+       g->inside = false;
+    }
++   util_dynarray_fini(&pieces);
+    if (viewports > 1)
+       use_viewport(g, 0);
+ 
+@@ -885,9 +982,12 @@ run_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp
+    const mesa_shader_stage from =
+       shader == g->shaders[MESA_SHADER_GEOMETRY] ? MESA_SHADER_GEOMETRY : OURS;
+ 
++   /* A guess: each thread runs the whole shader, for any vertex of its */
++   const unsigned weight = 1 + gs->max_vertices / 8;
++
+    if (count_prims) {
+       if (gs->count)
+-         dispatch(d, gs->count, from, 1, prims, instances);
++         dispatch(d, gs->count, from, 1, prims, instances, weight);
+       if (info->prefix_sum) {
+          if (!g->gs_sum) {
+             g->gs_sum = create_compute(
+@@ -895,18 +995,19 @@ run_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp
+                      g->pipe->screen->nir_options[MESA_SHADER_COMPUTE],
+                      g->drv.ubo));
+          }
+-         dispatch(d, g->gs_sum, OURS, 1, 1, 1);
++         dispatch(d, g->gs_sum, OURS, 1, 1, 1, 1 + input_prims / 4);
+       }
+-      dispatch(d, gs->pre, OURS, 1, 1, 1);
++      dispatch(d, gs->pre, OURS, 1, 1, 1, 1);
+    }
+ 
+    if (!info->max_indices)
+       return;
+ 
+    if (gs->main)
+-      dispatch(d, gs->main, from, 1, prims, instances);
++      dispatch(d, gs->main, from, 1, prims, instances, weight);
+    if (xfb)
+-      dispatch(d, gs->xfb, from, 1, gp.draw.index_count, gp.draw.instance_count);
++      dispatch(d, gs->xfb, from, 1, gp.draw.index_count, gp.draw.instance_count,
++               weight);
+    if (!draws)
+       return;
+ 
+@@ -917,6 +1018,12 @@ run_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp
+       .max_index = ~0,
+    };
+    struct pipe_draw_start_count_bias range = {.count = gp.draw.index_count};
++   /* With a dynamic topology each input primitive has as many indices, and
++    * ends its last strip in them */
++   const unsigned unit = info->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED
++                            ? info->max_indices
++                         : index_size ? 0
++                                      : list_unit(info->mode);
+    if (index_size) {
+       out.index.resource = indices.res;
+       out.primitive_restart = true;
+@@ -929,7 +1036,7 @@ run_gs(struct draw *d, struct geom_shader *shader, struct poly_vertex_params *vp
+    }
+ 
+    rasterize(d, gs->rast, from, gs->writes | GEOM_READS_PRIMITIVE_ID, &out,
+-             NULL, &range);
++             NULL, &range, unit, weight);
+ }
+ 
+ static bool
+@@ -1360,7 +1467,7 @@ draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
+    const bool watched = dump_file() || from_cpu("patch") || from_cpu("coords");
+ 
+    dispatch(d, tcs->cs, tcs_from, tcs->tcs.vertices_out, patches_per_instance,
+-            instances);
++            instances, 1);
+    if (watched && !d->failed) {
+       wait_for_gpu(g);
+       const unsigned slots = util_bitcount64(vp->outputs);
+@@ -1371,8 +1478,8 @@ draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
+       if (from_cpu("patch"))
+          cpu_control_points(d, &tp, vp, patches);
+    }
+-   dispatch(d, *kernels[0], OURS, 1, patches, 1);
+-   dispatch(d, g->tess_sum, OURS, 1, 1, 1);
++   dispatch(d, *kernels[0], OURS, 1, patches, 1, 4);
++   dispatch(d, g->tess_sum, OURS, 1, 1, 1, 1 + patches / 4);
+    if (d->failed)
+       return;
+ 
+@@ -1400,7 +1507,8 @@ draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
+       d->ubo.tess_params = upload(d, &tp, sizeof(tp));
+    }
+ 
+-   dispatch(d, *kernels[1], OURS, 1, patches, 1);
++   dispatch(d, *kernels[1], OURS, 1, patches, 1,
++            read_back ? 4 + total / patches : 256);
+ 
+    if (watched && !d->failed) {
+       wait_for_gpu(g);
+@@ -1439,7 +1547,7 @@ draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
+       evp.output_buffer =
+          alloc(d, poly_tcs_in_size(total, tes->tes_outputs), 16, false).gpu;
+       d->ubo.vertex_params = upload(d, &evp, sizeof(evp));
+-      dispatch(d, tes->tes_cs, MESA_SHADER_TESS_EVAL, 1, total, 1);
++      dispatch(d, tes->tes_cs, MESA_SHADER_TESS_EVAL, 1, total, 1, 1);
+       if (watched && !d->failed) {
+          wait_for_gpu(g);
+          dump(d, "evaluation shader: outputs", evp.output_buffer,
+@@ -1482,7 +1590,7 @@ draw_patches(struct draw *d, struct poly_vertex_params *vp, unsigned count,
+    };
+    rasterize(d, tes->tes_vs[primitive_id], MESA_SHADER_TESS_EVAL,
+              GEOM_READS_PRIMITIVE_ID, &out,
+-             read_back ? NULL : &indirect, &range);
++             read_back ? NULL : &indirect, &range, list_unit(prim), 1);
+ }
+ 
+ /* Undo what a draw did to the driver's state */
+@@ -1726,7 +1834,8 @@ draw_one(struct u_geom *g, const struct pipe_draw_info *info_in,
+    }
+ 
+    d.ubo.vertex_params = upload(&d, &vp, sizeof(vp));
+-   dispatch(&d, variant->cs, MESA_SHADER_VERTEX, 1, verts, info.instance_count);
++   dispatch(&d, variant->cs, MESA_SHADER_VERTEX, 1, verts, info.instance_count,
++            1);
+ 
+    if (info.mode == MESA_PRIM_PATCHES) {
+       draw_patches(&d, &vp, draw.count, info.instance_count);
+diff --git a/src/gallium/auxiliary/geom/u_geom.h b/src/gallium/auxiliary/geom/u_geom.h
+index 8fc546a..44366b1 100644
+--- a/src/gallium/auxiliary/geom/u_geom.h
++++ b/src/gallium/auxiliary/geom/u_geom.h
+@@ -68,7 +68,18 @@ struct u_geom_driver {
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws, const struct u_geom_buffer *buffers,
+-                unsigned count);
++                unsigned count, unsigned weight);
++
++   /*
++    * Windows resets a GPU that needs more than two seconds for one submission.
++    * Work is counted in runs of a shader, times a weight for long ones, and
++    * whatever is more than this many comes in pieces: grids as several, draws
++    * as several ranges. spend() announces a grid before it is launched, so
++    * that the driver can submit first what it has. draw() is not announced:
++    * the driver counts its draws itself, with the weight. 0: in one piece.
++    */
++   uint64_t budget;
++   void (*spend)(struct pipe_context *ctx, uint64_t work);
+ 
+    /* Whether draw() would leave the arguments of an indirect draw to the GPU.
+     * If it reads them on the CPU it must not get one: nobody told it that a
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 7a2f14c..84817dd 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3859,6 +3859,72 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
+    }
+ }
+ 
++#ifdef PANFROST_GEOMETRY
++/* Submit what the batch has if this much more would be too long */
++static void
++panfrost_make_room(struct panfrost_context *ctx, uint64_t work)
++{
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++
++   if (batch && batch->work && batch->work + work > ctx->budget) {
++      panfrost_get_fresh_batch_for_fbo(ctx, "Long geometry work");
++      ctx->splits++;
++   }
++}
++
++static void
++panfrost_add_work(struct panfrost_context *ctx, struct panfrost_batch *batch,
++                  uint64_t work)
++{
++   batch->work += work;
++   ctx->longest = MAX2(ctx->longest, batch->work);
++}
++
++static void
++panfrost_draw_in_pieces(struct pipe_context *pipe,
++                        const struct pipe_draw_info *info,
++                        unsigned drawid_offset,
++                        const struct pipe_draw_start_count_bias *draws,
++                        unsigned num_draws)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++   struct pipe_draw_info piece = *info;
++
++   for (unsigned i = 0; i < num_draws; i++) {
++      const uint64_t one = (uint64_t)draws[i].count * ctx->geom_weight;
++      unsigned step = info->instance_count;
++
++      if (!one)
++         continue;
++#if PAN_ARCH >= 10
++      /* Bifrost has no register for the first instance */
++      if (one * step > ctx->budget)
++         step = CLAMP(ctx->budget / one, 1, step);
++#endif
++
++      for (unsigned first = 0; first < info->instance_count; first += step) {
++         piece.instance_count = MIN2(step, info->instance_count - first);
++         panfrost_make_room(ctx, one * piece.instance_count);
++
++         struct panfrost_batch *batch = prepare_draw(pipe, &piece);
++         if (!batch) {
++            if (!ctx->lost)
++               mesa_loge("prepare_draw failed");
++            ctx->first_instance = 0;
++            return;
++         }
++
++         ctx->first_instance = first;
++         panfrost_single_draw_direct(
++            batch, &piece, drawid_offset + (info->increment_draw_id ? i : 0),
++            &draws[i]);
++         panfrost_add_work(ctx, batch, one * piece.instance_count);
++      }
++      ctx->first_instance = 0;
++   }
++}
++#endif
++
+ static void
+ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+                   unsigned drawid_offset,
+@@ -3878,6 +3944,10 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+    if (indirect && indirect->buffer) {
+       assert(num_draws == 1);
+       panfrost_draw_indirect(pipe, info, drawid_offset, indirect);
++#ifdef PANFROST_GEOMETRY
++   } else if (ctx->budget) {
++      panfrost_draw_in_pieces(pipe, info, drawid_offset, draws, num_draws);
++#endif
+    } else {
+       panfrost_multi_draw_direct(pipe, info, drawid_offset, draws, num_draws);
+    }
+@@ -4082,12 +4152,13 @@ panfrost_geom_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
+                    const struct pipe_draw_indirect_info *indirect,
+                    const struct pipe_draw_start_count_bias *draws,
+                    unsigned num_draws, const struct u_geom_buffer *buffers,
+-                   unsigned count)
++                   unsigned count, unsigned weight)
+ {
+    struct panfrost_context *ctx = pan_context(pipe);
+ 
+    ctx->geom_buffers = buffers;
+    ctx->geom_buffer_count = count;
++   ctx->geom_weight = weight;
+ 
+    /* The varyings are described with the fragment shader, by the layout of
+     * the vertex shader. */
+@@ -4096,12 +4167,26 @@ panfrost_geom_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
+    ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+ 
+    ctx->geom_buffer_count = 0;
++   ctx->geom_weight = 1;
+ #if PAN_ARCH < 10
+    if (ctx->batch)
+       ctx->batch->jm.geom_dep = 0;
+ #endif
+ }
+ 
++static void
++panfrost_geom_spend(struct pipe_context *pipe, uint64_t work)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++   if (!ctx->budget)
++      return;
++
++   panfrost_make_room(ctx, work);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (batch)
++      panfrost_add_work(ctx, batch, work);
++}
++
+ /* As panfrost_draw_indirect() decides */
+ static bool
+ panfrost_geom_draws_indirect(struct pipe_context *pipe)
+@@ -4113,7 +4198,15 @@ panfrost_geom_draws_indirect(struct pipe_context *pipe)
+ static bool
+ panfrost_install_geometry(struct pipe_context *pipe)
+ {
++   /* Measured on the G610: 37 million of the shortest evaluation shaders a
++    * second, 200 million vertex shaders. This leaves room for ones ten times as
++    * long. */
++   struct panfrost_context *ctx = pan_context(pipe);
++   ctx->budget = MAX2(debug_get_num_option("PAN_GEOM_BUDGET", 4 << 20), 0);
++
+    const struct u_geom_driver driver = {
++      .budget = ctx->budget,
++      .spend = panfrost_geom_spend,
+       .ubo = PAN_MAX_CONST_BUFFERS - 1,
+       .address = panfrost_geom_address,
+       .launch_grid = panfrost_geom_launch_grid,
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index b3dcbbe..236bc93 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -7,7 +7,9 @@
+  */
+ 
+ #include <errno.h>
++#include <inttypes.h>
+ #include <poll.h>
++#include <stdio.h>
+ 
+ #include "pan_bo.h"
+ #include "pan_context.h"
+@@ -18,6 +20,7 @@
+ #include "util/libsync.h"
+ #include "util/macros.h"
+ #include "util/os_time.h"
++#include "util/u_debug.h"
+ #include "util/u_debug_cb.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
+@@ -654,6 +657,11 @@ panfrost_destroy(struct pipe_context *pipe)
+       util_blitter_destroy(panfrost->blitter);
+ 
+ #ifdef PANFROST_GEOMETRY
++   if (panfrost->budget && debug_get_bool_option("PAN_GEOM_STATS", false)) {
++      fprintf(stderr, "panfrost: longest submission %" PRIu64 " of %" PRIu64
++                      ", %u cut short\n",
++              panfrost->longest, panfrost->budget, panfrost->splits);
++   }
+    u_geom_destroy(pipe);
+ #endif
+ 
+@@ -1354,6 +1362,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    if (dev->arch >= 7 && (dev->debug & (PAN_DBG_GL33 | PAN_DBG_GL40)) &&
+        !pan_screen(screen)->vtbl.install_geometry(gallium))
+       goto failed;
++   ctx->geom_weight = 1;
+ #endif
+ 
+    ctx->blitter = util_blitter_create(gallium);
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index d22c44a..a3d0736 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -203,6 +203,13 @@ struct panfrost_context {
+    /* Within a call from u_geom: buffers the shaders reach by address */
+    const struct u_geom_buffer *geom_buffers;
+    unsigned geom_buffer_count;
++   unsigned geom_weight;
++
++   /* The most work of vertices and grids for one submission, 0 for no limit
++    * (PAN_GEOM_BUDGET; only with OpenGL 3.3 and later), and what there was */
++   uint64_t budget, longest;
++   unsigned splits;
++   unsigned first_instance; /* of a draw in pieces */
+ 
+    struct pipe_shader_buffer ssbo[MESA_SHADER_STAGES][PIPE_MAX_SHADER_BUFFERS];
+    uint32_t ssbo_mask[MESA_SHADER_STAGES];
+diff --git a/src/gallium/drivers/panfrost/pan_csf.c b/src/gallium/drivers/panfrost/pan_csf.c
+index 6bcbb71..7133160 100644
+--- a/src/gallium/drivers/panfrost/pan_csf.c
++++ b/src/gallium/drivers/panfrost/pan_csf.c
+@@ -1731,7 +1731,12 @@ GENX(csf_launch_draw)(struct panfrost_batch *batch,
+    cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_COUNT), draw->count);
+    cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_COUNT), info->instance_count);
+    cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_OFFSET), 0);
+-   cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
++
++   /* The instance ID that the shader gets starts here. Not the base instance of
++    * the draw, which is no part of gl_InstanceID: 0 but for the later pieces of
++    * a long draw (panfrost_draw_in_pieces). */
++   cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET),
++                batch->ctx->first_instance);
+ 
+    /* Base vertex offset on Valhall is used for both indexed and
+     * non-indexed draws, in a simple way for either. Handle both cases.
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 538adb4..f25667d 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -163,6 +163,9 @@ struct panfrost_batch {
+    /* Number of compute jobs in the batch. */
+    uint32_t compute_count;
+ 
++   /* Shader runs before the rasterizer, see panfrost_context::budget */
++   uint64_t work;
++
+    /* Set when cycle count is required for this batch. */
+    bool need_job_req_cycle_count;
+ 

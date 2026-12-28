@@ -51,7 +51,7 @@ For feature level 11_0 the buffer writes are not asked for: that is 11_1.
 
 ## For a driver
 
-`u_geom.h`, three calls and three callbacks:
+`u_geom.h`, four calls, the rest callbacks and a limit:
 
 | | When |
 |---|---|
@@ -61,11 +61,13 @@ For feature level 11_0 the buffer writes are not asked for: that is 11_1.
 | `u_geom_destroy(ctx)` | after the blitter is destroyed |
 | `driver.address` | the GPU address of a buffer |
 | `driver.launch_grid` | a grid between the draws, in the same render pass |
-| `driver.draw` | the driver's draw, with buffers used by address |
+| `driver.draw` | the driver's draw, with buffers used by address, and a weight for the budget |
+| `driver.draws_indirect` | whether an indirect draw's arguments would be read by the GPU just now |
+| `driver.budget`, `driver.spend` | the most shader runs in one submission, and the announcement of a grid's, before which the driver may submit |
 
 Panfrost does it in `panfrost_install_geometry` (patch 0161), for both GPU
 kinds. It is built with `-Dpanfrost-geometry=true` and switched on by
-`PAN_MESA_DEBUG=gl33` (no tessellation) or `gl40`; a frontend that wants it
+`UmdGlVersion` or `PAN_MESA_DEBUG`, 33 (no tessellation) or 40; a frontend that wants it
 without OpenGL's version change needs a third switch in
 `panfrost_init_geometry`.
 

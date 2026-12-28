@@ -2379,7 +2379,7 @@ wumd_report(int force)
 }
 
 /* The switches now, not after the first submission: for a screen that is
- * being made (Mesa patch 0181). For a process with a device of its own, as
+ * being made (Mesa patch 0200). For a process with a device of its own, as
  * OpenGL has. */
 void
 malikm_ask_switches(void)
