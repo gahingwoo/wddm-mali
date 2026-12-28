@@ -80,6 +80,17 @@ if ($Panfrost) {
     $v = @{ GALLIUM_DRIVER = 'panfrost'; D3D10UMD_UMDD3D9 = '1'; MALIKM_FAKE = '1'; MALIKM_FAKE_GPU = $gpu }
     $null = Run "panfrost-$gpu" "umd=$Dll nocheck" $v
     if (-not (Select-String -Path "$Out\panfrost-$gpu.err", "$Out\panfrost-$gpu.txt" -Pattern 'malikm-fake: submit' -Quiet)) { $bad += "panfrost-$gpu (nothing submitted)" }
+    # Nothing runs the shader here, so its code says it: an integer element
+    # (SHORT4) is to come as a float, not as its bits (LD_ATTR .auto).
+    foreach ($k in $v.Keys) { Set-Item "Env:$k" $v[$k] }
+    $env:BIFROST_MESA_DEBUG = 'shaders'
+    & "$Out\d3d9test.exe" "umd=$Dll" nocheck only=vertex-types *> "$Out\attributes-$gpu.txt"
+    foreach ($k in @($v.Keys) + 'BIFROST_MESA_DEBUG') { Remove-Item "Env:$k" }
+    # (Mesa's own shaders for clears are in there too, with .auto: theirs are
+    # floats already.)
+    foreach ($n in 0, 1) {
+      if (-not (Select-String -Path "$Out\attributes-$gpu.txt" -Pattern "load_input.*dest_type=float32.*VERT_ATTRIB_GENERIC$n\b" -Quiet)) { $bad += "attributes-$gpu (element $n is not loaded as a float)" }
+    }
     # The adapter goes away at one of the driver's requests to it: the program
     # is told, and neither crashes nor waits for good.
     foreach ($n in 40, 120, 400) {

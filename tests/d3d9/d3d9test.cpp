@@ -542,6 +542,15 @@ V vsvtf(float3 p : POSITION, float2 t : TEXCOORD0) {
 float4 vsvtf0(float3 p : POSITION) : POSITION { return float4(p.xy, 0.5, 1); }
 float4 psface(float face : VFACE) : COLOR0 { return face < 0 ? float4(0, 0, 1, 1) : float4(1, 1, 0, 1); }
 float4 pscolor(float4 c : COLOR0) : COLOR0 { return c; }
+float4 a : register(c5);
+float4 b : register(c6);
+V vstypes(float4 p : POSITION, float4 c : TEXCOORD0) {
+    V o;
+    o.p = float4(p.xy * k.xy + k.zw, 0.5, p.w);
+    o.c = c * a + b;
+    o.t = 0;
+    return o;
+}
 V vsinst(float3 p : POSITION, float4 c : COLOR0, float4 at : TEXCOORD1) {
     V o;
     o.p = float4(p.xy * at.z + at.xy, 0.5, 1);
@@ -1313,6 +1322,58 @@ static void t_streaming()
     drop(little);
 }
 
+// Every kind of vertex element. Those that are integers and not normalized
+// are numbers to a shader: the ground in Unigine Valley is SHORT4, all of it
+// with negative numbers, and was missing on the Mali until 2026-12-28.
+static void t_vertex_types()
+{
+    clear();
+    static const struct { BYTE type; float mul, add; } k[10] = {
+        {D3DDECLTYPE_SHORT4, 1 / 60000.f, .5f}, {D3DDECLTYPE_SHORT2, 1 / 60000.f, .5f}, {D3DDECLTYPE_UBYTE4, 1 / 255.f, 0},
+        {D3DDECLTYPE_UBYTE4N, 1, 0}, {D3DDECLTYPE_D3DCOLOR, 1, 0}, {D3DDECLTYPE_SHORT4N, .5f, .5f}, {D3DDECLTYPE_SHORT2N, .5f, .5f},
+        {D3DDECLTYPE_USHORT4N, 1, 0}, {D3DDECLTYPE_USHORT2N, 1, 0}, {D3DDECLTYPE_FLOAT16_4, .25f, .5f}};
+    static const WORD half[4] = {0xc000, 0x4000, 0x3c00, 0xb800};       // -2, 2, 1, -.5
+    IDirect3DVertexShader9 *vs = vertex_shader(compile(kHlsl, "vstypes", "vs_3_0"));
+    IDirect3DPixelShader9 *ps = pixel_shader(compile(kHlsl, "pscolor", "ps_3_0"));
+    T(dev->SetVertexShader(vs));
+    T(dev->SetPixelShader(ps));
+    for (int i = 0; i < 10; i++) {
+        const D3DVERTEXELEMENT9 e[] = {{0, 0, D3DDECLTYPE_SHORT4, 0, D3DDECLUSAGE_POSITION, 0},
+                                       {0, 8, k[i].type, 0, D3DDECLUSAGE_TEXCOORD, 0}, D3DDECL_END()};
+        IDirect3DVertexDeclaration9 *d = nullptr;
+        struct { SHORT p[4]; WORD c[4]; } v[4] = {};
+        for (int n = 0; n < 4; n++) {
+            v[n].p[0] = (SHORT)(-32768 + (i % 5) * 200 + (n & 1) * 180);
+            v[n].p[1] = (SHORT)(-1000 - (i / 5) * 500 - (n >> 1) * 450);
+            v[n].p[2] = -7;
+            v[n].p[3] = 1;
+            if (k[i].type == D3DDECLTYPE_FLOAT16_4)
+                for (int m = 0; m < 4; m++)
+                    v[n].c[m] = half[(m + n) & 3];
+            else if (k[i].type == D3DDECLTYPE_UBYTE4 || k[i].type == D3DDECLTYPE_UBYTE4N || k[i].type == D3DDECLTYPE_D3DCOLOR)
+                for (int m = 0; m < 4; m++)
+                    ((BYTE *)v[n].c)[m] = (BYTE)(20 + 70 * ((m + n) & 3));
+            else
+                for (int m = 0; m < 4; m++)
+                    v[n].c[m] = (WORD)(SHORT)(-28000 + 18000 * ((m + n) & 3));
+        }
+        const float at[4] = {2 / 1000.f, 2 / 1000.f, 32768 * 2 / 1000.f - .997f, 2000 * 2 / 1000.f - .997f};
+        const float a[4] = {k[i].mul, k[i].mul, k[i].mul, k[i].mul}, b[4] = {k[i].add, k[i].add, k[i].add, k[i].add};
+        T(dev->CreateVertexDeclaration(e, &d));
+        T(dev->SetVertexDeclaration(d));
+        T(dev->SetVertexShaderConstantF(4, at, 1));
+        T(dev->SetVertexShaderConstantF(5, a, 1));
+        T(dev->SetVertexShaderConstantF(6, b, 1));
+        T(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof v[0]));
+        T(dev->SetFVF(FVF_VT));
+        drop(d);
+    }
+    T(dev->SetVertexShader(nullptr));
+    T(dev->SetPixelShader(nullptr));
+    drop(vs);
+    drop(ps);
+}
+
 // render-texture: WARP for ARM64 and for x64 differ by 1 % here themselves (a
 // sample between two texels, 2026-12-28).
 struct Case { const char *name; void (*draw)(); double bad; };    // bad: % of pixels that may differ
@@ -1327,7 +1388,7 @@ static const Case kCases[] = {
     {"render-texture", t_render_texture, 1.5}, {"mrt", t_mrt, 1}, {"mrt-mask", t_mrt_mask, 1}, {"cube", t_cube, 2},
     {"vertex-texture", t_vertex_texture, 1}, {"copies", t_copies, 1}, {"srgb", t_srgb, .5},
     {"autogen", t_autogen, 1}, {"alike-buffers", t_alike_buffers, .2}, {"alike-textures", t_alike_textures, .5},
-    {"streaming", t_streaming, 1},
+    {"streaming", t_streaming, 1}, {"vertex-types", t_vertex_types, .5},
 };
 
 // ---- the machinery -----------------------------------------------------
