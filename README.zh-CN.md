@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Rockchip 开发板的 Windows 显卡驱动：支持 RK3576 和 RK3566 的 Mali-G52，以及 RK3588 的 Mali-G610。它让桌面、3D 和浏览器用 GPU 绘制，也负责驱动屏幕。
+RK3588、RK3576 和 RK3566 开发板的 Windows 显卡驱动（Windows GPU driver for RK3588, RK3576 and RK3566），支持 RK3588 的 Mali-G610，以及 RK3576 和 RK3566 的 Mali-G52。它让桌面、3D 和浏览器用 GPU 绘制，也负责驱动屏幕。
 
 ![RK3588，TaishanPi 4M：GpuTest FurMark 1024x640，60 秒 1112 分，旁边是任务管理器的 GPU 页](docs/imgs/tspi4m-2026-12-22-furmark.png)
 

@@ -2,8 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Windows graphics driver for Rockchip boards: the Mali-G52 of the RK3576 and
-RK3566, and the Mali-G610 of the RK3588. It draws the
+Windows GPU driver for RK3588, RK3576 and RK3566 boards. It supports the
+Mali-G610 of the RK3588 and the Mali-G52 of the RK3576 and RK3566, draws the
 desktop, 3D and browsers on the GPU and drives the screens.
 
 ![RK3588, TaishanPi 4M: GpuTest FurMark at 1024x640, 1112 points in 60 s, next to Task Manager's GPU page](docs/imgs/tspi4m-2026-12-22-furmark.png)
