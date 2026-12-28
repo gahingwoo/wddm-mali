@@ -110,8 +110,7 @@ a chain of five features plus tessellation, not one.
 - Stream output from any stage is in u_geom, if the shader comes with
   `xfb_info`.
 - `SV_RenderTargetArrayIndex` and `SV_ViewportArrayIndex` work as outputs, by
-  one draw for each layer and viewport, and as inputs of the pixel shader
-  (0165).
+  one draw for each layer and viewport, and as inputs of the pixel shader.
 - 11_0 wants more than these stages: [D3D11-FL11.md](D3D11-FL11.md).
 
 ## Cost

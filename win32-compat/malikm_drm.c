@@ -2379,17 +2379,19 @@ wumd_report(int force)
 }
 
 /* The switches now, not after the first submission: for a screen that is
- * being made (Mesa patch 0200). For a process with a device of its own, as
- * OpenGL has. */
-void
+ * being made (Mesa patch 0200). True for a process with a device of its own,
+ * as OpenGL has; false with a Direct3D runtime's. */
+int
 malikm_ask_switches(void)
 {
    if (!wddm_on())
-      return;
+      return 0;
    wlock("malikm_ask_switches");
-   if (!ddi.on && wdev0 == 1 && wdevice)
+   const int own = !ddi.on && wdev0 == 1 && wdevice;
+   if (own)
       wumd_report(1);
    wunlock();
+   return own;
 }
 
 /* The buffers the next render is written into. The runtime answers S_OK to

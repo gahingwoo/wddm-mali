@@ -23,7 +23,7 @@ index f96c755..5a1a38f 100644
  struct panfrost_device {
     /* For ralloc */
 diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
-index ab162cd..7361a06 100644
+index ab162cd..109b054 100644
 --- a/src/gallium/drivers/panfrost/pan_screen.c
 +++ b/src/gallium/drivers/panfrost/pan_screen.c
 @@ -43,6 +43,7 @@
@@ -42,12 +42,12 @@ index ab162cd..7361a06 100644
     {"gl33",       PAN_DBG_GL33,       "OpenGL 3.3, geometry shaders by compute"},
     {"gl40",       PAN_DBG_GL40,       "OpenGL 4.0, tessellation by compute too"},
     {"geomflush",  PAN_DBG_GEOMFLUSH,  "With gl33 or gl40 on Bifrost: a cache flush job after each grid"},
-@@ -939,19 +941,55 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+@@ -939,19 +941,56 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
  }
  
  #ifdef PANFROST_GEOMETRY
 +#ifdef _WIN32
-+void malikm_ask_switches(void); /* malikm_drm.c */
++int malikm_ask_switches(void); /* malikm_drm.c */
 +#endif
 +
 +/*
@@ -65,9 +65,10 @@ index ab162cd..7361a06 100644
 +      return 33;
 +
 +#ifdef _WIN32
-+   malikm_ask_switches();
++   /* False in a Direct3D process, which goes by UmdD3D11Fixes */
++   const bool opengl = malikm_ask_switches() != 0;
 +   const uint32_t flags = mali_count_flags();
-+   if (flags != ~0u && (flags & MALI_COUNT_FLAG_VALID)) {
++   if (opengl && flags != ~0u && (flags & MALI_COUNT_FLAG_VALID)) {
 +      switch (flags & MALI_COUNT_FLAG_GL_MASK) {
 +      case MALI_COUNT_FLAG_GL_31: return 31;
 +      case MALI_COUNT_FLAG_GL_33: return 33;
@@ -102,7 +103,7 @@ index ab162cd..7361a06 100644
  
     /* OpenGL 3.2 has 128 components between the last stage and the fragment
      * shader. 16 vectors was the limit of Midgard, Bifrost takes the rest by
-@@ -970,6 +1008,10 @@ panfrost_init_geometry(struct panfrost_screen *screen)
+@@ -970,6 +1009,10 @@ panfrost_init_geometry(struct panfrost_screen *screen)
     }
  
     caps->glsl_feature_level = gl40 ? 400 : 330;

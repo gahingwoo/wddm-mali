@@ -1,0 +1,50 @@
+From: gahingwoo <gahing@gahingwoo.com>
+Subject: [PATCH] d3d10umd: no 11_0 for applications without its stages
+
+Bit 16 of UmdD3D11Fixes gave feature level 11_0 to every application, also
+where hull, domain and geometry shaders fail to be created. It needs 64 and 128
+now, and a driver built with -Dpanfrost-geometry=true. Chromium's GPU process
+and the test programs keep theirs.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index a93153e..6c72cb7 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -111,6 +111,19 @@ FixesThatApply(unsigned fixes, bool compute)
+ {
+    if (fixes && IsShellProcess())
+       return 0;
++
++   /* No 11_0 for applications while a stage of it is missing: they would draw
++    * wrong pictures instead of taking a lower level. */
++   bool whole = false;
++#ifdef PANFROST_GEOMETRY
++   const unsigned stages = D3D11_FIX_FL11_REST | D3D11_FIX_STAGES;
++   whole = (fixes & stages) == stages;
++#endif
++   if ((fixes & D3D11_FIX_FL11_APPS) && !whole) {
++      DebugPrintf("UmdD3D11Fixes 0x%x: no feature level 11_0 for applications without 64 and 128,"
++                  " and a driver with the stages\n", fixes);
++      fixes &= ~(unsigned)D3D11_FIX_FL11_APPS;
++   }
+    return compute ? fixes : fixes & ~(unsigned)(D3D11_FIX_MEMORY | D3D11_FIX_FL11_APPS |
+                                                   D3D11_FIX_SPIRV | D3D11_FIX_FL11_REST |
+                                                   D3D11_FIX_STAGES);
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index 1d38c36..0f06429 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -5,6 +5,11 @@ if cc.get_argument_syntax() == 'gcc'
+   _c_args_d3d10umd += '-Wno-unknown-pragmas'
+ endif
+ 
++# Panfrost with geometry and tessellation shaders: FixesThatApply().
++if get_option('panfrost-geometry')
++  _c_args_d3d10umd += '-DPANFROST_GEOMETRY'
++endif
++
+ # Compute shaders by way of SPIR-V, if dxbc-spirv is there (dxbc_nir_libs).
+ subdir('dxbc_nir')
+ 

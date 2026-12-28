@@ -1278,7 +1278,8 @@ static bool dump_all()
     return e == 0 || bad("GL error 0x%x", e);
 }
 
-// Two dumps, step by step. Numbers may differ by rounding.
+// Two dumps, step by step. Numbers may differ by rounding. Where the points of
+// each patch begin goes by which patch came first, so there only the sum counts.
 static int compare_dumps(const char *got, const char *expected)
 {
     FILE *a = fopen(got, "r"), *b = fopen(expected, "r");
@@ -1288,6 +1289,7 @@ static int compare_dumps(const char *got, const char *expected)
     }
     static char la[4096], lb[4096], step[300], first_a[300], first_b[300];
     int lines = 0, wrong = 0, steps = 0, bad_steps = 0;
+    double sum = 0;
     bool more = true;
     while (more) {
         char *ra = fgets(la, sizeof la, a), *rb = fgets(lb, sizeof lb, b);
@@ -1295,6 +1297,11 @@ static int compare_dumps(const char *got, const char *expected)
         lb[rb ? strcspn(lb, "\r\n") : 0] = 0;
         more = ra || rb;
         if (!more || strncmp(lb, "== ", 3) == 0) {
+            if (sum != 0 && !wrong++) {
+                snprintf(first_a, sizeof first_a, "other places");
+                snprintf(first_b, sizeof first_b, "the same in any order");
+            }
+            sum = 0;
             if (steps) {
                 printf("%s %s: %d lines", wrong ? "DIFF" : "SAME", step + 3, lines);
                 if (wrong)
@@ -1313,6 +1320,10 @@ static int compare_dumps(const char *got, const char *expected)
             continue;
         }
         lines++;
+        if (strstr(step, "first point of each patch") && strchr(la, ':') && strchr(lb, ':')) {
+            sum += atof(strchr(la, ':') + 1) - atof(strchr(lb, ':') + 1);
+            continue;
+        }
         bool same = true;
         char *x = la, *y = lb;
         while (same && (*x || *y)) {
