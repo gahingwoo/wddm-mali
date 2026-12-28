@@ -97,7 +97,8 @@ started afterwards without a reboot or reinstall.
 | `Msaa` | `UmdMsaa` | who gets multisample answers ([EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md)) |
 | `Redirect` | `UmdRedirect` | who gets DXGI redirection: 1 none, 2 browsers, 3 all; default 3 at WDDM 2.x and 2 at 1.3; 0 from an older KMD ([EDGE-PRESENT.md](EDGE-PRESENT.md)) |
 | `ReportFl11` | `UmdReportFL11` | 1: feature level 11_0 for Chromium's GPU process |
-| `Reserved[2]` | | zero |
+| `Primary10` | `Hdmi10Bit` | 1: maliwddm scans out 10-bit primaries |
+| `D3D9` | `UmdD3D9` | 1: Direct3D 9 too ([D3D9.md](D3D9.md)) |
 | `Fixes` | `UmdD3D11Fixes` | a mask of Direct3D 11 corrections ([D3D11-FL11.md](D3D11-FL11.md)) |
 | `Compute` | `UmdCompute` | 1: compute shaders where the UMD offers 11_0 ([D3D11-FL11.md](D3D11-FL11.md)) |
 

@@ -398,7 +398,10 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * out A2B10G10R10 primaries, so the UMD makes
                                          * an R10G10B10A2 swap chain's buffers the
                                          * primaries (Mesa patch 0130); 0 as before */
-    mw_u32 Reserved[1];                 /* taken from the front */
+    mw_u32 D3D9;                        /* UmdD3D9: 1 the UMD answers as a Direct3D 9 driver
+                                         * too, not in the desktop's own processes (Mesa
+                                         * patch 0191, docs/dev/D3D9.md); 0 (default) no
+                                         * Direct3D 9 driver, as before */
     mw_u32 Fixes;                       /* UmdD3D11Fixes, a mask: 1 queries, 2 format
                                          * answers and ClearView, 4 shader model 5
                                          * instructions in every stage, 8 buffers and

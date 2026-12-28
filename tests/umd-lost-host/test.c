@@ -251,15 +251,29 @@ k_render(const UINT len, UINT nalloc)
    return 0;
 }
 
+static int32_t k_alloc_one(D3DDDI_ALLOCATIONINFO *ai);
+
 static int32_t
 k_alloc(D3DDDI_ALLOCATIONINFO *ai, UINT n)
 {
    int32_t st = k_call("Allocate", 0);
-   const MW_ALLOCATION_INFO *pi = ai->pPrivateDriverData;
 
-   CHECK(n == 1);
    if (st < 0)
       return st;
+   if (n > 1) {                         /* a Direct3D 9 swap chain's surfaces */
+      for (UINT i = 0; i < n; i++)
+         if (k_alloc_one(&ai[i]) < 0)
+            return (int32_t)0xC0000017;
+      return 0;
+   }
+   return k_alloc_one(ai);
+}
+
+static int32_t
+k_alloc_one(D3DDDI_ALLOCATIONINFO *ai)
+{
+   const MW_ALLOCATION_INFO *pi = ai->pPrivateDriverData;
+
    for (uint32_t h = 1; h < KALLOCS; h++) {
       if (k.a[h].used)
          continue;
@@ -402,11 +416,13 @@ cb_allocate(HANDLE d, D3DDDICB_ALLOCATE *a)
 {
    HRESULT hr = cb_hr(k_alloc(a->pAllocationInfo, a->NumAllocations));
    (void)d;
-   for (int i = 0; hr >= 0 && a->hResource && i < 8; i++) {
-      if (!k_res[i].h) {
-         k_res[i].h = a->pAllocationInfo->hAllocation;
-         k_res[i].res = a->hResource;
-         break;
+   for (UINT n = 0; hr >= 0 && a->hResource && n < a->NumAllocations; n++) {
+      for (int i = 0; i < 8; i++) {
+         if (!k_res[i].h) {
+            k_res[i].h = a->pAllocationInfo[n].hAllocation;
+            k_res[i].res = a->hResource;
+            break;
+         }
       }
    }
    return hr;
@@ -418,14 +434,15 @@ cb_deallocate(HANDLE d, const D3DDDICB_DEALLOCATE *a)
    (void)d;
    if (!a->hResource)
       return cb_hr(k_free(a->HandleList, a->NumAllocations));
+   D3DKMT_HANDLE all[8];
+   UINT n = 0;
    for (int i = 0; i < 8; i++) {
       if (k_res[i].res == a->hResource) {
-         HRESULT hr = cb_hr(k_free(&k_res[i].h, 1));
+         all[n++] = k_res[i].h;
          memset(&k_res[i], 0, sizeof(k_res[i]));
-         return hr;
       }
    }
-   return cb_hr(k_call("Destroy", 1));
+   return cb_hr(n ? k_free(all, n) : k_call("Destroy", 1));
 }
 
 static HRESULT cb_lock(HANDLE d, D3DDDICB_LOCK *l) { (void)d; return cb_hr(k_lock(l->hAllocation, &l->pData)); }
@@ -456,6 +473,7 @@ cb_render(HANDLE d, D3DDDICB_RENDER *r)
    return S_OK;
 }
 
+static int k_contexts, k_queues;
 static HRESULT
 cb_context(HANDLE d, D3DDDICB_CREATECONTEXT *c)
 {
@@ -464,6 +482,7 @@ cb_context(HANDLE d, D3DDDICB_CREATECONTEXT *c)
    if (st < 0)
       return cb_hr(st);
    c->hContext = (HANDLE)(uintptr_t)0xC0000;
+   k_contexts++;
    k_buffers(&c->pCommandBuffer, &c->CommandBufferSize, &c->pAllocationList, &c->AllocationListSize,
              &c->pPatchLocationList, &c->PatchLocationListSize);
    return S_OK;
@@ -487,6 +506,7 @@ cb_paging(HANDLE d, D3DDDICB_CREATEPAGINGQUEUE *q)
 {
    int32_t st = k_call("CreatePagingQueue", 0);
    (void)d;
+   k_queues += st >= 0;
    q->hPagingQueue = 1;
    q->FenceValueCPUVirtualAddress = &k.paging;
    return cb_hr(st);
@@ -518,9 +538,29 @@ cb_resident(HANDLE d, D3DDDI_MAKERESIDENT *m)
    return cb_hr(st);
 }
 
+/* Direct3D 9's: what was presented to what. */
+static struct { unsigned n; D3DKMT_HANDLE src, dst; } k_present9;
+static HRESULT
+cb_present9(HANDLE d, D3DDDICB_PRESENT *p)
+{
+   (void)d;
+   CHECK(p->hSrcAllocation && p->hContext == (HANDLE)(uintptr_t)0xC0000);
+   k_present9.n++;
+   k_present9.src = p->hSrcAllocation;
+   k_present9.dst = p->hDstAllocation;
+   return cb_hr(k_call("Present", 0));
+}
+
+/* A Direct3D 9 device's own things, which it gives back itself. */
+static HRESULT cb_no_context(HANDLE d, const D3DDDICB_DESTROYCONTEXT *c) { CHECK(d == RT_DEVICE(3) && c->hContext); k_contexts--; return S_OK; }
+static HRESULT cb_no_paging(HANDLE d, const D3DDDI_DESTROYPAGINGQUEUE *q) { CHECK(d == RT_DEVICE(3) && q->hPagingQueue); k_queues--; return S_OK; }
+
 static const D3DDDI_DEVICECALLBACKS callbacks = {
-   cb_allocate, cb_deallocate, cb_lock, cb_unlock, cb_render, cb_escape, cb_context, cb_signal, cb_mode,
-   cb_paging, cb_resident,
+   .pfnAllocateCb = cb_allocate, .pfnDeallocateCb = cb_deallocate, .pfnLockCb = cb_lock,
+   .pfnUnlockCb = cb_unlock, .pfnRenderCb = cb_render, .pfnEscapeCb = cb_escape,
+   .pfnCreateContextCb = cb_context, .pfnSignalSynchronizationObject2Cb = cb_signal,
+   .pfnSetDisplayModeCb = cb_mode, .pfnPresentCb = cb_present9, .pfnCreatePagingQueueCb = cb_paging,
+   .pfnMakeResidentCb = cb_resident, .pfnDestroyContextCb = cb_no_context, .pfnDestroyPagingQueueCb = cb_no_paging,
 };
 static const DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {cb_present};
 
@@ -1828,6 +1868,115 @@ t_slot_again(void)
    malikm_unbind_d3dddi(RT_DEVICE(2));
 }
 
+/* A Direct3D 9 device (mesa-patches/0191): no DXGI callbacks, a table that
+ * ends where the runtime's version does, and a full screen swap chain whose
+ * three primaries are made in one call, drawn into and flipped. */
+static char d3d9_name[2];
+static void
+d3d9_device(unsigned version)
+{
+   void *rt = &d3d9_name[0];    /* the UMD's name; the runtime's is RT_DEVICE(3) */
+   struct dev d = {.fd = -1, .i = 3};
+   unsigned h[3] = {0};
+
+   memset(&k_present9, 0, sizeof(k_present9));
+   if (malikm_bind_d3d9(RT_ADAPTER, RT_DEVICE(3), rt, &callbacks, version) != 0) {
+      CHECK(k.hit || version < D3D_UMD_INTERFACE_VERSION_WIN8);
+      return;
+   }
+   CHECK(version >= D3D_UMD_INTERFACE_VERSION_WIN8);
+   CHECK(!ddi.cb.pfnMakeResidentCb == (version < D3D_UMD_INTERFACE_VERSION_WDDM2_0));
+   if (screen_up(&d) == 0 && context_up(&d) == 0) {
+      malikm_bind_done();
+      CHECK(buf_new(&d, &d.b[0], 8192) == 0 || k.hit);
+      CHECK(buf_new(&d, &d.b[1], 8192) == 0 || k.hit);
+      CHECK(malikm_d3d9_primaries(rt, RT_RESOURCE, 16, 16, 64, 0, 17, h) < 0);
+      if (malikm_d3d9_primaries(rt, RT_RESOURCE, 16, 16, 64, 0, 3, h) >= 0) {
+         CHECK(h[0] && h[1] && h[2] && h[0] != h[1] && h[1] != h[2]);
+         for (int i = 0; i < 3; i++) {
+            malikm_d3d9_begin_primary(rt, RT_RESOURCE, h[i]);
+            if (buf_new(&d, &d.b[2 + i], 1024) == 0 && !k.hit)
+               CHECK(wbo[d.b[2 + i].h - 1].h == h[i] && wbo[d.b[2 + i].h - 1].primary &&
+                     !wbo[d.b[2 + i].h - 1].opened);
+            CHECK(malikm_shared_end() == h[i] || k.hit);
+         }
+         for (int i = 0; i < 6 && !k.hit; i++) {
+            CHECK(draw(&d) == 0 || k.hit);
+            CHECK(malikm_d3d9_present(rt, h[i % 3], h[(i + 1) % 3]) == S_OK || k.hit);
+            CHECK(k.hit || (k_present9.src == h[i % 3] && k_present9.dst == h[(i + 1) % 3]));
+         }
+         CHECK(k.hit || k_present9.n == 6);
+      } else {
+         CHECK(k.hit);
+      }
+      malikm_shared_destroy(rt, RT_RESOURCE);
+      if (k.dead) {
+         (void)draw(&d);
+         (void)wait_buf(&d, &d.b[1], INT64_MAX);
+         CHECK(malikm_d3d9_present(rt, 1, 0) == D3DDDIERR_DEVICEREMOVED);
+         CHECK(malikm_d3d9_primaries(rt, RT_RESOURCE, 16, 16, 64, 0, 3, h) == D3DDDIERR_DEVICEREMOVED);
+      }
+   } else {
+      CHECK(k.hit);
+   }
+   malikm_bind_done();
+   screen_down(&d);
+   malikm_unbind_d3dddi(rt);
+}
+
+static void t_d3d9(void) { d3d9_device(D3D_UMD_INTERFACE_VERSION_WDDM2_0); }
+
+/* Reset: the runtime makes the new UMD device on the runtime device it has,
+ * and then destroys the old one. The new one goes on, and nothing of the old
+ * stays with the kernel. */
+static void
+t_d3d9_reset(void)
+{
+   struct dev d[2] = {{.fd = -1, .i = 3}, {.fd = -1, .i = 3}};
+   unsigned left = 0;
+
+   k_contexts = k_queues = 0;
+   for (int round = 0; round < 4; round++) {
+      const int now = round & 1, old = !now;
+      int up = 0;
+
+      d[now] = (struct dev){.fd = -1, .i = 3};
+      if (malikm_bind_d3d9(RT_ADAPTER, RT_DEVICE(3), &d3d9_name[now], &callbacks,
+                           D3D_UMD_INTERFACE_VERSION_WDDM2_0) == 0) {
+         up = screen_up(&d[now]) == 0 && context_up(&d[now]) == 0;
+         CHECK(up || k.hit);
+         malikm_bind_done();
+         if (up && !k.hit)
+            CHECK((buf_new(&d[now], &d[now].b[0], 8192) == 0 && buf_new(&d[now], &d[now].b[1], 8192) == 0) || k.hit);
+      } else {
+         CHECK(k.hit);
+      }
+      if (round) {
+         screen_down(&d[old]);
+         malikm_unbind_d3dddi(&d3d9_name[old]);
+      }
+      for (int i = 0; up && !k.hit && i < 3; i++)
+         CHECK(draw(&d[now]) == 0 || k.hit);
+      if (!k.dead)
+         CHECK(!malikm_device_lost(&d3d9_name[now]));
+   }
+   screen_down(&d[1]);
+   malikm_unbind_d3dddi(&d3d9_name[1]);
+   for (uint32_t i = 1; i < KALLOCS; i++)
+      left += k.a[i].used != 0;
+   CHECK(k.hit || (left == 0 && k_contexts == 0 && k_queues == 0));
+}
+
+static void
+t_d3d9_old(void)
+{
+   if (k.wddm2)
+      return;
+   d3d9_device(D3D_UMD_INTERFACE_VERSION_WIN7);         /* no such events: not bound */
+   d3d9_device(D3D_UMD_INTERFACE_VERSION_WIN8);
+   d3d9_device(D3D_UMD_INTERFACE_VERSION_WDDM1_3);
+}
+
 /* An OpenGL program started while the adapter restarts. */
 static void
 t_gl_restart(void)
@@ -1974,7 +2123,7 @@ main(int argc, char **argv)
       {"vk-device", s_vkdev, 1}, {"vk-shared", s_vk_shared, 1}, {"vk-wait", t_vk_wait, 0}, {"d3d-reset", t_d3d_reset, 0},
       {"shared-wait", t_shared_wait, 0}, {"merge-two", t_merge_two, 0}, {"deep-queue", t_deep_queue, 0}, {"closed-bytes", t_closed_bytes, 0}, {"mem-report", t_mem_report, 0}, {"no-room", t_no_room, 0},
       {"vk-instance", t_vk_instance, 0},
-      {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
+      {"null-call", t_null_call, 0}, {"slot-again", t_slot_again, 0}, {"d3d9", t_d3d9, 1}, {"d3d9-old", t_d3d9_old, 0}, {"d3d9-reset", t_d3d9_reset, 1}, {"gl-restart", t_gl_restart, 0}, {"gl-listed-late", t_gl_listed_late, 0},
       {"gl-no-adapter", t_gl_no_adapter, 0}, {"gl-many-adapters", t_gl_many, 0}, {"gl-stamps", t_gl_stamps, 0}, {"gl-no-stamps", t_gl_no_stamps, 0}, {"no-d3dkmt", t_no_kmt, 0},
    };
    const char *only = argc > 1 ? argv[1] : NULL;

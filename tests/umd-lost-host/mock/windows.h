@@ -244,18 +244,33 @@ typedef struct {
 typedef struct { HANDLE hContext; struct { UINT EnqueueCpuEvent; } Flags; HANDLE CpuEventHandle; } D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2;
 typedef struct { D3DKMT_HANDLE hPrimaryAllocation; UINT PrivateDriverFormatAttribute; } D3DDDICB_SETDISPLAYMODE;
 typedef struct { int Priority; D3DKMT_HANDLE hPagingQueue; void *FenceValueCPUVirtualAddress; } D3DDDICB_CREATEPAGINGQUEUE;
+typedef struct { D3DKMT_HANDLE hSrcAllocation, hDstAllocation; HANDLE hContext; } D3DDDICB_PRESENT;
+typedef struct { HANDLE hContext; } D3DDDICB_DESTROYCONTEXT;
+typedef struct { D3DKMT_HANDLE hPagingQueue; } D3DDDI_DESTROYPAGINGQUEUE;
+/* The versions, and the table in the WDK's order: which callbacks a runtime
+ * of a version has goes by where they are (malikm_bind_d3d9). */
+#define D3D_UMD_INTERFACE_VERSION_WIN7 0x2003
+#define D3D_UMD_INTERFACE_VERSION_WIN8 0x3004
+#define D3D_UMD_INTERFACE_VERSION_WDDM1_3 0x4002
+#define D3D_UMD_INTERFACE_VERSION_WDDM2_0 0x5002
 typedef struct {
    HRESULT (*pfnAllocateCb)(HANDLE, D3DDDICB_ALLOCATE *);
    HRESULT (*pfnDeallocateCb)(HANDLE, const D3DDDICB_DEALLOCATE *);
+   HRESULT (*pfnSetDisplayModeCb)(HANDLE, D3DDDICB_SETDISPLAYMODE *);
+   HRESULT (*pfnPresentCb)(HANDLE, D3DDDICB_PRESENT *);
+   HRESULT (*pfnRenderCb)(HANDLE, D3DDDICB_RENDER *);
    HRESULT (*pfnLockCb)(HANDLE, D3DDDICB_LOCK *);
    HRESULT (*pfnUnlockCb)(HANDLE, const D3DDDICB_UNLOCK *);
-   HRESULT (*pfnRenderCb)(HANDLE, D3DDDICB_RENDER *);
    HRESULT (*pfnEscapeCb)(HANDLE, const D3DDDICB_ESCAPE *);
    HRESULT (*pfnCreateContextCb)(HANDLE, D3DDDICB_CREATECONTEXT *);
+   HRESULT (*pfnDestroyContextCb)(HANDLE, const D3DDDICB_DESTROYCONTEXT *);
+   void (*pfnOfferAllocationsCb)(void);         /* Windows 8 */
    HRESULT (*pfnSignalSynchronizationObject2Cb)(HANDLE, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *);
-   HRESULT (*pfnSetDisplayModeCb)(HANDLE, D3DDDICB_SETDISPLAYMODE *);
+   void (*pfnLogUMDMarkerCb)(void);             /* WDDM 1.3 */
+   HRESULT (*pfnMakeResidentCb)(HANDLE, D3DDDI_MAKERESIDENT *);         /* WDDM 2.0 */
    HRESULT (*pfnCreatePagingQueueCb)(HANDLE, D3DDDICB_CREATEPAGINGQUEUE *);
-   HRESULT (*pfnMakeResidentCb)(HANDLE, D3DDDI_MAKERESIDENT *);
+   HRESULT (*pfnDestroyPagingQueueCb)(HANDLE, const D3DDDI_DESTROYPAGINGQUEUE *);
+   void (*pfnUpdateAllocationPropertyCb)(void); /* WDDM 2.1 */
 } D3DDDI_DEVICECALLBACKS;
 typedef struct { D3DKMT_HANDLE hSrcAllocation, hDstAllocation; void *pDXGIContext; HANDLE hContext; } DXGIDDICB_PRESENT;
 typedef struct { HRESULT (*pfnPresentCb)(HANDLE, DXGIDDICB_PRESENT *); } DXGI_DDI_BASE_CALLBACKS;

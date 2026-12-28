@@ -1291,6 +1291,9 @@ struct wstate {
 static struct wdev {
    int used;
    HANDLE rt_device;            /* the runtime's device handle; NULL for 0 */
+   /* A Direct3D 9 device: rt_device is the UMD's name for it, the runtime's
+    * handle is ddi.device alone (malikm_bind_d3d9). */
+   int d3d9;
    int fds[WDEV_FDS];
    int nfds;
    struct wstate st;
@@ -1944,6 +1947,17 @@ w_make_resident(D3DKMT_HANDLE h)
    }
    InterlockedIncrement(&wres_made);
    return 0;
+}
+
+/* The runtime's handle of the device a caller names: itself, but for
+ * Direct3D 9. Under wddm_lock. */
+static HANDLE
+rt_handle(void *hRTDevice)
+{
+   for (int i = 1; i < WDEV_MAX; i++)
+      if (wdevs[i].used && wdevs[i].d3d9 && wdevs[i].rt_device == (HANDLE)hRTDevice)
+         return &wdevs[i] == wactive ? ddi.device : wdevs[i].st.device;
+   return (HANDLE)hRTDevice;
 }
 
 static void
@@ -3527,6 +3541,160 @@ malikm_device_lost(void *hRTDevice)
    return lost;
 }
 
+/*
+ * As malikm_bind_d3dddi for a Direct3D 9 device (mesa-patches/0191). Its
+ * runtime hands out a table that ends where its version of the DDI ends
+ * (Version, D3DDDIARG_CREATEDEVICE); what is past that is not a callback.
+ * There are no DXGI callbacks: presents go through malikm_d3d9_present.
+ *
+ * A Reset makes a new UMD device on the same runtime device and then destroys
+ * the old one, so the runtime's handle does not tell them apart: every later
+ * call takes the UMD's own name for its device, umd_device.
+ */
+int
+malikm_bind_d3d9(HANDLE hRTAdapter, HANDLE hRTDevice, void *umd_device, const void *pCallbacks,
+                 unsigned version)
+{
+   D3DDDI_DEVICECALLBACKS cb;
+   size_t valid;
+   int ret;
+
+   if (!pCallbacks)
+      return -1;
+   if (version < D3D_UMD_INTERFACE_VERSION_WIN8)
+      valid = offsetof(D3DDDI_DEVICECALLBACKS, pfnOfferAllocationsCb);
+   else if (version < D3D_UMD_INTERFACE_VERSION_WDDM1_3)
+      valid = offsetof(D3DDDI_DEVICECALLBACKS, pfnLogUMDMarkerCb);
+   else if (version < D3D_UMD_INTERFACE_VERSION_WDDM2_0)
+      valid = offsetof(D3DDDI_DEVICECALLBACKS, pfnMakeResidentCb);
+   else
+      valid = offsetof(D3DDDI_DEVICECALLBACKS, pfnUpdateAllocationPropertyCb);
+   memset(&cb, 0, sizeof(cb));
+   memcpy(&cb, pCallbacks, valid);
+   DebugPrintf("bind: Direct3D 9 runtime, DDI version 0x%x, UMD device %p\n", version, umd_device);
+   ret = malikm_bind_d3dddi(hRTAdapter, hRTDevice, &cb, NULL);
+   wlock(__func__);
+   if (ret == 0 && wbinding) {
+      wbinding->rt_device = umd_device;
+      wbinding->d3d9 = 1;
+   }
+   wunlock();
+   return ret;
+}
+
+/* What a Direct3D 9 device still has goes back when it is destroyed: the
+ * runtime's device, which it was made on, stays. The current device. */
+static void
+wdev_give_back(struct wdev *dev)
+{
+   unsigned given = 0;
+
+   if (!dev->lost)
+      (void)wddm_idle("d3d9-destroy");
+   wdead_flush();
+   for (uint32_t i = 0; i < wbo_cap; i++) {
+      struct wbo *bo = &wbo[i];
+      if (!bo->h || bo->released || bo->rt_resource || bo->dummy == 1)
+         continue;
+      if (bo->cpu && !bo->dummy)
+         w_unlock(bo->h);
+      w_destroy(bo->h);
+      if (!bo->dummy)
+         bo->cpu = NULL;
+      bo->released = 1;
+      given++;
+   }
+   if (dev->rq_state > 0 && ddi.cb.pfnDestroyPagingQueueCb) {
+      D3DDDI_DESTROYPAGINGQUEUE q = {0};
+      q.hPagingQueue = dev->rq;
+      (void)ddi.cb.pfnDestroyPagingQueueCb(ddi.device, &q);
+   }
+   if (ddi.context && ddi.cb.pfnDestroyContextCb) {
+      D3DDDICB_DESTROYCONTEXT c = {0};
+      c.hContext = ddi.context;
+      (void)ddi.cb.pfnDestroyContextCb(ddi.device, &c);
+   }
+   DebugPrintf("d3d9 destroy: UMD device %p: %u buffer(s) given back\n", (void *)dev->rt_device, given);
+}
+
+/*
+ * The surfaces of a Direct3D 9 full screen swap chain: one runtime resource
+ * with n primaries, made in one call. Each then gets a buffer of the
+ * driver's (malikm_d3d9_begin_primary). 0, or a failure with nothing made.
+ */
+long
+malikm_d3d9_primaries(void *hRTDevice, void *hRTResource, unsigned w, unsigned h, unsigned pitch,
+                      unsigned vidpn_source, unsigned n, unsigned *handles)
+{
+   MW_ALLOCATION_INFO pi[16];
+   D3DDDI_ALLOCATIONINFO ai[16];
+   D3DDDICB_ALLOCATE a = {0};
+   HRESULT hr = E_INVALIDARG;
+
+   if (!n || n > 16)
+      return hr;
+   memset(pi, 0, sizeof(pi));
+   memset(ai, 0, sizeof(ai));
+   wlock(__func__);
+   if (wselect_rt(hRTDevice) && wactive->lost) {
+      hr = D3DDDIERR_DEVICEREMOVED;
+   } else if (wselect_rt(hRTDevice) && ddi.on && ddi.cb.pfnAllocateCb) {
+      for (unsigned i = 0; i < n; i++) {
+         pi[i].Version = MW_ABI_VERSION;
+         pi[i].Flags = MW_ALLOC_NOEXEC | MW_ALLOC_PRIMARY | MW_ALLOC_SRC_FLAGS(vidpn_source);
+         pi[i].Width = w;
+         pi[i].Height = h;
+         pi[i].Pitch = pitch;
+         pi[i].Format = D3DDDIFMT_A8R8G8B8;
+         /* Panfrost asks for some rows more than the picture has (774 for
+          * 768), and the allocation is made first here. */
+         pi[i].Size = (uint64_t)pitch * (((h + 31) & ~31u) + 32);
+         ai[i].pPrivateDriverData = &pi[i];
+         ai[i].PrivateDriverDataSize = sizeof(pi[i]);
+         ai[i].VidPnSourceId = vidpn_source;
+         ai[i].Flags.Primary = 1;
+      }
+      a.hResource = hRTResource;
+      a.NumAllocations = n;
+      a.pAllocationInfo = ai;
+      hr = ddi.cb.pfnAllocateCb(ddi.device, &a);
+      for (unsigned i = 0; hr >= 0 && i < n; i++)
+         handles[i] = ai[i].hAllocation;
+      DebugPrintf("d3d9 primaries: %u of %ux%u pitch %u source %u, pfnAllocateCb 0x%08lx,"
+                  " first allocation 0x%x\n", n, w, h, pitch, vidpn_source, (unsigned long)hr,
+                  hr >= 0 ? (unsigned)ai[0].hAllocation : 0);
+   }
+   wunlock();
+   return hr;
+}
+
+/* A Direct3D 9 present: the device callback's, not DXGI's. The window and
+ * the rectangles are the runtime's business. */
+long
+malikm_d3d9_present(void *hRTDevice, unsigned src_allocation, unsigned dst_allocation)
+{
+   static volatile LONG said = 0;
+   HRESULT hr = E_INVALIDARG;
+
+   wlock(__func__);
+   if (wselect_rt(hRTDevice) && wactive->lost) {
+      hr = D3DDDIERR_DEVICEREMOVED;
+   } else if (wselect_rt(hRTDevice) && ddi.on && ddi.cb.pfnPresentCb && src_allocation) {
+      D3DDDICB_PRESENT p = {0};
+      p.hSrcAllocation = src_allocation;
+      p.hDstAllocation = dst_allocation;
+      p.hContext = ddi.context;
+      cb_begin("Present", (unsigned)p.hSrcAllocation);
+      hr = cb_end("Present", ddi.cb.pfnPresentCb(ddi.device, &p), (unsigned)p.hSrcAllocation,
+                  (unsigned)p.hDstAllocation);
+   }
+   if (InterlockedIncrement(&said) <= 20 || hr < 0)
+      DebugPrintf("d3d9 present: allocation 0x%x -> 0x%x, 0x%08lx (%s)\n", src_allocation,
+                  dst_allocation, (unsigned long)hr, cb_result_name(hr));
+   wunlock();
+   return hr;
+}
+
 /* The device's screen exists (or will not): fds seen on this thread from
  * now on are looked up, not adopted. */
 void
@@ -3551,6 +3719,8 @@ malikm_unbind_d3dddi(void *hRTDevice)
          live += wbo[k].h != 0;
       DebugPrintf("unbind: runtime device %p, %u buffer(s) still open, %u waiting to be"
                   " destroyed\n", hRTDevice, live, (unsigned)wdead_n);
+      if (dev->d3d9)
+         wdev_give_back(dev);
       wdev_forget(dev);
       memset(dev, 0, sizeof(*dev));
    }
@@ -3659,6 +3829,7 @@ malikm_vdec_export(void *hRTDevice, unsigned gem, unsigned long long *token, uns
 #define SHARED_PRIMARY 3        /* malikm_primary_begin_create, below */
 #define SHARED_PRESENT 4        /* malikm_present_begin_create, below */
 #define SHARED_KMT 5            /* malikm_shared_open, below */
+#define SHARED_OWN 6            /* malikm_d3d9_begin_primary, below */
 #define SHARED_PRIV_MAX 128
 
 static __declspec(thread) struct {
@@ -3826,6 +3997,15 @@ malikm_shared_begin_open(void *hRTDevice, void *hRTResource, unsigned hAllocatio
    shared_next.device = hRTDevice;
    shared_next.rt_resource = hRTResource;
    shared_next.allocation = hAllocation;
+}
+
+/* The next buffer the driver makes on this thread is this primary; until
+ * malikm_shared_end. It goes back with its resource, malikm_shared_destroy. */
+void
+malikm_d3d9_begin_primary(void *hRTDevice, void *hRTResource, unsigned hAllocation)
+{
+   malikm_shared_begin_open(hRTDevice, hRTResource, hAllocation);
+   shared_next.mode = SHARED_OWN;
 }
 
 /*
@@ -4159,7 +4339,7 @@ malikm_shared_destroy(void *hRTDevice, void *hRTResource)
       }
       d.hResource = hRTResource;
       cb_begin("Deallocate(resource)", held);
-      hr = cb_end("Deallocate(resource)", ddi.cb.pfnDeallocateCb((HANDLE)hRTDevice, &d), held, 0);
+      hr = cb_end("Deallocate(resource)", ddi.cb.pfnDeallocateCb(rt_handle(hRTDevice), &d), held, 0);
       MALI_SLOW(slow_t0, "shared-destroy", "resource %p, %u buffer(s) held, pfnDeallocateCb 0x%08lx",
                 hRTResource, held, (unsigned long)hr);
       DebugPrintf("shared destroy: resource %p device %p, idle %d, %u buffer(s) still held,"
@@ -4352,8 +4532,9 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          if (w_escape(&where, sizeof(where)) < 0 || where.GpuVa == 0 || where.Size < sz)
             return -MK_ENOMEM;
          ai.hAllocation = shared_next.allocation;
-      } else if (shared == SHARED_OPEN) {
-         /* The allocation exists: the runtime opened it for this device. */
+      } else if (shared == SHARED_OPEN || shared == SHARED_OWN) {
+         /* The allocation exists: the runtime opened it for this device, or
+          * malikm_d3d9_primaries made it. */
          NTSTATUS est;
          where.hAllocation = shared_next.allocation;
          est = w_escape(&where, sizeof(where));
@@ -4384,7 +4565,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          al.hResource = shared_next.rt_resource;
          al.NumAllocations = 1;
          al.pAllocationInfo = &ai;
-         hr = ddi.cb.pfnAllocateCb(shared_next.device, &al);
+         hr = ddi.cb.pfnAllocateCb(rt_handle(shared_next.device), &al);
          DebugPrintf("shared create: resource %p device %p (bound device %p), %llu bytes:"
                      " pfnAllocateCb 0x%08lx, allocation 0x%x, kernel resource 0x%x\n",
                      shared_next.rt_resource, (void *)shared_next.device, (void *)ddi.device,
@@ -4398,7 +4579,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             DebugPrintf("shared create: no GPU address for allocation 0x%x\n",
                         (unsigned)ai.hAllocation);
             d.hResource = shared_next.rt_resource;
-            ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+            ddi.cb.pfnDeallocateCb(rt_handle(shared_next.device), &d);
             return -MK_ENOMEM;
          }
          DebugPrintf("shared create: allocation 0x%x at GPU 0x%llx, %llu bytes\n",
@@ -4422,13 +4603,13 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          al.hResource = shared_next.rt_resource;
          al.NumAllocations = 1;
          al.pAllocationInfo = &ai;
-         hr = ddi.cb.pfnAllocateCb(shared_next.device, &al);
+         hr = ddi.cb.pfnAllocateCb(rt_handle(shared_next.device), &al);
          if (hr >= 0) {
             where.hAllocation = ai.hAllocation;
             if (w_escape(&where, sizeof(where)) < 0 || where.GpuVa == 0 || where.Size < sz) {
                D3DDDICB_DEALLOCATE d = {0};
                d.hResource = shared_next.rt_resource;
-               ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+               ddi.cb.pfnDeallocateCb(rt_handle(shared_next.device), &d);
                hr = E_FAIL;
             }
          }
@@ -4477,7 +4658,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
             D3DDDICB_DEALLOCATE d = {0};
             d.hResource = shared_next.rt_resource;
-            ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+            ddi.cb.pfnDeallocateCb(rt_handle(shared_next.device), &d);
          }
          return -MK_ENOMEM;
       }
@@ -4494,7 +4675,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
                D3DDDICB_DEALLOCATE d = {0};
                d.hResource = shared_next.rt_resource;
-               ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+               ddi.cb.pfnDeallocateCb(rt_handle(shared_next.device), &d);
             } else if (!shared) {
                w_destroy(ai.hAllocation);
             }
@@ -4517,7 +4698,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       } else if (shared) {
          wbo[h - 1].rt_resource = shared_next.rt_resource;
          wbo[h - 1].rt_device = shared_next.device;
-         wbo[h - 1].primary = shared == SHARED_PRIMARY;
+         wbo[h - 1].primary = shared == SHARED_PRIMARY || shared == SHARED_OWN;
          wbo[h - 1].opened = shared == SHARED_OPEN;
          shared_next.allocation = ai.hAllocation;
          shared_next.done = 1;

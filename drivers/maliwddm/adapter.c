@@ -2380,6 +2380,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     /* Hdmi10Bit 1 on the RK3576: a full-screen R10G10B10A2 swap chain's
      * buffers are the primaries themselves (Mesa patch 0130). */
     u.Primary10 = A->Hdmi.Switch && A->Hdmi.TenPrimaries ? 1 : 0;
+    /* UmdD3D9 (default 0): Direct3D 9 on the GPU for programs (Mesa patch
+     * 0191, docs/dev/D3D9.md). Read at each query. */
+    u.D3D9 = MwSetting(A, L"UmdD3D9", 0) == 1 ? 1 : 0;
     /* UmdD3D11Fixes: a mask of D3D11 corrections in the UMD, 111 on the
      * RK3588 (board-tested) and 0 elsewhere. UmdCompute: D3D11 compute
      * shaders in the processes that have feature level 11_0; not set, it
@@ -2392,7 +2395,8 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
         u.Compute = MwSetting(A, L"UmdCompute", MwUmdComputeDefault(rk3588, fixes)) == 1 ? 1 : 0;
         u.Fixes = MwUmdFixes(fixes, u.Compute);
     }
-    C_ASSERT(FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Fixes) == 14 * sizeof(mw_u32) &&
+    C_ASSERT(FIELD_OFFSET(MW_UMD_ADAPTER_INFO, D3D9) == 13 * sizeof(mw_u32) &&
+             FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Fixes) == 14 * sizeof(mw_u32) &&
              FIELD_OFFSET(MW_UMD_ADAPTER_INFO, Compute) == 15 * sizeof(mw_u32));
     if (n > sizeof(u))
         n = sizeof(u);
