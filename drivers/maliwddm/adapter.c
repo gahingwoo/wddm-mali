@@ -2334,6 +2334,17 @@ static ULONG UmdVideoAv1ZeroCopy(MW_ADAPTER *A)
     return v <= 2 ? v : 0;
 }
 
+/* UmdVideoLarge (MW_UMD_VIDEO_LARGE), default 0 on both chips. To change
+ * once a board has decoded docs/dev/VIDEO-DECODE.md's large pictures right:
+ * 1 on the RK3588, 2 on the RK3576 (whose H.264 above 4096x2304 is what
+ * Windows Setup's film needs). */
+static ULONG UmdVideoLarge(MW_ADAPTER *A)
+{
+    ULONG v = MwSetting(A, L"UmdVideoLarge", 0);
+
+    return v <= 2 ? v : 0;
+}
+
 /* KMTQAITYPE_UMDRIVERPRIVATE: what the UMD may offer (MW_UMD_ADAPTER_INFO,
  * docs/D3D11-UMD.md). Read from the settings at each query, PASSIVE.
  * The UMD's input, if any, is not looked at. */
@@ -2364,7 +2375,8 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                    (MwSetting(A, L"UmdVideo10Bit", 0) == 1 ?
                     MW_UMD_VIDEO_10BIT : 0) |
                    (MwSetting(A, L"UmdVideoProcessor", 0) == 1 ? MW_UMD_VIDEO_PROCESSOR : 0) |
-                   UmdVideoAv1ZeroCopy(A) << 24;
+                   UmdVideoAv1ZeroCopy(A) << 24 |
+                   UmdVideoLarge(A) << 26;
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */
     u.VirtualMode = 0;                  /* WDDM 1.3, physical (WDDM2.md P2 sets it) */
     u.KmdBuild = MW_BUILD;

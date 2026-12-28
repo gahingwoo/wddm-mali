@@ -460,6 +460,57 @@ programs for taller textures.
 Needs a reload of maliwddm (a restart) after a change of the setting, and
 vdpu383.sys with interface 7 (its imports already work for both devices).
 
+### Large pictures (`UmdVideoLarge`)
+
+Off by default, not on a board yet. Sizes beyond 4096x2304
+(`video/vdec.c` `vdec_size_offered`):
+
+| | RK3588 | RK3576 |
+|---|---|---|
+| 0 | 4096x2304 | 4096x2304 |
+| 1 | H.264, HEVC, VP9: sides to 8192, 8192x4352 in all | HEVC, VP9: the same; H.264: 4096x2304 in all, so 2160x3840 too |
+| 2 | as 1 | as 1, and H.264 as on the RK3588 |
+| AV1 | 4096x2304 always | 4096x2304 always |
+
+The RK3588 is sold as decoding H.264 at 7680x4320. Rockchip's brief
+datasheet of the RK3576 promises H.264 level 5.1 only; mainline's rkvdec lists
+65520x65520 for its decoder and MPP has row buffer sizes for more than 4096
+across, so it may well work and only a board can say.
+
+What Microsoft's H.264 decoder (`msmpeg2vdec.dll` 10.0.26100, ARM64) does,
+from `tools/windows/mfsize` on CI's Windows:
+
+- it decodes 4500x3000, 7680x4320 and upright pictures through Direct3D 11,
+  at levels 5.1, 5.2 and 6.0, though its documentation stops at level 5.1;
+- it asks for the number of configurations and does not heed a 0: it makes a
+  decoder of the stream's size anyway. So `CreateVideoDecoder` refuses the
+  sizes that are not offered;
+- its texture has 12 slices for streams with up to 3 references, 16 for 8.
+
+Memory at 4500x3000 with 12 slices: 247 MB of texture, and what the decoder
+keeps itself. That was the motion vectors of every slice (13.7 MB each on the
+VDPU383, 6.8 MB on the VDPU381); for pictures beyond 4096x2304 `take_over`
+gives a picture the memory of one that is no reference any more: with the
+test stream through Microsoft's decoder on CI, 69 MB in all for the VDPU383 and
+36 MB for the VDPU381. The decoder's last log line says how much it was. vdpu383.sys before the branch
+`video-large` of woa-rockchip refuses to import textures above 256 MiB, which
+16 slices are: those pictures are copied.
+
+The picture is drawn by the GPU: no overlay plane is reported, so its width
+does not have to fit the display controller's 4096.
+
+`UmdVideo` 2 names the programs that get a decoder. With `UmdVideoLarge` 1 or
+2 `WWAHost.exe` is one, for Windows Setup's `oobe-intro.mp4` (4500x3000).
+
+On a board, with the setting on and after a full restart (the files are in
+CI's `vdectest-arm64`):
+
+    .\mfsize.exe box-4500x3000-high.mp4 real hash
+    .\mfsize.exe box-4500x3000-high.mp4 none hash
+
+The first has to say `HARDWARE` and both `hash: 12 pictures
+ce3cb4136a7cb4ff`, which is FFmpeg's software decode too.
+
 ## 9. Known issues
 
 - AV1 film grain is not applied by the VDPU383; streams with grain show

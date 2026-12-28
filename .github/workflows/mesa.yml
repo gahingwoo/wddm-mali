@@ -24,6 +24,8 @@ on:
       - 'tools/windows/d3d11gaps.cpp'
       - 'tools/windows/fl11*.h'
       - 'tools/windows/vdectest/**'
+      - 'tools/windows/mfsize/**'
+      - 'tests/data/**'
       - 'tools/windows/vp-test.ps1'
       - 'video/**'
       - 'drivers/malicsf/**'
@@ -661,6 +663,29 @@ jobs:
             $av1zc += [pscustomobject]@{ Tag = $a.k; Exit = $c; Ok = $n[0] -gt 0 -and $n[1] -eq $(if ($a.into) { $n[0] } else { 0 }) }
           }
           Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_AV1D, Env:D3D10UMD_VDEC_FAKE_EXPORT
+          # 0403: 4500x3000 H.264 (UmdVideoLarge, bits 26 and 27), by
+          # vdectest and by Microsoft's own decoder (mfsize): on the
+          # RK3576 with 2 only, on the RK3588 from 1; where it is not
+          # offered, Microsoft's decoder decodes it in software.
+          cl /nologo /W3 /O2 /MD tools\windows\mfsize\mfsize.c /Fe:vt\mfsize.exe
+          if ($LASTEXITCODE) { throw 'mfsize build failed' }
+          $box = (Resolve-Path tests\data\box-4500x3000-high.264).Path
+          $boxmp4 = (Resolve-Path tests\data\box-4500x3000-high.mp4).Path
+          $env:D3D10UMD_VDEC_FAKE_EXPORT = '1'
+          $large = @()
+          foreach ($a in @(@{ k = 'large383v2'; ip = 383; v = 134217730; on = $true }, @{ k = 'large381v1'; ip = 381; v = 67108866; on = $true },
+                           @{ k = 'large383v1'; ip = 383; v = 67108866; on = $false }, @{ k = 'large381v0'; ip = 381; v = 2; on = $false })) {
+            $env:D3D10UMD_VDEC_FAKE_IP = "$($a.ip)"
+            $env:D3D10UMD_UMDVIDEO = "$($a.v)"
+            $before = @(Get-ChildItem C:\mali\log | ForEach-Object { $_.Name })
+            $c = Run-Exe $a.k 'vdectest.exe' "`"$dll`" `"$box`" --fake"
+            $m = Run-Exe "mf$($a.k)" 'mfsize.exe' "`"$boxmp4`" umd `"$dll`"$(if (-not $a.on) { ' hash' })"
+            Get-ChildItem C:\mali\log | Where-Object { $before -notcontains $_.Name } | ForEach-Object { Get-Content $_.FullName } |
+              Select-String 'video:.* destroyed after|video:.*decoder .* created|CreateVideoDecoder|video: NV12' | ForEach-Object { Write-Host $_.Line }
+            $large += [pscustomobject]@{ Tag = $a.k; On = $a.on; Exit = $c; Mf = $m }
+          }
+          Remove-Item Env:D3D10UMD_VDEC_FAKE_IP, Env:D3D10UMD_VDEC_FAKE_EXPORT
+          $mfnone = Run-Exe 'mfnone' 'mfsize.exe' "`"$boxmp4`" none hash"
           # 0108: UmdVideo10Bit lists HEVC Main 10 and VP9 profile 2 with P010
           # on the VDPU381; on the VDPU383 (the RK3576) also AV1 Main.
           $env:D3D10UMD_UMDVIDEO = '4194306'
@@ -777,6 +802,18 @@ jobs:
           $o = $t['probe10bit981']
           if ($p10_981 -ne 0 -or $o -notmatch 'decoder profiles: 6' -or $o -notmatch 'AV1 Main NV12 yes P010 yes' -or
               $o -notmatch 'HEVC Main 10 NV12 no P010 yes') { throw "UmdVideo10Bit with the RK3588 AV1 decoder: expected AV1 Main once, NV12 and P010 ($p10_981)" }
+          foreach ($r in $large) {
+            $o = (Get-Content "vdec-$($r.Tag).txt") -join "`n"
+            $m = (Get-Content "vdec-mf$($r.Tag).txt") -join "`n"
+            if ($r.On) {
+              if ($r.Exit -ne 0 -or $o -notmatch 'fake pattern: MATCH') { throw "$($r.Tag): 4500x3000 through vdectest failed ($($r.Exit))" }
+              if ($r.Mf -ne 0 -or $m -notmatch 'result: HARDWARE: 12 pictures \(12 in textures\).*\(4512x3008\), 0 refused.* 12 pictures submitted') { throw "$($r.Tag): Media Foundation did not decode 4500x3000 with the driver ($($r.Mf))" }
+            } else {
+              if ($r.Exit -eq 0) { throw "$($r.Tag): vdectest got a 4500x3000 decoder that is not offered" }
+              if ($r.Mf -ne 0 -or $m -notmatch 'result: software: 12 pictures.* 0 decoders' -or $m -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "$($r.Tag): Media Foundation did not go to software ($($r.Mf))" }
+            }
+          }
+          if ($mfnone -ne 0 -or ((Get-Content vdec-mfnone.txt) -join "`n") -notmatch 'hash: 12 pictures ce3cb4136a7cb4ff') { throw "mfsize's software pictures are not FFmpeg's ($mfnone)" }
           if ($codecRuns.Count -lt 4) { throw "expected 4 HEVC/VP9/AV1 runs from reglog.md5, got $($codecRuns.Count)" }
           foreach ($r in $codecRuns) {
             $out = (Get-Content "vdec-$($r.Tag).txt" -ErrorAction SilentlyContinue) -join "`n"
@@ -790,7 +827,10 @@ jobs:
           name: vdectest-arm64
           path: |
             vt/vdectest.exe
+            vt/mfsize.exe
             tools/windows/vp-test.ps1
+            tests/data/box-4500x3000-high.264
+            tests/data/box-4500x3000-high.mp4
             tests/data/testsrc-176x144-high.264
             tests/data/testsrc-176x144-main.hevc
             tests/data/testsrc-176x144-p0.ivf

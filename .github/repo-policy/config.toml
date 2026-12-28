@@ -17,6 +17,11 @@ reason = "short clips of ffmpeg's test picture for the decoder tests"
 
 [[allow]]
 rule = "binary"
+path = "tests/data/box-*"
+reason = "twelve 4500x3000 pictures of ffmpeg's test sources, 34 KB, for the large pictures"
+
+[[allow]]
+rule = "binary"
 path = "tests/board-test/clips/ramp-*"
 reason = "short 10-bit clips of a ramp with all 1024 levels, for board-test.ps1"
 
