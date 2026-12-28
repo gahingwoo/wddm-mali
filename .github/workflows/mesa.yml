@@ -325,6 +325,7 @@ jobs:
             -Degl=disabled -Dglx=disabled -Dgbm=disabled `
             '-Dvideo-codecs=' -Dmicrosoft-clc=disabled -Dspirv-to-dxil=false `
             -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false `
+            -Dc_link_args=/MAP -Dcpp_link_args=/MAP `
             '-Dc_args=-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert' '-Dcpp_args=-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert'
           # meson decides clang-cl has no __attribute__((packed)), so PACKED
           # expands to nothing; it does have it, and libpan's kernel argument
@@ -389,6 +390,8 @@ jobs:
           # executes them, so the pixels are arbitrary (exit code 2).
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
+          # Which function is where, for CPU samples from a board.
+          Get-ChildItem build -Recurse -Filter libgallium_d3d10*.map | Select-Object -First 1 | Copy-Item -Destination out\libgallium_d3d10.map
           Get-ChildItem build -Recurse -Filter libgallium_d3d10.pdb | Select-Object -First 1 | Copy-Item -Destination out\
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           $cdb = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue |
