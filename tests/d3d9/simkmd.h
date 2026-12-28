@@ -23,8 +23,18 @@ static std::vector<Alloc> allocs;
 static UINT64 next_va = 0x2000000;
 static UINT renders, presents, flips, primaries, bad, resources, modes;
 static LONG live;
+// A lost device: what was made before is answered with STATUS_DEVICE_REMOVED
+// and D3DKMTGetDeviceState says lose_as. A new kernel device works.
+static int lose_as;
+static bool lost;
+static UINT contexts, dead_contexts;
+static D3DKMT_HANDLE sim_device, dead_device;
+static const NTSTATUS REMOVED = (NTSTATUS)0xC00002B6;
+static bool dead_context(D3DKMT_HANDLE c) { return (c - 0x47000001) / 4 < dead_contexts; }
+static bool ours_context(D3DKMT_HANDLE c) { return (c - 0x47000001) / 4 < contexts; }
+static bool dead(D3DKMT_HANDLE device) { return lost && device && device == dead_device; }
 static SRWLOCK lock = SRWLOCK_INIT;
-enum : D3DKMT_HANDLE { ALLOC = 0x45000000, RES = 0x46000000, CONTEXT = 0x47000001 };
+enum : D3DKMT_HANDLE { ALLOC = 0x45000000, RES = 0x46000000, CONTEXT = 0x47000001 };        // contexts: CONTEXT + 4 n
 
 static Alloc *find(D3DKMT_HANDLE h)
 {
@@ -107,6 +117,8 @@ static NTSTATUS APIENTRY Escape(const D3DKMT_ESCAPE *e)
 {
     if (e->Type != D3DKMT_ESCAPE_DRIVERPRIVATE)
         return real_D3DKMTEscape(e);
+    if (dead(e->hDevice))
+        return REMOVED;
     AcquireSRWLockExclusive(&lock);
     NTSTATUS st = escape(e->pPrivateDriverData, e->PrivateDriverDataSize);
     ReleaseSRWLockExclusive(&lock);
@@ -120,7 +132,10 @@ static D3DDDI_PATCHLOCATIONLIST dma_patches[16];
 SIM_REAL(D3DKMTCreateContext);
 static NTSTATUS APIENTRY CreateContext(D3DKMT_CREATECONTEXT *c)
 {
-    c->hContext = CONTEXT;
+    if (dead(c->hDevice))
+        return REMOVED;
+    sim_device = c->hDevice;
+    c->hContext = CONTEXT + 4 * contexts++;
     c->pCommandBuffer = dma;
     c->CommandBufferSize = sizeof dma;
     c->pAllocationList = dma_allocs;
@@ -133,12 +148,14 @@ static NTSTATUS APIENTRY CreateContext(D3DKMT_CREATECONTEXT *c)
 SIM_REAL(D3DKMTDestroyContext);
 static NTSTATUS APIENTRY DestroyContext(const D3DKMT_DESTROYCONTEXT *c)
 {
-    return c->hContext == CONTEXT ? 0 : real_D3DKMTDestroyContext(c);
+    return ours_context(c->hContext) ? 0 : real_D3DKMTDestroyContext(c);
 }
 
 static NTSTATUS create(D3DKMT_CREATEALLOCATION *a, bool two)
 {
     NTSTATUS st = 0;
+    if (dead(a->hDevice))
+        return REMOVED;
     AcquireSRWLockExclusive(&lock);
     if (a->Flags.CreateResource)
         a->hResource = RES + ++resources * 4;
@@ -219,6 +236,8 @@ static NTSTATUS APIENTRY DestroyAllocation2(const D3DKMT_DESTROYALLOCATION2 *a)
 SIM_REAL(D3DKMTLock);
 static NTSTATUS APIENTRY Lock(D3DKMT_LOCK *l)
 {
+    if (dead(l->hDevice))
+        return REMOVED;
     Alloc *a = find(l->hAllocation);
     if (!a)
         return real_D3DKMTLock(l);
@@ -234,8 +253,17 @@ static NTSTATUS APIENTRY Unlock(const D3DKMT_UNLOCK *u)
 SIM_REAL(D3DKMTRender);
 static NTSTATUS APIENTRY Render(D3DKMT_RENDER *r)
 {
+    if (dead_context(r->hContext))
+        return REMOVED;
+    if (lose_as && !lost && renders == 300) {
+        printf("INFO sim: the GPU is reset, device state %d\n", lose_as);
+        lost = true;
+        dead_contexts = contexts;
+        dead_device = sim_device;
+        return REMOVED;
+    }
     renders++;
-    if (r->hContext != CONTEXT)
+    if (!ours_context(r->hContext))
         wrong("submission on context", r->hContext);
     if (r->CommandLength < sizeof(MW_COMMAND) || ((MW_COMMAND *)dma)->Type != MW_CMD_JOB)
         wrong("command of bytes", r->CommandLength);
@@ -254,7 +282,9 @@ static NTSTATUS APIENTRY Render(D3DKMT_RENDER *r)
 SIM_REAL(D3DKMTSignalSynchronizationObject2);
 static NTSTATUS APIENTRY SignalSynchronizationObject2(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 *s)
 {
-    if (s->hContext != CONTEXT)
+    if (dead_context(s->hContext))
+        return REMOVED;
+    if (!ours_context(s->hContext))
         return real_D3DKMTSignalSynchronizationObject2(s);
     if (s->Flags.EnqueueCpuEvent)
         SetEvent(s->CpuEventHandle);
@@ -264,10 +294,12 @@ static NTSTATUS APIENTRY SignalSynchronizationObject2(const D3DKMT_SIGNALSYNCHRO
 SIM_REAL(D3DKMTPresent);
 static NTSTATUS APIENTRY Present(D3DKMT_PRESENT *p)
 {
+    if (dead_context(p->hContext))
+        return REMOVED;
     Alloc *a = find(p->hSource);
     presents++;
     flips += p->Flags.Flip;
-    if (p->hContext != CONTEXT)
+    if (!ours_context(p->hContext))
         wrong("present on context", p->hContext);
     if (!a)
         wrong("present of allocation", p->hSource);
@@ -296,13 +328,22 @@ static NTSTATUS APIENTRY SetDisplayMode(D3DKMT_SETDISPLAYMODE *m)
     return 0;
 }
 
+SIM_REAL(D3DKMTGetDeviceState);
+static NTSTATUS APIENTRY GetDeviceState(D3DKMT_GETDEVICESTATE *g)
+{
+    if (!dead(g->hDevice) || g->StateType != D3DKMT_DEVICESTATE_EXECUTION)
+        return real_D3DKMTGetDeviceState(g);
+    g->ExecutionState = (D3DKMT_DEVICEEXECUTION_STATE)lose_as;
+    return 0;
+}
+
 struct Hook { const char *name; void *ours; void **real; };
 #define SIM_HOOK(n) {"D3DKMT" #n, (void *)n, (void **)&real_D3DKMT##n}
 static const Hook hooks[] = {
     SIM_HOOK(QueryAdapterInfo), SIM_HOOK(Escape), SIM_HOOK(CreateContext), SIM_HOOK(DestroyContext),
     SIM_HOOK(CreateAllocation), SIM_HOOK(CreateAllocation2), SIM_HOOK(DestroyAllocation), SIM_HOOK(DestroyAllocation2),
     SIM_HOOK(Lock), SIM_HOOK(Unlock), SIM_HOOK(Render), SIM_HOOK(SignalSynchronizationObject2), SIM_HOOK(Present),
-    SIM_HOOK(SetDisplayMode),
+    SIM_HOOK(SetDisplayMode), SIM_HOOK(GetDeviceState),
 };
 
 } // namespace sim

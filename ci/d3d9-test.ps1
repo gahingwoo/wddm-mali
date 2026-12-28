@@ -58,6 +58,17 @@ if ($Panfrost) {
   $v = @{ GALLIUM_DRIVER = 'panfrost'; MALIKM_TRACE = '0' }
   $null = Run 'sim' "umd=$Dll kmd=sim nocheck full" $v
   $null = Run 'sim-ex' "umd=$Dll kmd=sim nocheck full ex" $v
+  # A reset of the GPU (a job too long): the kernel gives the device state 2 or
+  # 3, and a program mends that with TestCooperativeLevel and Reset. State 4 is
+  # the adapter's stop, where the runtime allows no Reset, with WARP neither:
+  # it takes a new IDirect3D9.
+  foreach ($x in '', ' ex') {
+    foreach ($l in 2, 3, 4) {
+      $n = "sim-lost-$l$($x.Trim())"
+      $t = Run $n "umd=$Dll kmd=sim show=$(if ($l -eq 4) { 13000 } else { 4000 }) lose=$l$x" $v
+      if ($l -ne 4 -and -not ($t -match '^PASS show-reset')) { $bad += "$n (Reset did not mend it)" }
+    }
+  }
   foreach ($gpu in 'g52', 'g610') {
     $v = @{ GALLIUM_DRIVER = 'panfrost'; D3D10UMD_UMDD3D9 = '1'; MALIKM_FAKE = '1'; MALIKM_FAKE_GPU = $gpu }
     $null = Run "panfrost-$gpu" "umd=$Dll nocheck" $v

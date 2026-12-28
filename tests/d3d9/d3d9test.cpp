@@ -14,6 +14,8 @@
 // runs a build of maliumd with softpipe, which needs no kernel driver.
 //
 //   kmd=sim   with umd=: the kernel driver is played too (simkmd.h).
+//   lose=     with kmd=sim: after 300 submissions the GPU is reset, and the
+//             kernel gives the device this state: 2 reset, 3 hung, 4 stopped.
 //   out=      every picture as <name>.raw there: width and height in 32 bits
 //             each, then BGRA rows. A run with no umd= on WARP makes a
 //             reference.
@@ -21,11 +23,12 @@
 //             the program as <name>.bmp, ours on the left, theirs on the right.
 //   ex        IDirect3D9Ex, as WPF uses.
 //   full      a full screen swap chain as well.
+//   only=     one picture, or queries, present, reset or fullscreen.
 //   show=     keep the window open and draw into it for so long.
 //   nocheck   the pixels are only reported (a driver that draws nothing).
 //
 // Each line starts with PASS, FAIL or SKIP; "done, N failed" is the last.
-// Exit code: 0 no failure, 1 failures, 2 no device, 3 usage.
+// Exit code: 0 no failure, 1 failures, 2 no device, 3 usage, 5 stopped.
 //
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -69,6 +72,40 @@ static const char *g_what;
     } while (0)
 
 #include "umdhook.h"
+
+// Where the program is. A minute without a word of it, and a second thread
+// says so, writes d3d9test-hang.dmp with every stack, and ends it (exit 5).
+static const char *volatile g_stage = "start";
+static volatile LONG g_beat;
+
+static void stage(const char *what)
+{
+    g_stage = what;
+    InterlockedIncrement(&g_beat);
+}
+
+typedef BOOL(WINAPI *PFN_DUMP)(HANDLE, DWORD, HANDLE, int, void *, void *, void *);
+static PFN_DUMP p_dump;
+
+static DWORD WINAPI watch(void *)
+{
+    LONG seen = g_beat;
+    for (int quiet = 0; quiet < 60; quiet++) {
+        Sleep(1000);
+        if (g_beat != seen)
+            seen = g_beat, quiet = 0;
+    }
+    // Not through stdio: the other thread may hold its lock.
+    char t[160];
+    DWORD done;
+    int n = snprintf(t, sizeof t, "FAIL no progress for 60 s at: %s (d3d9test-hang.dmp)\r\n", g_stage);
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), t, n, &done, nullptr);
+    HANDLE f = CreateFileA("d3d9test-hang.dmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (p_dump && f != INVALID_HANDLE_VALUE)
+        p_dump(GetCurrentProcess(), GetCurrentProcessId(), f, 0, nullptr, nullptr, nullptr);
+    TerminateProcess(GetCurrentProcess(), 5);
+    return 0;
+}
 
 template <typename I> static void drop(I *&i)
 {
@@ -1047,7 +1084,11 @@ static const Case kCases[] = {
 
 static bool wanted(const char *name)
 {
-    if (g_only && strcmp(g_only, name))
+    // What a check draws belongs to it.
+    const bool check = g_only && ((!strcmp(g_only, "reset") && !strncmp(name, "reset-", 6)) ||
+                                  (!strcmp(g_only, "present") && !strcmp(name, "on-screen")) ||
+                                  (!strcmp(g_only, "fullscreen") && !strcmp(name, "after-fullscreen")));
+    if (g_only && strcmp(g_only, name) && !check)
         return false;
     for (const char *s = g_skip; s && *s;) {
         size_t n = strcspn(s, ",");
@@ -1271,6 +1312,7 @@ static void check_caps()
 
 static void check_queries()
 {
+    stage("queries");
     IDirect3DQuery9 *q = nullptr, *e = nullptr;
     DWORD n = 0;
     BOOL done = FALSE;
@@ -1312,6 +1354,7 @@ static void run_case(const Case &c, const char *as = nullptr)
         g_skipped++;
         return;
     }
+    stage(name);
     begin();
     T(dev->BeginScene());
     c.draw();
@@ -1325,6 +1368,7 @@ static void run_case(const Case &c, const char *as = nullptr)
 // a driver that is restarted: show=, and MALIKM_FAKE_LOST in CI.
 static void check_reset()
 {
+    stage("reset");
     static const UINT sizes[][2] = {{200, 150}, {64, 64}, {128, 128}};
     char name[64], t[128];
     for (auto &s : sizes) {
@@ -1351,6 +1395,7 @@ static void check_reset()
 
 static void check_present()
 {
+    stage("present");
     HRESULT hr = S_OK;
     char t[64];
     begin();
@@ -1413,6 +1458,7 @@ static void check_present()
 // A full screen swap chain of the desktop's size, and back to the window.
 static void check_fullscreen()
 {
+    stage("fullscreen");
     D3DDISPLAYMODE m = {};
     const D3DPRESENT_PARAMETERS windowed = g_pp;
     const UINT w = g_w, h = g_h;
@@ -1458,17 +1504,49 @@ static void check_fullscreen()
         run_case(kCases[1], "after-fullscreen");
 }
 
+static HRESULT new_direct3d()
+{
+    HRESULT hr = S_OK;
+    drop(d3d);
+    if (g_ex)
+        hr = Direct3DCreate9Ex(D3D_SDK_VERSION, (IDirect3D9Ex **)&d3d);
+    else
+        d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d)
+        return FAILED(hr) ? hr : E_FAIL;
+    RECT r;
+    GetClientRect(g_window, &r);
+    g_w = r.right > 0 ? r.right : 128, g_h = r.bottom > 0 ? r.bottom : 128;
+    return make_device();
+}
+
 // For a board: a window to look at, to size and to cover, that keeps going
-// when the driver is restarted (Reset or a new device, and the time it took).
+// when the driver is restarted or the GPU is reset. It does what programs do,
+// in this order, and says which step brought the picture back:
+//   1. TestCooperativeLevel until D3DERR_DEVICENOTRESET, then Reset. That is
+//      all Direct3D 9 documents, and all most games do.
+//      9Ex: Reset at D3DERR_DEVICEHUNG and D3DERR_DEVICELOST (CheckDeviceState).
+//   2. 9Ex: at D3DERR_DEVICEREMOVED, or if that Reset fails, a new
+//      IDirect3D9Ex and device, as documented. Direct3D 9: only after ten
+//      seconds of step 1, first a new device on the old IDirect3D9, then a new
+//      IDirect3D9.
+// "show" is whether it draws at the end. "show-reset" fails where the runtime
+// allowed a Reset and it did not work, which is the driver's fault. After a
+// restart of the adapter the runtime never allows one: D3DERR_DEVICELOST for
+// good, with Microsoft's WARP as well (docs/dev/D3D9.md).
 static void show(DWORD ms)
 {
     ShowWindow(g_window, SW_SHOWNORMAL);
     const ULONGLONG start = GetTickCount64();
-    ULONGLONG lost_at = 0, second = start;
-    unsigned frames = 0, all = 0, losses = 0;
+    ULONGLONG lost_at = 0, second = start, tried = 0;
+    unsigned frames = 0, all = 0, losses = 0, by_reset = 0, allowed = 0;
+    bool may_reset = false;
+    HRESULT last_state = S_OK, last_reset = S_OK;
+    const char *how = "";
     RECT was;
     GetClientRect(g_window, &was);
     while (GetTickCount64() - start < ms) {
+        stage("show");
         pump();
         RECT now;
         GetClientRect(g_window, &now);
@@ -1497,51 +1575,91 @@ static void show(DWORD ms)
         }
         if (dev && SUCCEEDED(hr)) {
             frames++, all++;
-            if (lost_at)
-                printf("INFO draws again after %llu ms\n", GetTickCount64() - lost_at);
+            if (lost_at) {
+                printf("INFO draws again after %llu ms, by %s\n", GetTickCount64() - lost_at, how);
+                by_reset += !strcmp(how, "Reset");
+            }
             lost_at = 0;
         } else {
+            const ULONGLONG t = GetTickCount64();
             if (!lost_at) {
                 losses++;
-                lost_at = GetTickCount64();
+                lost_at = tried = t;
+                last_state = last_reset = S_OK;
+                may_reset = false;
                 printf("INFO device lost: 0x%08lx\n", (unsigned long)hr);
             }
             Sleep(100);
-            HRESULT state = dev ? dev->TestCooperativeLevel() : E_FAIL;
-            HRESULT again = dev && state == D3DERR_DEVICENOTRESET ? dev->Reset(&g_pp) : E_FAIL;
-            if (FAILED(again) && state != D3DERR_DEVICELOST) {
-                drop(dev);
-                drop(d3d);
-                if (g_ex)
-                    Direct3DCreate9Ex(D3D_SDK_VERSION, (IDirect3D9Ex **)&d3d);
-                else
-                    d3d = Direct3DCreate9(D3D_SDK_VERSION);
-                if (d3d) {
-                    RECT r;
-                    GetClientRect(g_window, &r);
-                    g_w = r.right > 0 ? r.right : 128, g_h = r.bottom > 0 ? r.bottom : 128;
-                    again = make_device();
-                }
-                printf("INFO state 0x%08lx, new device 0x%08lx\n", (unsigned long)state, (unsigned long)again);
+            // 9Ex's TestCooperativeLevel is S_OK whatever happened.
+            const HRESULT state = !dev   ? E_FAIL
+                                  : g_ex ? ((IDirect3DDevice9Ex *)dev)->CheckDeviceState(g_window)
+                                         : dev->TestCooperativeLevel();
+            if (dev && state != last_state)
+                printf("INFO %llu ms: %s 0x%08lx\n", GetTickCount64() - lost_at,
+                       g_ex ? "CheckDeviceState" : "TestCooperativeLevel", (unsigned long)state);
+            last_state = state;
+            bool back = false;
+            const bool ex_reset = g_ex && (state == D3DERR_DEVICEHUNG || state == D3DERR_DEVICELOST ||
+                                           state == D3DERR_DEVICENOTRESET) && SUCCEEDED(last_reset);
+            if (dev && (g_ex ? ex_reset : state == D3DERR_DEVICENOTRESET)) {
+                allowed += !may_reset;
+                may_reset = true;
+                const HRESULT again = dev->Reset(&g_pp);
+                if (again != last_reset || SUCCEEDED(again))
+                    printf("INFO %llu ms: Reset 0x%08lx\n", GetTickCount64() - lost_at, (unsigned long)again);
+                last_reset = again;
+                back = SUCCEEDED(again);
+                how = "Reset";
             }
-            fflush(stdout);
+            const bool other = g_ex && dev && !ex_reset && FAILED(state);
+            if (!back && (other || t - tried >= 10000 || (!dev && t - tried >= 1000))) {
+                tried = t;
+                if (dev && !g_ex) {
+                    printf("INFO TestCooperativeLevel and Reset did not bring it back in ten seconds\n");
+                    drop(dev);
+                    const HRESULT on_old = make_device();
+                    printf("INFO %llu ms: new device on the old IDirect3D9: 0x%08lx\n", GetTickCount64() - lost_at,
+                           (unsigned long)on_old);
+                    how = "a new device";
+                    back = SUCCEEDED(on_old);
+                }
+                if (!back) {
+                    drop(dev);
+                    const HRESULT anew = new_direct3d();
+                    printf("INFO %llu ms: new IDirect3D9 and device: 0x%08lx\n", GetTickCount64() - lost_at,
+                           (unsigned long)anew);
+                    how = "a new IDirect3D9";
+                }
+            }
         }
         if (GetTickCount64() - second >= 5000) {
             printf("INFO %.0f frames a second\n", frames * 1000.0 / (GetTickCount64() - second));
-            fflush(stdout);
             second = GetTickCount64();
             frames = 0;
         }
     }
-    char t[96];
+    char t[128];
     snprintf(t, sizeof t, "%u frames, %u losses, %s at the end", all, losses, lost_at ? "no picture" : "drawing");
     say("show", !lost_at && all > 0, t);
+    if (losses) {
+        snprintf(t, sizeof t, "%u losses, Reset allowed after %u, worked after %u", losses, allowed, by_reset);
+        if (allowed)
+            say("show-reset", by_reset >= allowed, t);
+        else
+            printf("SKIP show-reset: %s\n", t);
+    }
 }
 
 int main(int argc, char **argv)
 {
     DWORD show_ms = 0;
     bool full = false;
+    // First of all, and every line at once: a run that stopped before the
+    // driver was loaded said nothing (TaishanPi 4M, 2026-12-28).
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (HMODULE h = LoadLibraryA("dbghelp.dll"))
+        p_dump = (PFN_DUMP)GetProcAddress(h, "MiniDumpWriteDump");
+    CreateThread(nullptr, 0, watch, nullptr, 0, nullptr);
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -1564,6 +1682,8 @@ int main(int argc, char **argv)
             show_ms = (DWORD)atoi(a + 5);
         } else if (!strcmp(a, "kmd=sim")) {
             sim::on = true;
+        } else if (!strncmp(a, "lose=", 5)) {
+            sim::lose_as = atoi(a + 5);
         } else if (!strcmp(a, "trace")) {
             sim::trace = true;
         } else if (!strcmp(a, "full")) {
@@ -1587,7 +1707,10 @@ int main(int argc, char **argv)
 #endif
            g_ex ? "Ex" : "");
 
-    HMODULE c = LoadLibraryA("d3dcompiler_47.dll"), m = LoadLibraryA("d3d9.dll");
+    stage("loading d3dcompiler_47.dll");
+    HMODULE c = LoadLibraryA("d3dcompiler_47.dll");
+    stage("loading d3d9.dll");
+    HMODULE m = LoadLibraryA("d3d9.dll");
     p_compile = c ? (PFN_COMPILE)GetProcAddress(c, "D3DCompile") : nullptr;
     p_assemble = c ? (PFN_ASSEMBLE)GetProcAddress(c, "D3DAssemble") : nullptr;
     if (!m || !p_compile) {
@@ -1599,6 +1722,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    stage("making the window");
     WNDCLASSA wc = {};
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleA(nullptr);
@@ -1611,9 +1735,11 @@ int main(int argc, char **argv)
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     g_window = CreateWindowA("d3d9test", "d3d9test", WS_OVERLAPPEDWINDOW, 60, 60, r.right - r.left, r.bottom - r.top,
                              nullptr, nullptr, wc.hInstance, nullptr);
+    stage("showing the window");
     ShowWindow(g_window, SW_SHOWNOACTIVATE);
     pump();
 
+    stage("Direct3DCreate9");
     HRESULT hr = S_OK;
     if (g_ex)
         hr = Direct3DCreate9Ex(D3D_SDK_VERSION, (IDirect3D9Ex **)&d3d);
@@ -1624,12 +1750,14 @@ int main(int argc, char **argv)
         return 2;
     }
     D3DADAPTER_IDENTIFIER9 id = {};
+    stage("GetAdapterIdentifier and GetDeviceCaps");
     hr = d3d->GetAdapterIdentifier(0, 0, &id);
     printf("INFO adapter 0: \"%s\", driver %s, device %s (0x%08lx)\n", id.Description, id.Driver, id.DeviceName, (unsigned long)hr);
     if (!show_ms)
         check_caps();
     if (show_ms)
         g_w = 640, g_h = 480;
+    stage("CreateDevice");
     hr = make_device();
     printf("INFO CreateDevice: 0x%08lx\n", (unsigned long)hr);
     // Which drivers the process has: the Mali's, WARP, or Direct3D 9 on 12.
@@ -1652,12 +1780,14 @@ int main(int argc, char **argv)
     } else {
         for (const Case &k : kCases)
             run_case(k);
-        if (!g_only) {
+        if (!g_only || !strcmp(g_only, "queries"))
             check_queries();
+        if (!g_only || !strcmp(g_only, "present") || !strcmp(g_only, "on-screen"))
             check_present();
+        if (!g_only || !strcmp(g_only, "reset"))
             check_reset();
-            if (full)
-                check_fullscreen();
+        if (g_only ? !strcmp(g_only, "fullscreen") : full) {
+            check_fullscreen();
         }
     }
     drop(dev);
