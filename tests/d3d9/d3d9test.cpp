@@ -1204,6 +1204,26 @@ static void t_alike_textures()
     }
 }
 
+// The six faces next to each other, and under them their second level.
+static void show_cube(IDirect3DCubeTexture9 *t, float left, float top, int levels)
+{
+    struct { float x, y, z, w, u, v, r; } q[4];
+    T(dev->SetTexture(0, t));
+    T(dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+    T(dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0)));
+    for (int i = 0; i < 12; i++) {
+        if (i % 2 >= levels)
+            continue;
+        const float n = i & 1 ? 6.f : 14.f, x = left + (i / 2) * 15.f - .5f, y = top + (i & 1 ? 16.f : 0.f) - .5f, g = i / 2 & 1 ? -1.f : 1.f;
+        for (int k = 0; k < 4; k++) {
+            const float e = k & 1 ? .8f : -.8f, h = k & 2 ? .8f : -.8f;
+            q[k] = {x + (k & 1) * n, y + (k >> 1) * n, .5f, 1, i < 4 ? g : e, i < 4 ? e : i < 8 ? g : h, i < 8 ? h : g};
+        }
+        T(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]));
+    }
+    T(dev->SetTexture(0, nullptr));
+}
+
 // Parts of a texture that change, and one staging texture for many: how a
 // program that loads as it goes brings its textures up to date.
 static void t_streaming()
@@ -1295,18 +1315,7 @@ static void t_streaming()
             T(cs->UnlockRect((D3DCUBEMAP_FACES)(f / 2), f & 1));
         }
         T(dev->UpdateTexture(cs, cd));
-        struct { float x, y, z, w, u, v, r; } q[4];
-        T(dev->SetTexture(0, cd));
-        T(dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
-        T(dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0)));
-        for (int i = 0; i < 12; i++) {
-            const float n = i & 1 ? 6.f : 14.f, x = 36 + (i / 2) * 15.f - .5f, y = (i & 1 ? 106.f : 90.f) - .5f, g = i / 2 & 1 ? -1.f : 1.f;
-            for (int k = 0; k < 4; k++) {
-                const float e = k & 1 ? .8f : -.8f, h = k & 2 ? .8f : -.8f;
-                q[k] = {x + (k & 1) * n, y + (k >> 1) * n, .5f, 1, i < 4 ? g : e, i < 4 ? e : i < 8 ? g : h, i < 8 ? h : g};
-            }
-            T(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]));
-        }
+        show_cube(cd, 36, 90, 2);
         T(dev->SetTexture(0, nullptr));
     }
     drop(cs);
@@ -1374,6 +1383,154 @@ static void t_vertex_types()
     drop(ps);
 }
 
+// The faces of a cube locked one after the other, as a program does that works
+// its surroundings' light out itself: the rocks in Unigine Valley are lit by
+// such a cube, and were black.
+static void t_locked_cube()
+{
+    clear();
+    static const DWORD how[3] = {0, D3DLOCK_DISCARD, D3DLOCK_NO_DIRTY_UPDATE};
+    for (int n = 0; n < 3; n++) {
+        IDirect3DCubeTexture9 *t = nullptr;
+        T(dev->CreateCubeTexture(16, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t, nullptr));
+        if (!t)
+            return;
+        for (int f = 0; f < 6; f++) {
+            D3DLOCKED_RECT r = {};
+            T(t->LockRect((D3DCUBEMAP_FACES)f, 0, &r, nullptr, f && n == 1 ? 0 : how[n]));   // the runtime has DISCARD for the first only
+            for (int y = 0; r.pBits && y < 16; y++)
+                for (int x = 0; x < 16; x++)
+                    ((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = tint(f + n) - (x * 4 + y * 0x400);
+            T(t->UnlockRect((D3DCUBEMAP_FACES)f, 0));
+        }
+        show_cube(t, 2, 2 + n * 18.f, 1);
+        // A part of one, read before it is written: the rest stays.
+        const RECT part = {4, 4, 12, 10};
+        D3DLOCKED_RECT r = {};
+        T(t->LockRect((D3DCUBEMAP_FACES)(3 + n % 2), 0, &r, &part, 0));
+        for (int y = 0; r.pBits && y < 6; y++)
+            for (int x = 0; x < 8; x++)
+                ((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] ^= 0xffffff;
+        T(t->UnlockRect((D3DCUBEMAP_FACES)(3 + n % 2), 0));
+        show_cube(t, 2, 58 + n * 18.f, 1);
+        drop(t);
+    }
+    // One that was drawn into, a face at a time, and one face read back.
+    IDirect3DCubeTexture9 *t = nullptr;
+    IDirect3DSurface9 *back = nullptr, *s = nullptr, *m = nullptr;
+    T(dev->GetRenderTarget(0, &back));
+    T(dev->CreateCubeTexture(16, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &t, nullptr));
+    T(dev->CreateOffscreenPlainSurface(16, 16, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &m, nullptr));
+    for (int f = 0; t && m && f < 6; f++) {
+        T(t->GetCubeMapSurface((D3DCUBEMAP_FACES)f, 0, &s));
+        T(dev->SetRenderTarget(0, s));
+        T(dev->Clear(0, nullptr, D3DCLEAR_TARGET, tint(f + 1), 1, 0));
+        if (f == 4)
+            T(dev->GetRenderTargetData(s, m));
+        drop(s);
+    }
+    T(dev->SetRenderTarget(0, back));
+    if (t && m) {
+        show_cube(t, 2, 112, 1);
+        const POINT at = {100, 100};
+        T(dev->UpdateSurface(m, nullptr, back, &at));
+    }
+    drop(m);
+    drop(t);
+    drop(back);
+}
+
+static void t_volume()
+{
+    clear();
+    T(dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
+    T(dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+    for (int n = 0; n < 3; n++) {
+        const D3DFORMAT f = n == 1 ? D3DFMT_L8 : D3DFMT_A8R8G8B8;
+        IDirect3DVolumeTexture9 *s = nullptr, *t = nullptr;
+        if (n < 2)      // through system memory, every level
+            T(dev->CreateVolumeTexture(16, 16, 8, 0, 0, f, D3DPOOL_SYSTEMMEM, &s, nullptr));
+        T(dev->CreateVolumeTexture(16, 16, 8, n < 2 ? 0 : 1, n < 2 ? 0 : D3DUSAGE_DYNAMIC, f, D3DPOOL_DEFAULT, &t, nullptr));
+        IDirect3DVolumeTexture9 *w = n < 2 ? s : t;
+        if (!w || !t)
+            return;
+        for (UINT l = 0; l < w->GetLevelCount(); l++) {
+            D3DLOCKED_BOX b = {};
+            const UINT size = 16 >> l ? 16 >> l : 1, deep = 8 >> l ? 8 >> l : 1;
+            T(w->LockBox(l, &b, nullptr, n < 2 ? 0 : D3DLOCK_DISCARD));
+            for (UINT z = 0; b.pBits && z < deep; z++)
+                for (UINT y = 0; y < size; y++)
+                    for (UINT x = 0; x < size; x++) {
+                        BYTE *p = (BYTE *)b.pBits + z * b.SlicePitch + y * b.RowPitch;
+                        if (n == 1)
+                            p[x] = (BYTE)(z * 28 + (x * 2 < size ? 20 : 0) + l * 8);
+                        else
+                            ((DWORD *)p)[x] = tint(z + n, l) - (y * 2 < size ? 0x202020 : 0);
+                    }
+            T(w->UnlockBox(l));
+        }
+        if (n < 2) {
+            T(dev->UpdateTexture(s, t));
+        } else {
+            // A box inside it.
+            const D3DBOX in = {4, 4, 12, 12, 2, 5};
+            D3DLOCKED_BOX b = {};
+            T(t->LockBox(0, &b, &in, 0));
+            for (int z = 0; b.pBits && z < 3; z++)
+                for (int y = 0; y < 8; y++)
+                    for (int x = 0; x < 8; x++)
+                        ((DWORD *)((BYTE *)b.pBits + z * b.SlicePitch + y * b.RowPitch))[x] = 0xff000000 | z * 0x500000 | 0x80;
+            T(t->UnlockBox(0));
+        }
+        T(dev->SetTexture(0, t));
+        T(dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0)));
+        for (int i = 0; i < 12; i++) {
+            const int l = i < 8 ? 0 : 1;
+            const float x = l ? (i - 8) * 10.f : i * 16.f, y = n * 42.f + l * 20, size = l ? 8.f : 16.f, d = l ? (i - 8 + .5f) / 4 : (i + .5f) / 8;
+            struct { float x, y, z, w, u, v, r; } q[4];
+            for (int k = 0; k < 4; k++)
+                q[k] = {x + (k & 1) * size - .5f, y + (k >> 1) * size - .5f, .5f, 1, (float)(k & 1), (float)(k >> 1), d};
+            if (!l || t->GetLevelCount() > 1)
+                T(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]));
+        }
+        T(dev->SetTexture(0, nullptr));
+        drop(s);
+        drop(t);
+    }
+}
+
+// What lies outside of a texture, and an anisotropic filter.
+static void t_samplers()
+{
+    clear();
+    IDirect3DTexture9 *t = checker(D3DFMT_A8R8G8B8, 32, 1), *a = checker(D3DFMT_L8, 32, 1);
+    T(dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+    static const DWORD mode[4] = {D3DTADDRESS_BORDER, D3DTADDRESS_MIRROR, D3DTADDRESS_CLAMP, D3DTADDRESS_BORDER};
+    for (int i = 0; i < 8; i++) {
+        T(dev->SetTexture(0, i < 4 ? t : a));
+        T(dev->SetSamplerState(0, D3DSAMP_ADDRESSU, mode[i & 3]));
+        T(dev->SetSamplerState(0, D3DSAMP_ADDRESSV, mode[(i & 3) == 3 ? 1 : i & 3]));
+        T(dev->SetSamplerState(0, D3DSAMP_BORDERCOLOR, i == 3 ? 0xffffffff : i < 4 ? 0xff40c080 : 0xff808080));
+        const float x = (i & 3) * 32.f - .5f, y = (i >> 2) * 40.f - .5f;
+        const VTT q[4] = {{x, y, .5f, 1, ~0u, -.97f, -.97f}, {x + 30, y, .5f, 1, ~0u, 1.97f, -.97f},
+                          {x, y + 38, .5f, 1, ~0u, -.97f, 1.97f}, {x + 30, y + 38, .5f, 1, ~0u, 1.97f, 1.97f}};
+        T(dev->SetFVF(FVF_VTT));
+        T(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]));
+    }
+    T(dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP));
+    T(dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP));
+    T(dev->SetSamplerState(0, D3DSAMP_BORDERCOLOR, 0));
+    T(dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC));
+    T(dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR));
+    T(dev->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 2));
+    T(dev->SetTexture(0, t));
+    quad(0, 84, 128, 116, ~0u);      // weights without a remainder
+    T(dev->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 1));
+    T(dev->SetTexture(0, nullptr));
+    drop(t);
+    drop(a);
+}
+
 // render-texture: WARP for ARM64 and for x64 differ by 1 % here themselves (a
 // sample between two texels, 2026-12-28).
 struct Case { const char *name; void (*draw)(); double bad; };    // bad: % of pixels that may differ
@@ -1389,6 +1546,7 @@ static const Case kCases[] = {
     {"vertex-texture", t_vertex_texture, 1}, {"copies", t_copies, 1}, {"srgb", t_srgb, .5},
     {"autogen", t_autogen, 1}, {"alike-buffers", t_alike_buffers, .2}, {"alike-textures", t_alike_textures, .5},
     {"streaming", t_streaming, 1}, {"vertex-types", t_vertex_types, .5},
+    {"locked-cube", t_locked_cube, .5}, {"volume", t_volume, .5}, {"samplers", t_samplers, 1},
 };
 
 // ---- the machinery -----------------------------------------------------

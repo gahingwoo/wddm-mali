@@ -51,6 +51,10 @@ And in the imported files:
   SHORT4 is a NaN then, and the triangle is gone: all the ground in Unigine
   Valley. A property of the shader (VS_FLOAT_INPUTS) says it is Direct3D 9's
   and has the driver convert; the others do not set it;
+- LockRect reaches the face of a cube it names. All six were written to and
+  read from the first, so a cube a program fills itself had one face and five
+  of whatever was there: the rocks in Unigine Valley take their light from
+  one, and were black. GetRenderTargetData had the first face for each too;
 - a draw that is refused is written to the log, once for each reason;
 - D3D10UMD_D3D9_DUMP writes one frame to files (D3D9Trace.cpp), for a fault
   that shows on a board only;
@@ -2682,7 +2686,26 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  static struct pipe_resource *
  D3D9GetReadbackResource(D3D9Device *device, D3D9Resource *resource,
                          D3D9SubResource *sub)
-@@ -1800,9 +1372,6 @@ D3D9ReadbackTextureLock(D3D9Device *device, D3D9Resource *resource,
+@@ -1756,7 +1328,9 @@ D3D9GetReadbackResource(D3D9Device *device, D3D9Resource *resource,
+ 
+    struct pipe_resource templ;
+    memset(&templ, 0, sizeof(templ));
+-   templ.target = resource->pipe_resource->target;
++   /* One face or one layer of it. */
++   templ.target = resource->pipe_resource->target == PIPE_TEXTURE_3D ?
++      PIPE_TEXTURE_3D : PIPE_TEXTURE_2D;
+    templ.format = resource->pipe_resource->format;
+    templ.width0 = sub->width;
+    templ.height0 = sub->height;
+@@ -1790,6 +1364,7 @@ D3D9ReadbackTextureLock(D3D9Device *device, D3D9Resource *resource,
+ 
+    struct pipe_box full_box;
+    memset(&full_box, 0, sizeof(full_box));
++   full_box.z = D3D9PipeLayer(resource, subresource_index);
+    full_box.width = sub->width;
+    full_box.height = sub->height;
+    full_box.depth = sub->depth ? sub->depth : 1;
+@@ -1800,9 +1375,6 @@ D3D9ReadbackTextureLock(D3D9Device *device, D3D9Resource *resource,
                                        D3D9PipeMipLevel(resource,
                                                         subresource_index),
                                        &full_box);
@@ -2692,7 +2715,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     void *map = device->pipe->texture_map(device->pipe, readback, 0,
                                           usage, box, &sub->transfer);
     if (!map || !sub->transfer) {
-@@ -1900,7 +1469,7 @@ D3D9CopyTextureToCpuDestination(D3D9Device *device,
+@@ -1900,7 +1472,7 @@ D3D9CopyTextureToCpuDestination(D3D9Device *device,
     }
  
     D3D9EndReadbackLock(device, src_sub);
@@ -2701,7 +2724,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     return true;
  }
  
-@@ -1966,447 +1535,18 @@ D3D9UploadSubResource(D3D9Device *device, D3D9Resource *resource,
+@@ -1966,447 +1538,18 @@ D3D9UploadSubResource(D3D9Device *device, D3D9Resource *resource,
     return true;
  }
  
@@ -3155,7 +3178,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  }
  
  static UINT
-@@ -2415,7 +1555,11 @@ D3D9ResourceSlicePitch(const D3DDDIARG_CREATERESOURCE *data,
+@@ -2415,7 +1558,11 @@ D3D9ResourceSlicePitch(const D3DDDIARG_CREATERESOURCE *data,
  {
     if (data->Flags.VertexBuffer || data->Flags.IndexBuffer)
        return surface->Width;
@@ -3168,7 +3191,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  }
  
  static void
-@@ -2444,13 +1588,9 @@ D3D9FreeResource(D3D9Resource *resource)
+@@ -2444,13 +1591,9 @@ D3D9FreeResource(D3D9Resource *resource)
     }
  
     pipe_resource_reference(&resource->pipe_resource, NULL);
@@ -3183,7 +3206,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
        if (resource->surfaces[i].owns_data)
           free(resource->surfaces[i].data);
     }
-@@ -2458,75 +1598,6 @@ D3D9FreeResource(D3D9Resource *resource)
+@@ -2458,75 +1601,6 @@ D3D9FreeResource(D3D9Resource *resource)
     free(resource);
  }
  
@@ -3259,7 +3282,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  static HRESULT
  D3D9CopyInitialData(const D3DDDIARG_CREATERESOURCE *data,
                      D3D9SubResource *dst,
-@@ -2590,76 +1661,184 @@ D3D9SetPriority(HANDLE hDevice, const D3DDDIARG_SETPRIORITY *data)
+@@ -2590,76 +1664,184 @@ D3D9SetPriority(HANDLE hDevice, const D3DDDIARG_SETPRIORITY *data)
  }
  
  HRESULT APIENTRY
@@ -3496,7 +3519,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  }
  
  HRESULT APIENTRY
-@@ -2671,6 +1850,7 @@ D3D9SetRenderTarget(HANDLE hDevice, const D3DDDIARG_SETRENDERTARGET *data)
+@@ -2671,6 +1853,7 @@ D3D9SetRenderTarget(HANDLE hDevice, const D3DDDIARG_SETRENDERTARGET *data)
         data->RenderTargetIndex >= ARRAYSIZE(device->render_targets))
        return E_INVALIDARG;
  
@@ -3504,7 +3527,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     device->render_targets[data->RenderTargetIndex] = data->hRenderTarget;
     device->render_target_subresources[data->RenderTargetIndex] =
        data->SubResourceIndex;
-@@ -2707,9 +1887,7 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
+@@ -2707,9 +1890,7 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
        return E_INVALIDARG;
  
     D3D9Device *device = (D3D9Device *)hDevice;
@@ -3514,7 +3537,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     if (!resource)
        return E_OUTOFMEMORY;
  
-@@ -2734,7 +1912,8 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
+@@ -2734,7 +1915,8 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
        sub->depth = surface->Depth ? surface->Depth : 1;
        sub->pitch = D3D9ResourcePitch(data, surface);
        sub->slice_pitch = D3D9ResourceSlicePitch(data, surface, sub->pitch);
@@ -3524,7 +3547,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  
        if (!sub->size)
           sub->size = 1;
-@@ -2773,183 +1952,54 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
+@@ -2773,183 +1955,54 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
                 MAX3(templ.width0, templ.height0, templ.depth0);
              templ.last_level = max_dimension ? util_logbase2(max_dimension) : 0;
           }
@@ -3733,7 +3756,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     data->hResource = resource;
     D3D9RegisterResource(device, resource);
     if (D3D9ResourceIsColorTarget(data) && !device->render_targets[0]) {
-@@ -2959,11 +2009,6 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
+@@ -2959,11 +2012,6 @@ D3D9CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *data)
     if (data->Flags.ZBuffer && !device->depth_stencil) {
        device->depth_stencil = resource;
     }
@@ -3745,7 +3768,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     return S_OK;
  }
  
-@@ -2973,108 +2018,43 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *data)
+@@ -2973,108 +2021,43 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *data)
     D3D9Device *device = (D3D9Device *)hDevice;
  
     if (!device || !data || !data->hKMResource || !data->NumAllocations ||
@@ -3874,7 +3897,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     const D3DDDIFORMAT d3d_format = D3D9PipeToFormat(pipe_resource->format);
     if (d3d_format == D3DDDIFMT_UNKNOWN ||
         pipe_resource->target == PIPE_BUFFER) {
-@@ -3110,12 +2090,10 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *data)
+@@ -3110,12 +2093,10 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *data)
        (pipe_resource->bind & PIPE_BIND_RENDER_TARGET) != 0;
     resource->flags.ZBuffer =
        (pipe_resource->bind & PIPE_BIND_DEPTH_STENCIL) != 0;
@@ -3890,7 +3913,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     for (UINT layer = 0; layer < array_size; ++layer) {
        for (UINT level = 0; level < mip_levels; ++level) {
           const UINT index = layer * mip_levels + level;
-@@ -3145,7 +2123,7 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
+@@ -3145,7 +2126,7 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
        return E_INVALIDARG;
  
     D3D9Resource *resource = D3D9CastResource(data->hResource);
@@ -3899,7 +3922,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     if (subresource_index >= resource->surf_count) {
        return E_INVALIDARG;
     }
-@@ -3155,9 +2133,6 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
+@@ -3155,9 +2136,6 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
        (resource->pipe_resource &&
         resource->pipe_resource->target == PIPE_BUFFER) ||
        resource->flags.VertexBuffer || resource->flags.IndexBuffer;
@@ -3909,7 +3932,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     if (data->Flags.NotifyOnly) {
        if (buffer_resource && D3D9EnsureCpuBacking(sub)) {
           UINT offset = 0;
-@@ -3177,7 +2152,6 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
+@@ -3177,7 +2155,6 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
           data->SlicePitch = 0;
           sub->notify_only_locked = true;
           sub->notify_only_write = !data->Flags.ReadOnly;
@@ -3917,7 +3940,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
           return S_OK;
        }
  
-@@ -3211,16 +2185,12 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
+@@ -3211,16 +2188,12 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
                 (size_t)box.y * sub->pitch + (size_t)box.x * bpp;
              sub->notify_only_locked = true;
              sub->notify_only_write = !data->Flags.ReadOnly;
@@ -3934,7 +3957,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
        data->pSurfData = NULL;
        data->Pitch = 0;
        data->SlicePitch = 0;
-@@ -3246,7 +2216,7 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
+@@ -3246,7 +2219,7 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
  
     struct pipe_box box;
     memset(&box, 0, sizeof(box));
@@ -3943,7 +3966,16 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     void *map = NULL;
  
     if (buffer_resource) {
-@@ -3386,31 +2356,24 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
+@@ -3356,6 +2329,8 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
+          if (!device->pipe->texture_map)
+             return E_NOTIMPL;
+ 
++         /* The face of a cube: all six went into the first. */
++         box.z += D3D9PipeLayer(resource, subresource_index);
+          map = device->pipe->texture_map(device->pipe,
+                                          resource->pipe_resource,
+                                          D3D9PipeMipLevel(
+@@ -3386,31 +2361,24 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
        return E_INVALIDARG;
  
     D3D9Resource *resource = D3D9CastResource(data->hResource);
@@ -3984,7 +4016,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
        return S_OK;
     }
  
-@@ -3434,7 +2397,6 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
+@@ -3434,7 +2402,6 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
        return E_INVALIDARG;
     }
  
@@ -3992,7 +4024,19 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     if (sub->transfer_on_readback) {
        if (!device->pipe->texture_unmap)
           return E_NOTIMPL;
-@@ -3461,9 +2423,6 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
+@@ -3453,7 +2420,10 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
+                                                subresource_index),
+                                             sub->transfer_box.x,
+                                             sub->transfer_box.y,
+-                                            sub->transfer_box.z,
++                                            sub->transfer_box.z +
++                                               D3D9PipeLayer(
++                                                  resource,
++                                                  subresource_index),
+                                             sub->readback_resource, 0,
+                                             &sub->transfer_box);
+       }
+@@ -3461,9 +2431,6 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
         resource->pipe_resource->target == PIPE_BUFFER) {
        if (!device->pipe->buffer_unmap)
           return E_NOTIMPL;
@@ -4002,7 +4046,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
        device->pipe->buffer_unmap(device->pipe, sub->transfer);
        sub->transfer = NULL;
     } else {
-@@ -3479,7 +2438,7 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
+@@ -3479,7 +2446,7 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
     sub->transfer_write = false;
     memset(&sub->transfer_box, 0, sizeof(sub->transfer_box));
     sub->cpu_dirty = false;
@@ -4011,7 +4055,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  }
  
  HRESULT APIENTRY
-@@ -3559,16 +2518,10 @@ D3D9ResolveSharedResource(HANDLE hDevice,
+@@ -3559,16 +2526,10 @@ D3D9ResolveSharedResource(HANDLE hDevice,
        return E_INVALIDARG;
  
     if (resource->pipe_resource && device->pipe) {
@@ -4032,7 +4076,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     }
     return S_OK;
  }
-@@ -3594,7 +2547,7 @@ HRESULT APIENTRY
+@@ -3594,7 +2555,7 @@ HRESULT APIENTRY
  D3D9GetCaptureAllocationHandle(HANDLE hDevice,
                                 D3DDDIARG_GETCAPTUREALLOCATIONHANDLE *data)
  {
@@ -4041,7 +4085,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     if (!data || !data->hResource)
        return E_INVALIDARG;
  
-@@ -3602,11 +2555,6 @@ D3D9GetCaptureAllocationHandle(HANDLE hDevice,
+@@ -3602,11 +2563,6 @@ D3D9GetCaptureAllocationHandle(HANDLE hDevice,
     if (!sub || !sub->allocation)
        return E_INVALIDARG;
  
@@ -4053,7 +4097,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     data->hAllocation = sub->allocation;
     return S_OK;
  }
-@@ -3667,7 +2615,7 @@ D3D9ColorFill(HANDLE hDevice, const D3DDDIARG_COLORFILL *data)
+@@ -3667,7 +2623,7 @@ D3D9ColorFill(HANDLE hDevice, const D3DDDIARG_COLORFILL *data)
  
     const bool cleared =
        D3D9ClearColorPipe(device, data->hResource, data->SubResourceIndex,
@@ -4062,7 +4106,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     HRESULT hr = cleared ? S_OK : E_NOTIMPL;
     return hr;
  }
-@@ -3730,12 +2678,10 @@ D3D9Present(HANDLE hDevice, const D3DDDIARG_PRESENT *data)
+@@ -3730,12 +2686,10 @@ D3D9Present(HANDLE hDevice, const D3DDDIARG_PRESENT *data)
     if (src->cpu_dirty &&
         !D3D9UploadSubResource(device, src_resource, src_subresource_index))
        return E_NOTIMPL;
@@ -4079,7 +4123,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  }
  
  HRESULT APIENTRY
-@@ -3752,6 +2698,7 @@ D3D9Clear(HANDLE hDevice, const D3DDDIARG_CLEAR *data, UINT rect_count,
+@@ -3752,6 +2706,7 @@ D3D9Clear(HANDLE hDevice, const D3DDDIARG_CLEAR *data, UINT rect_count,
     const bool clear_stencil = (data->Flags & D3DCLEAR_STENCIL) != 0;
     if (!clear_color && !clear_depth && !clear_stencil)
        return S_OK;
@@ -4087,7 +4131,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
  
     const UINT count = rect_count ? rect_count : 1;
     HRESULT first_failure = S_OK;
-@@ -3775,8 +2722,7 @@ D3D9Clear(HANDLE hDevice, const D3DDDIARG_CLEAR *data, UINT rect_count,
+@@ -3775,8 +2730,7 @@ D3D9Clear(HANDLE hDevice, const D3DDDIARG_CLEAR *data, UINT rect_count,
                                      device->render_target_subresources[rt],
                                      &clear_rect, data->FillColor,
                                      device->render_states[
@@ -4097,7 +4141,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
                  SUCCEEDED(first_failure))
                 first_failure = E_NOTIMPL;
           }
-@@ -3806,52 +2752,7 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE resource)
+@@ -3806,52 +2760,7 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE resource)
     D3D9Device *device = (D3D9Device *)hDevice;
     D3D9Resource *d3d9_resource = D3D9CastResource(resource);
  
@@ -4151,7 +4195,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9Resource.cpp b/src/gallium/front
     if (device) {
        for (UINT i = 0; i < ARRAYSIZE(device->render_targets); ++i) {
           if (device->render_targets[i] == resource) {
-@@ -3861,35 +2762,23 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE resource)
+@@ -3861,35 +2770,23 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE resource)
        }
        if (device->depth_stencil == resource)
           device->depth_stencil = NULL;
@@ -4811,7 +4855,41 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
  #include "util/u_gen_mipmap.h"
  
  static HRESULT APIENTRY
-@@ -856,11 +857,6 @@ D3D9SetDisplayMode(HANDLE hDevice, const D3DDDIARG_SETDISPLAYMODE *data)
+@@ -488,15 +489,6 @@ D3D9SetTextureStageState(HANDLE hDevice,
+    case D3DDDITSS_BUMPENVLOFFSET:
+       break;
+    case D3DDDITSS_BORDERCOLOR:
+-      if (data->Value) {
+-         static volatile LONG logged;
+-         D3D9WarnOncef(
+-            &logged,
+-            "inactive D3D9 sampler border color owner=d3d9-state "
+-            "reason=custom-border-color-not-implemented "
+-            "compatibility=retain-metadata value=0x%08x\n",
+-            data->Value);
+-      }
+       break;
+    case D3DDDITSS_ADDRESSU:
+    case D3DDDITSS_ADDRESSV:
+@@ -504,14 +496,13 @@ D3D9SetTextureStageState(HANDLE hDevice,
+       if (data->Value < D3DTADDRESS_WRAP ||
+           data->Value > D3DTADDRESS_MIRRORONCE)
+          return E_INVALIDARG;
+-      if (data->Value == D3DTADDRESS_BORDER ||
+-          data->Value == D3DTADDRESS_MIRRORONCE) {
++      if (data->Value == D3DTADDRESS_MIRRORONCE) {
+          static volatile LONG logged;
+          D3D9WarnOncef(
+             &logged,
+             "approximated D3D9 texture address mode owner=d3d9-state "
+-            "reason=custom-border-or-mirror-clamp-not-enabled "
+-            "fallback=transparent-black-border-or-clamp-to-edge "
++            "reason=mirror-clamp-not-enabled "
++            "fallback=clamp-to-edge "
+             "stage=%u state=%u mode=%u\n",
+             data->Stage, data->State, data->Value);
+       }
+@@ -856,11 +847,6 @@ D3D9SetDisplayMode(HANDLE hDevice, const D3DDDIARG_SETDISPLAYMODE *data)
     if (!device || !data || !data->hResource)
        return E_INVALIDARG;
  
@@ -4823,7 +4901,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     D3D9SubResource *sub =
        D3D9GetSubResource(data->hResource, data->SubResourceIndex);
     if (!sub || !sub->allocation) {
-@@ -870,39 +866,30 @@ D3D9SetDisplayMode(HANDLE hDevice, const D3DDDIARG_SETDISPLAYMODE *data)
+@@ -870,39 +856,30 @@ D3D9SetDisplayMode(HANDLE hDevice, const D3DDDIARG_SETDISPLAYMODE *data)
        return E_INVALIDARG;
     }
  
@@ -4874,7 +4952,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
  
     query->query_type = data->QueryType;
     data->hQuery = query;
-@@ -912,16 +899,34 @@ D3D9CreateQuery(HANDLE hDevice, D3DDDIARG_CREATEQUERY *data)
+@@ -912,16 +889,34 @@ D3D9CreateQuery(HANDLE hDevice, D3DDDIARG_CREATEQUERY *data)
  static HRESULT APIENTRY
  D3D9IssueQuery(HANDLE hDevice, const D3DDDIARG_ISSUEQUERY *data)
  {
@@ -4914,7 +4992,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     query->query_flags = data->Flags;
     return S_OK;
  }
-@@ -936,14 +941,29 @@ D3D9GetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA *data)
+@@ -936,14 +931,29 @@ D3D9GetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA *data)
     if (query->kind != D3D9_OBJECT_QUERY)
        return E_INVALIDARG;
  
@@ -4951,7 +5029,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     }
  
     return S_OK;
-@@ -1296,8 +1316,16 @@ D3D9UpdatePalette(HANDLE hDevice, const D3DDDIARG_UPDATEPALETTE *data,
+@@ -1296,8 +1306,16 @@ D3D9UpdatePalette(HANDLE hDevice, const D3DDDIARG_UPDATEPALETTE *data,
  static HRESULT APIENTRY
  D3D9DestroyQuery(HANDLE hDevice, const HANDLE query)
  {
@@ -4970,7 +5048,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     return S_OK;
  }
  
-@@ -1306,20 +1334,16 @@ D3D9DeleteShader(HANDLE hDevice, HANDLE shader)
+@@ -1306,20 +1324,16 @@ D3D9DeleteShader(HANDLE hDevice, HANDLE shader)
  {
     D3D9Device *device = (D3D9Device *)hDevice;
     D3D9Object *object = (D3D9Object *)shader;
@@ -5001,7 +5079,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     free(shader);
     return S_OK;
  }
-@@ -1331,22 +1355,10 @@ D3D9Flush(HANDLE hDevice)
+@@ -1331,22 +1345,10 @@ D3D9Flush(HANDLE hDevice)
     if (!device)
        return E_INVALIDARG;
  
@@ -5028,7 +5106,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     return S_OK;
  }
  
-@@ -1357,10 +1369,6 @@ D3D9DestroyDevice(HANDLE hDevice)
+@@ -1357,10 +1359,6 @@ D3D9DestroyDevice(HANDLE hDevice)
     if (!device)
        return S_OK;
  
@@ -5039,7 +5117,7 @@ diff --git a/src/gallium/frontends/d3d10umd/D3D9State.cpp b/src/gallium/frontend
     /* Detach surviving wrappers before the device storage is released. */
     while (device->resources) {
        D3D9Resource *resource = device->resources;
-@@ -1373,11 +1381,7 @@ D3D9DestroyDevice(HANDLE hDevice)
+@@ -1373,11 +1371,7 @@ D3D9DestroyDevice(HANDLE hDevice)
     D3D9DestroyDrawState(device);
     for (UINT i = 0; i < ARRAYSIZE(device->null_textures); ++i)
        pipe_resource_reference(&device->null_textures[i], NULL);
