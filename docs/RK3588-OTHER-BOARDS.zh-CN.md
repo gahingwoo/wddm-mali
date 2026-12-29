@@ -2,7 +2,7 @@
 
 [English](RK3588-OTHER-BOARDS.md) | 简体中文
 
-写给手上有 RK3588 或 RK3588S 板子（Orange Pi 5、ROCK 5B、NanoPC-T6 等）、会编译 EDK2 的人。驱动已支持 RK3588 的 GPU，我们只在 TaishanPi 4M（Windows 11 26H2）上测试；Orange Pi 5 Pro 的固件由一位贡献者加入，他反馈在 Windows 11 25H2 上能正常使用。动手前先备份，并确认自己能重新刷固件。
+写给手上有 RK3588 或 RK3588S 板子（Orange Pi 5、ROCK 5B、NanoPC-T6 等）的人。需要我们的固件（第 2 步）和 Windows 11。驱动已支持 RK3588 的 GPU，我们只在 TaishanPi 4M（Windows 11 26H2）上测试；Orange Pi 5 Pro 的固件由一位贡献者加入，他反馈在 Windows 11 25H2 上能正常使用。动手前先备份，并确认自己能把原来的固件写回去。
 
 ## 你的板子上大概能用什么
 
@@ -16,7 +16,8 @@ edk2-rk3588 能编译的板子都一样的部分：
 | USB 2.0 口 | 第 3 步，Windows 11 24H2 起；更早的版本用 worproject 的 |
 | SD、eMMC、GPIO、I2C | [worproject 的驱动](https://github.com/worproject/Rockchip-Windows-Drivers) |
 | GPU | 第 3 步 |
-| 视频解码、NPU | 第 3 步，要先改固件（第 2 步）。NPU 只能运行语言模型 |
+| 视频解码 | 第 3 步 |
+| NPU | 第 3 步，只在第 2 步列出的板子上有。只能运行语言模型 |
 | HDMI 声音 | 固件只在 Orange Pi 5 Pro 和 TaishanPi 4M 上提供 |
 | Wi-Fi、蓝牙 | 网卡厂商的 ARM64 驱动（如果有） |
 | 风扇、按键、LED | 没有驱动：固件没有描述它们 |
@@ -38,69 +39,39 @@ Fydetab Duo 的屏幕是压缩（DSC）屏，这个驱动从没在这种屏上�
 
 ## 1. 固件要提供什么
 
+第 2 步的固件都已具备。这一节是给用其他固件的人看的。
+
 | 用途 | 需要 | 没有的话 |
 |---|---|---|
-| GPU（必需） | ACPI 设备 `GPU0`，`_HID` 为 `RKCP7410`；以及 `PcdGpuPowerOnAtBoot`，开机时给 GPU 上电并打开时钟 | Windows 里没有可装驱动的设备，或者 GPU 起不来 |
+| GPU（必需） | ACPI 设备 `GPU0`，`_HID` 为 `RKCP7410`；开机时给 GPU 上电并打开时钟；设置项 "Windows graphics driver" | Windows 里没有可装驱动的设备，或者 GPU 起不来 |
 | 显示（必需） | 进 Windows 时固件已经在一个 HDMI 口上出图 | 如果画面在 USB-C DisplayPort 上，就没有 HDMI 热插拔和分辨率切换 |
 | GPU 温度 | 固件启动 TSADC | GPU 停在固件设的 300 MHz |
 | 视频解码（可选） | `\_SB.VDEC`（`RKCP0381`）和 `\_SB.AV1D`（`RKCP0981`），设置项 "Video decoder (experimental)" | 视频由 CPU 解码 |
 | NPU（可选） | `\_SB.NPU0`（`RKCP3588`），设置项 "NPU (experimental)" | 没有 NPU。本驱动不用它，用它的是 [woa-rockchip-npu](https://github.com/gahingwoo/woa-rockchip-npu) |
 
-这些 [gahingwoo/edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588) 里都有，TaishanPi 4M 上全部打开，Orange Pi 5 Pro 上只打开了 GPU。上游的 PR [#306](https://github.com/edk2-porting/edk2-rk3588/pull/306)（GPU）和 [#305](https://github.com/edk2-porting/edk2-rk3588/pull/305)（NPU）到 2026-12-22 还没有合并，里面也没有视频解码和 TSADC 的代码。固件没有 TSADC 代码时，驱动会保持固件设的 GPU 频率（300 MHz）；0.8.0 和 0.8.1 的驱动不会，要把 `GpuClkR88` 设为 0。
+上游的 PR [#306](https://github.com/edk2-porting/edk2-rk3588/pull/306)（GPU）和 [#305](https://github.com/edk2-porting/edk2-rk3588/pull/305)（NPU）到 2026-12-22 还没有合并，里面也没有视频解码和 TSADC 的代码。固件没有 TSADC 代码时，驱动会保持固件设的 GPU 频率（300 MHz）；0.8.0 和 0.8.1 的驱动不会，要把 `GpuClkR88` 设为 0。
 
-## 2. 为你的板子打开
+## 2. 下载你的板子的固件
 
-你的板子要在 edk2-rk3588 的 `configs/` 里有对应的文件。不要刷别的板子的镜像，电压可能不同。那里没有的板子要先自己移植。Orange Pi 5 Pro（`orangepi-5pro`）的 GPU 已经打开，编译后直接到第 3 步。
+[可以直接用于 Windows 的固件](https://github.com/gahingwoo/edk2-rk3588/blob/master/docs/boards.zh-CN.md)这一页列出了支持的板子、每个固件有什么、在哪里下载、怎样刷写。不用自己编译，也不用另外打开什么。
+
+- 只能用自己板子的固件，不同板子的电压可能不同。列表里没有的板子要先自己移植。
+- 除了 TaishanPi 4M，其他板子的固件我们没有在板子上运行过。刷写之前，请先确认自己能把原来的固件写回去。
+- 只有主线 Linux 设备树写明了 NPU 供电芯片的板子才打开 NPU。其他板子没有打开的原因，表格里都有说明。
+
+在固件设置的 *Device Manager* > *Rockchip Platform Configuration* > *ACPI / Device Tree* 里，"Config Table Mode" 要是 "ACPI" 或 "Both"，显卡驱动、视频解码和 NPU 的选项要打开。默认就是这样；以前保存过的设置会保留，关掉的也保持关闭。"Duplicate Primary Display" 保持关闭：驱动只接管一个输出。
+
+### 也可以自己编译
 
 ```
 git clone --recursive https://github.com/gahingwoo/edk2-rk3588.git
 cd edk2-rk3588
-```
-
-板子的文件在 `edk2-rockchip/Platform/<vendor>/<board>/`。可以对照 `edk2-rockchip/Platform/LCKFB/TaishanPi4M/`，但不要照抄它的引脚、I2C 列表和屏幕代码。
-
-**GPU。** 两处要一起改。在 `AcpiTables/Dsdt.asl` 的 `Scope (\_SB_)` 里，和其他 include 放在一起：
-
-```
-include ("Gpu.asl")
-```
-
-在板子的 `.dsc` 的 `[PcdsFixedAtBuild.common]` 下：
-
-```
-gRK3588TokenSpaceGuid.PcdGpuPowerOnAtBoot|TRUE
-gRK3588TokenSpaceGuid.PcdTsadcTshutTemp|110000
-```
-
-第二行让板子在 110 C 时复位；默认值 0 表示没有硬件过热保护。驱动最高让 GPU 跑 750 MHz，而且不调电压，所以板子的 `RockchipPlatformLib.c` 里 `MASTER_BUCK1`（`vdd_gpu_s0`）至少要是 750000。目前代码里的板子都满足。
-
-**显示。** `PcdDisplayConnectors` 要列出板子上的 HDMI 口（RK3588S 只有 `VOP_OUTPUT_IF_HDMI0`），`HdmiTxIomux()` 要设好它们的引脚。已有的板子都做了。固件设置里的 "Duplicate Primary Display" 保持关闭：驱动只接管一个输出。
-
-**视频解码（可选）。** 在 `.dsc` 里：
-
-```
-gRK3588TokenSpaceGuid.PcdAcpiVdecSupported|TRUE
-```
-
-并在 `AcpiTables/AcpiTables.inf` 的 `[Sources]` 下加：
-
-```
-$(RK_COMMON_ACPI_DIR)/Vdec.asl
-```
-
-**NPU（可选）。** 只有板子的主线设备树里 `vdd_npu_s0` 是地址 0x42 的 RK8602 时才能这样做。总线因板而异：ROCK 5B 是 I2C1，Orange Pi 5 和 NanoPC-T6 是 I2C2。写错稳压器会改到别的电压，请先核对。
-
-- 把这个稳压器加进板子的列表：`PcdI2cSlaveAddresses`、`PcdI2cSlaveBuses`、`PcdI2cSlaveBusesRuntimeSupport`（`FALSE`）、`PcdRk860xRegulatorAddresses`、`PcdRk860xRegulatorBuses`，以及 `PcdRk860xRegulatorTags`（填 `$(SCMI_CLK_NPU)`）。
-- 确认 `RockchipPlatformLib.c` 的 `I2cIomux()` 设置了这条总线的引脚。
-- 设置 `gRK3588TokenSpaceGuid.PcdAcpiNpuSupported|TRUE`，并把 `$(RK_COMMON_ACPI_DIR)/Npu.asl` 加进 `AcpiTables.inf`。
-
-用 `configs/` 里你的板子的文件名编译，再按 edk2-rk3588 的 README 刷入 `RK3588_NOR_FLASH.img`：
-
-```
 ./build.sh --device rock-5b --release Release
 ```
 
-在固件设置的 *Device Manager* > *Rockchip Platform Configuration* > *ACPI / Device Tree* 里，"Config Table Mode" 要是 "ACPI" 或 "Both"（默认）。视频解码和 NPU 的选项也在这里，默认关闭。
+`--device` 后面是 `configs/` 里你的板子的文件名。按 edk2-rk3588 的 README 刷入 `RK3588_NOR_FLASH.img`。
+
+要给没有 NPU 的板子加上 NPU，必须先弄清它的稳压器 `vdd_npu_s0`：写错会改到别的电压。[config.toml](https://github.com/gahingwoo/edk2-rk3588/blob/master/tests/fwcheck/config.toml) 的末尾写着每块板子还缺什么，[测试](https://github.com/gahingwoo/edk2-rk3588/blob/master/tests/README.md)会检查你加的内容。
 
 ## 3. 安装驱动
 
@@ -128,7 +99,7 @@ shutdown /r /t 0
 
 | 值 | 正常 | 不正常时 |
 |---|---|---|
-| `Started`、`GpuUp` | 1 | `GpuUp` 是错误码。检查 `PcdGpuPowerOnAtBoot` |
+| `Started`、`GpuUp` | 1 | `GpuUp` 是错误码。检查固件设置里的 "Windows graphics driver" |
 | `CsfFirmwareOpen`、`CsfStart` | 0 | 检查 `C:\Windows\System32\drivers` 里有没有 `mali_csffw.bin` |
 | `CsfJobs` | 拖动窗口时增加 | 不是 Mali 在绘制 |
 | `R88_Off` | 0 | HDMI 热插拔没有启用：3 表示固件点亮的既不是 HDMI 也不是 DSI 屏，其余见 [HDMI-HPD.md](dev/HDMI-HPD.md#rk3588-taishanpi-4m) |

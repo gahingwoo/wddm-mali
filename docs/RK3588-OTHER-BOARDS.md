@@ -3,10 +3,11 @@
 English | [简体中文](RK3588-OTHER-BOARDS.zh-CN.md)
 
 For owners of an RK3588 or RK3588S board (Orange Pi 5, ROCK 5B, NanoPC-T6
-and so on) who can build EDK2. The driver supports the RK3588's GPU; we
-test it only on the TaishanPi 4M (Windows 11 26H2). The Orange Pi 5 Pro was
-added to the firmware by a contributor, who reports it working on Windows 11
-25H2. Keep a backup and a way to reflash the firmware.
+and so on). You need our firmware (step 2) and Windows 11. The driver
+supports the RK3588's GPU; we test it only on the TaishanPi 4M (Windows 11
+26H2). The Orange Pi 5 Pro was added to the firmware by a contributor, who
+reports it working on Windows 11 25H2. Keep a backup and a way to write your
+old firmware back.
 
 ## What to expect on your board
 
@@ -23,7 +24,8 @@ On every board edk2-rk3588 builds:
 | USB 2.0 ports | step 3, Windows 11 24H2 and later; before that, worproject's |
 | SD, eMMC, GPIO, I2C | [worproject's](https://github.com/worproject/Rockchip-Windows-Drivers) |
 | GPU | step 3 |
-| Video decoder, NPU | step 3, after a firmware change (step 2). The NPU runs language models only |
+| Video decoder | step 3 |
+| NPU | step 3, on the boards that step 2 names. It runs language models only |
 | HDMI sound | the firmware offers it on the Orange Pi 5 Pro and TaishanPi 4M only |
 | Wi-Fi, Bluetooth | the card maker's ARM64 driver, if there is one |
 | Fan, keys, LEDs | no driver: the firmware does not describe them |
@@ -47,99 +49,58 @@ never been run on. Have a way back (step 6) before you install it there.
 
 ## 1. What the firmware must provide
 
+The images of step 2 have all of it. This is for other firmware.
+
 | For | Needed | Without it |
 |---|---|---|
-| GPU (required) | ACPI device `GPU0`, `_HID` `RKCP7410`, and `PcdGpuPowerOnAtBoot`, which powers and clocks the GPU at boot | Windows has no device for the driver, or the GPU does not start |
+| GPU (required) | ACPI device `GPU0`, `_HID` `RKCP7410`, and a GPU that is powered and clocked at boot; setup option "Windows graphics driver" | Windows has no device for the driver, or the GPU does not start |
 | Display (required) | A picture from the firmware when Windows starts, on one HDMI port | On USB-C DisplayPort there is no HDMI hot-plug or mode change |
 | GPU temperature | The firmware starts the TSADC | The GPU stays at the firmware's 300 MHz |
 | Video decoder (optional) | `\_SB.VDEC` (`RKCP0381`) and `\_SB.AV1D` (`RKCP0981`), setup option "Video decoder (experimental)" | Video decodes on the CPU |
 | NPU (optional) | `\_SB.NPU0` (`RKCP3588`), setup option "NPU (experimental)" | No NPU. This driver does not use it; [woa-rockchip-npu](https://github.com/gahingwoo/woa-rockchip-npu) does |
 
-[gahingwoo/edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588) has all of
-it, switched on for the TaishanPi 4M; the GPU is on for the Orange Pi 5 Pro
-too. Upstream pull requests
+Upstream pull requests
 [#306](https://github.com/edk2-porting/edk2-rk3588/pull/306) (GPU) and
 [#305](https://github.com/edk2-porting/edk2-rk3588/pull/305) (NPU) were still
 open on 2026-12-22. They have neither the video decoder nor the TSADC code.
 On firmware without the TSADC code the driver keeps the firmware's GPU clock,
 300 MHz. The driver of releases 0.8.0 and 0.8.1 does not: set `GpuClkR88` to 0 there.
 
-## 2. Turn it on for your board
+## 2. Get the firmware for your board
 
-Your board needs a file in `configs/` of edk2-rk3588. Do not flash an image
-made for another board: the voltages can differ. A board with no file there
-needs its own port first. The Orange Pi 5 Pro (`orangepi-5pro`) has its GPU
-switched on already: build it and go to step 3.
+[Ready images for Windows](https://github.com/gahingwoo/edk2-rk3588#ready-images-for-windows)
+lists the boards, what each image has, where to download it and how to flash
+it. Nothing has to be built or switched on.
+
+- Take the image for your board only: voltages can differ. A board that is
+  not in the list needs its own port first.
+- We have not run the images of other boards than the TaishanPi 4M. Make sure
+  that you can write your old firmware back before you flash.
+- The NPU is on where the board's device tree in mainline Linux names its
+  regulator. The table says for each other board why it is off.
+
+In setup, *Device Manager* > *Rockchip Platform Configuration* >
+*ACPI / Device Tree*, "Config Table Mode" must be "ACPI" or "Both" and the
+options for the graphics driver, the video decoder and the NPU on. That is the
+default. A setting you stored before stays, also "Off". Leave "Duplicate
+Primary Display" off: the driver takes over one output.
+
+### Build it yourself instead
 
 ```
 git clone --recursive https://github.com/gahingwoo/edk2-rk3588.git
 cd edk2-rk3588
-```
-
-The board's files are in `edk2-rockchip/Platform/<vendor>/<board>/`. Compare
-with `edk2-rockchip/Platform/LCKFB/TaishanPi4M/`, but do not copy its pins,
-I2C lists or panel code.
-
-**GPU.** Both parts together. In `AcpiTables/Dsdt.asl`, next to the other
-includes in `Scope (\_SB_)`:
-
-```
-include ("Gpu.asl")
-```
-
-In the board's `.dsc`, under `[PcdsFixedAtBuild.common]`:
-
-```
-gRK3588TokenSpaceGuid.PcdGpuPowerOnAtBoot|TRUE
-gRK3588TokenSpaceGuid.PcdTsadcTshutTemp|110000
-```
-
-The second line resets the board at 110 C; its default, 0, is no hardware
-shutdown. The driver runs the GPU at up to 750 MHz and does not set the
-voltage, so `MASTER_BUCK1` (`vdd_gpu_s0`) in the board's
-`RockchipPlatformLib.c` must be at least 750000. Every board in the tree has
-that today.
-
-**Display.** `PcdDisplayConnectors` must list the HDMI ports the board has
-(the RK3588S has only `VOP_OUTPUT_IF_HDMI0`), and `HdmiTxIomux()` must set
-their pins. Existing boards do both. Leave "Duplicate Primary Display" off in
-setup: the driver takes over one output.
-
-**Video decoder (optional).** In the `.dsc`:
-
-```
-gRK3588TokenSpaceGuid.PcdAcpiVdecSupported|TRUE
-```
-
-and in `AcpiTables/AcpiTables.inf`, under `[Sources]`:
-
-```
-$(RK_COMMON_ACPI_DIR)/Vdec.asl
-```
-
-**NPU (optional).** Only when `vdd_npu_s0` in the board's mainline device
-tree is an RK8602 at 0x42. The bus differs: I2C1 on the ROCK 5B, I2C2 on the
-Orange Pi 5 and NanoPC-T6. With the wrong regulator you change some other
-voltage, so check it.
-
-- Add the regulator to the board's lists: `PcdI2cSlaveAddresses`,
-  `PcdI2cSlaveBuses`, `PcdI2cSlaveBusesRuntimeSupport` (`FALSE`),
-  `PcdRk860xRegulatorAddresses`, `PcdRk860xRegulatorBuses`, and
-  `PcdRk860xRegulatorTags` with `$(SCMI_CLK_NPU)`.
-- Check that `I2cIomux()` in `RockchipPlatformLib.c` sets that bus's pins.
-- Set `gRK3588TokenSpaceGuid.PcdAcpiNpuSupported|TRUE` and add
-  `$(RK_COMMON_ACPI_DIR)/Npu.asl` to `AcpiTables.inf`.
-
-Build with the name of your file in `configs/`, then flash
-`RK3588_NOR_FLASH.img` as the edk2-rk3588 README says:
-
-```
 ./build.sh --device rock-5b --release Release
 ```
 
-In setup, *Device Manager* > *Rockchip Platform Configuration* >
-*ACPI / Device Tree*: "Config Table Mode" must be "ACPI" or "Both" (the
-default). The video decoder and NPU options are there too, off by default.
+`--device` is the name of your board's file in `configs/`. Flash
+`RK3588_NOR_FLASH.img` as the edk2-rk3588 README says.
+
+To add the NPU to a board that does not have it, its regulator `vdd_npu_s0`
+has to be known: with a wrong one you change some other voltage.
+The end of [config.toml](https://github.com/gahingwoo/edk2-rk3588/blob/master/tests/fwcheck/config.toml)
+says what is missing for each board, and [the tests](https://github.com/gahingwoo/edk2-rk3588/blob/master/tests/README.md)
+check what you add.
 
 ## 3. Install the driver
 
@@ -179,7 +140,7 @@ Do not use the `tspi4m` board id: that list is for the 4M's own hardware.
 
 | Value | Good | Otherwise |
 |---|---|---|
-| `Started`, `GpuUp` | 1 | `GpuUp` holds the error code. Check `PcdGpuPowerOnAtBoot` |
+| `Started`, `GpuUp` | 1 | `GpuUp` holds the error code. Check "Windows graphics driver" in the firmware's setup |
 | `CsfFirmwareOpen`, `CsfStart` | 0 | Check that `mali_csffw.bin` is in `C:\Windows\System32\drivers` |
 | `CsfJobs` | rises while you move a window | The Mali is not drawing |
 | `R88_Off` | 0 | HDMI hot-plug is off: 3 means that the firmware lit neither HDMI nor a DSI panel, the rest are in [HDMI-HPD.md](dev/HDMI-HPD.md#rk3588-taishanpi-4m) |
