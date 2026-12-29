@@ -146,10 +146,9 @@ default). The video decoder and NPU options are there too, off by default.
 Needs Windows 11 on ARM64, Secure Boot off. Before you start, make sure you
 can reach WinRE or boot a WinPE stick (step 6).
 
-Take the driver package from woa-rockchip. Release 0.9.0 is the first with
-the `rk3588` board id used here; until it is out, the
-[`ci` pre-release](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci)
-has the untested build of `main`. Unpack it, connect the board to a network
+Take the driver package from the
+[newest woa-rockchip release](https://github.com/gahingwoo/woa-rockchip/releases/latest)
+(0.9.0 or later). Unpack it, connect the board to a network
 (the GPU's firmware is downloaded), and in an administrator command prompt in
 that folder:
 

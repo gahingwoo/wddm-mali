@@ -106,7 +106,7 @@ $(RK_COMMON_ACPI_DIR)/Vdec.asl
 
 需要 ARM64 的 Windows 11，关闭 Secure Boot。开始之前，确认自己能进 WinRE 或能用 WinPE U 盘启动（第 6 步）。
 
-从 woa-rockchip 下载驱动包。0.9.0 是第一个带 `rk3588` 这个板子 ID 的正式版；它发布之前，用 [`ci` 预发布版](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci)，那是 `main` 的未测试构建。解压后让板子联网（要下载 GPU 的固件），在该目录里打开管理员命令提示符：
+从 [woa-rockchip 的最新正式版](https://github.com/gahingwoo/woa-rockchip/releases/latest)下载驱动包（0.9.0 或更新）。解压后让板子联网（要下载 GPU 的固件），在该目录里打开管理员命令提示符：
 
 ```
 install.cmd /online rk3588
