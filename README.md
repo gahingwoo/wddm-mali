@@ -2,9 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Windows GPU driver for RK3588, RK3576 and RK3566 boards. It supports the
-Mali-G610 of the RK3588 and the Mali-G52 of the RK3576 and RK3566, draws the
-desktop, 3D and browsers on the GPU and drives the screens.
+A generic Windows graphics driver for boards with a Rockchip RK3588, RK3576 or
+RK3566. It is made for the chip, not for one board: if your board starts
+Windows on Arm and its UEFI firmware offers the GPU to Windows, you can install
+it. It supports the Mali-G610 of the RK3588 and the Mali-G52 of the RK3576 and
+RK3566, draws the desktop, 3D and browsers on the GPU and drives the screens.
 
 ![RK3588, TaishanPi 4M: GpuTest FurMark at 1024x640, 1112 points in 60 s, next to Task Manager's GPU page](docs/imgs/tspi4m-2026-12-22-furmark.png)
 
