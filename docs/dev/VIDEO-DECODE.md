@@ -462,7 +462,7 @@ vdpu383.sys with interface 7 (its imports already work for both devices).
 
 ### Large pictures (`UmdVideoLarge`)
 
-1 by default on the RK3588, 2 on the RK3576. Sizes beyond 4096x2304
+Off by default. Sizes beyond 4096x2304
 (`video/vdec.c` `vdec_size_offered`):
 
 | | RK3588 | RK3576 |
@@ -500,6 +500,13 @@ test stream through Microsoft's decoder on CI, 69 MB in all for the VDPU383 and
 36 MB for the VDPU381. The decoder's last log line says how much it was. vdpu383.sys before the branch
 `video-large` of woa-rockchip refuses to import textures above 256 MiB, which
 16 slices are: those pictures are copied.
+
+Why it is off by default: on an RK3576 with 4 GB, a 3840x2160 desktop and
+`UmdVideoLarge` 2, Windows Setup showed a black screen. The segment is 1856 MB
+there and 1903 MB were committed: 897 MB by `WWAHost.exe`, of which 391 MB were
+the decoder's exported pictures, and 647 MB by `dwm.exe`, which ended with
+0xC00001AD at every start. With 0 the same setup took 842 MB in all. The
+segment of an RK3588 with 8 GB is 2048 MB, hardly more.
 
 The picture is drawn by the GPU: no overlay plane is reported, so its width
 does not have to fit the display controller's 4096.

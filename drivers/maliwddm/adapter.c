@@ -2334,11 +2334,14 @@ static ULONG UmdVideoAv1ZeroCopy(MW_ADAPTER *A)
     return v <= 2 ? v : 0;
 }
 
-/* UmdVideoLarge (MW_UMD_VIDEO_LARGE): 1 on the RK3588, 2 on the RK3576, whose
- * H.264 above 4096x2304 is what Windows Setup's film needs. */
+/* UmdVideoLarge (MW_UMD_VIDEO_LARGE), default 0 on both chips: the pictures of
+ * Windows Setup's 4500x3000 film did not fit the segment beside a 4K desktop on
+ * a 4 GB RK3576, and dwm.exe ended for want of memory, again and again
+ * (docs/dev/VIDEO-DECODE.md, Large pictures). To become the default it needs
+ * less memory, or a refusal when the segment is nearly full. */
 static ULONG UmdVideoLarge(MW_ADAPTER *A)
 {
-    ULONG v = MwSetting(A, L"UmdVideoLarge", MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 2);
+    ULONG v = MwSetting(A, L"UmdVideoLarge", 0);
 
     return v <= 2 ? v : 0;
 }
