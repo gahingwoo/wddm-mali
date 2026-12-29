@@ -1754,30 +1754,57 @@ void MwArmPoll(MW_ADAPTER *A)
 
 /* ---- VSync, emulated ---- */
 
-/* What one tick reports: Srcs, the sources (bits 0 to 3). Addr, for 0 and
- * 1: the flip to report when it is not the last one shown (RK3566, the
- * VOP2's interrupt: MwR68Latch); 0 the last one shown. */
+/* What one tick reports: Srcs, the sources (bits 0 to 3). Addr and Id, for
+ * 0 and 1: the flip to report when it is not the last one shown (RK3566, the
+ * VOP2's interrupt: MwR68Latch); Addr 0 the last one shown. */
 #define MW_VSYNC_ALL 15u
 typedef struct {
     MW_ADAPTER *A;
     ULONG Srcs;
-    LONG64 Addr[2];
+    LONG64 Addr[2], Id[2];
 } MW_VSYNC;
 
-/* Duplicate with Displays4: the vsync N of source Src on its other targets
- * too, as below for the panel's clone. */
-static void DupVsync(MW_ADAPTER *A, ULONG Src, DXGKARGCB_NOTIFY_INTERRUPT_DATA N)
+/* One vsync of Target to dxgkrnl. dxgmms2 completes a flip through the 2.1
+ * overlay form by its PresentId, and nothing but the overlay form of the
+ * interrupt carries it; one through SetVidPnSourceAddress it completes by
+ * the address, in the plain form (docs/dev/WDDM2.md, 3.3). The clock is
+ * CalibrateGpuClock's (wddm2x.c). Under the interrupt's lock. */
+static void VsyncNotify(MW_ADAPTER *A, ULONG Target, PHYSICAL_ADDRESS Addr, ULONGLONG Id)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane = {0};
+
+    if (A->MpoFlips) {
+        LARGE_INTEGER hz, now = KeQueryPerformanceCounter(&hz);
+
+        plane.LayerIndex = 0;
+        plane.PresentId = Id;
+        n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+        n.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = Target;
+        n.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1;
+        n.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &plane;
+        n.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = (ULONGLONG)hz.QuadPart;
+        n.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = (ULONGLONG)now.QuadPart;
+    } else {
+        n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        n.CrtcVsync.VidPnTargetId = Target;
+        n.CrtcVsync.PhysicalAddress = Addr;
+    }
+    MwRing(MW_RING_VSYNC, Target, (ULONG64)Addr.QuadPart);
+    A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+}
+
+/* Duplicate with Displays4: the vsync of source Src on target First on its
+ * other targets too, as below for the panel's clone. */
+static void DupVsync(MW_ADAPTER *A, ULONG Src, ULONG First, PHYSICAL_ADDRESS Addr, ULONGLONG Id)
 {
     const MW_DUP *d = &A->Hdmi.Dup[Src];
-    ULONG first = N.CrtcVsync.VidPnTargetId;
 
     for (LONG i = 0; i < d->N && i < MW_OUTS - 1; i++) {
         ULONG t = d->M[i].Target;
-        if (t >= A->Hdmi.Children || t == first)
+        if (t >= A->Hdmi.Children || t == First)
             continue;
-        N.CrtcVsync.VidPnTargetId = t;
-        MwRing(MW_RING_VSYNC, t, (ULONG64)N.CrtcVsync.PhysicalAddress.QuadPart);
-        A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &N);
+        VsyncNotify(A, t, Addr, Id);
         A->Hdmi.DupVsyncs++;
     }
 }
@@ -1786,29 +1813,31 @@ static BOOLEAN SyncVsync(PVOID Context)
 {
     const MW_VSYNC *v = (const MW_VSYNC *)Context;
     MW_ADAPTER *a = v->A;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+    PHYSICAL_ADDRESS addr;
+    ULONGLONG id;
     ULONG tgt;
 
     /* HdmiExtend: source 0's target only while source 0 has a path. */
     if ((v->Srcs & 1u) && (!MwDualOn(a) || a->PathActive)) {
-        n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n.CrtcVsync.VidPnTargetId = a->Hdmi.ActiveTarget;     /* 0 unless HdmiHpd moved VP0 to HDMI */
+        ULONG first = a->Hdmi.ActiveTarget;     /* 0 unless HdmiHpd moved VP0 to HDMI */
+
         /* The flip this vsync completes: the one whose pixels are shown. */
-        n.CrtcVsync.PhysicalAddress = a->CopyThread != NULL ? a->ShownAddr : a->ScanAddr;
-        if (v->Addr[0] != 0)
-            n.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[0];
-        MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
-        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
-        DupVsync(a, 0, n);
+        addr = a->CopyThread != NULL ? a->ShownAddr : a->ScanAddr;
+        id = a->CopyThread != NULL ? a->ShownId : a->ScanId;
+        if (v->Addr[0] != 0) {
+            addr.QuadPart = v->Addr[0];
+            id = (ULONGLONG)v->Id[0];
+        }
+        id = MwFlipIdOf(a, 0, id);
+        VsyncNotify(a, first, addr, id);
+        DupVsync(a, 0, first, addr, id);
         /* HdmiDuplicate: the same vsync, the same flip, on the clone's
          * second target, as two CRTCs would raise it (dual_calc.h
          * MwCloneVsyncTarget). CloneTgt is set before Clone goes TRUE. */
-        tgt = MwCloneVsyncTarget(a->Hdmi.Clone, a->Hdmi.CloneTgt, n.CrtcVsync.VidPnTargetId, a->Hdmi.X[0].Active,
+        tgt = MwCloneVsyncTarget(a->Hdmi.Clone, a->Hdmi.CloneTgt, first, a->Hdmi.X[0].Active,
                                  a->Hdmi.X[0].Target, a->Hdmi.Children);
         if (tgt != MW_DUAL_NONE) {
-            n.CrtcVsync.VidPnTargetId = tgt;
-            MwRing(MW_RING_VSYNC, tgt, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
-            a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+            VsyncNotify(a, tgt, addr, id);
             a->Hdmi.CloneVsyncs++;
         }
     }
@@ -1817,21 +1846,21 @@ static BOOLEAN SyncVsync(PVOID Context)
      * DualBind may be unbinding the source on another processor. */
     for (ULONG s = 1; s < a->Hdmi.Sources; s++) {
         const MW_SRC2 *x = &a->Hdmi.X[s - 1];
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA nx = {0};
 
         if (!(v->Srcs & (1u << s)))
             continue;
         tgt = MwDualVsyncTarget(x->Active, x->Target, a->Hdmi.Children);
         if (tgt == MW_DUAL_NONE)
             continue;
-        nx.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        nx.CrtcVsync.VidPnTargetId = tgt;
-        nx.CrtcVsync.PhysicalAddress = x->ShownAddr;
-        if (s < ARRAYSIZE(v->Addr) && v->Addr[s] != 0)
-            nx.CrtcVsync.PhysicalAddress.QuadPart = v->Addr[s];
-        MwRing(MW_RING_VSYNC, nx.CrtcVsync.VidPnTargetId, (ULONG64)nx.CrtcVsync.PhysicalAddress.QuadPart);
-        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &nx);
-        DupVsync(a, s, nx);
+        addr = x->ShownAddr;
+        id = x->ShownId;
+        if (s < ARRAYSIZE(v->Addr) && v->Addr[s] != 0) {
+            addr.QuadPart = v->Addr[s];
+            id = (ULONGLONG)v->Id[s];
+        }
+        id = MwFlipIdOf(a, s, id);
+        VsyncNotify(a, tgt, addr, id);
+        DupVsync(a, s, tgt, addr, id);
     }
     return TRUE;
 }
@@ -2021,7 +2050,10 @@ static void VsyncTick(const MW_VSYNC *V)
                     KeSetEvent(&a->CopyEvent, IO_NO_INCREMENT, FALSE);
                 } else {
                     /* Nothing to copy: the flip is done as it is. */
+                    ULONGLONG id = a->ScanId;
+                    KeMemoryBarrier();
                     a->ShownAddr = a->ScanAddr;
+                    a->ShownId = id;
                     a->ShownSeq = seq;
                     InterlockedExchange(&a->CopyBusy, 0);
                 }
@@ -2071,7 +2103,10 @@ extra:
                 if (InterlockedCompareExchange(&s2->CopyBusy, 1, 0) == 0)
                     KeSetEvent(&a->CopyEvent, IO_NO_INCREMENT, FALSE);
             } else {
+                ULONGLONG id = s2->ScanId;
+                KeMemoryBarrier();
                 s2->ShownAddr = s2->ScanAddr;
+                s2->ShownId = id;
                 InterlockedExchange(&s2->ShownSeq, seq);
             }
         }
@@ -2110,7 +2145,7 @@ static ULONG FourDue(MW_ADAPTER *A)
 static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    MW_VSYNC v = { a, MW_VSYNC_ALL, { 0, 0 } };
+    MW_VSYNC v = { a, MW_VSYNC_ALL, { 0, 0 }, { 0, 0 } };
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
@@ -2143,7 +2178,7 @@ static KDEFERRED_ROUTINE R68VopDpc;
 static VOID R68VopDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    MW_VSYNC v = { a, 0, { 0, 0 } };
+    MW_VSYNC v = { a, 0, { 0, 0 }, { 0, 0 } };
     ULONG pend;
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
@@ -2162,6 +2197,7 @@ static VOID R68VopDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg
         if (v.Srcs & (1u << i)) {
             a->Hdmi.R68VsLast[i] = (LONG64)KeQueryInterruptTime();
             v.Addr[i] = a->Hdmi.R68VsAddr[i];
+            v.Id[i] = a->Hdmi.R68VsId[i];
         }
     if (v.Srcs != 0)
         VsyncTick(&v);
@@ -2288,9 +2324,15 @@ static VOID CopyThread(PVOID Context)
          * every wake is source 0's, as it always was. */
         if (!MwDualOn(a) || a->CopyBusy) {
             LONG seq = a->FlipSeq;
-            MW_ALLOCATION *p = a->ScanAlloc;
-            PHYSICAL_ADDRESS addr = a->ScanAddr;
-            ULONG64 flipped = a->FlipTick;
+            ULONGLONG id = a->ScanId;
+            MW_ALLOCATION *p;
+            PHYSICAL_ADDRESS addr;
+            ULONG64 flipped;
+
+            KeMemoryBarrier();  /* a flip meanwhile: its picture under the older id, never the reverse */
+            p = a->ScanAlloc;
+            addr = a->ScanAddr;
+            flipped = a->FlipTick;
 
             if (MwScanUsable(a, p)) {
                 /* The display controller reads it; a flip that raced the
@@ -2305,6 +2347,7 @@ static VOID CopyThread(PVOID Context)
             }
             a->ShownAlloc = p;
             a->ShownAddr = addr;
+            a->ShownId = id;
             a->ShownFlipTick = flipped;
             a->ShownSeq = seq;
             if (flipped != 0)
@@ -3410,7 +3453,8 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
 
     ULONG64 t0 = MwTick();
 
-    if (Type != DXGK_INTERRUPT_CRTC_VSYNC)
+    /* 26100 asks for the plain form whatever form the flips take. */
+    if (Type != DXGK_INTERRUPT_CRTC_VSYNC && Type != DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)
         return STATUS_SUCCESS;
     if (a->Hdmi.Switch)
         InterlockedIncrement(Enable ? &a->Hdmi.IntOn : &a->Hdmi.IntOff);

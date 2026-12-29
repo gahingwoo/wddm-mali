@@ -79,9 +79,18 @@ static const char *flip(unsigned Wddm)
     return T(SetVidPnSourceAddress);
 }
 
+/* A primary destroyed while it is shown (a mode change does it):
+ * DxgkDestroyAllocationInternal, ForcePlanesOff, DisableMPOPlanes. From 2.3
+ * on, and the 2.1 form whatever the table has. */
+static const char *destroy_shown(unsigned Wddm)
+{
+    return Wddm < 0x2300 ? "" : T(SetVidPnSourceAddressWithMultiPlaneOverlay3);
+}
+
 static void level(unsigned Wddm, unsigned Ddi)
 {
-    const char *off;
+    static const char form3[] = "T_SetVidPnSourceAddressWithMultiPlaneOverlay3";
+    const char *off, *every = Wddm < 0x2300 ? "T_SetVidPnSourceAddress" : form3;
 
     /* A stop of the adapter (DxgkCddDisable), a source that loses its owner
      * (RemoveVidPnOwnership), a mode set (SetTimingsFromVidPn), and a source
@@ -89,10 +98,12 @@ static void level(unsigned Wddm, unsigned Ddi)
     off = plane_off(Wddm);
     CHECK(off != NULL, "0x%x: dxgkrnl jumps to 0 when it switches the plane off (0xD1)", Wddm);
     if (Wddm < 0x2300)
-        CHECK(T(SetVidPnSourceAddressWithMultiPlaneOverlay) == NULL, "0x%x: the table as it was", Wddm);
+        CHECK(T(SetVidPnSourceAddressWithMultiPlaneOverlay) == NULL && T(SetVidPnSourceAddressWithMultiPlaneOverlay3) == NULL,
+              "0x%x: the table as it was", Wddm);
     else
-        CHECK(off && !strcmp(off, "T_SetVidPnSourceAddressWithMultiPlaneOverlay"), "0x%x: goes to %s", Wddm, off);
-    CHECK(flip(Wddm) && !strcmp(flip(Wddm), "T_SetVidPnSourceAddress"), "0x%x: a plain flip goes to %s", Wddm, flip(Wddm));
+        CHECK(off && !strcmp(off, form3), "0x%x: goes to %s", Wddm, off);
+    CHECK(destroy_shown(Wddm) != NULL, "0x%x: dxgkrnl jumps to 0 when a shown primary is destroyed (0x3B)", Wddm);
+    CHECK(flip(Wddm) && !strcmp(flip(Wddm), every), "0x%x: a plain flip goes to %s", Wddm, flip(Wddm));
 
     /* Called at a stop and a start whatever the caps are, no test for NULL. */
 #define NEED(e) CHECK(T(e) != NULL, "0x%x: no DxgkDdi" #e, Wddm)
@@ -109,7 +120,8 @@ static void level(unsigned Wddm, unsigned Ddi)
     /* An entry is a claim: these change what dxgkrnl does, and the driver
      * does not do their part. */
 #define NONE(e) CHECK(T(e) == NULL, "0x%x: DxgkDdi" #e " is claimed", Wddm)
-    NONE(SetVidPnSourceAddressWithMultiPlaneOverlay2); NONE(SetVidPnSourceAddressWithMultiPlaneOverlay3);
+    NONE(SetVidPnSourceAddressWithMultiPlaneOverlay2); NONE(CheckMultiPlaneOverlaySupport); NONE(CheckMultiPlaneOverlaySupport2);
+    NONE(CheckMultiPlaneOverlaySupport3); NONE(GetMultiPlaneOverlayCaps); NONE(GetPostCompositionCaps);
     NONE(PostMultiPlaneOverlayPresent); NONE(SetTimingsFromVidPn); NONE(SubmitCommandToHwQueue);
     NONE(PowerRuntimeControlRequest); NONE(SetPowerComponentFState);
     /* One of the two without the other fails the start from 2.4 on. */

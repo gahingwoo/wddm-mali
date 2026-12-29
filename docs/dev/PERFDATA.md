@@ -86,7 +86,11 @@ way. Both fit what dxgkrnl does next, `DXGMONITOR::_UpdateLinkInfo`: from a
 reported 2.4 on, a missing `DxgkDdiUpdateMonitorLinkInfo`, or an interface
 below 0x7000, is an error that ends the start. The driver now has the DDI
 ([WDDM2.md](WDDM2.md) 3.3, with the other rules of 2.1 to 2.4). Not
-confirmed on a board, so 2.4 stays off.
+confirmed on a board, so 2.4 stayed off until 2026-12-28.
+
+On a 4M with 26300, Task Manager said N/A at 2.0 and 52 C at 2.4 (2026-12-28).
+2.4 is now the RK3588's default on 26100 and later; after failed boots it goes
+back to 2.0 (`Mw2DefaultLandsOnBase`). Below 26100 the default stays 2.0.
 
 A refused 2.4 falls back to the default 2.0 at the next start
 (`WddmFellToDefault` 1) on every chip.

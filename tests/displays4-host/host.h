@@ -69,6 +69,13 @@ void Pump(int polls);           /* the poll thread, that many periods; the copy 
 extern ULONG64 Now;
 extern unsigned VsyncBy[8];     /* vsyncs notified, by target */
 extern ULONG64 VsyncAddr[8];
+/* WDDM24=1 in the environment: dxgkrnl and dxgmms2 as from a reported 2.3
+ * on. Flips go through the overlay DDI of 2.1 where the driver has it, and
+ * are completed by their PresentId; a primary destroyed while its source
+ * shows it is switched off first, through that DDI and no other. */
+extern int Wddm24;
+extern unsigned OverlayVsyncs;
+unsigned FlipsPending(ULONG src);       /* sent, and no vsync has completed them */
 extern int DpPhase, DpLines;    /* RK3576: DP0 in the wrong phase to VP1; streams started so */
 extern int DpDrop;               /* RK3576: lose DP0's video registers until VIDEO_CONFIG1 was written so often */
 extern int Told[8];             /* connection last indicated, by child; -1 never */

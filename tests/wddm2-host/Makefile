@@ -37,7 +37,7 @@ lint:
 	@grep -q 'Capabilities.Value = MW2_LINK_CAPABILITIES;' $(SRC)/wddm2x.c || { echo "FAIL: the link capabilities are not wddm2plan.h's"; exit 1; }
 	@sed -n '/case 19:/,/case 20:/p' $(SRC)/adapter.c | grep -q 'st = STATUS_SUCCESS;' || { echo "FAIL: QAI 19 (colorimetry) refused"; exit 1; }
 	@! grep -n 'WireFormatAndPreference' $(SRC)/display.c $(SRC)/hpd.c || { echo "FAIL: a target mode's wire format not from Mw2xTargetMode"; exit 1; }
-	@grep -q 'in.Default = Mw2DefaultFor(MwWddmRk3588);' $(SRC)/version.c || { echo "FAIL: version.c does not use the default version"; exit 1; }
+	@grep -q 'in.Default = Mw2DefaultFor(MwWddmRk3588, OsBuild());' $(SRC)/version.c || { echo "FAIL: version.c does not use the default version"; exit 1; }
 	@grep -q 'level = FindLevel(Mw2Wanted(in.Want, in.Default));' $(SRC)/version.c || { echo "FAIL: the level is not the wanted version's"; exit 1; }
 	@grep -q 'ParamWrite(L"WddmProbeFellBackBuild", (ULONG)MW_BUILD);' $(SRC)/version.c || { echo "FAIL: a fallback does not record its build (no sticky fallback)"; exit 1; }
 	@grep -q 'in.FellBackBuild = ParamRead(L"WddmProbeFellBackBuild"' $(SRC)/version.c || { echo "FAIL: the sticky fallback is not read"; exit 1; }

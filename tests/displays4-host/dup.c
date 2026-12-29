@@ -157,6 +157,7 @@ static void direct(int src)
         CHECK(VsyncBy[child(o)] >= 58 && VsyncBy[child(o)] <= 61, "output %d: %u vsyncs", o, VsyncBy[child(o)]);
         CHECK(VsyncAddr[child(o)] == VsyncAddr[child(0)], "output %d: another flip's address", o);
     }
+    if (Wddm24) CHECK(FlipsPending(src) == 0, "%u flips open", FlipsPending(src));
     CHECK(Ad->Hdmi.DupCopies == 0 && Ad->FlipCopies == 0 && Ad->Hdmi.X[0].Copies == 0, "copies were made");
     /* the description of its primaries: dxgkrnl's own rate, not the panel's */
     CHECK(Ad->Hdmi.Dup[src].N == 3, "%d others", Ad->Hdmi.Dup[src].N);

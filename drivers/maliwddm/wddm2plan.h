@@ -29,16 +29,28 @@
 #define MW2_WDDM_DEFAULT    MW2_WDDM_2_0
 
 /* The default where GPU0 is an RK3588's (RKCP7410, the TaishanPi 4M), which
- * DriverEntry tells from the ACPI enumeration (version.c): 2.0 for good.
- * 2.4 (Task Manager's GPU temperature on 26100 and later) is WddmProbe
- * 0x2400, off by default. The tries of 2026-12-22 were torn down because
- * DxgkDdiUpdateMonitorLinkInfo was missing (Mw2LinkInfoAccepted below). */
+ * DriverEntry tells from the ACPI enumeration (version.c). Its base is 2.0,
+ * for good. On Windows 26100 and later the default is 2.4: Task Manager
+ * there shows a GPU temperature only from 2.4 on (N/A at 2.0, 52 C at 2.4
+ * on a 4M with 26300, 2026-12-28). When 2.4 fails it goes back to the
+ * base, never to 1.3 (Mw2DefaultLandsOnBase). */
 #define MW2_WDDM_2_4            0x2400u
 #define MW2_WDDM_DEFAULT_RK3588 MW2_WDDM_2_0
+#define MW2_BUILD_24H2          26100u
 
-static __inline unsigned Mw2DefaultFor(int Rk3588)
+static __inline unsigned Mw2DefaultFor(int Rk3588, unsigned OsBuild)
 {
-    return Rk3588 ? MW2_WDDM_DEFAULT_RK3588 : MW2_WDDM_DEFAULT;
+    if (!Rk3588)
+        return MW2_WDDM_DEFAULT;
+    return OsBuild >= MW2_BUILD_24H2 ? MW2_WDDM_2_4 : MW2_WDDM_DEFAULT_RK3588;
+}
+
+/* The RK3588's 2.4 default fell back, now or earlier with this build: the
+ * same boot goes on with MW2_WDDM_DEFAULT_RK3588, armed and judged as that
+ * default, which never falls back. */
+static __inline int Mw2DefaultLandsOnBase(int Rk3588, unsigned Want, unsigned Default)
+{
+    return Rk3588 && Want == 0 && Default > MW2_WDDM_DEFAULT_RK3588;
 }
 
 /* Where a refused explicit WddmProbe lands. Elsewhere 1.3, as always. On
@@ -53,7 +65,7 @@ static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned D
     return Default >= MW2_WDDM_2_0 && Want != 0 && Want != MW2_WDDM_1_3 && (Rk3588 || Want > Default);
 }
 
-/* The RK3588's default stays at 2.0 whatever the boots before it did: 1.3 is
+/* The RK3588's base default stays at 2.0 whatever the boots before it did: 1.3 is
  * no working desktop there (above), and nothing on disk tells a boot that
  * crashed from one that was cut short, restarted early or had no display:
  * each leaves the stage it had reached and MW_STEP_RUNNING (stage.h), and a
@@ -64,7 +76,7 @@ static __inline int Mw2ProbeFallsToDefault(int Rk3588, unsigned Want, unsigned D
  * at 1.3. */
 static __inline unsigned Mw2NoFallback(int Rk3588, unsigned Default)
 {
-    return Rk3588 && Default >= MW2_WDDM_2_0 ? 1u : 0u;
+    return Rk3588 && Default == MW2_WDDM_DEFAULT_RK3588 ? 1u : 0u;
 }
 
 #define MW2_RESULT_NONE         0   /* 1.3 is the version wanted (WddmProbe 0x1300, or a 1.3 default) */
@@ -574,8 +586,9 @@ static __inline unsigned Mw2WireRgb(unsigned DdiInterface, unsigned TenBit)
     return TenBit ? 0x02u | 0x04u : 0x02u;
 }
 
-/* ---- a source's plane off: DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay,
- * from a reported 2.3 on ----
+/* ---- a source's plane off, and from there every flip:
+ * DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay and its 2.1 form, from a
+ * reported 2.3 on ----
  * Not documented as needed by a driver without overlay planes; dxgkrnl and
  * dxgmms2 are what says so (10.0.26100.9711 and 22621.2428, amd64, public
  * symbols). DXGADAPTER::IsLegacyDisplayStateSynchronization is FALSE for a
@@ -583,12 +596,19 @@ static __inline unsigned Mw2WireRgb(unsigned DdiInterface, unsigned TenBit)
  * source that loses its owner, goes invisible or changes its mode, and an
  * adapter that stops, then go through FlushPresentReferencesAndDisableOverlays,
  * and VidSchiSubmitDisablePlanesFlip sends one flip with plane 0 not Enabled.
- * Without SupportMultiPlaneOverlay VidSchiExecuteMmIoFlip takes the 1.3 form
- * for it. The entry is called without a test for NULL (bugcheck 0xD1 on the
+ * The entry is called without a test for NULL (bugcheck 0xD1 on the
  * TaishanPi 4M, 2.4 on 26100, at the first stop of the adapter), and any
  * status but STATUS_SUCCESS is bugcheck 0x119, P1 0xB.
- * The other forms are not wanted: an entry for the 2.1 form alone makes
- * dxgmms2 send every flip through it. */
+ * dxgkrnl itself needs the 2.1 form: DxgkDestroyAllocationInternal, for a
+ * primary that is shown, calls it through DisableMPOPlanes, not tested
+ * either (bugcheck 0x3B at a mode change on the 4M, 2.4 on 26300; the
+ * TaishanPi 3M stopped with the same code). It cannot be there for that
+ * alone: with the entry in the table and a reported 2.2 or more,
+ * DXGADAPTER::ReadConfig tells dxgmms2 so, caps or not, and
+ * VidSchiExecuteMmIoFlip sends every flip through it. Such a flip is
+ * completed by its PresentId, which
+ * DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 carries (command.c
+ * VsyncNotify). The 2.0 form is never taken. */
 #define MW2_DDI_WDDM2_3             0x8001u
 
 static __inline unsigned Mw2HasPlaneOffDdi(unsigned DdiInterface)

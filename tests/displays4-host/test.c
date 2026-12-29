@@ -471,6 +471,92 @@ static void nativeSize(void)
     what = "";
 }
 
+/* Only with WDDM24=1. A mode change as Windows does it from a reported 2.3
+ * on: the new modes, then the primary of the old one destroyed while it is
+ * the source's; and every flip completed, once what it shows is there. */
+static void modeChange24(void)
+{
+    static const UINT sz[3][2] = { { 1280, 720 }, { 1920, 1080 }, { 0, 0 } };
+    TOPO t = set(15, 0);
+    MW_ALLOCATION *a[4], *b;
+    if (!Wddm24) return;
+    what = "mode change at 2.4";
+    if (!start(BOOT_DSI_VP3, 1, 1, 1)) return;
+    CHECK(go(t) == 0, "four on");
+    for (int s = 0; s < 4; s++) { a[s] = Primary(s, W(s), H(s)); Flip(s, a[s]); }
+    RunVsync(50);
+    for (int s = 0; s < 4; s++) CHECK(FlipsPending(s) == 0, "source %d: %u flips open", s, FlipsPending(s));
+    for (int r = 0; r < 6; r++)
+        for (int s = 1; s < 4; s++) {
+            ULONG was = a[s]->ScanIova;
+            t.p[s].w = sz[r % 3][0]; t.p[s].h = sz[r % 3][1];
+            CHECK(go(t) == 0, "output %d, change %d", s, r);
+            Unprimary(a[s]);
+            CHECK(winOf(s) == fbOf(s), "output %d reads %x, %x is freed", s, winOf(s), was);
+            RunVsync(50);
+            CHECK(winOf(s) == fbOf(s), "output %d: a vsync put the freed one back", s);
+            a[s] = Primary(s, W(s), H(s));
+            Flip(s, a[s]);
+            CHECK(winOf(s) == a[s]->ScanIova, "output %d: dwm's next flip", s);
+            RunVsync(50);
+            for (int o = 0; o < 4; o++) CHECK(FlipsPending(o) == 0 && winOf(o) == a[o]->ScanIova, "output %d after %d's change: %u open", o, s, FlipsPending(o));
+            judge("mode change at 2.4");
+        }
+    /* destroyed without a mode change, a flip still open */
+    for (int s = 0; s < 4; s++) {
+        Flip(s, a[s]); Unprimary(a[s]);
+        CHECK(winOf(s) == fbOf(s), "source %d", s);
+        RunVsync(50);
+        CHECK(FlipsPending(s) == 0, "source %d: the flip stays open", s);
+        a[s] = Primary(s, W(s), H(s)); Flip(s, a[s]);
+    }
+    /* a flip while the source is invisible: done as it is */
+    for (int s = 0; s < 4; s++) {
+        DXGKARG_SETVIDPNSOURCEVISIBILITY v = { s, FALSE };
+        MwSetVidPnSourceVisibility(Ad, &v);
+        Flip(s, a[s]);
+        RunVsync(50);
+        CHECK(FlipsPending(s) == 0, "source %d invisible: the flip stays open", s);
+        v.Visible = TRUE;
+        MwSetVidPnSourceVisibility(Ad, &v);
+    }
+    /* copied, not scanned out (the IOMMU off): open until the copy is made */
+    {
+        MW_ESCAPE_SCANOUT_DATA d = { 0 };
+        d.Mode = 0;
+        MwScanSet(Ad, &d);
+        SteadyClock = 1;
+        RunVsync(100);
+        for (int i = 0; i < 4; i++) {
+            for (int s = 0; s < 4; s++) { Flip(s, a[s]); Flip(s, a[s]); CHECK(FlipsPending(s) == 2, "source %d: %u open", s, FlipsPending(s)); }
+            RunVsync(100);
+            for (int s = 0; s < 4; s++) CHECK(FlipsPending(s) == 0, "source %d copied: %u open", s, FlipsPending(s));
+        }
+        SteadyClock = 0;
+        d.Mode = 1;
+        MwScanSet(Ad, &d);
+    }
+    /* unplugged with its primary shown, and back */
+    CHECK(go(set(7, 0)) == 0, "DP off");
+    Unprimary(a[3]);
+    CHECK(go(set(15, 0)) == 0, "DP on");
+    a[3] = Primary(3, W(3), H(3)); Flip(3, a[3]); RunVsync(50);
+    CHECK(FlipsPending(3) == 0 && winOf(3) == a[3]->ScanIova, "DP again");
+    /* the next start counts from 1 again */
+    for (int s = 0; s < 4; s++) { PlaneOffFlip(s); Unprimary(a[s]); }
+    AdapterStop(0);
+    CHECK(AdapterStart(), "again");
+    CHECK(go(set(15, 0)) == 0, "four again");
+    OverlayVsyncs = 0;
+    RunVsync(50);
+    CHECK(OverlayVsyncs == 0, "vsyncs with the last start's flips");
+    b = Primary(0, W(0), H(0)); Flip(0, b); RunVsync(50);
+    CHECK(FlipsPending(0) == 0, "the first flip");
+    Unprimary(b);
+    AdapterStop(0);
+   what = "";
+}
+
 static void memory(void)
 {
     TOPO t = set(15, 0);
@@ -615,7 +701,7 @@ int main(void)
     subsets(BOOT_F_HDMI0, "HDMI1 boot, four display firmware");
     subsets(BOOT_F_HDMI1, "HDMI2 boot, four display firmware");
     mismatch();
-    quiet(); turned(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); nativeSize(); memory(); swap(); signalOff();
-    printf("displays4-host: %d checks, %d failed\n", checks, fails);
+    quiet(); turned(); plugOrders(); failing(); limits(); restart(); flips(); planeOff(); nativeSize(); modeChange24(); memory(); swap(); signalOff();
+   printf("displays4-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
