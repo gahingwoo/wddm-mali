@@ -462,7 +462,7 @@ vdpu383.sys with interface 7 (its imports already work for both devices).
 
 ### Large pictures (`UmdVideoLarge`)
 
-Off by default. Sizes beyond 4096x2304
+1 by default on the RK3588, 2 on the RK3576. Sizes beyond 4096x2304
 (`video/vdec.c` `vdec_size_offered`):
 
 | | RK3588 | RK3576 |

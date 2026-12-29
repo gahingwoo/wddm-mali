@@ -2334,13 +2334,11 @@ static ULONG UmdVideoAv1ZeroCopy(MW_ADAPTER *A)
     return v <= 2 ? v : 0;
 }
 
-/* UmdVideoLarge (MW_UMD_VIDEO_LARGE), default 0 on both chips. To change
- * once a board has decoded docs/dev/VIDEO-DECODE.md's large pictures right:
- * 1 on the RK3588, 2 on the RK3576 (whose H.264 above 4096x2304 is what
- * Windows Setup's film needs). */
+/* UmdVideoLarge (MW_UMD_VIDEO_LARGE): 1 on the RK3588, 2 on the RK3576, whose
+ * H.264 above 4096x2304 is what Windows Setup's film needs. */
 static ULONG UmdVideoLarge(MW_ADAPTER *A)
 {
-    ULONG v = MwSetting(A, L"UmdVideoLarge", 0);
+    ULONG v = MwSetting(A, L"UmdVideoLarge", MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 2);
 
     return v <= 2 ? v : 0;
 }
