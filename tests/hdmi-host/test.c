@@ -123,6 +123,8 @@ static void test_pll(void)
      * 154 MHz: table. 1600x900@60 RB, 97.75 MHz: calculated. */
     CHECK(MwRopllFor(1190000, &c), "1190000");
     CHECK(MwRopllFor(1540000, &c), "1540000");
+    for (mwh_u32 k = 250000; k <= 6000000; k += 50)
+        CHECK(MwRopllCalc(k, &c) && c.Sdiv + 1 != 10 && c.Sdiv + 1 != 14 && (c.Sdiv == 0 || c.Sdiv % 2), "%u: divider %u", k, c.Sdiv + 1);
     CHECK(MwRopllCalc(977500, &c) && c.Mdiv >= 20 && c.Pdiv == 1, "977500 calculated, Mdiv %u", c.Mdiv);
     {
         /* The calculation's VCO: 24 MHz * (Mdiv - SDM correction) within 2..4 GHz,

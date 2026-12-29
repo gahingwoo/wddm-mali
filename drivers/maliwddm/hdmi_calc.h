@@ -990,9 +990,10 @@ MW_HC_INLINE void MwRationalBest(mwh_u32 Gn, mwh_u32 Gd, mwh_u32 MaxN, mwh_u32 M
         n2 = n0 + a * n1;
         d2 = d0 + a * d1;
         if (n2 > MaxN || d2 > MaxD) {
-            mwh_u32 t1 = (MaxN - n0) / n1, t2 = d1 ? (MaxD - d0) / d1 : t1;
-            mwh_u32 t = t1 < t2 ? t1 : t2;
-            if (2u * t > a || (2u * t == a && d0 * dp > d1 * d)) {
+            mwh_u32 t = d1 ? (MaxD - d0) / d1 : 0xFFFFFFFFu;
+            if (n1 && (MaxN - n0) / n1 < t)
+                t = (MaxN - n0) / n1;
+            if (!d1 || 2u * t > a || (2u * t == a && d0 * dp > d1 * d)) {
                 n1 = n0 + t * n1;
                 d1 = d0 + t * d1;
             }
@@ -1007,7 +1008,9 @@ MW_HC_INLINE void MwRationalBest(mwh_u32 Gn, mwh_u32 Gd, mwh_u32 MaxN, mwh_u32 M
     *Bd = d1;
 }
 
-/* HdptxPhyClkPllCalc, for a rate the table does not have. */
+/* HdptxPhyClkPllCalc, for a rate the table does not have. Not with a divider
+ * of 10 or 14: no table has one, and with 14 the PLL does not lock (31.5 MHz,
+ * 640x480 at 72 and 75 Hz, TaishanPi 4M). */
 MW_HC_INLINE int MwRopllCalc(mwh_u32 DataRate, MW_ROPLL *Cfg)
 {
     const mwh_u32 fref = 24000, nn = 8;
@@ -1015,7 +1018,7 @@ MW_HC_INLINE int MwRopllCalc(mwh_u32 DataRate, MW_ROPLL *Cfg)
     mwh_u32 k = 0, lc = 0, ksub = 0, lcsub = 0;
 
     for (sdiv = 1; sdiv <= 16; sdiv++) {
-        if ((sdiv % 2) && sdiv != 1)
+        if (((sdiv % 2) && sdiv != 1) || sdiv == 10 || sdiv == 14)
             continue;
         fvco = fout * sdiv;
         if (fvco < 2000000 || fvco > 4000000)
