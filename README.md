@@ -10,6 +10,13 @@ RK3566, draws the desktop, 3D and browsers on the GPU and drives the screens.
 
 ![RK3588, TaishanPi 4M: GpuTest FurMark at 1024x640, 1112 points in 60 s, next to Task Manager's GPU page](docs/imgs/tspi4m-2026-12-22-furmark.png)
 
+## Easy install
+
+On a TaishanPi 1M, 3M or 4M, CM5-IO or ROCK 4D with Windows: run the setup of
+[Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest) on
+the board, open **Updates**, choose **Update all**, restart. No command line.
+For another RK3588 board: [this page](docs/RK3588-OTHER-BOARDS.md).
+
 ## Use it
 
 The driver comes with [woa-rockchip](https://github.com/gahingwoo/woa-rockchip),

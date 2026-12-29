@@ -6,6 +6,10 @@
 
 ![RK3588，TaishanPi 4M：GpuTest FurMark 1024x640，60 秒 1112 分，旁边是任务管理器的 GPU 页](docs/imgs/tspi4m-2026-12-22-furmark.png)
 
+## 轻松安装
+
+TaishanPi 1M、3M、4M、CM5-IO 和 ROCK 4D 已经装好 Windows 的话：在板子上运行 [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest) 的安装程序，打开**更新**，点**全部更新**，重启。不用命令行。其他 RK3588 板子看[这一页](docs/RK3588-OTHER-BOARDS.zh-CN.md)。
+
 ## 使用
 
 驱动随 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/blob/main/README.zh-CN.md) 发布，和板子的其他驱动在同一个包里。给用户的页面在那边：
