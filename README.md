@@ -30,9 +30,18 @@ run. Direct3D 11_0 and 12 do not run either. [All of it](https://github.com/gahi
 | **To use it every day** | [Our firmware for your board](https://github.com/gahingwoo/edk2-rk3588/releases/latest) | The GPU at full speed and its temperature, protection against overheating, the video decoder, USB 2.0, and on 15 boards the NPU |
 | **A first look, nothing flashed** | [The no-flash way](https://github.com/gahingwoo/woa-rockchip/blob/main/tools/rk3576-drivers/README.md#a-firmware-without-the-gpu): keep your edk2-rk3588 firmware and install only in Windows | The GPU at 297 MHz (desktop at 60 frames a second, 3D at about half speed), the video decoder and USB 2.0. No NPU, no GPU temperature and no protection against overheating, so fit a heatsink |
 
-Windows 11 24H2 or later has to run on the board. You can begin without flashing
+Both ways are three steps in a window:
+
+1. On the board, install [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest).
+2. Open **Overview**. The card says what your firmware has. Choose **Install the
+   drivers** (with our firmware) or **Set up** (nothing flashed). If the card asks
+   for something else first, do that.
+3. Choose **Restart Windows**.
+
+Windows 11 24H2 or later has to run on the board; [our installer](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/install-rk3588.md) puts it there. You can begin without flashing
 and change to our firmware later: Windows stays. We ran both ways on the
-TaishanPi 4M only. [Step by step](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/other-boards.md#install-by-hand-on-another-rk3588-board).
+TaishanPi 4M only. [More about the card](https://github.com/gahingwoo/rockchip-tools/blob/main/docs/use.md#another-rk3588-board),
+or [install by hand](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/other-boards.md#install-by-hand-on-another-rk3588-board).
 
 ## Which boards
 
