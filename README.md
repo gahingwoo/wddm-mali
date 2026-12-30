@@ -94,8 +94,9 @@ runs the graphics driver on an Orange Pi 5 Pro. Try it and
 - [Our firmware](https://github.com/gahingwoo/edk2-rk3588/releases/latest) has all
   of it switched on, one image for each board of this table. The USB 2.0 ports
   need Windows 11 24H2 or later: [step by step](docs/RK3588-OTHER-BOARDS.md).
-- SATA and USB 3 use the drivers of Windows. So does NVMe, but on the RK3588
-  Windows can freeze with its own NVMe driver. SD cards and the eMMC use
+- USB 3 uses the driver of Windows. So does NVMe, but on the RK3588 Windows can
+  freeze with its own NVMe driver. SATA drives do not work on this chip: worproject
+  lists that Windows hangs at the start with its own SATA driver. SD cards and the eMMC use
   [worproject's](https://github.com/worproject/Rockchip-Windows-Drivers).
 - Not in the list, but with an RK3588? It needs a
   [firmware port](https://github.com/edk2-porting/edk2-rk3588) first, then the
