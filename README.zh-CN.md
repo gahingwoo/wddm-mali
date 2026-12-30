@@ -25,9 +25,7 @@ Vulkan 没有做过一致性测试，大多数 Vulkan 游戏和 DXVK 跑不了�
 | **长期用，求稳定** | [刷你那块板的我们的固件](https://github.com/gahingwoo/edk2-rk3588/releases/latest) | 显卡全速、显卡温度、过热保护、视频解码、USB 2.0，15 块板还有 NPU |
 | **先体验，不刷固件** | [免刷版](https://github.com/gahingwoo/woa-rockchip/blob/main/tools/rk3576-drivers/README.zh-CN.md#固件里没有-gpu)：保留现在的 edk2-rk3588 固件，只在 Windows 里装 | 显卡 297 MHz（桌面每秒 60 帧，3D 大约一半速度）、视频解码、USB 2.0。没有 NPU、显卡温度和过热保护，请装散热片 |
 
-    install.cmd /online rk3588 /gputable
-
-这是免刷版的命令，用[驱动包](https://github.com/gahingwoo/woa-rockchip/releases/latest)运行，需要 Windows 11 24H2 及以上。以后再换成我们的固件也可以，不用重装 Windows。我们只在 TaishanPi 4M 上运行过。
+板子上要已经有 Windows 11 24H2 或更新的版本。可以先不刷固件，以后再换成我们的固件，不用重装 Windows。这两种装法我们都只在 TaishanPi 4M 上运行过。[一步一步来](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/other-boards.zh-CN.md#在其他-rk3588-板子上手动安装)。
 
 ## 支持哪些板子
 
