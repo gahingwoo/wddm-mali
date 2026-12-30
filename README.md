@@ -10,6 +10,19 @@ RK3566, draws the desktop, 3D and browsers on the GPU and drives the screens.
 
 ![RK3588, TaishanPi 4M: GpuTest FurMark at 1024x640, 1112 points in 60 s, next to Task Manager's GPU page](docs/imgs/tspi4m-2026-12-22-furmark.png)
 
+## Another RK3588 board: two ways to use the drivers
+
+| You want | Take | You get |
+|---|---|---|
+| **To use it every day** | [Our firmware for your board](https://github.com/gahingwoo/edk2-rk3588/releases/latest) | The GPU at full speed and its temperature, protection against overheating, the video decoder, USB 2.0, and on 15 boards the NPU |
+| **A first look, nothing flashed** | [The no-flash way](https://github.com/gahingwoo/woa-rockchip/blob/main/tools/rk3576-drivers/README.md#a-firmware-without-the-gpu): keep your edk2-rk3588 firmware and install only in Windows | The GPU at 297 MHz (desktop at 60 frames a second, 3D at about half speed), the video decoder and USB 2.0. No NPU, no GPU temperature and no protection against overheating, so fit a heatsink |
+
+    install.cmd /online rk3588 /gputable
+
+That is the no-flash way, from the [driver package](https://github.com/gahingwoo/woa-rockchip/releases/latest),
+on Windows 11 24H2 or later. You can change to our firmware later: Windows stays.
+We ran it on the TaishanPi 4M only.
+
 ## Which boards
 
 | Support | Boards | What it means |
