@@ -1,4 +1,4 @@
-# wddm-mali
+# wddm-mali: Windows GPU driver for RK3588, RK3576 and RK3566
 
 English | [简体中文](README.zh-CN.md)
 

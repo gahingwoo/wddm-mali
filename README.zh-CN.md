@@ -1,4 +1,4 @@
-# wddm-mali
+# wddm-mali：RK3588、RK3576、RK3566 的 Windows 显卡驱动
 
 [English](README.md) | 简体中文
 
