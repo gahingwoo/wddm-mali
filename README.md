@@ -10,6 +10,19 @@ RK3566, draws the desktop, 3D and browsers on the GPU and drives the screens.
 
 ![RK3588, TaishanPi 4M: GpuTest FurMark at 1024x640, 1112 points in 60 s, next to Task Manager's GPU page](docs/imgs/tspi4m-2026-12-22-furmark.png)
 
+## What runs on it
+
+| | RK3588 (Mali-G610) | RK3576, RK3566 (Mali-G52) |
+|---|---|---|
+| Desktop, Edge, Chrome, WebGL | yes | yes |
+| Direct3D 10 and 11, feature level 10_1 | yes | yes |
+| OpenGL | 3.1 | 3.1 |
+| **Vulkan** | **1.4**, off by default: [switch it on](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.md#vulkan-on-the-rk3588) | 1.0, for tests only |
+| OpenCL, ARM64 programs | yes | yes; not tried on the TaishanPi 1M |
+
+Vulkan has not passed a conformance test, and most Vulkan games and DXVK do not
+run. Direct3D 11_0 and 12 do not run either. [All of it](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.md).
+
 ## Another RK3588 board: two ways to use the drivers
 
 | You want | Take | You get |
