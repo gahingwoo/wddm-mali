@@ -24,7 +24,7 @@ boards see [RK3588-OTHER-BOARDS.md](../RK3588-OTHER-BOARDS.md).
 | A GPU hang or fault resets only the program that caused it (`CsfIsolate`) | board-tested, on by default | [G610-M4.md](G610-M4.md) |
 | OpenCL (rusticl): 15.2 GFLOP/s in SGEMM 1024, 14.4 GB/s in vecadd | board-tested, ARM64 programs only | [OPENCL.md](OPENCL.md) |
 | Desktop at a higher GPU priority than programs (`G610Csg`) | board-tested, on by default | [G610-M4.md](G610-M4.md) |
-| Vulkan 1.4 (panvk, not conformant, `G610Vulkan`) | off by default; first board tests pass for ARM64 programs; x64 and x86 programs in CI only | [VULKAN.md](VULKAN.md) |
+| Vulkan 1.4 (panvk, not conformant, `G610Vulkan`) | on by default; first board tests pass for ARM64 programs; x64 and x86 programs in CI only | [VULKAN.md](VULKAN.md) |
 | GPU temperature in Task Manager | not yet | |
 
 ## RK3576 (Mali-G52)

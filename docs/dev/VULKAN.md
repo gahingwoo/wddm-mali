@@ -107,8 +107,8 @@ names an ARM64 and an x64 build; see "x64 and x86 programs" in section 11.
 For CI and for trying a build by hand, `VK_DRIVER_FILES` (or
 `VK_ICD_FILENAMES`) pointing at the manifest bypasses the registry. The test
 tool in this branch goes further and loads the ICD itself through
-`vk_icdGetInstanceProcAddr`, so it needs no `vulkan-1.dll` (GitHub's
-windows-11-arm image has no Vulkan runtime).
+`vk_icdGetInstanceProcAddr`, so it needs no `vulkan-1.dll`. Which Windows has
+one: section 11, "The loader".
 
 ## 4. WSI: getting a frame into a window
 
@@ -329,10 +329,9 @@ normal maliwddm package plus `malivk_arm64.dll`, `malivk.json` and
    problem, not a WSI one.
 3. `vkprobe.exe --window 10`: a window cycling colours for ten seconds,
    then the frame rate.
-4. Through the real loader. Windows does not ship `vulkan-1.dll`, so
-   install the LunarG Vulkan SDK for ARM64 first
-   (`vulkansdk-windows-ARM64-<version>.exe`, about 537 MB; LunarG has no
-   runtime-only installer for ARM64). Then set
+4. Through the real loader. Windows 11 23H2, the newest this
+   chip runs, has no `vulkan-1.dll`: install LunarG's Vulkan runtime for
+   ARM64 first (`VulkanRT-ARM64-<version>-Installer.exe`). Then set
    the variable for every program and sign out and back in:
 
    ```
@@ -373,22 +372,17 @@ The loader finds the ICD through `VulkanDriverName` with no
 
 ## 11. The Mali-G610 (RK3588)
 
-Off by default. The first board results are below, and what is missing.
-
-To try it:
-
-Set `G610Vulkan` to 1 and reboot (one line, administrator prompt):
+On by default. `G610Vulkan` 0 and a restart switch it off (one line,
+administrator prompt):
 
 ```
-reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v G610Vulkan /t REG_DWORD /d 1 /f
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7410\0\Device Parameters" /v G610Vulkan /t REG_DWORD /d 0 /f
 ```
 
-Without it a program sees no Vulkan device. The variable
-`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER` is only needed on the G52: Mesa asks for
-it on v7 on every system, and on the G610 on none.
-
-Programs also need the Vulkan loader, `vulkan-1.dll`. Windows has none and
-this package does not bring one; see "Before it can be on by default".
+Then a program sees no Vulkan device. No update writes the value, so a 0 or
+1 of your own stays. The variable `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER` is only
+needed on the G52: Mesa asks for it on v7 on every system, and on the G610 on
+none.
 
 What a program gets: Vulkan 1.4, without conformance (panvk's G610 results
 are from Linux), one graphics and compute family with two queues, timeline
@@ -404,7 +398,7 @@ queue for everyone.
 
 | panvk wants | maliwddm and the shim had | Now |
 |---|---|---|
-| a group with three queues: vertex/tiler, fragment, compute | one queue | with `G610Vulkan` 1, GROUP_CREATE with 2 to 4 queues makes a real group in the KMD, in the shared VM |
+| a group with three queues: vertex/tiler, fragment, compute | one queue | GROUP_CREATE with 2 to 4 queues (unless `G610Vulkan` is 0) makes a real group in the KMD, in the shared VM |
 | waits between submits on different queues | dxgkrnl's order on one queue | the next stream after a wait is marked `MW_CSF_QUEUE_AFTER_ALL`, and the KMD starts it when everything the program had submitted before is done |
 | timeline syncobjs, point 0 of one, a reset that empties it | point 0 and the reset only knew binary fences | as `drm_syncobj.c` |
 | VM_BIND at addresses of its own | the KMD picks an address when a buffer is created | panvk takes the KMD's addresses, as on the G52 |
@@ -439,10 +433,51 @@ With the other settings of the G610:
   it, because that work cannot be run a second time; idle ones stay.
 - `GpuDvfs`: Vulkan work counts as load like any other.
 
+### What it costs when no program uses it
+
+Nothing on the GPU. The setting only allows groups. A group, its tiler heap
+and its buffers are made in `vkCreateDevice`, and go with the device or the
+process. Until then dwm, the clock governor and the desktop's groups are as
+with `G610Vulkan` 0; the driver's trace has five more counters.
+
+A program that only looks (`vkEnumeratePhysicalDevices`) gets a kernel device
+and context, as with Direct3D or OpenGL, and no GPU memory. `mesa.yml` checks
+that with `vkprobe --enumerate`.
+
+What does change without anybody asking: programs that prefer Vulkan where
+they find it now use it. If one misbehaves, choose another renderer in it, or
+switch Vulkan off.
+
+### The loader
+
+Programs load `vulkan-1.dll`, which finds this driver.
+
+- **Windows 11 24H2 and later have one**, Microsoft's build of the Khronos
+  loader (1.3.300 in build 26200), in System32 and SysWOW64. ARM64, x64 and
+  x86 programs find panvk through it (`mesa.yml`, "Each program through the
+  loader Windows has"). It being 1.3 does not matter: a program still gets a
+  1.4 device.
+- **Windows 11 23H2 and earlier have none.** Some programs bring one. For
+  the others install LunarG's
+  [Vulkan runtime for ARM64](https://vulkan.lunarg.com/sdk/home#windows).
+
+The package brings none, on purpose. Tried with Windows' own pnputil on build
+26200, with a file the INF copies with `COPYFLG_NO_OVERWRITE`:
+
+| | Result |
+|---|---|
+| a file of that name is there first | it stays, also when our package is removed |
+| ours is there, our package is updated, then removed | ours stays, then goes |
+| ours is there, another installer replaces it, then our package is removed | **the other installer's file is deleted** |
+
+The last one would take away a runtime the user installed. And the RK3588's
+drivers are for 24H2 and later, where nothing is missing.
+
 ### Limits
 
-- Four groups at once for the whole machine. Each `VkQueue` is one, so a
-  program that asks for both queues takes two.
+- Four queues at once for the whole machine. Each `VkQueue` is one, so a
+  program that asks for both of the family's queues takes two. The next
+  `vkCreateDevice` gets `VK_ERROR_TOO_MANY_OBJECTS` and a line on stderr.
 - 1 to 2 GB for all programs, and no protection between them, as on the G52.
   Every process shares one 4 GB GPU address range, so this cannot grow much
   past that, and what a program uses stays pinned in RAM.
@@ -455,6 +490,21 @@ With the other settings of the G610:
   again; it is on a kernel device of its own. No board has shown it yet.
 - dxgkrnl reports fences in order, so the desktop waits for a long Vulkan
   job, also with `G610Csg` 1.
+
+### Is that worse than with Direct3D and OpenGL?
+
+| | With Vulkan | Direct3D, OpenGL, OpenCL today |
+|---|---|---|
+| A wrong shader writes into another program's buffers | **Worse than Direct3D and OpenGL.** Shaders can use plain GPU addresses (`bufferDeviceAddress`), which nothing checks | Direct3D shaders check the size of a buffer; OpenGL 3.1 shaders cannot write to one. OpenCL kernels use plain addresses too, and OpenCL is on by default |
+| A program reads another's memory on purpose | the same | the same: any program can hand the driver a command stream of its own ([GPU-ISOLATION.md](GPU-ISOLATION.md)) |
+| Four queues for everybody | **only Vulkan has this limit.** It takes nothing from the others: they share a group of their own | no such limit |
+| A job over 2 s | the same reset; more likely, because compute programs run on Vulkan | the same reset. OpenCL cuts long jobs into pieces |
+| Who loses work in that reset | **worse for Vulkan programs:** all with work queued lose their device | programs other than the guilty one go on |
+| Graphics memory runs out | the same pool; a language model fills it more easily than a game | the same pool |
+| Suspend and hibernation | the same: not handled | the same: not handled |
+
+For somebody who does nothing special: the driver alone changes nothing. A
+program that uses Vulkan by itself can hit the first, third and fifth row.
 
 ### Getting a frame to the window
 
@@ -506,9 +556,7 @@ emulated G610. It is not in the package yet. It could take the place of the
 x64 build, after a board has compared the two. There is no such thing for
 x86.
 
-### Before it can be on by default
-
-Open, the first three being conditions:
+### Open
 
 1. Board time. What is new since the results below has run on emulated
    drivers only: recovery after a lost device, waits, `flip`, x64 and x86.
@@ -518,13 +566,12 @@ Open, the first three being conditions:
    [`G610ProcessAs`](GPU-PROCESS-AS.md) ends (off until its board test);
    the first needs WDDM 2.0 GpuMmu ([WDDM2.md](WDDM2.md)).
 3. A conformance run (Khronos CTS). None was made on Windows.
-4. `vulkan-1.dll` for ARM64, x64 and x86 in the package, as `OpenCL.dll` is.
-5. Four queues at once for the whole machine; the fifth `vkCreateDevice`
-   fails.
-6. A job of more than 2 s resets the GPU, and one TDR ends the Vulkan
-   programs that have work queued.
-7. Shaders are compiled again at each start: no cache on disk.
-8. Suspend and hibernation: the driver does not stop or restart the GPU's
+4. More than four queues. The GPU has eight group slots and the driver keeps
+   two for the desktop and the other programs; more needs groups that take
+   turns on a slot, which `G610ProcessAs` has.
+5. A TDR ends every Vulkan program with work queued, also the innocent.
+6. Shaders are compiled again at each start: no cache on disk.
+7. Suspend and hibernation: the driver does not stop or restart the GPU's
    firmware around them, for any API. Not tested.
 
 ### Board results, 2026-12-22
@@ -550,20 +597,25 @@ copied the image without waiting for the render pass.
   KMD, with one DMA buffer at a time on the GPU.
 - `tests/umd-lost-host`: the device lost at each kernel call of a `VkDevice`,
   and the next one made after it.
+- `tests/vulkan-host`: the default for each chip, and that the INF does not
+  write the setting.
 - `mesa.yml`, "Vulkan ICD, panvk": `vkprobe` on the emulated G610, for each
-  architecture, and "Vulkan through the loader": ARM64, x64 and x86 programs
-  on ARM64 Windows. Nothing executes the shaders there.
+  architecture: with `G610Vulkan` not set, 0 and 1, only looking for devices,
+  six devices at once, and the device lost at each request. "Vulkan through
+  the loader": ARM64, x64 and x86 programs on ARM64 Windows, with a loader
+  built from Khronos' source and with the one in Windows. Nothing executes
+  the shaders there.
 
 ### Board test
 
-TaishanPi 4M, package of this branch, `G610Vulkan` 1, `G610Csg` 1
+TaishanPi 4M, `G610Vulkan` not set, `G610Csg` 1
 and `CsfIsolate` 1. Stop at the
 first failure and collect the program's output, a run with `MALIKM_TRACE=1`,
 `C:\mali\log\*-vk.txt`, `reg export` of the `maliwddm` trace key and
 Display events 4101.
 
-1. Without `G610Vulkan`: `vkprobe.exe` prints 0 physical devices, and the
-   desktop is as before.
+1. With `G610Vulkan` 0: `vkprobe.exe` prints 0 physical devices, and the
+   desktop is as before. Then delete the value.
 2. `vkprobe.exe`: "Mali-G610", apiVersion 1.4, one queue family of two
    queues. "fill+copy", "compute, 32 chained submits" and the lines
    "clear 256x256", "clear, linear", "clear + square" and "shared memory" say
@@ -582,7 +634,8 @@ Display events 4101.
 6. llama.cpp's Vulkan backend, as in "Programs that are not ours" below.
 7. `vkcube` next to FurMark and Edge for five minutes: no TDR, no black
    window.
-8. Isolation: with `CsfHangTest` 1 and `vkcube` running, `m5test csf
+8. `vkprobe.exe --devices 5`: four devices, `VK_ERROR_TOO_MANY_OBJECTS` for the
+   fifth, `devices: ok`. Isolation: with `CsfHangTest` 1 and `vkcube` running, `m5test csf
    hangdev`. The screen stops for about 2 s; FurMark or Edge go on. `vkcube`
    may end with a lost device (`CsfClientsLost` 1); started again, it runs.
    Then `CsfHangTest` 0.

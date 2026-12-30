@@ -13,7 +13,7 @@
 | 桌面、Edge、Chrome、WebGL | 能 | 能 |
 | Direct3D 10 和 11，功能级别 10_1 | 能 | 能 |
 | OpenGL | 3.1 | 3.1 |
-| **Vulkan** | **1.4**，默认关闭：[怎么打开](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.zh-CN.md#rk3588-上的-vulkan) | 1.0，仅供测试 |
+| **Vulkan** | [**1.4**](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.zh-CN.md#rk3588-上的-vulkan) | 1.0，仅供测试 |
 | OpenCL，ARM64 程序 | 能 | 能；TaishanPi 1M 上没试过 |
 
 Vulkan 没有做过一致性测试，大多数 Vulkan 游戏和 DXVK 跑不了。Direct3D 11_0 和 12 也不能用。[完整说明](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/3d.zh-CN.md)。
