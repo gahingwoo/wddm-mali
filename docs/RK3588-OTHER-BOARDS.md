@@ -20,7 +20,8 @@ On every board edk2-rk3588 builds:
 
 | Part | Driver |
 |---|---|
-| SATA, USB 3 | Windows itself |
+| USB 3 | Windows itself |
+| SATA | none. worproject lists that Windows hangs at the start with its own SATA driver on this chip |
 | NVMe | Windows itself, but its driver can freeze on the RK3588, and step 3 installs no other. If Windows freezes, set "NVMe in Windows" to "Disabled" in the firmware's setup: it then starts without the drive |
 | USB 2.0 ports | step 3, Windows 11 24H2 and later; before that, worproject's |
 | SD, eMMC, GPIO, I2C | [worproject's](https://github.com/worproject/Rockchip-Windows-Drivers) |

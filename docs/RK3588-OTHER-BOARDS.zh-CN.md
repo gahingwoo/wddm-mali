@@ -12,7 +12,8 @@ edk2-rk3588 能编译的板子都一样的部分：
 
 | 部件 | 驱动 |
 |---|---|
-| SATA、USB 3 | Windows 自带 |
+| USB 3 | Windows 自带 |
+| SATA | 没有。worproject 的说明是：在这颗芯片上，Windows 用自带的 SATA 驱动会在启动时卡住 |
 | NVMe | Windows 自带，但这个驱动在 RK3588 上可能卡死，第 3 步也不会装别的驱动。Windows 卡死时，把固件设置里的 "NVMe in Windows" 设为 "Disabled"，Windows 就会在没有这块盘的情况下启动 |
 | USB 2.0 口 | 第 3 步，Windows 11 24H2 起；更早的版本用 worproject 的 |
 | SD、eMMC、GPIO、I2C | [worproject 的驱动](https://github.com/worproject/Rockchip-Windows-Drivers) |
