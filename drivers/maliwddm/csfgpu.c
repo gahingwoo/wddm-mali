@@ -53,6 +53,8 @@ typedef struct {
  * MMU fault's address was. */
 C_ASSERT(MW_FL_WHERE_RESIDENT == CSF_FAULT_RESIDENT && MW_FL_WHERE_GONE == CSF_FAULT_GONE &&
          MW_FL_WHERE_UNKNOWN == CSF_FAULT_UNKNOWN && MW_FL_WHERE_OUTSIDE == CSF_FAULT_OUTSIDE);
+/* What the shim's emulated G610 allows, too. */
+C_ASSERT(MW_CSF_CLIENT_GROUPS == CSF_WDDM_CLIENTS);
 #define FL_KINDS        MW_FL_KINDS
 #define FL_RECS         CSF_WDDM_FAULT_RECS
 #define FL_PIDS         4

@@ -67,7 +67,7 @@ typedef struct _MW_CSF_HOOKS {
      * bit 1 a full L2 and LSC clean and invalidate before every DMA buffer;
      * bit 2 the same after every aperture map and unmap. */
     ULONG FlushMode;
-    /* The setting G610Vulkan: 1 lets a process make groups of its own with
+    /* The setting G610Vulkan, in effect: 1 lets a process make groups of its own with
      * several queues (MW_CSF_STATE_GROUPS, docs/VULKAN.md). Not in effect
      * with Csg 2. */
     ULONG ClientGroups;

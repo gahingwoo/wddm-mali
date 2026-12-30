@@ -231,9 +231,10 @@ HKR,,OpenGLFlagsWow,%REG_DWORD%,1
 ; this package. ARM64 and x64 processes read the same list; each fails to load
 ; the other's DLL and goes on to its own (mesa.yml, vulkan-loader). panvk
 ; itself still turns the RK3576's GPU down unless
-; PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set, and the RK3588's unless the
-; setting G610Vulkan is 1, so with these entries and nothing else a program
-; sees no Vulkan device.
+; PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set, so with these entries and nothing
+; else a program sees no Vulkan device there. The RK3588's works without
+; (docs/dev/VULKAN.md); the setting G610Vulkan 0 takes it away, and nothing
+; here writes that value, so what a user set stays.
 HKR,,VulkanDriverName,%REG_MULTI_SZ%,%13%\malivk.json,%13%\malivk_x64.json
 HKR,,VulkanDriverNameWow,%REG_MULTI_SZ%,%13%\malivk_x86.json
 ; The Khronos loader reads this from the adapter's key (D3DKMTQueryAdapterInfo

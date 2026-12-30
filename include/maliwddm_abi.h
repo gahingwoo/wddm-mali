@@ -177,6 +177,12 @@ typedef struct _MW_CSF_PROBE_DATA {
 #define MW_CSF_STATE_GROUPS     0x4u    /* groups with several queues may be made (the setting G610Vulkan) */
 #define MW_CSF_STATE_LOST       0x8u    /* a group of this device ended, or a render for it was dropped */
 
+/* The setting G610Vulkan where it is not set, on the RK3588: Vulkan is on
+ * (drivers/maliwddm/vulkan_calc.h). Also what the shim's emulated G610 does. */
+#define MW_G610_VULKAN_DEFAULT  1u
+/* Groups with several queues at once, for the whole machine. */
+#define MW_CSF_CLIENT_GROUPS    4u
+
 /* MW_CSF_OP_GROUP. A render's fence completes whether or not its streams
  * ran, so the UMD counts what it rendered and compares: once the last render
  * is done, Ran is that number, or something between Render and the GPU's

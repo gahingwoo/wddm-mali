@@ -18,6 +18,7 @@
 #include "malikm_ioctl.h"
 #include "maliwddm_abi.h"
 #include "kmd.h"
+#include "../../drivers/maliwddm/vulkan_calc.h"
 
 ULONGLONG test_ticks;
 
@@ -523,7 +524,7 @@ static void test_panvk(void)
    uint32_t gallium, fence, tl, bin;
    volatile uint32_t *d;
 
-   puts("== G610Vulkan 1: a group of three queues, each set up by a stream of its own (init_subqueue)");
+   puts("== G610Vulkan not set: a group of three queues, each set up by a stream of its own (init_subqueue)");
    CHECK_EQ(cap_queues(), 4);
    cs = bo_new(1 << 16, 0);
    data = bo_new(4096, MALIKM_PANTHOR_BO_GPU_UNCACHED);
@@ -875,7 +876,7 @@ int main(int argc, char **argv)
       return 2;
    }
    test_refused(argv[1]);
-   CHECK_EQ(kmd_start(argv[1], 1), 0);
+   CHECK_EQ(kmd_start(argv[1], (int)MwVulkanOn(1, MwVulkanDefault(1))), 0);   /* nothing set */
    test_syncobj();
    test_moved();
    test_panvk();

@@ -35,6 +35,7 @@
 #include "maliwddm.h"
 #include "wddm2.h"
 #include "vsync_calc.h"
+#include "vulkan_calc.h"
 
 C_ASSERT(MW_DESKTOP_NODE == MW_CSF_DESKTOP_NODE);
 
@@ -2789,7 +2790,11 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     /* The RK3588's clock governor, idle until GpuDvfs turns it on. */
     if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
         H->Tick = MwR88DvfsTick;
-    H->ClientGroups = MwSetting(A, L"G610Vulkan", 0) != 0;
+    /* G610Vulkan (default 1 on the RK3588): vulkan_calc.h. */
+    {
+        const int rk3588 = A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588;
+        H->ClientGroups = MwVulkanOn(rk3588, MwSetting(A, L"G610Vulkan", MwVulkanDefault(rk3588)));
+    }
     /* G610ProcessAs (default 0): docs/GPU-PROCESS-AS.md. */
     H->ProcessAs = MwSetting(A, L"G610ProcessAs", 0) != 0;
 }
