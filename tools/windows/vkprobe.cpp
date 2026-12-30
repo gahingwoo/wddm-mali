@@ -6,11 +6,12 @@
 //   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--as-is]
 //               [--window <seconds> [--present fifo|mailbox|immediate] [--resize]]
 //               [--again] [--recover <seconds>] [--presentation]
+//               [--enumerate] [--devices <n>]
 //   vkprobe.exe [<path to the ICD DLL> | loader] --pipeline <file.vkpl or wildcard>
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
 // vulkan_panfrost.dll in CI). The tool asks it for vk_icdGetInstanceProcAddr
-// itself, so it runs where no vulkan-1.dll is installed (GitHub's runners)
+// itself, so it runs where no vulkan-1.dll is installed (Windows before 24H2)
 // and tests the driver alone. "loader" instead loads vulkan-1.dll, which
 // finds the driver the way a real program does (VulkanDriverName in the
 // adapter's key, or VK_DRIVER_FILES). Without an argument: malivk_arm64.dll
@@ -56,6 +57,12 @@
 //     device is lost (restart the display adapter meanwhile), it does what a
 //     program should: destroys the VkDevice and makes another on the same
 //     VkInstance. Good if the last fill was, on whatever device;
+//   - with --enumerate: nothing after the first of these. No VkDevice is
+//     made, as in a program that only looks whether there is Vulkan;
+//   - with --devices <n>: n VkDevices held at once, a fill and a copy on each,
+//     then one more after all of them are gone. The driver has four queues
+//     for the whole machine: what goes beyond must be refused with
+//     VK_ERROR_TOO_MANY_OBJECTS and leave the others working;
 //   - with --presentation: no Vulkan. Whether Windows would let a program
 //     present buffers of its own (IPresentationManager) on the default
 //     adapter's Direct3D 11 driver, for docs/VULKAN.md.
@@ -290,6 +297,7 @@ vkr(VkResult r)
    case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
    case VK_ERROR_INCOMPATIBLE_DRIVER: return "VK_ERROR_INCOMPATIBLE_DRIVER";
    case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+   case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
    case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
    case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
    default: return "?";
@@ -1714,6 +1722,61 @@ recover_test(VkPhysicalDevice pd, const VkDeviceCreateInfo *dci, const VkCommand
    return r != VK_SUCCESS || wrong || !fills;
 }
 
+// n VkDevices at once. The driver has four queues with G610Vulkan, for
+// everybody: fewer than four here means another program has some.
+#define DEVICES_MAX 16
+#define QUEUES_MAX  4
+
+static int
+devices_test(VkPhysicalDevice pd, const VkDeviceCreateInfo *dci, const VkCommandPoolCreateInfo *pci,
+             uint32_t qfi, int n)
+{
+   VkDevice held[DEVICES_MAX] = {dev};
+   int made = 1, refused = 0, bad = 0;
+
+   n = n > DEVICES_MAX ? DEVICES_MAX : n;
+   for (int round = 0; round < 2; round++) {
+      for (int i = round ? 0 : 1; i < (round ? 1 : n); i++) {
+         VkDevice d = VK_NULL_HANDLE;
+         VkResult r = pvkCreateDevice(pd, dci, NULL, &d);
+         printf("devices: %s %d: %s\n", round ? "after all are gone, number" : "number", i + 1, vkr(r));
+         if (r == VK_SUCCESS)
+            held[made++] = d;
+         else if (r == VK_ERROR_TOO_MANY_OBJECTS && !round)
+            refused++;
+         else
+            bad = 1;
+      }
+      for (int i = 0; i < made; i++) {
+         refill f;
+         dev = held[i];
+         if (load_device_fns(dev))
+            return 4;
+         pvkGetDeviceQueue(dev, qfi, 0, &queue);
+         VkResult r = pvkCreateCommandPool(dev, pci, NULL, &pool);
+         if (r == VK_SUCCESS)
+            r = refill_make(&f);
+         if (r == VK_SUCCESS)
+            r = refill_run(&f, 0x5a000000u + (uint32_t)i);
+         printf("devices: a fill on %d of %d: %s\n", i + 1, made, r == VK_SUCCESS ? "ok" : vkr(r));
+         bad |= r != VK_SUCCESS;
+      }
+      printf("devices: %d at once, %d refused\n", made, refused);
+      if (made > QUEUES_MAX || (!round && made + refused != n))
+         bad = 1;
+      for (int i = 0; i < made; i++) {
+         dev = held[i];
+         if (load_device_fns(dev))
+            return 4;
+         pvkDeviceWaitIdle(dev);
+         pvkDestroyDevice(dev, NULL);
+      }
+      made = 0;
+   }
+   printf("devices: %s\n", bad ? "WRONG" : "ok");
+   return bad ? 4 : 0;
+}
+
 static int
 presentation_probe(void)
 {
@@ -1772,6 +1835,8 @@ main(int argc, char **argv)
    const char *pipelines = NULL;
    double window_s = 0;
    double recover_s = 0;
+   bool enumerate = false;
+   int devices = 0;
    bool resize = false, as_is = false, again = false;
    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
    for (int i = 1; i < argc; i++) {
@@ -1794,6 +1859,10 @@ main(int argc, char **argv)
          again = true;
       else if (!strcmp(argv[i], "--recover") && i + 1 < argc)
          recover_s = atof(argv[++i]);
+      else if (!strcmp(argv[i], "--enumerate"))
+         enumerate = true;
+      else if (!strcmp(argv[i], "--devices") && i + 1 < argc)
+         devices = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--presentation"))
          return presentation_probe();
       else
@@ -1826,6 +1895,9 @@ main(int argc, char **argv)
          printf("vulkan-1.dll did not load (%lu)\n", GetLastError());
          return 100;
       }
+      char where[MAX_PATH] = "?";
+      GetModuleFileNameA(m, where, sizeof where);
+      printf("the loader is %s\n", where);
       gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(m, "vkGetInstanceProcAddr");
       printf("through the Vulkan loader\n");
    } else {
@@ -1894,6 +1966,11 @@ main(int argc, char **argv)
    CHECK(pvkEnumeratePhysicalDevices(inst, &npd, pds));
    VkPhysicalDevice pd = pds[0];
    print_device(pd);
+   if (enumerate) {
+      pvkDestroyInstance(inst, NULL);
+      printf("result: %u device(s), none opened\n", npd);
+      return 0;
+   }
 
    uint32_t nq = 0, qfi = UINT32_MAX;
    pvkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, NULL);
@@ -1962,6 +2039,9 @@ main(int argc, char **argv)
 
    if (recover_s > 0)
       return recover_test(pd, &dci, &pci, qfi, recover_s);
+
+   if (devices > 1)
+      return devices_test(pd, &dci, &pci, qfi, devices);
 
    // Fences and events: what the shim's syncobj state has to get right.
    printf("synchronisation:\n");

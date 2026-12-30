@@ -2335,7 +2335,7 @@ jobs:
 
   vulkan:
     # Vulkan: Mesa's panvk for the G52 (Bifrost v7, Vulkan 1.0) and the
-    # RK3588's G610 (v10, CSF; maliwddm's G610Vulkan turns it on), on the
+    # RK3588's G610 (v10, CSF; maliwddm's G610Vulkan 0 turns it off), on the
     # same libdrm shim as the
     # Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). The configuration is
     # the OpenGL ICD's ARM64 one plus -Dvulkan-drivers=panfrost, and the
@@ -2545,6 +2545,22 @@ jobs:
           }
           Remove-Item Env:MALI_VK_PRESENT
           $rec = Run-Vk 'recover' '--emulated --as-is --recover 2'
+          # 5. The setting G610Vulkan as maliwddm reads it. Not set: on (all
+          # of the above). 0: no device. 1: as not set.
+          $env:MALIKM_FAKE_VULKAN = '0'
+          $off = Run-Vk 'g610-off' '--emulated --as-is'
+          $env:MALIKM_FAKE_VULKAN = '1'
+          $on = Run-Vk 'g610-on' '--emulated --as-is'
+          Remove-Item Env:MALIKM_FAKE_VULKAN
+          # 6. A program that only looks for Vulkan: every request to the
+          # kernel driver is in the trace, and none makes a buffer, a tiler
+          # heap or a group, or submits.
+          $env:MALIKM_FAKE = '2'
+          $look = Run-Vk 'g610-look' '--emulated --as-is --enumerate'
+          $dev1 = Run-Vk 'g610-one' '--emulated --as-is'
+          $env:MALIKM_FAKE = '1'
+          # 7. Six VkDevices at once: four, and a clear answer to the rest.
+          $many = Run-Vk 'g610-many' '--emulated --as-is --devices 6'
           Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU
           $flip = @(Select-String -Path win-flip-*.err -Pattern 'presenting through Direct3D 11, flip model').Count
           Write-Host "swap chains presented through Direct3D 11: $flip"
@@ -2576,22 +2592,33 @@ jobs:
             if ($gout -match "$e\b") { throw "$e is offered on Windows" }
           }
           if ($rec -ne 0) { throw "vkprobe --recover failed ($rec)" }
+          if ($off -ne 2) { throw "G610Vulkan 0: exit $off, expected 2 (no device)" }
+          if ($on -ne 0) { throw "G610Vulkan 1: exit $on" }
+          if ($look -ne 0) { throw "vkprobe --enumerate failed ($look)" }
+          # BO_CREATE, GROUP_CREATE, GROUP_SUBMIT, TILER_HEAP_CREATE (include\malikm_ioctl.h).
+          $made = 'malikm-fake: ioctl \S+ nr 0x(45|47|49|4b) '
+          if (Select-String -Path g610-look.err -Pattern $made -Quiet) { throw 'looking for Vulkan made something on the GPU (g610-look.err)' }
+          if (@(Select-String -Path g610-one.err -Pattern $made).Count -lt 4) { throw 'the trace does not show what a VkDevice makes: the check above says nothing' }
+          if ($many -ne 0) { throw "vkprobe --devices failed ($many)" }
+          if (-not (Select-String -Path g610-many.out -Pattern 'devices: 4 at once, 2 refused' -Quiet)) { throw 'not four devices at once' }
+          if (-not (Select-String -Path g610-many.err -Pattern 'every GPU queue is in use' -Quiet)) { throw 'the fifth device is refused without a word' }
+          if (Select-String -Path g610-many.err -Pattern 'malikm-fake: g610: ' -Quiet) { throw 'the emulated G610 complained (g610-many.err)' }
           foreach ($t in $sw.Keys) {
             if ($sw[$t] -ne 0) { throw "swap chain $t failed: $($sw[$t])" }
             if (-not (Select-String -Path "win-$t.out" -Pattern '[4-9] swap chain\(s\)' -Quiet)) { throw "swap chain ${t}: not resized" }
           }
 
       - name: Vulkan with the device lost at each request (MALIKM_FAKE_LOST)
-        if: matrix.arch == 'arm64'
         timeout-minutes: 15
         shell: pwsh
         run: |
-          $dll = (Resolve-Path out\malivk_arm64.dll).Path
+          $dll = (Resolve-Path out\malivk_${{ matrix.arch }}.dll).Path
+          $runs = if ('${{ matrix.arch }}' -eq 'arm64') { 50 } else { 25 }
           $env:PAN_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
           $env:MALIKM_FAKE = '1'
           foreach ($g in 'g52', 'g610') {
             $env:MALIKM_FAKE_GPU = $g
-            .\tests\umd-lost\loop.ps1 -Tag "vk-$g" -Exe out\vkprobe.exe -Argl "`"$dll`" --emulated --window 1" -Runs 50 -Seconds 90
+            .\tests\umd-lost\loop.ps1 -Tag "vk-$g" -Exe out\vkprobe.exe -Argl "`"$dll`" --emulated --window 1" -Runs $runs -Seconds 90
           }
 
       - uses: actions/upload-artifact@v4
@@ -2604,6 +2631,7 @@ jobs:
             fakeg610.*
             win-*
             recover.*
+            g610-*
             lost-*
             *-hang.txt
             *-crash.txt
@@ -2700,6 +2728,36 @@ jobs:
             # The 64-bit ones have to have met the other's DLL and gone on.
             $other = @{ arm64 = 'x64'; x64 = 'arm64' }[$n]
             if ($other -and -not (Select-String -Path "$n.err" -Pattern "malivk_$other\.dll was wrong bit-type" -Quiet)) { $bad += "$n was not offered malivk_$other.dll" }
+          }
+          if ($bad.Count) { throw ($bad -join '; ') }
+      - name: Each program through the loader Windows has
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          # Windows 11 24H2 and later have a vulkan-1.dll of Microsoft's, one
+          # for 64-bit programs of both kinds and one for x86. The package
+          # brings none (docs/dev/VULKAN.md, "The loader"), so this is the one
+          # programs get. In a folder without a vulkan-1.dll beside them.
+          foreach ($d in 'System32', 'SysWOW64') {
+            $f = "$env:SystemRoot\$d\vulkan-1.dll"
+            if (-not (Test-Path $f)) { throw "this Windows has no $f" }
+            Write-Host "$f $((Get-Item $f).VersionInfo.FileVersion), $((Get-AuthenticodeSignature $f).SignerCertificate.Subject)"
+          }
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g610'
+          $bad = @()
+          New-Item -ItemType Directory -Force own | Out-Null
+          foreach ($n in 'arm64', 'x64', 'x86') {
+            Copy-Item "$n\vkprobe.exe" "own\vkprobe-$n.exe"
+            $p = Start-Process -FilePath (Resolve-Path "own\vkprobe-$n.exe").Path -ArgumentList 'loader --emulated --as-is --window 2 --again' `
+                   -NoNewWindow -PassThru -RedirectStandardOutput "own-$n.out" -RedirectStandardError "own-$n.err"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; $bad += "$n hung"; continue }
+            Write-Host "== $n program: exit code $($p.ExitCode)"
+            Get-Content "own-$n.out" | Select-String -NotMatch '^    VK_' | Out-Host
+            if ($p.ExitCode) { $bad += "$n exit $($p.ExitCode)" }
+            if (-not (Select-String -Path "own-$n.out" -Pattern '^the loader is .*\\(System32|SysWOW64)\\vulkan-1\.dll' -Quiet)) { $bad += "$n did not get the loader of Windows" }
+            if (-not (Select-String -Path "own-$n.out" -Pattern '^1 physical device' -Quiet)) { $bad += "$n does not see one device" }
           }
           if ($bad.Count) { throw ($bad -join '; ') }
       - uses: actions/upload-artifact@v4

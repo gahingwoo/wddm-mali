@@ -14,7 +14,8 @@
  * as MALIKM_FAKE does a G52: buffers are ordinary memory, the DEV_QUERY
  * answers are an RK3588's, and every group submission "completes" the
  * moment it is made: its signal operations happen at once, nothing runs the
- * command streams. PAN_MESA_DEBUG=trace then has Panfrost's pandecode dump
+ * command streams. MALIKM_FAKE_VULKAN says whether it makes groups with
+ * several queues (ptf_vulkan). PAN_MESA_DEBUG=trace then has Panfrost's pandecode dump
  * the streams it built (CSF decoder).
  */
 #include <stdbool.h>
@@ -379,6 +380,18 @@ static struct ptf_group ptf_groups[PTF_GROUPS];
 static struct ptf_heap ptf_heaps[PTF_HEAPS];
 static uint64_t ptf_mmio_offset, ptf_submits;
 static volatile uint32_t *ptf_flush_page;
+
+/* csf_wddm.h CSF_WDDM_CLIENT_QUEUES */
+#define PTW_KMD_QUEUES 4
+
+/* MALIKM_FAKE_VULKAN=0 or 1: maliwddm's setting G610Vulkan; not set, its
+ * default. */
+static int
+ptf_vulkan(void)
+{
+   const char *e = getenv("MALIKM_FAKE_VULKAN");
+   return e && *e ? atoi(e) != 0 : MW_G610_VULKAN_DEFAULT;
+}
 
 /* MALIKM_FAKE_KMD_VA=0: leave VAs to Mesa, as Linux panthor does. */
 static int
@@ -859,7 +872,7 @@ pt_fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
          a->value = ptf_kmd_va();
          return 0;
       case MALIKM_CAP_PANTHOR_GROUP_QUEUES:
-         a->value = 8;
+         a->value = ptf_vulkan() ? PTW_KMD_QUEUES : 1;
          return 0;
       default:
          return -MK_EINVAL;
@@ -975,6 +988,15 @@ pt_fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
          uint32_t rb = qc->ringbuf_size;
          if (rb < 4096 || rb > (64u << 20) || (rb & (rb - 1)))
             return -MK_EINVAL;
+      }
+      if (a->queues.count > 1) {        /* as csf_wddm.c's client_create */
+         uint32_t own = 0;
+         if (!ptf_vulkan())
+            return -MK_EPERM;
+         for (i = 0; i < PTF_GROUPS; i++)
+            own += ptf_groups[i].used && ptf_groups[i].queues > 1;
+         if (own >= MW_CSF_CLIENT_GROUPS)
+            return -MK_ENOSPC;
       }
       for (i = 0; i < PTF_GROUPS && ptf_groups[i].used; i++)
          ;
@@ -1893,9 +1915,6 @@ ptw_group_free(uint32_t g)
 #define PTW_ARRAY_OK(len, a, elem) \
    (!(a)->count || ((a)->stride >= sizeof(elem) && (a)->array && (a)->array <= (len) && \
                     (uint64_t)(a)->count * (a)->stride <= (len) - (a)->array))
-
-/* csf_wddm.h CSF_WDDM_CLIENT_QUEUES */
-#define PTW_KMD_QUEUES 4
 
 /* MALIKM_INFLIGHT=n (1 to 32, off by default): a render waits until fewer
  * than n of its device are not done. A test of whether the number of
