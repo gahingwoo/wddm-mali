@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* For util/libsync.h; sync files go through the Mali driver in M3. */
 #pragma once
 #include <errno.h>

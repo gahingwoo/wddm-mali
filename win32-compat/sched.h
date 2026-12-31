@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* sched_yield for the Vulkan runtime's syncobj code (vk_drm_syncobj.c). */
 #pragma once
 #ifdef __cplusplus

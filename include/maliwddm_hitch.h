@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The hitch recorder (docs/PERF.md, "Hitches"): the ring, the captures and
  * what a capture says. Shared by maliwddm (hitch.c), m5test (m5test hitch)

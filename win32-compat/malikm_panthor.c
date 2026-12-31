@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The Panthor uAPI (Mali CSF, the RK3588's Mali-G610) for Panfrost on
  * Windows. Included at the end of malikm_drm.c, whose transport it uses: one

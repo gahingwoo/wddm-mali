@@ -153,7 +153,7 @@ index 0000000..bb84b97
 + * file.
 + *
 + * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
-+ * SPDX-License-Identifier: MIT
++ * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +
 +#include "DriverIncludes.h"
@@ -881,7 +881,7 @@ index 0000000..9ba64e1
 + *    The D3D11.1 device interface over the D3D10.x implementation.
 + *
 + * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
-+ * SPDX-License-Identifier: MIT
++ * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +
 +#ifndef D3D11_H

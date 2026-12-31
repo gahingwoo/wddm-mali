@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * libdrm and mmap for Panfrost on Windows: each call becomes a DeviceIoControl
  * on \\.\MaliG52 (drivers/malikm), whose ABI is include/malikm_ioctl.h.

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* clock_gettime for Panfrost's timeouts and BO cache ages. The UCRT has only
  * timespec_get(TIME_UTC); it stands in for CLOCK_MONOTONIC, which is fine for
  * the relative timeouts these callers compute. */

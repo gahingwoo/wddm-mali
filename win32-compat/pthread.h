@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Panfrost only uses plain mutexes. They map onto Mesa's simple_mtx, which
  * (like a Linux pthread mutex, unlike a Windows CRITICAL_SECTION) is valid
  * when zeroed: Panfrost never initialises dev->bo_map_lock and relies on

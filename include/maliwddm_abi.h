@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The private data maliwddm (the WDDM 1.3 kernel driver) exchanges with its
  * user-mode side through the D3D runtime: allocation private data, the

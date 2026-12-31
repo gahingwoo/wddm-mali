@@ -130,4 +130,4 @@ TaishanPi 1M、3M、4M、CM5-IO 和 ROCK 4D 已经装好 Windows 的话：在板
 
 ## 许可证
 
-GPL-2.0，见 [LICENSE](LICENSE)。取自 Mesa 的代码保留它自己的许可证，大多是 MIT。
+GPL-2.0，见 [LICENSE](LICENSE)；文件头写明 GPL-2.0-or-later 的按文件头。取自 Mesa 的代码保留它自己的许可证，大多是 MIT。
