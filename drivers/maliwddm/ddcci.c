@@ -501,7 +501,9 @@ NTSTATUS MwDdcCiQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi)
     if (Qi == NULL || Qi->InterfaceType == NULL || Qi->Interface == NULL ||
         RtlCompareMemory(Qi->InterfaceType, &DdcI2cGuid, sizeof(GUID)) != sizeof(GUID))
         return STATUS_NOT_SUPPORTED;
-    H->DdcCiOn = MwSetting(A, L"DdcCi", 0) != 0 && !H->R68 && H->Level >= 1;
+    /* dxgkrnl asks once, before the adapter starts: Level and R68 are not known
+     * yet. Target() looks at the outputs at each transfer. */
+    H->DdcCiOn = MwSetting(A, L"DdcCi", 0) != 0;
     MwLog(A, L"Ddc_On", H->DdcCiOn);
     if (!H->DdcCiOn)
         return STATUS_NOT_SUPPORTED;
