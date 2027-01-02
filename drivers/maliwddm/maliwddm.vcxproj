@@ -41,14 +41,16 @@
        dxgkrnl compares DriverVer's version with the .sys file version at
        AddDevice and fails the add with 0xC0000182 when they differ (a .sys
        without a version resource reads as 0.0.0.0); 2.0 is not checked.
-       The value is stampinf's "*": the UTC time of the build, H.m.s.ms, so
-       packages still rank by date, then build time (wddm2plan.h Mw2FileVersionChecked). -->
+       The value is 1, then the UTC time of the build, H.m.s, so packages rank
+       by date, then build time (wddm2plan.h Mw2FileVersionChecked). Not the
+       hour first, as stampinf's "*" has it: Windows refused the NPU's MCDM
+       driver as 22.49.42.574 and takes it as 1.22.49.42. -->
   <PropertyGroup>
-    <MwNow>$([System.DateTime]::UtcNow.ToString("HHmmssfff"))</MwNow>
-    <MwVer1>$([System.Int32]::Parse($(MwNow.Substring(0, 2))))</MwVer1>
-    <MwVer2>$([System.Int32]::Parse($(MwNow.Substring(2, 2))))</MwVer2>
-    <MwVer3>$([System.Int32]::Parse($(MwNow.Substring(4, 2))))</MwVer3>
-    <MwVer4>$([System.Int32]::Parse($(MwNow.Substring(6, 3))))</MwVer4>
+    <MwNow>$([System.DateTime]::UtcNow.ToString("HHmmss"))</MwNow>
+    <MwVer1>1</MwVer1>
+    <MwVer2>$([System.Int32]::Parse($(MwNow.Substring(0, 2))))</MwVer2>
+    <MwVer3>$([System.Int32]::Parse($(MwNow.Substring(2, 2))))</MwVer3>
+    <MwVer4>$([System.Int32]::Parse($(MwNow.Substring(4, 2))))</MwVer4>
     <MwVersion>$(MwVer1).$(MwVer2).$(MwVer3).$(MwVer4)</MwVersion>
   </PropertyGroup>
 

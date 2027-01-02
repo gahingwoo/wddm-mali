@@ -502,6 +502,7 @@ jobs:
           $fv = (Get-Item "$drv\maliwddm.sys").VersionInfo.FileVersionRaw.ToString()
           Write-Host "maliwddm.sys file version $fv, DriverVer $dv"
           if ($fv -ne $dv) { throw "maliwddm.sys file version $fv is not DriverVer $dv" }
+          if ($dv -notlike '1.*') { throw "DriverVer $dv does not begin with 1 (maliwddm.vcxproj)" }
           # The null driver for the display controller; a catalog of its own.
           Copy-Item drivers\maliwddm\malivop.inf $drv
           # The INF copies this to System32\maliumd.dll (see the INF for why
